@@ -91,6 +91,7 @@ fn ex02_constants_match_other_spec_sentences() {
         1,
     );
     // 01 §1 magic; §9 current version 3 (I-04)
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision): current version 4.
     eq(
         "format::MAGIC == RVLT",
         (vault_core::format::MAGIC[..] == b"RVLT"[..]) as u64,
@@ -99,7 +100,7 @@ fn ex02_constants_match_other_spec_sentences() {
     eq(
         "format::FORMAT_VERSION",
         vault_core::format::FORMAT_VERSION as u64,
-        3,
+        4,
     );
     // 02 FieldKind: ALL has 10 entries; is_sensitive = Password | Pin | Totp | Other
     eq("FieldKind::ALL.len()", FieldKind::ALL.len() as u64, 10);

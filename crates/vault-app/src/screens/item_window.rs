@@ -436,6 +436,41 @@ mod tests {
         handle
     }
 
+    /// L-39: makes the session foreign (another file's `kdf_seen` entry for this id).
+    fn make_foreign(state: &Entity<AppState>, cx: &mut TestAppContext) {
+        state.update(cx, |s, _| {
+            let id = s.vault_id.unwrap();
+            let other = crate::state::LocalSession {
+                tag: crate::state::LocalTag([0x5a; 32]),
+                epoch: 0,
+            };
+            let seen = crate::state::KdfSeen {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+            };
+            s.settings
+                .kdf_seen
+                .insert(id, crate::state::Tagged::new(other, seen));
+            assert!(s.foreign_strip().is_some());
+        });
+    }
+
+    /// The foreign-vault strip (L-39) is the main window's only: an item window never shows
+    /// it.
+    #[gpui::test]
+    fn item_window_never_shows_the_foreign_strip(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, _) = setup(dir.path(), cx);
+        make_foreign(&state, cx);
+        let handle = open(&state, plain, cx);
+        let mut vcx = gpui::VisualTestContext::from_window(handle, cx);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("foreign-banner").is_none());
+        assert!(vcx.debug_bounds("foreign-message").is_none());
+    }
+
     fn window_count(cx: &mut TestAppContext) -> usize {
         cx.update(|cx| cx.windows().len())
     }

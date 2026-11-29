@@ -17,5 +17,15 @@ Gotchas found in the 2026-11-29 triage (security review 2026-11-28 wave):
 - `cargo clippy --all-targets -D warnings` in the ledger was NOT clean before 2026-11-29 (field_icon never_loop error, collapsible ifs elsewhere); only fix lints in lines you changed (map diff hunks to clippy short output).
 - No spec sentence covers CLI L-43 (exit code with stderr a closed pipe). The harness `{ sleep 0.3; cmd; } 2>&1 | true` closes the pipe reliably.
 
+Format 4 bump (2026-11-30):
+- Any check that does `join(3, ...)`/`seal_file(3, ...)` on a core-made file goes VACUOUS after a version bump (relabel -> WrongPassword, "never Ok" asserts still pass). After each bump grep `join(3\|seal_file(3\|, 3)` and use `raw.version`.
+- Keep an old-version side alive with a ledger-made file: `core_vault_at(3, ..)` in v3_format_1127.rs / `as_v3_file` in v4_format_1130.rs (rewrap pw slots to 3, w1127::seal_file(3), unlock with core; core then saves at 3). Enclave slots: add with core after unlock.
+- `w1130::edit_manifest(bytes, key, |entries| ..)` re-seals any entry shape under the key; `indep::manifest_entry` builds per-version entries.
+- `run_all.sh` used a cached `target/debug/item_icons` (independent decoder): stale after a lib.rs change -> fake "--icon" CLI failures. Script now always rebuilds it.
+- `fv` is redefined mid-script in run_all.sh (line ~388) as a CLI wrapper; use a fresh helper name.
+
+- W1 (2026-11-30): this build upgrades to 4 before any rotation, so "below-4 LWW" needs an OLDER build's rotation: `older_build_rotation_v3` in v4_format_1130.rs (new key, fresh salt, stamp, re-seal at 3).
+- `backups_1127::ba02` flaked when a second boundary fell between its two `past_setup` runs (names differ); now compares by age.
+
 **Why:** the triage verdict hinges on these; a vacuous pass looks green.
 **How to apply:** when a ledger retention or format check fails after a wave, check these first before calling it a regression. Related: [[vault-sync-structure]].

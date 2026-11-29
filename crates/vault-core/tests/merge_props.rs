@@ -18,8 +18,8 @@ use proptest::prelude::*;
 use vault_core::vault::merge::item_eq;
 use vault_core::vault::{FIELD_TOMBSTONE_CAP, MergeReport};
 use vault_core::{
-    ExposeSecret, Field, FieldKind, Item, ItemIcon, LockedVault, SecretVec, UnlockedVault, Uuid,
-    VaultError,
+    ExposeSecret, Field, FieldKind, Item, ItemIcon, LockedVault, SecretVec, TamperKind,
+    UnlockedVault, Uuid, VaultError,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -386,6 +386,127 @@ fn dup_legacy(v: &UnlockedVault) -> UnlockedVault {
     let mut c = open_legacy(&v.serialize());
     c.set_device_id(v.device_id());
     c
+}
+
+/// The start of every device of the two-merge law: a saved vault of `version` (4: a fresh
+/// one; 3: the `v3-basic` fixture, for the test that shows the law has teeth) with an
+/// `enclave` slot under [`base_kek`], and that slot's id. Devices and every file of the
+/// law are opened through the slot, so a case runs no Argon2. Built once per version.
+fn hashed_base(version: u16) -> &'static (Vec<u8>, Uuid) {
+    static V4: OnceLock<(Vec<u8>, Uuid)> = OnceLock::new();
+    static V3: OnceLock<(Vec<u8>, Uuid)> = OnceLock::new();
+    let (cell, start): (_, fn() -> UnlockedVault) = match version {
+        3 => (&V3, v3_vault),
+        _ => (&V4, new_vault),
+    };
+    cell.get_or_init(|| {
+        let mut v = start();
+        assert_eq!(v.header().format_version, version);
+        let slot = v.add_enclave_slot(&base_kek(), 1);
+        (v.serialize(), slot)
+    })
+}
+
+/// Open a file of the two-merge law through the base enclave slot (no KDF).
+fn open_hashed(version: u16, bytes: &[u8]) -> Result<UnlockedVault, VaultError> {
+    LockedVault::parse(bytes)?.unlock_with_kek(hashed_base(version).1, &base_kek())
+}
+
+/// Stamp of the base item that is ahead of every clock the scripts use: each local write
+/// of it stamps `prev + 1`, the second route to a shared pair (security review 2026-11-28
+/// M-06).
+const AHEAD: u64 = 5_000_000;
+
+/// The file a device saved after its merge, and every other file an attacker could take a
+/// record from: the peer's three files, the device's own two earlier ones, the bystander's.
+type Saved = (Vec<u8>, Vec<Vec<u8>>);
+
+/// The two-merge scenario (02 guarantee 6, security review 2026-11-28 M-06). Devices 0 and
+/// 1 (and a bystander, device 2, when `n` is 3) start from the same file and run
+/// `steps[..cut]`; both save (the *stale* files); they run the rest; both save again (the
+/// *current* files). Then each of the two merges a file of the other, the stale one where
+/// `stale[d]` says so, and saves.
+///
+/// Returns, for device 0 and for device 1, a [`Saved`].
+fn two_merges(
+    version: u16,
+    n: usize,
+    skews: &[u64],
+    steps: &[Step],
+    cut: usize,
+    stale: [bool; 2],
+) -> Result<[Saved; 2], TestCaseError> {
+    let devs = (0..n)
+        .map(|d| {
+            let mut v = open_hashed(version, &hashed_base(version).0).unwrap();
+            v.set_device_id(dev_id(0));
+            for i in 0..2 {
+                v.insert(base_item(i), 1_000);
+            }
+            let mut ahead = base_item(2);
+            ahead.modified_at = AHEAD;
+            v.insert(ahead, 1_000);
+            v.set_device_id(dev_id(d));
+            v
+        })
+        .collect();
+    let mut sim = Sim::with_devs(devs, skews, false);
+    let cut = cut.min(steps.len());
+    sim.run(&steps[..cut])?;
+    let stale_files = [sim.devs[0].serialize(), sim.devs[1].serialize()];
+    sim.run(&steps[cut..])?;
+    let current = [sim.devs[0].serialize(), sim.devs[1].serialize()];
+    let bystander = sim.devs.get(2).map(UnlockedVault::serialize);
+    let mut saved = Vec::new();
+    for (d, use_stale) in stale.into_iter().enumerate() {
+        let peer = 1 - d;
+        let from = if use_stale {
+            &stale_files[peer]
+        } else {
+            &current[peer]
+        };
+        let other = open_hashed(version, from).unwrap();
+        sim.devs[d].merge_from(&other).unwrap();
+        saved.push(sim.devs[d].serialize());
+    }
+    Ok([0, 1].map(|d| {
+        let peer = 1 - d;
+        let mut donors = vec![
+            saved[peer].clone(),
+            current[peer].clone(),
+            stale_files[peer].clone(),
+            current[d].clone(),
+            stale_files[d].clone(),
+        ];
+        donors.extend(bystander.clone());
+        (saved[d].clone(), donors)
+    }))
+}
+
+/// Every way of putting one record of a donor file into `target` (same item id), with
+/// what opening the result gives: `Ok` with whether the item's content then differs from
+/// what `target` held, or the unlock error.
+fn splices(
+    version: u16,
+    target: &[u8],
+    donors: &[Vec<u8>],
+) -> Vec<(Uuid, Result<bool, VaultError>)> {
+    let own = open_hashed(version, target).expect("the saved file opens");
+    let ids: Vec<Uuid> = own.items_including_deleted().map(|i| i.id).collect();
+    let mut out = Vec::new();
+    for donor in donors {
+        let held: Vec<Uuid> = LockedVault::parse(donor)
+            .unwrap()
+            .item_summaries()
+            .map(|(id, _)| id)
+            .collect();
+        for id in ids.iter().filter(|id| held.contains(id)) {
+            let verdict = open_hashed(version, &splice(target, donor, *id))
+                .map(|v| snap(v.get(*id).unwrap()) != snap(own.get(*id).unwrap()));
+            out.push((*id, verdict));
+        }
+    }
+    out
 }
 
 fn dup(v: &UnlockedVault) -> UnlockedVault {
@@ -851,6 +972,95 @@ proptest! {
         sim.run(&steps)?;
     }
 
+    /// Law 6, the two-merge law (02 guarantee 6 from format version 4; security review
+    /// 2026-11-28 M-06). After two devices each merged a file of the other, possibly a
+    /// stale one, no record from any other file opens in the file either of them saved:
+    /// not the peer's (stale, current or merged), not the device's own earlier ones, not a
+    /// third device's. Every such splice is `Tampered(Manifest)`. The laws above look at
+    /// one merge at a time and held with M-06 in place; this one fails on version 3 files
+    /// (`the_two_merge_law_has_teeth_on_version_3` below).
+    #[test]
+    fn no_record_of_another_file_opens_in_a_v4_file_saved_after_two_merges(
+        (n, skews, steps) in scenario(true),
+        cut in 0usize..=30,
+        stale in any::<[bool; 2]>(),
+    ) {
+        let files = two_merges(4, usize::from(n), &skews, &steps, cut, stale)?;
+        for (target, donors) in &files {
+            for (id, verdict) in splices(4, target, donors) {
+                prop_assert_eq!(
+                    verdict,
+                    Err(VaultError::Tampered(TamperKind::Manifest)),
+                    "a record of item {} from another file",
+                    id
+                );
+            }
+        }
+    }
+
+    /// Law 7: headers and keys converge with random key rotations in the script (03 §5
+    /// "Key epoch", format version 4). Each device rotates its key, enrols an enclave slot
+    /// or edits an item at random, on its own clock, without seeing the others; then N
+    /// rounds of pairwise merges in any order. Afterwards every device holds the same
+    /// items, the same header and the same key (each device's save opens with the
+    /// password, and one device's records authenticate in another's file), the epoch is
+    /// the greatest any device reached, the header is one of a device that reached it, and
+    /// no merge ever lowered a device's epoch. (`header_merge.rs` has no random scripts;
+    /// its fixed cases are unchanged.)
+    #[test]
+    fn headers_and_keys_converge_with_random_rotations(
+        n in 2usize..=3,
+        ops in prop::collection::vec((0usize..3, 0u8..4, 0u64..40), 0..9),
+        keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
+    ) {
+        let mut sim = Sim::new(n, &[0, 7, 13], 1);
+        let item = sim.devs[0].items().next().unwrap().id;
+        for (dev, op, dt) in ops {
+            let d = dev % n;
+            sim.clocks[d] += dt;
+            let (v, now) = (&mut sim.devs[d], sim.clocks[d]);
+            match op {
+                // Rotations are half of the script.
+                0 | 1 => v.rotate_vault_key(&pw(), now).unwrap(),
+                2 => {
+                    v.add_enclave_slot(&SecretVec::new(vec![d as u8 + 1; 32]), now);
+                }
+                _ => v.update(item, now, |i| i.title = format!("d{d}@{now}")).unwrap(),
+            }
+        }
+        let before: Vec<_> = sim.devs.iter().map(|v| v.header().clone()).collect();
+        let top = before.iter().map(|h| h.key_epoch).max().unwrap();
+        for k in keys.iter().take(n) {
+            for (i, j) in ordered(n, k) {
+                let (dst, src) = two(&mut sim.devs, i, j);
+                let epoch = dst.key_epoch();
+                dst.merge_from(src).unwrap();
+                prop_assert!(dst.key_epoch() >= epoch, "a merge lowered the epoch");
+            }
+        }
+        all_same(&sim.devs)?;
+        let header = sim.devs[0].header().clone();
+        prop_assert_eq!(header.key_epoch, top);
+        prop_assert!(
+            before.contains(&header),
+            "the converged header is not one a device held"
+        );
+        let first = sim.devs[0].serialize();
+        for v in &sim.devs {
+            prop_assert_eq!(v.header(), &header);
+            let saved = v.serialize();
+            prop_assert!(unlock(&saved).is_ok(), "a device's save does not open");
+            // One key on all: this device's records authenticate in device 0's file, whose
+            // manifest (other nonces, so other record hashes) is what refuses them.
+            let records = vault_core::format::VaultFile::parse(&saved).unwrap().items;
+            let swapped = rewrite(&first, |f| f.items = records);
+            prop_assert_eq!(
+                unlock(&swapped).err(),
+                Some(VaultError::Tampered(TamperKind::Manifest))
+            );
+        }
+    }
+
     /// Law 5 (guarantee 9): a delete survives a merge with an older copy that still holds the
     /// item; an edit stamped after the tombstone resurrects it, one stamped at or before it
     /// does not (03 §5: tombstone wins iff `deleted_at >= other.modified_at`).
@@ -905,6 +1115,64 @@ proptest! {
             let report = old_b.merge_from(&a.devs[0]).unwrap();
             prop_assert_eq!(report.deleted, 1);
             prop_assert!(old_b.get(id).unwrap().is_deleted());
+        }
+    }
+}
+
+/// The two-merge law is not vacuous: the same scenario and the same checker on **version
+/// 3** files find the splice the law forbids. The script is the reviewer's M-06
+/// reproduction in `Sim` terms: device 0 edits a field and saves (the stale file), device
+/// 1 edits the favourite later, device 0 edits another field; device 0 merges device 1's
+/// current file, device 1 merges device 0's stale one. Both stamp `max + 1` over different
+/// content, and on version 3 device 1's record opens in device 0's file with other
+/// content. On version 4 the same script yields no splice that opens.
+#[test]
+fn the_two_merge_law_has_teeth_on_version_3() {
+    use Op::*;
+    let s = |dev, dt, op| Step { dev, dt, op };
+    // Item 0 of three base items (ids sort by slot): selectors 0 pick it.
+    let steps = vec![
+        s(
+            0,
+            100,
+            SetField {
+                item: 0,
+                field: 0,
+                v: 1,
+            },
+        ),
+        s(1, 110, Favorite { item: 0, v: false }),
+        s(
+            0,
+            5,
+            SetField {
+                item: 0,
+                field: 1,
+                v: 2,
+            },
+        ),
+    ];
+    let open_with_other_content = |version: u16| -> usize {
+        let files = two_merges(version, 2, &[0, 0, 0], &steps, 1, [false, true]).unwrap();
+        files
+            .iter()
+            .flat_map(|(target, donors)| splices(version, target, donors))
+            .filter(|(_, verdict)| *verdict == Ok(true))
+            .count()
+    };
+    assert!(
+        open_with_other_content(3) > 0,
+        "version 3: a record of the other device opens in the merged file (M-06)"
+    );
+    assert_eq!(open_with_other_content(4), 0);
+    let files = two_merges(4, 2, &[0, 0, 0], &steps, 1, [false, true]).unwrap();
+    for (target, donors) in &files {
+        for (id, verdict) in splices(4, target, donors) {
+            assert_eq!(
+                verdict,
+                Err(VaultError::Tampered(TamperKind::Manifest)),
+                "{id}"
+            );
         }
     }
 }

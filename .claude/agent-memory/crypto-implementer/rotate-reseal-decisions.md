@@ -118,3 +118,5 @@ nothing else; the two single calls remain for other uses. Any new write path for
 the vault-wide id rule in mind. Test helpers: `resealed(&old)`, `items_of`/`snapshot` (header + per-item
 `(id, modified_at, encode_item_plain)`), `with_header_of(current, earlier)` in
 tests/rotate_with_password.rs for "earlier header on current body".
+
+**2026-11-29 update (format version 4):** "Not a ratchet" is true only below version 4. At 4 `commit_rotation` adds 1 to `header.key_epoch` and the header merge ranks it before the stamp; the pinned test is now `below_version_4_a_pre_rotation_header_with_a_later_stamp_undoes_the_rotation_in_a_merge` (on `v3_vault()`) with a v4 twin. See [[v4-format-decisions]].

@@ -64,7 +64,9 @@ fn sv01_merge_of_records_with_unknown_keys_stays_openable() {
             r.extras = vec![(t("zz_shared"), t("x"))];
         }
     }
-    let theirs_b = seal_file(3, &raw.header, &key, &recs, &[(t("zz_m"), i(2))]);
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // the newer writer writes the file's own (current) version.
+    let theirs_b = seal_file(raw.version, &raw.header, &key, &recs, &[(t("zz_m"), i(2))]);
     let theirs = opens(&theirs_b).expect("newer-writer file opens");
     let rep = ours.merge_from(&theirs).unwrap();
     let out = ours.serialize();
@@ -139,7 +141,9 @@ fn sv02_version2_per_file_copy_absorbed_primary_stays_3() {
     if !got {
         bad.push(format!("not absorbed: {:?}", a.seen));
     }
-    if version_of(&disk) != 3 {
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // the primary stays at the current version, 4.
+    if version_of(&disk) != FORMAT_VERSION {
         bad.push(format!(
             "primary version {} after absorbing a v2 copy",
             version_of(&disk)
@@ -173,12 +177,14 @@ fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
     let key = indep::open_file(&disk, PW).vault_key;
     let (recs, new_id) = plus_item(&disk, &key, "smuggled", vec![]);
     let raw = split(&disk);
-    let good = seal_file(3, &raw.header, &key, &recs, &[]);
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // the copy keeps the primary's (current) version, so the forgery is the only defect.
+    let good = seal_file(raw.version, &raw.header, &key, &recs, &[]);
     let r2 = split(&good);
     let mut h = r2.header.clone();
     let ca = u64_of(get(&h, "created_at").unwrap());
     set(&mut h, "created_at", i(ca + 1));
-    let forged = join(3, &canon(h), &r2.body);
+    let forged = join(r2.version, &canon(h), &r2.body);
     a.s.start_watching().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
     let sib_stage = st.path().join("s 2.vault");
@@ -244,7 +250,9 @@ fn sv04_older_version2_primary_rolled_back_under_an_unlocked_device() {
     a.drain();
     let disk = std::fs::read(primary(&pkg)).unwrap();
     let mut bad: Vec<String> = vec![];
-    if version_of(&disk) != 3 {
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // the greater version is now 4.
+    if version_of(&disk) != FORMAT_VERSION {
         bad.push(format!(
             "primary left at version {}; events {:?}",
             version_of(&disk),

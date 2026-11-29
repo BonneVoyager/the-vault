@@ -100,7 +100,8 @@ requires the Account Holder role.
    ```
    xcrun notarytool store-credentials vault-notary --apple-id <apple id> --team-id <TEAMID>
    ```
-   It prompts for an app-specific password from appleid.apple.com.
+   It prompts for an app-specific password from appleid.apple.com, so the password is never on a
+   command line. Run it once yourself, not from the script.
 
 ## Environment variables
 
@@ -110,7 +111,7 @@ requires the Account Holder role.
 | `VAULT_TEAM_ID` | for Touch ID | 10-character Team ID; turns on the entitlements and profile |
 | `VAULT_PROVISION_PROFILE` | when `VAULT_TEAM_ID` is set | path to the Developer ID `.provisionprofile` |
 | `VAULT_NOTARY_KEYCHAIN_PROFILE` | preferred, unless `--skip-notarize` | `notarytool` keychain profile name |
-| `VAULT_NOTARY_APPLE_ID`, `VAULT_NOTARY_TEAM_ID`, `VAULT_NOTARY_PASSWORD` | alternative to the above | Apple ID notarisation |
+| `VAULT_NOTARY_APPLE_ID`, `VAULT_NOTARY_TEAM_ID`, `VAULT_NOTARY_PASSWORD` | not preferred | fallback: password is on a command line for seconds (`scripts/README.md`) |
 
 `--skip-sign` ignores `VAULT_TEAM_ID` and prints a note: an unsigned bundle never gets a profile.
 

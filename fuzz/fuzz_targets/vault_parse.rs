@@ -1,9 +1,10 @@
 //! `LockedVault::parse` on arbitrary bytes, then the read-only accessors and both cheap
 //! unlock paths (no Argon2: the header's KDF params are attacker-controlled).
 //!
-//! `unlock_with_key` uses the real vault key of `v2-basic.vault` (unlocked once with the
-//! fixture password), so mutants of that seed that keep its `vault_id` and item records
-//! decrypt and reach the inner item/manifest decoders. `VaultKeyHandle` has no constructor
+//! `unlock_with_key` uses the real vault keys of `v2-basic.vault` and `v4-basic.vault`
+//! (unlocked once with the fixture password; v4 added 2026-11-30 with format 4), so mutants
+//! of those seeds that keep their `vault_id` and item records decrypt and reach the inner
+//! item/manifest decoders (the v4 one: record hashes). `VaultKeyHandle` has no constructor
 //! from raw bytes, so a fixed all-zero key is not expressible through the public API.
 #![no_main]
 
@@ -22,23 +23,30 @@ fn bounded(err: &VaultError) {
     }
 }
 
-const SEED_VAULT: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v2-basic.vault");
+const SEED_VAULTS: [&[u8]; 2] = [
+    include_bytes!("../../crates/vault-core/tests/fixtures/v2-basic.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v4-basic.vault"),
+];
 const SEED_PASSWORD: &str = "correct horse battery staple";
 
-fn seed_key() -> Option<&'static VaultKeyHandle> {
-    static KEY: OnceLock<Option<VaultKeyHandle>> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let locked = LockedVault::parse(SEED_VAULT).ok()?;
-        let unlocked = locked
-            .unlock(&SecretString::new(SEED_PASSWORD.to_owned()))
-            .ok()?;
-        Some(unlocked.export_vault_key())
+fn seed_keys() -> &'static [VaultKeyHandle] {
+    static KEYS: OnceLock<Vec<VaultKeyHandle>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        SEED_VAULTS
+            .iter()
+            .filter_map(|b| {
+                let locked = LockedVault::parse(b).ok()?;
+                let unlocked = locked
+                    .unlock(&SecretString::new(SEED_PASSWORD.to_owned()))
+                    .ok()?;
+                Some(unlocked.export_vault_key())
+            })
+            .collect()
     })
-    .as_ref()
 }
 
 fuzz_target!(|data: &[u8]| {
-    let key = seed_key();
+    let keys = seed_keys();
     let vault = match LockedVault::parse(data) {
         Ok(vault) => vault,
         Err(err) => {
@@ -75,10 +83,10 @@ fuzz_target!(|data: &[u8]| {
     for id in slots {
         let _ = vault.unlock_with_kek(id, &zero_kek);
     }
-    if let Some(key) = key
-        && let Ok(unlocked) = vault.unlock_with_key(key, Uuid::nil())
-    {
-        let _ = unlocked.items_including_deleted().count();
-        let _ = unlocked.serialize();
+    for key in keys {
+        if let Ok(unlocked) = vault.unlock_with_key(key, Uuid::nil()) {
+            let _ = unlocked.items_including_deleted().count();
+            let _ = unlocked.serialize();
+        }
     }
 });

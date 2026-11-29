@@ -6,7 +6,7 @@
 //! on: `epoch` changes whenever the open vault changes (switch, close) and `lock_gen`
 //! whenever the vault locks. A stale unlock result is re-locked or dropped, never shown.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -31,6 +31,7 @@ pub mod diagnostics;
 mod edit;
 mod generator;
 mod icon_images;
+mod local;
 mod package_repair;
 mod prefs;
 mod qr;
@@ -52,6 +53,12 @@ pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
 };
 pub use icon_images::IconImages;
+#[cfg(test)]
+pub use local::LocalTag;
+use local::local_of;
+pub use local::{
+    LocalSession, StaleMark, Tagged, USE_OLD_FILE, USE_THIS_VAULT, USE_THIS_VAULT_PROMPT,
+};
 pub use package_repair::{OpenRepair, REPAIRED_NO_VAULT};
 pub use prefs::{LoginRow, set_dock_icon};
 pub use qr::QrScanner;
@@ -159,6 +166,8 @@ pub enum Busy {
     TouchUnlocking,
     EnablingTouchId,
     DisablingTouchId,
+    /// "Use this vault on this Mac": the password check against the open vault (L-39).
+    UsingThisVault,
     /// Sealing dropped or picked files into the selected item.
     Attaching,
     /// Decrypting an attachment whose blob first has to download.
@@ -186,6 +195,7 @@ impl Busy {
                 | Self::RotatingKey
                 | Self::EnablingTouchId
                 | Self::DisablingTouchId
+                | Self::UsingThisVault
                 | Self::Attaching
                 | Self::ReadingAttachment
         )
@@ -269,8 +279,10 @@ pub struct Settings {
     pub backup_enabled: bool,
     /// Retention multiplier (03 §4), one of [`Settings::RETENTION_CHOICES`].
     pub retention_multiplier: f32,
-    /// Touch ID policy per vault id (04 §2). No secrets.
-    pub touch_id: BTreeMap<Uuid, TouchIdPolicy>,
+    /// Touch ID policy per vault id (04 §2), tagged with the vault it belongs to (L-39,
+    /// `local.rs`). No secrets. A malformed entry is dropped alone.
+    #[serde(deserialize_with = "lenient_map")]
+    pub touch_id: BTreeMap<Uuid, Tagged<TouchIdPolicy>>,
     /// Light / dark override (05 §5). An unknown value falls back to the default alone.
     #[serde(deserialize_with = "lenient")]
     pub appearance: Appearance,
@@ -288,21 +300,22 @@ pub struct Settings {
     #[serde(default = "shown", deserialize_with = "lenient_shown")]
     pub show_in_dock: bool,
     /// Argon2 costs each vault's header had at the last password unlock, create, password
-    /// change or re-calibration on this Mac (security review 2026-11-26 L-01). No secrets.
-    /// A malformed entry is dropped alone.
+    /// change or re-calibration on this Mac (security review 2026-11-26 L-01), tagged like
+    /// `touch_id`. No secrets. A malformed entry is dropped alone.
     #[serde(deserialize_with = "lenient_map")]
-    pub kdf_seen: BTreeMap<Uuid, KdfSeen>,
+    pub kdf_seen: BTreeMap<Uuid, Tagged<KdfSeen>>,
     /// Newest item and slot stamps of each vault's file as this Mac last unlocked, merged or
-    /// saved it (security review 2026-11-26 I-02). Never lowered. No secrets. A malformed
-    /// entry is dropped alone.
+    /// saved it (security review 2026-11-26 I-02), tagged like `touch_id`. Never lowered.
+    /// No secrets. A malformed entry is dropped alone.
     #[serde(deserialize_with = "lenient_map")]
-    pub freshness_seen: BTreeMap<Uuid, FreshnessSeen>,
+    pub freshness_seen: BTreeMap<Uuid, Tagged<FreshnessSeen>>,
     /// Vaults whose file was below `freshness_seen` at an unlock and not yet accepted
     /// (security review 2026-11-28 L-37): the stale-file strip shows while the vault is
     /// unlocked. Cleared only by "Keep this version" or a restore on this Mac. No
-    /// secrets. A malformed entry is dropped alone.
-    #[serde(deserialize_with = "lenient_set")]
-    pub stale_vaults: BTreeSet<Uuid>,
+    /// secrets. Tagged like `touch_id`; a list of ids from an older build reads as
+    /// unclaimed entries. A malformed entry is dropped alone.
+    #[serde(deserialize_with = "local::lenient_stale")]
+    pub stale_vaults: BTreeMap<Uuid, Tagged<StaleMark>>,
     /// Folders of the last plaintext writes (CSV export, "Save decrypted copy…"), newest
     /// first, at most `plain_temps::MAX_DIRS`: swept for stale temps at launch and after
     /// each unlock (security review 2026-11-28 I-20). Folders only, never a file name. A
@@ -405,17 +418,6 @@ where
     Ok(map
         .into_iter()
         .filter_map(|(k, v)| Some((k.parse().ok()?, serde_json::from_value(v).ok()?)))
-        .collect())
-}
-
-/// [`lenient_map`] for a list of vault ids.
-fn lenient_set<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Uuid>, D::Error> {
-    let serde_json::Value::Array(ids) = serde_json::Value::deserialize(d)? else {
-        return Ok(BTreeSet::new());
-    };
-    Ok(ids
-        .iter()
-        .filter_map(|v| v.as_str()?.parse().ok())
         .collect())
 }
 
@@ -546,7 +548,7 @@ impl Default for Settings {
             show_in_dock: true,
             kdf_seen: BTreeMap::new(),
             freshness_seen: BTreeMap::new(),
-            stale_vaults: BTreeSet::new(),
+            stale_vaults: BTreeMap::new(),
             plain_temp_dirs: Vec::new(),
         }
     }
@@ -632,6 +634,10 @@ pub struct AppState {
     pub touch: TouchUi,
     /// Header vault id of the open vault (known while locked).
     pub vault_id: Option<Uuid>,
+    /// Tag and key epoch of the vault the latest unlock of this open vault opened (L-39,
+    /// `local.rs`); kept across a lock, so a password unlock after a key change elsewhere
+    /// can re-claim this session's entries. Dropped with the vault.
+    local: Option<LocalSession>,
     /// Set by a master-password unlock or create; cleared on lock. Touch ID can be
     /// turned on only while set (04 §2 policy).
     pub unlocked_with_password_at: Option<Instant>,
@@ -786,6 +792,7 @@ impl AppState {
             security: SecurityUi::default(),
             touch: TouchUi::default(),
             vault_id: None,
+            local: None,
             unlocked_with_password_at: None,
             boot_time: vault_macos::boot_time(),
             login_item: None,
@@ -963,9 +970,7 @@ impl AppState {
     #[cfg(test)]
     pub fn set_unsaved_dir(&mut self, dir: PathBuf) {
         self.unsaved_dir = Some(dir);
-        if let Some(vault) = self.vault.as_mut() {
-            vault.set_fallback_dir(self.unsaved_dir.clone());
-        }
+        self.apply_fallback_dir();
     }
 
     #[cfg(test)]
@@ -1252,10 +1257,11 @@ impl AppState {
                             this.show_onboarding = true;
                         }
                         Outcome::Locked => {
-                            let seen = kdf_seen_of(&vault);
+                            let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
                             let outcome = lock_vault(&mut vault);
                             this.report_lock(None, &outcome);
                             this.install(vault, true);
+                            this.claim_local(session, true);
                             this.remember_kdf(seen, cx);
                             this.screen = Screen::Unlock;
                         }
@@ -1279,7 +1285,7 @@ impl AppState {
         let Some(mut vault) = self.vault.take() else {
             return;
         };
-        let stale = self.stale_enrollment();
+        let check = self.touch_check();
         let bio = self.biometrics.clone();
         let (device_id, hooks) = (self.device_id, cloud::hooks());
         self.run_bg_timed(
@@ -1292,15 +1298,21 @@ impl AppState {
                     .as_ref()
                     .ok()
                     .and_then(|()| vault.on_disk_freshness());
-                // A stale Touch ID setup goes now, while the password is fresh (04 §2).
+                // L-39: the vault just opened, judged against the stored Touch ID entry.
+                let session = local_of(&vault);
+                // A stale Touch ID setup of this vault goes now, while the password is
+                // fresh (04 §2); another file's setup is never touched.
                 let cleaned = match result {
-                    Ok(()) => touch_id::clean_stale(&mut vault, &*bio, stale),
+                    Ok(()) => touch_id::clean_stale(&mut vault, &*bio, &check, session),
                     Err(_) => None,
                 };
-                // A version 1 file moves to the current format now: it needs the password
+                // A file below the current format moves to it now: it needs the password
                 // (only a password unlock has it; a Touch ID unlock never upgrades).
                 let upgraded = match result {
-                    Ok(()) => upgrade_format(&mut vault, &password, &*bio, device_id, hooks),
+                    Ok(()) => {
+                        let unenroll = check.may_unenroll(session);
+                        upgrade_format(&mut vault, &password, &*bio, unenroll, device_id, hooks)
+                    }
                     Err(_) => None,
                 };
                 // L-01: the costs the file asks for now, to compare with the last ones seen.
@@ -1317,8 +1329,10 @@ impl AppState {
                 // The user switched or closed the vault meanwhile; dropping zeroizes it.
                 (Outcome::Closed, _) => this.report_lock(None, &lock_vault(&mut vault)),
                 (Outcome::Fresh, Ok(())) => {
-                    let seen = kdf_seen_of(&vault);
+                    let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
                     this.vault = Some(vault);
+                    // First: every write below goes to this vault's own entries (L-39).
+                    this.claim_local(session, true);
                     this.remember_kdf(seen, cx);
                     // A stale file raises the strip, which no later toast can hide (L-37).
                     this.unlocked_from(opened, cx);
@@ -1332,10 +1346,11 @@ impl AppState {
                     this.end_unlock_toasts();
                 }
                 (Outcome::Locked, Ok(())) => {
-                    let seen = kdf_seen_of(&vault);
+                    let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
                     let outcome = lock_vault(&mut vault);
                     this.report_lock(None, &outcome);
                     this.vault = Some(vault);
+                    this.claim_local(session, true);
                     this.remember_kdf(seen, cx);
                     this.password_unlocked(false);
                     this.stale_cleaned(cleaned);
@@ -1638,8 +1653,11 @@ impl AppState {
         self.sync_status = SyncStatus::Idle;
         self.vault_path = None;
         self.vault_id = None;
-        self.touch.enrolled = false;
-        self.touch.auto = TouchAuto::Off;
+        self.local = None;
+        self.touch = TouchUi {
+            available: self.touch.available,
+            ..TouchUi::default()
+        };
         self.epoch = self.epoch.wrapping_add(1);
         self.busy = None;
         self.error = None;
@@ -1798,11 +1816,15 @@ impl AppState {
         self.sync_events = Some(vault.subscribe());
         self.vault_path = Some(vault.path().to_owned());
         self.vault_id = Some(vault.locked_summary().vault_id);
+        self.local = None;
+        // A vault installed unlocked (create, tests) claims its local state now (L-39).
+        let session = local_of(&vault);
         self.vault = Some(vault);
         self.locked = locked;
         self.clear_session();
         self.abandon_qr_scan();
         self.attach_vault();
+        self.claim_local(session, false);
         self.refresh_touch();
     }
 
@@ -1848,8 +1870,16 @@ pub const WEAK_KDF: &str = "This vault's encryption settings are below the recom
 /// an entry is asked to open (L-04).
 pub const NOT_THIS_VAULT: &str = "Not a backup of this vault";
 
-/// Shown once after a password unlock moved a version 1 file to the current format.
-pub const UPGRADED: &str = "Vault upgraded to format 2. Touch ID needs to be enabled again.";
+/// Shown once after a password unlock moved a file below [`vault_core::FORMAT_VERSION`] to
+/// the current format.
+pub fn upgraded_message() -> String {
+    format!("{} {}", upgraded_short(), local::TOUCH_ID_AGAIN)
+}
+
+/// [`upgraded_message`] in a session whose vault id's local state is another file's.
+pub fn upgraded_short() -> String {
+    format!("Vault upgraded to format {}.", vault_core::FORMAT_VERSION)
+}
 
 /// What the unlock thread's format upgrade did.
 enum Upgrade {
@@ -1871,16 +1901,18 @@ enum Upgrade {
 /// Runs on the unlock thread after a successful password unlock: when the file is older
 /// than [`vault_core::FORMAT_VERSION`], `upgrade_format` (01 §9: re-wraps the password
 /// slots, drops enclave slots), save, and this Mac's Touch ID Keychain item goes (it can
-/// no longer open anything). `None` when the file is current.
+/// no longer open anything) unless `unenroll` is false: the Touch ID setup stored for this
+/// vault id belongs to another file (L-39). `None` when the file is current.
 ///
 /// A failed save must not leave the upgrade in memory, where the next edit's save would
-/// write format 2 without the Keychain cleanup, the policy reset or the toast: the
+/// write the new format without the Keychain cleanup, the policy reset or the toast: the
 /// upgraded instance is dropped (dropping writes nothing) and the file is opened and
 /// unlocked again with the password still in hand.
 fn upgrade_format(
     vault: &mut SyncedVault,
     password: &SecretString,
     bio: &dyn Biometrics,
+    unenroll: bool,
     device_id: Uuid,
     hooks: Arc<dyn vault_sync::CloudHooks>,
 ) -> Option<Upgrade> {
@@ -1895,7 +1927,7 @@ fn upgrade_format(
         .and_then(|r| r.map_err(|e| e.to_string()))
         .and_then(|()| vault.save().map_err(|e| e.to_string()));
     let done = |bio: &dyn Biometrics| {
-        if let Err(e) = bio.unenroll(vault_id) {
+        if unenroll && let Err(e) = bio.unenroll(vault_id) {
             eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
         }
         Some(Upgrade::Done)
@@ -1952,7 +1984,13 @@ impl AppState {
                     self.resubscribe();
                 }
                 self.touch_rotated();
-                self.set_toast(Toast::window(UPGRADED));
+                // Another file's session has no Touch ID to enable (L-39).
+                let message = if self.local_foreign() {
+                    upgraded_short()
+                } else {
+                    upgraded_message()
+                };
+                self.set_toast(Toast::window(message));
             }
             Some(Upgrade::Failed { error, locked }) => {
                 match locked {
@@ -2132,3 +2170,7 @@ mod tests;
 #[cfg(test)]
 #[path = "state/upgrade_tests.rs"]
 mod upgrade_tests;
+
+#[cfg(test)]
+#[path = "state/local_tests.rs"]
+mod local_tests;

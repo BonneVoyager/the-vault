@@ -21,8 +21,21 @@ fn v3_with_item() -> (Vec<u8>, Uuid) {
     ));
     let id = v.insert(it, 1_000);
     let b = v.serialize();
-    assert_eq!(version_of(&b), 3, "01 §9: new vaults are version 3");
+    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner
+    // decision): new vaults are version 4, which binds the header exactly as 3 does.
+    assert_eq!(version_of(&b), 4, "01 §9: new vaults are version 4");
     (b, id)
+}
+
+/// 2026-11-30, format 4 (01 §4 "Version 4": "Everything else is as in version 3"): each I-04
+/// tamper is checked on a fresh (v4) vault and, where the v3 rule still holds, on the committed
+/// `v3-basic.vault` (first item record).
+fn bases() -> Vec<(&'static str, Vec<u8>, Uuid)> {
+    let (b4, id4) = v3_with_item();
+    let b3 = fixture("v3-basic.vault");
+    assert_eq!(version_of(&b3), 3);
+    let id3 = Uuid::from_slice(&bytes_of(get(&split(&b3).body[0], "id").unwrap())).unwrap();
+    vec![("fresh v4", b4, id4), ("v3-basic", b3, id3)]
 }
 
 fn core_unlock(b: &[u8]) -> Result<UnlockedVault, VaultError> {
@@ -64,55 +77,59 @@ fn assert_manifest_tamper(label: &str, b: &[u8]) {
 /// I-04: `created_at` is bound by the v3 header digest.
 #[test]
 fn bd01_created_at_tamper_is_manifest_tamper() {
-    let (b, _) = v3_with_item();
-    assert!(core_unlock(&b).is_ok());
-    indep::open_file(&b, FPW);
-    let ca = u64_of(get(&split(&b).header, "created_at").unwrap());
-    let f = with_header(&b, |h| set(h, "created_at", i(ca + 1)));
-    assert_ne!(f, b);
-    assert_manifest_tamper("created_at + 1", &f);
+    for (label, b, _) in bases() {
+        assert!(core_unlock(&b).is_ok(), "{label}");
+        indep::open_file(&b, FPW);
+        let ca = u64_of(get(&split(&b).header, "created_at").unwrap());
+        let f = with_header(&b, |h| set(h, "created_at", i(ca + 1)));
+        assert_ne!(f, b);
+        assert_manifest_tamper(&format!("{label}: created_at + 1"), &f);
+    }
 }
 
 /// I-04: an unknown header key (also inside `kdf`) is bound by the v3 header digest.
 #[test]
 fn bd02_unknown_header_key_injected_is_manifest_tamper() {
-    let (b, _) = v3_with_item();
-    let f = with_header(&b, |h| set(h, "x_injected", t("evil")));
-    assert_manifest_tamper("header extra", &f);
-    let f = with_header(&b, |h| {
-        set(get_mut(h, "kdf").unwrap(), "x_injected", i(1));
-    });
-    assert_manifest_tamper("kdf extra", &f);
+    for (label, b, _) in bases() {
+        let f = with_header(&b, |h| set(h, "x_injected", t("evil")));
+        assert_manifest_tamper(&format!("{label}: header extra"), &f);
+        let f = with_header(&b, |h| {
+            set(get_mut(h, "kdf").unwrap(), "x_injected", i(1));
+        });
+        assert_manifest_tamper(&format!("{label}: kdf extra"), &f);
+    }
 }
 
 /// I-04: an unknown item-record key names the record: Tampered(Item(id)).
 #[test]
 fn bd03_unknown_item_record_key_injected_is_item_tamper() {
-    let (b, id) = v3_with_item();
-    let f = with_body(&b, |body| set(&mut body[0], "x_injected", t("evil")));
-    let r = core_unlock(&f);
-    assert!(
-        matches!(r, Err(VaultError::Tampered(TamperKind::Item(x))) if x == id),
-        "core gave {:?}, want Tampered(Item({id}))",
-        r.err()
-    );
-    let r = indep::try_open_file(&f, FPW);
-    assert_eq!(
-        r.err(),
-        Some(indep::OpenError::ItemExtras(id.as_bytes().to_vec())),
-        "independent opener"
-    );
+    for (label, b, id) in bases() {
+        let f = with_body(&b, |body| set(&mut body[0], "x_injected", t("evil")));
+        let r = core_unlock(&f);
+        assert!(
+            matches!(r, Err(VaultError::Tampered(TamperKind::Item(x))) if x == id),
+            "{label}: core gave {:?}, want Tampered(Item({id}))",
+            r.err()
+        );
+        let r = indep::try_open_file(&f, FPW);
+        assert_eq!(
+            r.err(),
+            Some(indep::OpenError::ItemExtras(id.as_bytes().to_vec())),
+            "{label}: independent opener"
+        );
+    }
 }
 
 /// I-04: an unknown manifest-record key is bound by the v3 manifest AAD.
 #[test]
 fn bd04_unknown_manifest_record_key_injected_is_manifest_tamper() {
-    let (b, _) = v3_with_item();
-    let f = with_body(&b, |body| {
-        let m = body.last_mut().unwrap();
-        set(m, "x_injected", Value::Null);
-    });
-    assert_manifest_tamper("manifest record extra", &f);
+    for (label, b, _) in bases() {
+        let f = with_body(&b, |body| {
+            let m = body.last_mut().unwrap();
+            set(m, "x_injected", Value::Null);
+        });
+        assert_manifest_tamper(&format!("{label}: manifest record extra"), &f);
+    }
 }
 
 /// 01 §9: older files keep the v1.1 binding until upgraded (created_at is not bound in v2),
@@ -130,7 +147,8 @@ fn bd05_older_fixtures_unlock_and_upgrade_to_3() {
     );
     indep::open_file(&edited, FPW);
 
-    for name in ["v1-basic.vault", "v2-basic.vault"] {
+    // 2026-11-30, format 4 (01 §9 "Version 4"): `upgrade_format` moves 1, 2 and 3 to 4.
+    for name in ["v1-basic.vault", "v2-basic.vault", "v3-basic.vault"] {
         let b = fixture(name);
         let mut v = core_unlock(&b).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let before = snap_vault(&v);
@@ -143,7 +161,11 @@ fn bd05_older_fixtures_unlock_and_upgrade_to_3() {
         v.upgrade_format(&pw(FPW), 1_900_000_000_000)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let out = v.serialize();
-        assert_eq!(version_of(&out), 3, "{name}: upgraded to 3");
+        assert_eq!(
+            version_of(&out),
+            FORMAT_VERSION,
+            "{name}: upgraded to {FORMAT_VERSION}"
+        );
         let u = core_unlock(&out).unwrap_or_else(|e| panic!("{name} upgraded: {e:?}"));
         assert_eq!(snap_vault(&u), before, "{name}: content kept");
         let o = indep::open_file(&out, FPW);

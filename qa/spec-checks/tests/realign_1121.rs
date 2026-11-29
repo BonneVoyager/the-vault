@@ -1228,7 +1228,8 @@ fn ra23_newer_version_written_while_locked() {
             a.wait_for(5, |e| e.iter().any(|x| x.starts_with("ChangedWhileLocked")));
         }
         let mut b = std::fs::read(primary(&pkg)).unwrap();
-        b[4..6].copy_from_slice(&4u16.to_be_bytes());
+        // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+        b[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
         let tmp = pkg.join("staged");
         std::fs::write(&tmp, &b).unwrap();
         std::fs::rename(&tmp, primary(&pkg)).unwrap();

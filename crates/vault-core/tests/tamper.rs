@@ -375,7 +375,7 @@ fn guarantee_6_holds_when_only_created_at_is_carried() {
 }
 
 /// The record-level variant (bug hunt 2026-11-27 N10). O and T hold the same item at the
-/// same stamp in version 3 files and differ only in the record's plaintext unknown keys;
+/// same stamp in files of version 3 or later (here: upgraded, so 4) and differ only in the record's plaintext unknown keys;
 /// T's are the item winner's, so O takes them. That is a change of the persisted record at
 /// a pair O's own record used, so it is stamped past both inputs: neither T's record nor
 /// O's pre-merge record (same id, both at the old stamp) can replace the saved one. (Below
@@ -396,7 +396,7 @@ fn guarantee_6_holds_when_only_record_level_keys_are_taken() {
     let mut o = with_record_keys(&o, id, &[("x", 1)], dev_o);
     let t = with_record_keys(&t, id, &[("x", 2)], dev_t);
     let (pre_merge_o, file_t) = (o.serialize(), t.serialize());
-    assert_eq!(&file_t[4..6], &[0, 3]);
+    assert_eq!(&file_t[4..6], &vault_core::FORMAT_VERSION.to_be_bytes());
 
     let report = o.merge_from(&unlock(&file_t).unwrap()).unwrap();
     assert_eq!(report.updated, 1);

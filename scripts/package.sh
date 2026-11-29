@@ -145,8 +145,13 @@ run_guarded() {
   fi
 }
 
-# Temporary notarytool keychain profile, used when only Apple ID credentials are set so the
-# password never appears in the argv of the long-running `submit --wait`.
+# Notarisation credentials. PREFERRED: VAULT_NOTARY_KEYCHAIN_PROFILE, a profile the owner made
+# once, outside this script, with the interactive form (no password on any command line):
+#   xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <TEAMID>
+# NON-PREFERRED fallback: the VAULT_NOTARY_APPLE_ID/TEAM_ID/PASSWORD variables. The script then
+# makes a temporary profile with `store-credentials --password`, so the password is visible in
+# the process listing for the duration of that command (seconds); --no-validate skips the
+# network round trip that would otherwise keep it there. `submit --wait` never sees it.
 TEMP_PROFILE=""
 cleanup() {
   rm -rf "${STAGING:-}"
@@ -159,15 +164,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Create the temporary profile once (short-lived argv exposure, milliseconds).
+# Create the temporary profile once (fallback path; password on argv for the duration of the
+# command, seconds, see above).
 ensure_temp_profile() {
   [[ -n "$TEMP_PROFILE" ]] && return 0
+  echo "warning: notary password passed on a command line (visible in the process listing for the duration of the command, seconds); prefer VAULT_NOTARY_KEYCHAIN_PROFILE" >&2
   local name="vault-package-$$-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 12)"
   TEMP_PROFILE="$name"
   xcrun notarytool store-credentials "$name" \
     --apple-id "$VAULT_NOTARY_APPLE_ID" \
     --team-id "$VAULT_NOTARY_TEAM_ID" \
-    --password "$VAULT_NOTARY_PASSWORD" >/dev/null
+    --password "$VAULT_NOTARY_PASSWORD" --no-validate >/dev/null
 }
 
 # Submit a file (zip or dmg) to the notary service and wait. Secrets are never printed.
@@ -177,7 +184,8 @@ notarize_submit() {
     run_guarded xcrun notarytool submit "$file" \
       --keychain-profile "$VAULT_NOTARY_KEYCHAIN_PROFILE" --wait
   elif [[ $DRY_RUN -eq 1 ]]; then
-    echo "[dry-run] xcrun notarytool store-credentials <temp-profile> --apple-id <redacted> --team-id <redacted> --password <redacted> (once)"
+    echo "warning: notary password would be passed on a command line (non-preferred); prefer VAULT_NOTARY_KEYCHAIN_PROFILE" >&2
+    echo "[dry-run] xcrun notarytool store-credentials <temp-profile> --apple-id *** --team-id *** --password *** --no-validate (once)"
     echo "[dry-run] xcrun notarytool submit $file --keychain-profile <temp-profile> --wait"
   else
     ensure_temp_profile

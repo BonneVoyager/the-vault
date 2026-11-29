@@ -17,8 +17,8 @@ stapled and the dmg built, the dmg is also signed, notarized and stapled (same c
 Required environment variables (checked before building, all missing ones listed):
 
 - `VAULT_SIGN_IDENTITY`: e.g. `Developer ID Application: Name (TEAMID)`
-- Preferred: `VAULT_NOTARY_KEYCHAIN_PROFILE`, a profile made with `xcrun notarytool store-credentials`; replaces the next line.
-- `VAULT_NOTARY_APPLE_ID`, `VAULT_NOTARY_TEAM_ID`, `VAULT_NOTARY_PASSWORD` (app-specific password)
+- Preferred (release path): `VAULT_NOTARY_KEYCHAIN_PROFILE`, a profile you create once, outside the script, with the interactive form that prompts for the app-specific password so it is never on a command line: `xcrun notarytool store-credentials <profile> --apple-id <id> --team-id <TEAMID>`. Replaces the next line.
+- Not preferred: `VAULT_NOTARY_APPLE_ID`, `VAULT_NOTARY_TEAM_ID`, `VAULT_NOTARY_PASSWORD` (app-specific password); see the last paragraph below.
 
 Flags: `--skip-sign` (also skips notarization) and `--skip-notarize` drop the matching
 variables. `--dry-run` prints codesign, notarytool and hdiutil commands without running
@@ -34,7 +34,7 @@ before building if the profile is missing or its team, App ID or keychain group 
 entitlements (rendered for `VAULT_TEAM_ID`, or the empty file); the check itself requires the
 signed app's entitlements to equal that file. Setup and Touch ID verification: `docs/signing.md`.
 
-With the Apple ID path the script first runs `notarytool store-credentials` for a temporary profile (random name); the password is in that call's argv for milliseconds only, and every `submit --wait` uses `--keychain-profile`. An EXIT trap deletes the profile (best-effort: `security delete-generic-password -s com.apple.gke.notary.tool -a <name>`; if a run is killed, remove a leftover `vault-package-*` entry that way). A preconfigured keychain profile avoids even the brief exposure.
+Notary credentials: use the keychain profile; `submit --wait` then gets only `--keychain-profile <name>` and no secret is on any command line. The Apple ID variables are a non-preferred fallback and print a warning to stderr when used: the script runs `notarytool store-credentials --password ... --no-validate` for a temporary profile (random name), so the password is visible in the process listing for the duration of the command (seconds). `--no-validate` skips the network check of the credentials before saving, which is what would otherwise keep the password there for the whole round trip; bad credentials then show up at the first `submit`. Every `submit --wait` uses `--keychain-profile`. An EXIT trap deletes the temporary profile (best-effort: `security delete-generic-password -s com.apple.gke.notary.tool -a <name>`; if a run is killed, remove a leftover `vault-package-*` entry that way). `--dry-run` shows the credentials as `***`.
 
 Vault files are package directories named `<name>.vault/`. `Info.plist` exports the UTI
 `dev.vault.app` (conforms to `com.apple.package` and `public.data`, extension `vault`) and

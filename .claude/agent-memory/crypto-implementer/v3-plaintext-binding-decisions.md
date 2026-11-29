@@ -108,3 +108,5 @@ as before (fixtures assert it); when the orchestrator aligns 01 §4, the wording
 the source of truth.
 
 **2026-11-28 update:** "a v1/v2 file keeps its unknown keys through plain saves" no longer holds for the plaintext ones: the unlock drops them (opaque slots and encrypted extras stay). See [[pre-v3-unlock-drop-decisions]].
+
+**2026-11-29 update:** `FORMAT_VERSION` is 4 now (`PLAINTEXT_BINDING_VERSION` stays 3). Fresh vaults are version 4; `ManifestEntry` has a `record_hash` field; `decode_manifest_for(version, ..)` is the reader to use; `v3_binding.rs` runs on fresh v4 and on genuine v3 files. See [[v4-format-decisions]].

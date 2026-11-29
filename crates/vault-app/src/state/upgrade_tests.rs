@@ -1,5 +1,5 @@
-//! Format upgrade on unlock (01 §9 Version 2): a password unlock of a version 1 file
-//! upgrades it once, saves, toasts and forgets Touch ID; a Touch ID unlock never does.
+//! Format upgrade on unlock (01 §9): a password unlock of a file below the current format
+//! (4) upgrades it once, saves, toasts and forgets Touch ID; a Touch ID unlock never does.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,6 +13,8 @@ use super::*;
 use crate::biometric::fake::{Call, FakeBiometrics};
 
 const V1_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v1-basic.vault");
+const V2_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v2-basic.vault");
+const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
 /// The password of core's version 1 fixtures (vault-core/tests/fixtures.rs).
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -56,7 +58,7 @@ fn password_unlock_upgrades_a_v1_file_once(cx: &mut TestAppContext) {
         assert!(!s.locked);
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(UPGRADED)
+            Some(upgraded_message().as_str())
         );
         let v = s.unlocked_vault().unwrap();
         assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
@@ -80,11 +82,56 @@ fn password_unlock_upgrades_a_v1_file_once(cx: &mut TestAppContext) {
         assert!(
             s.toast
                 .as_ref()
-                .is_none_or(|t| t.message.as_ref() != UPGRADED)
+                .is_none_or(|t| t.message.as_ref() != upgraded_message())
         );
     });
     // Touch ID can be turned on again after the upgrade.
     state.read_with(cx, |s, _| assert_eq!(s.touch_enable_blocker(), None));
+}
+
+/// Versions 1, 2 and 3 all go to the current format in one password unlock, with the toast
+/// naming it (pinned once as 4), and the key (so the local state tag) stays the same.
+#[gpui::test]
+fn password_unlock_upgrades_v1_v2_and_v3_to_4(cx: &mut TestAppContext) {
+    assert_eq!(
+        upgraded_message(),
+        "Vault upgraded to format 4. Touch ID needs to be enabled again."
+    );
+    for (version, bytes) in [(1, V1_BASIC), (2, V2_BASIC), (3, V3_BASIC)] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package(dir.path(), bytes);
+        assert_eq!(version_on_disk(&pkg), version, "fixture");
+        let tag_before = LockedVault::parse(bytes)
+            .unwrap()
+            .unlock(&pw())
+            .unwrap()
+            .local_state_tag();
+        let (state, bio) = opened(pkg.clone(), cx);
+        state.update(cx, |s, cx| s.unlock(pw(), cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked, "v{version}: {:?}", s.error);
+            assert_eq!(
+                s.toast.as_ref().map(|t| t.message.to_string()),
+                Some(upgraded_message()),
+                "v{version}"
+            );
+            let v = s.unlocked_vault().unwrap();
+            assert_eq!(
+                v.header().format_version,
+                vault_core::FORMAT_VERSION,
+                "v{version}"
+            );
+            assert_eq!(v.local_state_tag(), tag_before, "v{version}: same key");
+            assert_eq!(s.local_tag().map(|t| t.0), Some(tag_before));
+        });
+        assert_eq!(
+            version_on_disk(&pkg),
+            vault_core::FORMAT_VERSION,
+            "v{version} saved"
+        );
+        assert!(bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
+    }
 }
 
 #[gpui::test]
@@ -93,7 +140,7 @@ fn touch_id_unlock_never_upgrades(cx: &mut TestAppContext) {
     // A version 1 file with an enclave slot for `kek` (a save keeps the version).
     let kek = SecretVec::new(vec![7u8; 32]);
     let mut unlocked = LockedVault::parse(V1_BASIC).unwrap().unlock(&pw()).unwrap();
-    let slot = unlocked.add_enclave_slot(&kek, 1_000);
+    let slot = unlocked.try_add_enclave_slot(&kek, 1_000).unwrap();
     let bytes = unlocked.serialize();
     let pkg = package(dir.path(), &bytes);
     assert_eq!(version_on_disk(&pkg), 1);
@@ -109,15 +156,16 @@ fn touch_id_unlock_never_upgrades(cx: &mut TestAppContext) {
         .unwrap()
         .as_secs();
     state.update(cx, |s, cx| {
+        // Written by the previous build: claimed by the Touch ID unlock below.
         s.settings.touch_id.insert(
             vault_id,
-            TouchIdPolicy {
+            Tagged::unclaimed(TouchIdPolicy {
                 slot_id: slot,
                 enrolled_at: now,
                 last_password_unlock_at: now,
                 failed_touch_attempts: 0,
                 stale: false,
-            },
+            }),
         );
         s.refresh_touch();
         assert!(s.touch_policy().is_ok(), "{:?}", s.touch_policy());
@@ -130,7 +178,7 @@ fn touch_id_unlock_never_upgrades(cx: &mut TestAppContext) {
         assert!(
             s.toast
                 .as_ref()
-                .is_none_or(|t| t.message.as_ref() != UPGRADED)
+                .is_none_or(|t| t.message.as_ref() != upgraded_message())
         );
         assert!(s.touch.enrolled, "enrolment untouched");
     });
@@ -189,7 +237,11 @@ fn failed_save_discards_the_upgrade(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert!(!s.vault.as_ref().unwrap().is_dirty(), "saved")
     });
-    assert_eq!(version_on_disk(&pkg), 1, "the edit did not write format 2");
+    assert_eq!(
+        version_on_disk(&pkg),
+        1,
+        "the edit did not write the new format"
+    );
     assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
 
     // The next password unlock retries and succeeds.
@@ -201,7 +253,7 @@ fn failed_save_discards_the_upgrade(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(UPGRADED)
+            Some(upgraded_message().as_str())
         );
     });
     assert_eq!(version_on_disk(&pkg), vault_core::FORMAT_VERSION);
@@ -217,13 +269,13 @@ fn save_error_after_the_rename_still_counts_as_upgraded(cx: &mut TestAppContext)
     state.update(cx, |s, cx| s.unlock(pw(), cx));
     cx.run_until_parked();
     vault_sync::fail_next_dir_syncs_for_tests(0);
-    // The disk decides: format 2 landed, so the upgrade is finished properly.
+    // The disk decides: format 4 landed, so the upgrade is finished properly.
     assert_eq!(version_on_disk(&pkg), vault_core::FORMAT_VERSION);
     state.read_with(cx, |s, _| {
         assert!(!s.locked);
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(UPGRADED)
+            Some(upgraded_message().as_str())
         );
         assert_eq!(
             s.unlocked_vault().unwrap().header().format_version,

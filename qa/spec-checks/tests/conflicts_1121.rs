@@ -162,7 +162,11 @@ fn cf02_unsupported_version_and_truncated_copies() {
     let ours = std::fs::read(primary(&pkg)).unwrap();
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("vault 2.bin", with_version(&ours, 0)),
-        ("vault 3.bin", with_version(&ours, 4)),
+        // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+        (
+            "vault 3.bin",
+            with_version(&ours, vault_core::FORMAT_VERSION + 1),
+        ),
         ("vault 4.bin", with_version(&ours, 0xFFFF)),
         ("vault 5.bin", ours[..ours.len() / 2].to_vec()),
         (
@@ -209,7 +213,11 @@ fn cf03_sibling_package_unreadable() {
     let ours = std::fs::read(primary(&pkg)).unwrap();
     for (n, b) in [
         ("w 2.vault", garbage(3, 4000)),
-        ("w 3.vault", with_version(&ours, 4)),
+        // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+        (
+            "w 3.vault",
+            with_version(&ours, vault_core::FORMAT_VERSION + 1),
+        ),
     ] {
         let sp = st.path().join(format!("{n}-staging"));
         std::fs::create_dir_all(sp.join("attachments")).unwrap();
@@ -783,11 +791,13 @@ fn cf14_restore_with_unreadable_copy_present() {
 fn cf15_primary_version0_vs_newer_unlocked_and_locked() {
     let mut bad = vec![];
     let mut info = vec![];
+    // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+    const NEWER: u16 = vault_core::FORMAT_VERSION + 1;
     for (ver, locked) in [
         (0u16, false),
-        (4, false),
+        (NEWER, false),
         (0, true),
-        (4, true),
+        (NEWER, true),
         (0xFFFF, true),
     ] {
         let d = tempdir();
@@ -868,7 +878,8 @@ fn cf15_primary_version0_vs_newer_unlocked_and_locked() {
 #[test]
 fn cf16_restore_over_version0_and_newer_primary() {
     let mut bad = vec![];
-    for ver in [0u16, 4] {
+    // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+    for ver in [0u16, vault_core::FORMAT_VERSION + 1] {
         let d = tempdir();
         let st = tempdir();
         let (pkg, mut a) = setup(d.path(), "q.vault");
@@ -904,12 +915,12 @@ fn cf16_restore_over_version0_and_newer_primary() {
         } else {
             if !format!("{:?}", r).contains("NewerVersion") {
                 bad.push(format!(
-                    "version 4 primary: restore result {:?}, want NewerVersion",
+                    "newer primary: restore result {:?}, want NewerVersion",
                     r.err()
                 ));
             }
             if disk != altered {
-                bad.push("version 4 primary overwritten by restore".into());
+                bad.push("newer primary overwritten by restore".into());
             }
         }
     }
@@ -1132,7 +1143,8 @@ fn cf22_newer_primary_arrives_unlocked_then_lock_unlock() {
     let st = tempdir();
     let (pkg, mut a) = setup(d.path(), "h.vault");
     let ours = std::fs::read(primary(&pkg)).unwrap();
-    let newer = with_version(&ours, 4);
+    // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+    let newer = with_version(&ours, vault_core::FORMAT_VERSION + 1);
     deliver(st.path(), &primary(&pkg), &newer);
     a.wait_for(5, |e| has(e, "SaveBlocked"));
     let at_detection = count(&a.seen, "SaveBlocked");

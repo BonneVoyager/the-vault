@@ -204,7 +204,8 @@ cp "$T/up.vault/vault.bin" "$T/up-before.bin"
 BADPW="wrong horse battery staple" "$V" --vault "$T/up.vault" --password-env BADPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 if [ $rc -ne 0 ] && [ $rc -ne 101 ] && cmp -s "$T/up-before.bin" "$T/up.vault/vault.bin" && ! grep -q "wrong horse" "$T/o"; then ok "upgrade with wrong password: clean error, file untouched"; else bad "upgrade wrong password" "rc=$rc $(cat "$T/o")"; fi
 "$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-[ $rc -eq 0 ] && [ "$(fv "$T/up.vault/vault.bin")" = "0003" ] && ok "upgrade writes the current version 3 (01 §9, updated 2026-11-27)" || bad "upgrade" "rc=$rc $(cat "$T/o")"
+# 2026-11-30, format 4 (01 §9 "Version 4": `vault upgrade` moves a file to 4).
+[ $rc -eq 0 ] && [ "$(fv "$T/up.vault/vault.bin")" = "0004" ] && ok "upgrade writes the current version 4 (01 §9, updated 2026-11-30)" || bad "upgrade" "rc=$rc $(cat "$T/o")"
 "$V" --vault "$T/up.vault" --password-env FPW get AfterV1 >"$T/o" 2>&1 && ok "upgraded vault opens, items kept" || bad "after upgrade" "$(cat "$T/o")"
 cp "$T/up.vault/vault.bin" "$T/up-v2.bin"
 "$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
@@ -477,7 +478,9 @@ grep -q "$MPW" "$T/o" && bad "lock timeout message echoes the master password" |
 v add --title Unblocked >"$T/o" 2>&1 && ok "add succeeds once the lock is released" || bad "add after lock release" "$(cat "$T/o")"
 # --icon symbol:<any identifier> (01 §4 any Lucide identifier; 05 §2.3 CLI accepts any #RRGGBB)
 II="$ROOT/qa/spec-checks/target/debug/item_icons"
-if [ ! -x "$II" ]; then (cd "$ROOT/qa/spec-checks" && cargo build -q --bin item_icons); fi
+# 2026-11-30: always (re)build, so the harness never runs a stale independent decoder (a stale
+# binary from before format 4 read v4 entries with the v3 rule and printed nothing).
+(cd "$ROOT/qa/spec-checks" && cargo build -q --bin item_icons)
 icfail=""
 for spec in "symbol:a-arrow-down|value=\"a-arrow-down\"" "symbol:AArrowDown:#abcdef|color=\"#abcdef\"" "symbol:NotInCatalog|value=\"NotInCatalog\"" "symbol:../x|value=\"../x\""; do
   arg="${spec%%|*}"; want="${spec#*|}"
@@ -594,7 +597,7 @@ cmp -s "$T/g.bin" "$VAULT_FILE/vault 2.bin" && ok "unreadable copy left in place
 grep -q "$MPW" "$T/o" && bad "sync output contains the master password" || ok "sync output does not contain the master password"
 rm -f "$VAULT_FILE/vault 2.bin"
 # 03 §8: "unsupported format version (any value, 0 included)"
-for ver in '\x00\x00' '\x00\x04' '\xff\xff'; do  # 2026-11-27: 3 is current now, 4 is the newer version
+for ver in '\x00\x00' '\x00\x05' '\xff\xff'; do  # 2026-11-27: 3 is current now, 4 is the newer version; 2026-11-30, format 4 (01 §1): 4 is current, 5 is the newer version
   setver "$ver" "$VAULT_FILE/vault 3.bin"; cp "$VAULT_FILE/vault 3.bin" "$T/vc.bin"
   rc=$(sync_rc)
   if [ "$rc" = 1 ] && grep -q "not converged" "$T/o" && cmp -s "$T/vc.bin" "$VAULT_FILE/vault 3.bin"; then ok "per-file copy with version $ver: not converged, kept"; else bad "per-file copy with version $ver" "rc=$rc $(sed "s|$T|<tmp>|g" "$T/o" | head -2 | tr '\n' ' ')"; fi
@@ -862,8 +865,31 @@ after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
 echo "INFO 'vault list' on a version 2 file: rc $rc, version $before -> $after, stderr: $(grep -i 'upgrad\|version' "$T/o" | head -1)"
 "$V" --vault "$T/v2.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
-[ $rc -eq 0 ] && [ "$after" = "0003" ] && ok "vault upgrade moves a version 2 file to 3" || bad "vault upgrade v2 -> 3" "rc=$rc version=$after $(head -2 "$T/o")"
+# 2026-11-30, format 4 (01 §9 "Version 4": the CLI upgrades through `vault upgrade`, to 4).
+[ $rc -eq 0 ] && [ "$after" = "0004" ] && ok "vault upgrade moves a version 2 file to 4" || bad "vault upgrade v2 -> 3" "rc=$rc version=$after $(head -2 "$T/o")"
 "$V" --vault "$T/v2.vault" --password-env FPW27 list >/dev/null 2>&1 && ok "upgraded file opens" || bad "upgraded file opens" ""
+# ---- 2026-11-30 format 4 (new checks c4-01..c4-04). 01 §1 "new vaults are written as 4";
+# 01 §9 "Version 3": "the CLI never upgrades on its own: a command on an older file leaves its
+# version alone and prints \"upgrade available (to 3): run `vault upgrade`\"" (the target is now 4,
+# 01 §9 "Version 4": "the CLI through `vault upgrade`").
+fv4() { xxd -s 4 -l 2 -p "$1"; }
+export VAULT_FILE="$T/i4.vault"
+v init --kdf-test-params >/dev/null 2>&1
+[ "$(fv4 "$VAULT_FILE/vault.bin")" = "0004" ] && ok "c4-01 vault init writes version 4" || bad "c4-01 vault init version" "$(fv4 "$VAULT_FILE/vault.bin")"
+v list >"$T/o" 2>&1
+grep -q "upgrade available" "$T/o" && bad "c4-01b a current (v4) vault prints an upgrade hint" "$(head -2 "$T/o")" || ok "c4-01b no upgrade hint on a version 4 vault"
+for fx in v2-basic v3-basic; do
+  rm -rf "$T/h4.vault"; mkdir -p "$T/h4.vault"; cp "$FIXD/$fx.vault" "$T/h4.vault/vault.bin"; chmod 600 "$T/h4.vault/vault.bin"
+  b0=$(fv4 "$T/h4.vault/vault.bin")
+  "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
+  a0=$(fv4 "$T/h4.vault/vault.bin")
+  if [ $rc -eq 0 ] && [ "$b0" = "$a0" ] && grep -qF 'upgrade available (to 4): run `vault upgrade`' "$T/o"; then ok "c4-02 list on $fx: version $b0 kept, hint 'upgrade available (to 4)'"; else bad "c4-02 hint on $fx" "rc=$rc version $b0 -> $a0 $(head -2 "$T/o")"; fi
+  "$V" --vault "$T/h4.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
+  a1=$(fv4 "$T/h4.vault/vault.bin")
+  [ $rc -eq 0 ] && [ "$a1" = "0004" ] && ok "c4-03 vault upgrade moves $fx to 4" || bad "c4-03 upgrade $fx" "rc=$rc version=$a1 $(head -2 "$T/o")"
+  "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
+  if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o"; then ok "c4-04 upgraded $fx opens without a hint"; else bad "c4-04 upgraded $fx" "rc=$rc $(head -2 "$T/o")"; fi
+done
 # ---- planted plain file named backups (03 §4 L-05; 00 phase 1 "every mutating command ... prints
 # each sync error raised by its save ... `warning: …` without changing the exit code, which only a
 # failed save makes non-zero"; 03 §8 BackupFailed "the CLI prints it like Error")

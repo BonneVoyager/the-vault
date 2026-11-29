@@ -20,7 +20,7 @@ mod common;
 
 use common::*;
 use vault_core::format::VaultFile;
-use vault_core::{MergeReport, TamperKind, UnlockedVault, Uuid, VaultError};
+use vault_core::{FORMAT_VERSION, MergeReport, TamperKind, UnlockedVault, Uuid, VaultError};
 
 const V3_META: &[u8] = include_bytes!("fixtures/v3-meta.vault");
 const V2_BASIC: &[u8] = include_bytes!("fixtures/v2-basic.vault");
@@ -43,8 +43,11 @@ fn base() -> (UnlockedVault, Uuid, u64) {
     (v, id, stamp)
 }
 
-/// `base` opened as `device`, upgraded to version 3, then given `keys` on the record of `id`
-/// by a (test-side) version 3 writer, so the manifest vouches for them.
+/// `base` opened as `device`, upgraded, then given `keys` on the record of `id` by a
+/// (test-side) writer of that version, so the manifest vouches for them. The upgrade leads
+/// to version 4 since 2026-11-30; the name is from when it led to 3. Every rule in this
+/// file is the same from version 3 on (the gate is `PLAINTEXT_BINDING_VERSION`), and
+/// the one place where 3 and 4 differ, (g), runs on a genuine version 3 file too.
 fn v3(base: &UnlockedVault, id: Uuid, keys: &[(&str, u64)], device: Uuid) -> UnlockedVault {
     let mut v = with_record_keys(base, id, &[], device);
     v.upgrade_format(&pw(), 5_000).unwrap();
@@ -141,7 +144,7 @@ fn a_winning_peer_record_brings_its_record_level_key() {
     t.set_field_named(id, "username", secret("newer"), 2_000)
         .unwrap();
     let file_t = t.serialize();
-    assert_eq!(&file_t[4..6], &[0, 3]);
+    assert_eq!(&file_t[4..6], &FORMAT_VERSION.to_be_bytes());
     assert!(record_keys(&o, id).is_empty());
 
     let report = o.merge_from(&unlock(&file_t).unwrap()).unwrap();
@@ -354,15 +357,43 @@ fn a_created_at_carry_with_a_keys_difference_converges_on_the_winner_keys() {
 
 /// (g) Two version 3 files that share `(id, stamp)` and differ only in the record-level
 /// keys: the manifest entry's digest tells the two records apart, in both directions.
+///
+/// Runs on genuine version 3 files (the `v3-basic` fixture) since 2026-11-30. Under
+/// version 4 the same splice is caught one step earlier and reported as
+/// `Tampered(Manifest)`: the two records differ in their nonce and ciphertext as well, and
+/// the entry's `record_hash` is compared before the digest of the keys (01 §4). Changing
+/// the keys of a record *in place* is `Tampered(Item(id))` under both.
 #[test]
 fn splicing_a_record_with_other_keys_at_the_same_pair_is_tampered_item() {
-    let (base, id, _) = base();
-    let o = v3(&base, id, &[("x", 1)], dev_o());
-    let t = v3(&base, id, &[("x", 2)], dev_t());
+    let base = v3_vault();
+    let id = base.items().next().unwrap().id;
+    let o = with_record_keys(&base, id, &[("x", 1)], dev_o());
+    let t = with_record_keys(&base, id, &[("x", 2)], dev_t());
     let (file_o, file_t) = (o.serialize(), t.serialize());
+    assert_eq!((&file_o[4..6], &file_t[4..6]), (&[0, 3][..], &[0, 3][..]));
     for (file, donor) in [(&file_o, &file_t), (&file_t, &file_o)] {
         assert_eq!(
             unlock(&splice(file, donor, id)).unwrap_err(),
+            VaultError::Tampered(TamperKind::Item(id))
+        );
+    }
+
+    let (base, id, _) = self::base();
+    let o = v3(&base, id, &[("x", 1)], dev_o());
+    let t = v3(&base, id, &[("x", 2)], dev_t());
+    let (file_o, file_t) = (o.serialize(), t.serialize());
+    assert_eq!(&file_o[4..6], &FORMAT_VERSION.to_be_bytes());
+    for (file, donor) in [(&file_o, &file_t), (&file_t, &file_o)] {
+        assert_eq!(
+            unlock(&splice(file, donor, id)).unwrap_err(),
+            VaultError::Tampered(TamperKind::Manifest),
+            "version 4: another record under the same pair"
+        );
+        // The keys alone, on the record the manifest hashed: still the item.
+        let donor_keys = VaultFile::parse(donor).unwrap().items[0].extras.clone();
+        let in_place = rewrite(file, |f| f.items[0].extras = donor_keys);
+        assert_eq!(
+            unlock(&in_place).unwrap_err(),
             VaultError::Tampered(TamperKind::Item(id))
         );
     }
@@ -386,7 +417,7 @@ fn a_planted_key_in_a_pre_v3_copy_is_not_laundered_into_a_v3_vault() {
         o.set_device_id(dev_o());
         o.upgrade_format(&pw(), 5_000).unwrap();
         let before = o.serialize();
-        assert_eq!(&before[4..6], &[0, 3], "{name}");
+        assert_eq!(&before[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         let before = VaultFile::parse(&before).unwrap();
 
         let mut peer = unlock(&evil_on_every_record(snapshot)).unwrap();
@@ -503,7 +534,7 @@ fn a_pre_v3_vault_never_carries_its_record_level_keys_into_version_3() {
                 );
 
                 let saved = o.serialize();
-                assert_eq!(&saved[4..6], &[0, 3], "{ctx}");
+                assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{ctx}");
                 assert!(!key_names(&saved).contains(&"evil".to_owned()), "{ctx}");
                 for entry in manifest_entries(&manifest_key(&saved), &saved) {
                     let vouched = entry.id == id && !want_keys.is_empty();
@@ -549,7 +580,7 @@ fn upgrade_format_drops_unbound_record_level_keys() {
 
         v.upgrade_format(&pw(), 5_000).unwrap();
         let saved = v.serialize();
-        assert_eq!(&saved[4..6], &[0, 3], "{name}");
+        assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         let after = VaultFile::parse(&saved).unwrap();
         assert_eq!(after.items.len(), before.items.len(), "{name}");
         for (b, a) in before.items.iter().zip(&after.items) {
@@ -568,7 +599,9 @@ fn upgrade_format_drops_unbound_record_level_keys() {
     }
 }
 
-/// A vault already at version 3 is untouched by `upgrade_format`: its keys are bound.
+/// A vault already at the current version is untouched by `upgrade_format`: its keys are
+/// bound. (A version 3 vault keeps them through the upgrade to 4 as well:
+/// `v3_binding.rs::a_v3_vault_keeps_every_unknown_key_through_a_no_op_upgrade_and_a_self_merge`.)
 #[test]
 fn a_no_op_upgrade_keeps_the_bound_keys_of_a_v3_vault() {
     let (base, id, _) = base();

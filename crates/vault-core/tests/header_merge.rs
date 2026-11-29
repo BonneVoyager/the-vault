@@ -489,7 +489,7 @@ fn equal_stamps_are_broken_by_device_id_and_converge_both_ways() {
 /// In both cases the newer writer holds the vault key (`rewrite_with_key`), so the
 /// manifest vouches for the slot set it wrote.
 ///
-/// - Version 3: both are bound by the manifest, both arrive.
+/// - Versions 3 and 4: both are bound by the manifest, both arrive.
 /// - Version 1, stamped: the opaque slot is under the v1.1 digest and arrives; the `kdf`
 ///   key does not, because an unlock of a file below version 3 drops its plaintext unknown
 ///   keys (2026-11-28; until then it arrived too). (Spliced by hand into the never-stamped
@@ -508,12 +508,20 @@ fn opaque_slots_and_kdf_extras_travel_with_the_header() {
         f.header.slots.insert(0, Slot::Opaque(opaque.clone()));
         f.header.kdf_extras.push(kdf_extra.clone());
     };
-    let cases = [new_vault().serialize(), stamped_v1_bytes()].map(|saved| {
+    let cases = [
+        new_vault().serialize(),
+        v3_vault().serialize(),
+        stamped_v1_bytes(),
+    ]
+    .map(|saved| {
         let version = u16::from_be_bytes([saved[4], saved[5]]);
         let ours = unlock(&saved).unwrap();
         (version, ours, rewrite_with_key(&saved, newer_build))
     });
-    assert_eq!(cases.each_ref().map(|c| c.0), [3, 1]);
+    assert_eq!(
+        cases.each_ref().map(|c| c.0),
+        [vault_core::FORMAT_VERSION, 3, 1]
+    );
     for (version, mut a, b_file) in cases {
         populate(&mut a, 3);
         assert_eq!(a.header().format_version, version);
@@ -587,12 +595,26 @@ fn key_rotation_on_b_is_adopted_together_with_its_key() {
     assert_vaults_eq(&a, &b);
 }
 
+/// Below format version 4 the header merge is last-writer-wins on keys too: a password
+/// change stamped after a rotation it never saw undoes the rotation. (Until 2026-11-30
+/// this ran on a fresh vault, then version 3, as
+/// `later_local_password_change_beats_remote_rotation`. From version 4 on a counted
+/// rotation wins instead, the test after this one; see also `rotate_with_password.rs`.)
+///
+/// The rotation at version 3 is an **older build's** (`rotated_by_an_older_build`): this
+/// build's own rotation moves a vault below version 4 to version 4 and counts it, so two
+/// version 3 headers of which one is rotated meet only when a build from before version 4
+/// did the rotating.
 #[test]
-fn later_local_password_change_beats_remote_rotation() {
-    let (mut a, mut b) = two_devices();
-    b.rotate_vault_key(&pw(), T1).unwrap();
+fn below_version_4_a_later_local_password_change_beats_remote_rotation() {
+    let mut a = v3_vault();
+    populate(&mut a, 3);
+    let kdf = a.header().kdf.clone();
+    let rotated = rotated_by_an_older_build(&a.serialize(), &pw(), PASSWORD, kdf, T1 + 5, device());
+    let mut b = unlock(&rotated).unwrap();
+    assert_eq!((b.header().format_version, b.key_epoch()), (3, 0));
     let pw_a = secret("A's later password");
-    a.change_password(&pw(), &pw_a, KdfParams::for_tests(), T1 + 1)
+    a.change_password(&pw(), &pw_a, KdfParams::for_tests(), T1 + 10)
         .unwrap();
     let slots_a = a.header().slots.clone();
 
@@ -615,6 +637,42 @@ fn later_local_password_change_beats_remote_rotation() {
         VaultError::WrongPassword
     );
     assert_vaults_eq(&b, &opens_with(&bytes, &pw_a).unwrap());
+}
+
+/// The same script on a version 4 vault: the rotation raised `key_epoch`, which ranks
+/// before the stamp (03 §5 "Key epoch"), so A's later password change loses. A takes B's
+/// header and key, its own password no longer opens anything it saves, and B adopts
+/// nothing.
+#[test]
+fn from_version_4_a_remote_rotation_beats_a_later_local_password_change() {
+    let (mut a, mut b) = two_devices();
+    assert_eq!(a.header().format_version, 4);
+    b.rotate_vault_key(&pw(), T1 + 10).unwrap();
+    let pw_a = secret("A's later password");
+    a.change_password(&pw(), &pw_a, KdfParams::for_tests(), T1 + 20)
+        .unwrap();
+    assert!(a.header().slots_stamp() > b.header().slots_stamp());
+    assert_eq!((a.key_epoch(), b.key_epoch()), (0, 1));
+    let rotated = b.header().clone();
+
+    // B adopts nothing from the pre-rotation header, however new its stamp.
+    let a_disk = opens_with(&a.serialize(), &pw_a).unwrap();
+    assert!(!b.merge_from(&a_disk).unwrap().header_updated);
+    assert_eq!(b.header(), &rotated);
+
+    // A takes B's header and key; its password change is gone.
+    let b_disk = unlock(&b.serialize()).unwrap();
+    let r = a.merge_from(&b_disk).unwrap();
+    assert!(r.header_updated);
+    assert_eq!(a.header(), &rotated);
+    assert_eq!(a.key_epoch(), 1);
+    let bytes = a.serialize();
+    assert_eq!(
+        opens_with(&bytes, &pw_a).unwrap_err(),
+        VaultError::WrongPassword
+    );
+    assert_vaults_eq(&a, &unlock(&bytes).unwrap());
+    assert_vaults_eq(&a, &b);
 }
 
 /// 01 §4 `header_digest` (reviewer W1): once a header is stamped, its kdf + slots + stamp +

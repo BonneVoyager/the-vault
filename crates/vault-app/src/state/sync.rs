@@ -19,7 +19,11 @@ use gpui::{Context, SharedString};
 use vault_core::{Item, SecretString};
 use vault_sync::{BackupInfo, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault};
 
-use super::{AppState, Busy, Mode, Navigation, Outcome, SyncStatus, TOAST_TTL, Toast, ToastPlace};
+use super::local::{self, LocalSession};
+use super::{
+    AppState, Busy, FreshnessSeen, Mode, Navigation, Outcome, SyncStatus, TOAST_TTL, Toast,
+    ToastPlace,
+};
 use crate::persist;
 use crate::text;
 
@@ -167,7 +171,8 @@ impl AppState {
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        // L-05: Unsaved copies go here while the package's `backups` is unusable.
+        // L-05: Unsaved copies go here while the package's `backups` is unusable. Nothing
+        // is written there before an unlock, which re-points it (L-39, `claim_local`).
         vault.set_fallback_dir(self.unsaved_dir.clone());
         if let Err(e) = vault.start_watching() {
             // Not fatal: the vault still works, it just won't see other devices' changes.
@@ -258,40 +263,43 @@ impl AppState {
         self.autosave_finished(result, cx);
     }
 
-    /// I-02: whether `file` is older than this vault's anchor.
+    /// I-02: whether `file` is older than this vault's anchor (its own, L-39: another
+    /// file's anchor for this id is never consulted).
     pub(super) fn below_anchor(&self, file: Option<Freshness>) -> bool {
         let (Some(id), Some(peer)) = (self.vault_id, file) else {
             return false;
         };
         let now = text::now_millis();
-        self.settings
-            .freshness_seen
-            .get(&id)
+        local::owned(&self.settings.freshness_seen, id, self.local_tag())
             .is_some_and(|seen| seen.within(now).is_newer_than(&peer))
     }
 
-    /// L-37: sets or clears this vault's persistent stale-file flag in settings.json.
+    /// L-37: sets or clears this vault's persistent stale-file flag in settings.json; never
+    /// another file's flag for this id (L-39).
     pub(super) fn set_stale_flag(&mut self, on: bool) {
-        let Some(id) = self.vault_id else {
+        let (Some(id), Some(owner)) = (self.vault_id, self.write_owner()) else {
             return;
         };
+        let stale = &mut self.settings.stale_vaults;
         let changed = if on {
-            self.settings.stale_vaults.insert(id)
+            local::owned(stale, id, Some(owner.tag)).is_none()
+                && local::put(stale, id, owner, local::StaleMark {})
         } else {
-            self.settings.stale_vaults.remove(&id)
+            local::remove_owned(stale, id, Some(owner.tag))
         };
         if changed && self.persist_recent {
             persist::save_settings(&self.settings);
         }
     }
 
-    /// The stale-file strip is up: the open vault is unlocked and flagged (L-37). It stays
-    /// through saves, merges, lock and relaunch; another vault does not show it.
+    /// The stale-file strip is up: the open vault is unlocked and its own flag is set
+    /// (L-37, L-39). It stays through saves, merges, lock and relaunch; another vault, or
+    /// another file with this id, does not show it.
     pub fn stale_strip(&self) -> bool {
         !self.locked
-            && self
-                .vault_id
-                .is_some_and(|id| self.settings.stale_vaults.contains(&id))
+            && self.vault_id.is_some_and(|id| {
+                local::owned(&self.settings.stale_vaults, id, self.local_tag()).is_some()
+            })
     }
 
     /// "Keep this version" on the stale-file strip: the file now on disk becomes the
@@ -368,15 +376,17 @@ impl AppState {
     /// deliberate rollback, the one case that lowers it). Stamps more than a day ahead of
     /// the clock are ignored, and a stored anchor past that bound is healed (L-38).
     fn anchor_freshness(&mut self, file: Option<Freshness>, reset: bool) {
-        if let Some(id) = self.vault_id {
-            self.anchor_freshness_for(id, file, reset);
+        if let (Some(id), Some(owner)) = (self.vault_id, self.write_owner()) {
+            self.anchor_freshness_for(id, owner, file, reset);
         }
     }
 
-    /// [`Self::anchor_freshness`] for vault `id`, which need not be the one showing.
+    /// [`Self::anchor_freshness`] for vault `id` of the vault `owner`, which need not be the
+    /// one showing. Another file's anchor for `id` is neither raised nor lowered (L-39).
     pub(super) fn anchor_freshness_for(
         &mut self,
         id: vault_core::Uuid,
+        owner: LocalSession,
         file: Option<Freshness>,
         reset: bool,
     ) {
@@ -384,15 +394,22 @@ impl AppState {
             return;
         };
         let now = text::now_millis();
-        let seen = self.settings.freshness_seen.entry(id).or_default();
+        let map = &mut self.settings.freshness_seen;
+        let current = match map.get(&id) {
+            None => FreshnessSeen::default(),
+            Some(_) => match local::owned(map, id, Some(owner.tag)) {
+                Some(seen) => *seen,
+                None => return,
+            },
+        };
         let base = if reset {
             Default::default()
         } else {
-            seen.within(now)
+            current.within(now)
         };
         let raised = base.raised_within(&file, now);
-        if raised != *seen {
-            *seen = raised;
+        if raised != current || !map.contains_key(&id) {
+            local::put(map, id, owner, raised);
             if self.persist_recent {
                 persist::save_settings(&self.settings);
             }
@@ -767,14 +784,22 @@ impl AppState {
                     let lock = super::lock_vault(&mut vault);
                     this.report_lock(save_error.as_deref(), &lock);
                 }
-                (Outcome::Locked, _) => {
+                (Outcome::Locked, result) => {
+                    // The key this session now holds, maybe rotated elsewhere (L-39).
+                    if result.is_ok() {
+                        this.claim_local(super::local_of(&vault), true);
+                    }
                     let save_error = saved.and_then(|r| this.record_save(r));
                     let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     this.report_lock(save_error.as_deref(), &lock);
                 }
                 (Outcome::Fresh, Ok(())) => {
+                    let session = super::local_of(&vault);
                     this.vault = Some(vault);
+                    // A key rotated on another device: this session held the old tag, so
+                    // its entries follow the new one (L-39, `local.rs`).
+                    this.claim_local(session, true);
                     this.sync.key_mismatch = false;
                     if let Some(e) = saved.and_then(|r| this.record_save(r)) {
                         this.set_toast(Toast::window(format!("Could not save: {e}")));
@@ -1050,6 +1075,11 @@ impl AppState {
             ..SyncUi::default()
         };
         self.sync_status = SyncStatus::Idle;
+        // The restored file may carry another key (a backup from before a rotation, or a
+        // planted file this password opens): judged like an unlock, never re-claiming
+        // (L-39). Only the vault the entries belong to resets them.
+        let session = self.vault.as_ref().and_then(super::local_of);
+        self.claim_local(session, false);
         // A restore is a deliberate rollback: the anchor becomes the restored file and the
         // stale-file strip goes (L-37).
         let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
@@ -1521,7 +1551,10 @@ mod tests {
         let (state, mut other, _) = two_devices(dir.path(), cx);
         state.update(cx, |s, _| {
             let seen = super::super::KdfSeen::from(&KdfParams::for_tests());
-            s.settings.kdf_seen.insert(s.vault_id.unwrap(), seen);
+            let tag = s.local_session().unwrap();
+            s.settings
+                .kdf_seen
+                .insert(s.vault_id.unwrap(), super::super::Tagged::new(tag, seen));
         });
         let kdf = KdfParams {
             t_cost: 2,

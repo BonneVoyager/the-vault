@@ -15,9 +15,15 @@
 //!    the AAD -> `Tampered(Manifest)`.
 //! 4. The manifest entries must equal the records' `(id, modified_at)` sorted by id, exactly
 //!    (the manifest is required to already be in sorted order) -> `Tampered(Manifest)`.
-//! 5. Version 3 only: each entry's digest of the record's unknown plaintext keys must match
-//!    the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first mismatch
-//!    in id order. Below version 3 an entry with a digest is `Malformed` (no writer emits one).
+//!    From version 4 on each entry also carries `record_hash`, and a record whose stored
+//!    `nonce || ct` hashes to anything else -> `Tampered(Manifest)` as well (02 guarantee
+//!    6): the record authenticated, so it is a genuine record of this item at this stamp,
+//!    but not the one this manifest was written for. All hashes are compared before step 5.
+//!    An entry whose shape is not the file's version's is `Malformed`.
+//! 5. From version 3 on: each entry's digest of the record's unknown plaintext keys must
+//!    match the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first
+//!    mismatch in id order. Below version 3 an entry with a digest is `Malformed` (no writer
+//!    emits one).
 //! 6. Below version 3 only, after everything verified: the plaintext unknown keys the file
 //!    carries outside an AEAD are dropped from the vault that is returned (never from the
 //!    `LockedVault`), so an open pre-3 vault holds none; opaque slots stay only when the
@@ -172,6 +178,9 @@ fn verify_password_slots(
 /// What a key rotation installs, built before the vault is touched
 /// (`UnlockedVault::stage_rotation`). No `Debug`: it holds the new vault key.
 struct Rotation {
+    /// The format version the slots are wrapped for: the vault's own from version 4 on,
+    /// [`FORMAT_VERSION`] for a vault below that (the rotation is then also the upgrade).
+    format_version: u16,
     /// The new slot set: `password` slots only, each wrapping `vault_key`.
     slots: Vec<Slot>,
     /// The header's new KDF params when the password changes with the key.
@@ -201,7 +210,12 @@ impl LockedVault {
         &self.file.header.kdf
     }
 
-    /// The plaintext header.
+    /// The plaintext header, exactly as the file has it. **Nothing in it is authenticated
+    /// until an unlock succeeds**: anyone able to write the file can put any `key_epoch`,
+    /// stamp, device id, KDF parameters or slot here. Use it to decide how to ask for a
+    /// credential (which slots exist, which KDF parameters to run), never to decide which
+    /// of two files is newer or which key is current: `key_epoch` and
+    /// `slots_modified_at` in particular must not be acted on from a locked vault.
     pub fn header(&self) -> &Header {
         &self.file.header
     }
@@ -384,7 +398,9 @@ impl LockedVault {
                     item_tag_failure(rec.id, probe)
                 })?;
             let item = format::decode_item_plain(&plain, rec.id, rec.modified_at, version)?;
-            pairs.push((rec.id, rec.modified_at));
+            // `None` below version 4, where no entry carries a hash.
+            let hash = format::record_hash(version, &rec.nonce, &rec.ct);
+            pairs.push((rec.id, rec.modified_at, hash));
             items.insert(rec.id, item);
             if !rec.extras.is_empty() {
                 record_extras.insert(rec.id, rec.extras.clone());
@@ -397,17 +413,36 @@ impl LockedVault {
             VaultError::Tampered(TamperKind::Manifest)
         };
         let plain = open_manifest().ok_or(on_fail)?;
-        let expected = format::decode_manifest(&plain)?;
+        // The entry shape is the file's version's (01 §4): the third element of a version
+        // 3 entry is the digest of the record's unknown keys, that of a version 4 entry the
+        // record hash. Reading by the prefix version is safe because that version is in
+        // the AAD of the manifest just opened (and of every slot and record): a relabelled
+        // file never gets here.
+        let expected = format::decode_manifest_for(version, &plain)?;
         pairs.sort_unstable();
         if expected.len() != pairs.len()
             || expected
                 .iter()
                 .zip(&pairs)
-                .any(|(e, p)| (e.id, e.modified_at) != *p)
+                .any(|(e, p)| (e.id, e.modified_at) != (p.0, p.1))
         {
             return Err(VaultError::Tampered(TamperKind::Manifest));
         }
-        // Version 3 (01 §4, I-04): the unknown plaintext keys of every item record are
+        // Version 4 (01 §4, security review 2026-11-28 M-06): the pair alone does not
+        // identify a record, since two devices can each save a different one under the
+        // same `(id, modified_at)`; the entry's hash of `nonce || ct` does. Every record
+        // here has authenticated, so a mismatch is a genuine record of this item swapped in
+        // from another file: the manifest's promise is broken, not the record. Below
+        // version 4 both sides are `None`. Not a secret-dependent comparison: the hash
+        // input is the record as it lies in the file.
+        if expected
+            .iter()
+            .zip(&pairs)
+            .any(|(e, p)| e.record_hash != p.2)
+        {
+            return Err(VaultError::Tampered(TamperKind::Manifest));
+        }
+        // Version 3 and up (01 §4, I-04): the unknown plaintext keys of every item record are
         // vouched for by the manifest. An absent digest means "no unknown keys", so an
         // injected, altered or removed key is a mismatch and names the record. Checked after
         // the pair comparison so a dropped or rolled-back record still reports Manifest.
@@ -506,9 +541,11 @@ impl UnlockedVault {
     /// 1)` and `slots_device_id = device_id`, so every new vault carries the `header_digest`
     /// binding (01 §4) from its first `serialize` and a by-hand edit of its slots or KDF is
     /// `Tampered(Manifest)` on every unlock path. Only files written before v1.1 are unstamped.
-    /// New vaults are [`FORMAT_VERSION`] (3): the digest covers the whole header and every
+    /// New vaults are [`FORMAT_VERSION`] (4): the digest covers the whole header and every
     /// record's unknown plaintext keys are bound too, so any by-hand edit of the plaintext
-    /// is `Tampered(Manifest)` (header, manifest record) or `Tampered(Item(id))` (item record).
+    /// is `Tampered(Manifest)` (header, manifest record) or `Tampered(Item(id))` (item record),
+    /// and every manifest entry carries the hash of its record, so a record can be replaced
+    /// only by its own bytes.
     ///
     /// # Panics
     ///
@@ -559,6 +596,7 @@ impl UnlockedVault {
                 // from a never-stamped v1.0 header (`slots_stamp()` reads missing as 0).
                 slots_modified_at: Some(created_at.saturating_mul(1000).max(1)),
                 slots_device_id: Some(device_id),
+                key_epoch: 0,
                 extras: Vec::new(),
             },
             keys: Keys::from_vault_key(vault_key, vault_id),
@@ -598,7 +636,51 @@ impl UnlockedVault {
         &self.header
     }
 
-    /// Mutable access to the header's unknown-key extras, e.g. for forward-compat tests.
+    /// A 32-byte value that identifies **this vault key** to an application (01 §3,
+    /// security review 2026-11-28 L-39): `HKDF-SHA256(ikm = vault_key, salt = vault_id,
+    /// info = "vault/local-state/v1")`, derived beside the three subkeys under a label of
+    /// its own.
+    ///
+    /// The `vault_id` is plaintext in the file, so a different file can carry it. An
+    /// application that keys per-vault state on this device by the id alone (a Touch ID
+    /// policy, KDF calibration, a freshness anchor, a Keychain item) can therefore be shown
+    /// another vault under the same id. Stored beside that state and compared for equality
+    /// after every unlock, this value tells the two apart: only a holder of the vault key
+    /// can compute it. It is the same on every device, through every save, password change,
+    /// slot change, upgrade and merge of the same key, for every format version, and it
+    /// changes when the vault key does: after each rotation, and after a merge that adopts
+    /// a rotated header and key.
+    ///
+    /// **It is not a key and must never be used as one**: do not encrypt, wrap,
+    /// authenticate or derive anything under it. It is not secret-typed because it is
+    /// meant to be stored in the application's own local state, in the clear; HKDF is
+    /// one-way, so it reveals nothing usable about the vault key or the subkeys, and
+    /// knowing it does not help to build a vault key that derives it (so the comparison
+    /// need not be constant-time). It is never written to the vault file and must not be
+    /// put into the sync folder.
+    pub fn local_state_tag(&self) -> [u8; 32] {
+        *self.keys.local_state_tag
+    }
+
+    /// How many times this vault's key has been replaced (01 §2 `key_epoch`): 0 for a new
+    /// vault, plus 1 (saturating) for every rotation made while the vault was at format
+    /// version 4 or later, on whichever device (the header merge carries the greater epoch
+    /// with its header and key, 03 §5). Always 0 below version 4, where the epoch counts
+    /// nothing and a header key of that name is not interpreted.
+    pub fn key_epoch(&self) -> u64 {
+        self.header.key_epoch
+    }
+
+    /// Mutable access to the header's unknown-key extras. **For tests and tools only.**
+    ///
+    /// This is the one call of the crate that **bypasses the parse bounds** of 01 §1
+    /// ([`format::MAX_UNKNOWN_BYTES`], [`format::MAX_UNKNOWN_ITEMS`],
+    /// [`format::MAX_UNKNOWN_DEPTH`], [`format::MAX_HEADER_FOREIGN_BYTES`]): whatever is
+    /// pushed here is written as it is, unchecked, so a `serialize` after it may write a
+    /// file that this build's own parser refuses as `Malformed`. Every other call keeps
+    /// the promise that a header which parsed still parses after a save; this one is
+    /// excluded from it by name. Nothing in the app or the CLI calls it. An entry named
+    /// like a known header key is not written (the known key owns the name).
     pub fn header_extras_mut(&mut self) -> &mut Extras {
         &mut self.header.extras
     }
@@ -1446,7 +1528,9 @@ impl UnlockedVault {
     /// derivable from the password, so they cannot be re-wrapped here, and under the new
     /// AAD they would silently fail. Re-enroll Touch ID afterwards. Call this only when
     /// `header().format_version < FORMAT_VERSION`; otherwise it is a no-op that does not
-    /// even run the KDF.
+    /// even run the KDF. The three rotation entry points do the same move themselves on a
+    /// vault below version 4 ([`UnlockedVault::rotate_vault_key`]), so a rotated vault
+    /// never needs this call.
     ///
     /// **Every plaintext unknown key is dropped too** when the vault comes from below
     /// [`format::PLAINTEXT_BINDING_VERSION`] (owner decisions 2026-11-27). Version 3 binds
@@ -1471,8 +1555,12 @@ impl UnlockedVault {
     /// `kdf` map and of the kept slots (they are what the password just unlocked with).
     /// No item is restamped: the old records were sealed under the old version's AAD and
     /// cannot be spliced into the upgraded file, and a peer below 3 never reads
-    /// record-level keys from us. A vault already at version 3 keeps everything (it is all
-    /// bound, by writers that had the key *and* this rule). [`UnlockedVault::merge_from`]
+    /// record-level keys from us. A vault at version 3 keeps every unknown key on its way
+    /// to version 4 (it is all bound, by writers that had the key *and* this rule) and
+    /// loses only its non-password slots, and a header key named `key_epoch` should it
+    /// carry one: that name is a known key from version 4 on, and the upgraded vault
+    /// starts at epoch 0 ([`UnlockedVault::key_epoch`]; an upgrade is not a rotation and
+    /// never changes the epoch of a vault already at 4). [`UnlockedVault::merge_from`]
     /// applies the same idea when it adopts a version 3 header into an older vault: the
     /// header then comes whole from the peer, and ours' record-level and manifest-record
     /// keys are dropped.
@@ -1482,8 +1570,11 @@ impl UnlockedVault {
     /// changes no CBOR shape at all; what the upgrade buys is the version 3 binding of every
     /// plaintext byte (header `created_at` and unknown keys, and from then on any
     /// record-level unknown key a version 3 writer adds) into the manifest
-    /// ([`format::PLAINTEXT_BINDING_VERSION`]), which the next `serialize` writes. Until then a version 1 or 2 file keeps its weaker binding, including through
-    /// plain saves. An older build refuses the upgraded file with `UnsupportedVersion`.
+    /// ([`format::PLAINTEXT_BINDING_VERSION`]) and the version 4 binding of every record's
+    /// stored bytes ([`format::RECORD_HASH_VERSION`]; the only thing a version 3 file
+    /// gains), which the next `serialize` writes. Until then an older file keeps its weaker
+    /// binding, including through plain saves. An older build refuses the upgraded file
+    /// with `UnsupportedVersion`.
     ///
     /// # Errors
     ///
@@ -1508,16 +1599,40 @@ impl UnlockedVault {
             slot.wrapped_key = crypto::wrap_key(&kek, &nonce, &aad, &self.keys.vault_key);
             slot.nonce = nonce;
         }
-        if self.header.format_version < format::PLAINTEXT_BINDING_VERSION {
-            // No unknown key of a pre-3 file is bound by the version 3 manifest (see
-            // above); a stamp does not exempt the kdf and slot maps. Since 2026-11-28 the
-            // unlock has already dropped them, so this finds nothing in a vault that came
-            // from a file; it stays as the guard at the door of version 3.
-            self.drop_unbound_plaintext_keys();
-        }
-        self.header.format_version = FORMAT_VERSION;
+        self.enter_version(FORMAT_VERSION);
         self.bump_slots_stamp(now);
         Ok(())
+    }
+
+    /// Everything an upgrade does to the vault besides wrapping the slots for the new
+    /// version: the drops, then the version itself. Infallible. Shared by
+    /// [`UnlockedVault::upgrade_format`] and by a rotation of a vault below version 4
+    /// ([`UnlockedVault::commit_rotation`]), so the two can never apply different rules.
+    /// The caller installs slots wrapped for `version` and stamps the header.
+    fn enter_version(&mut self, version: u16) {
+        let from = self.header.format_version;
+        debug_assert!(from <= version);
+        if from < format::PLAINTEXT_BINDING_VERSION && version >= format::PLAINTEXT_BINDING_VERSION
+        {
+            // No unknown key of a pre-3 file is bound by the version 3 manifest (see
+            // `upgrade_format`); a stamp does not exempt the kdf and slot maps. Since
+            // 2026-11-28 the unlock has already dropped them, so this finds nothing in a
+            // vault that came from a file; it stays as the guard at the door of version 3.
+            self.drop_unbound_plaintext_keys();
+        }
+        // `key_epoch` exists from version 4 on and the move itself is not a rotation: the
+        // vault arrives there at epoch 0 (01 §2). A version 3 header may carry an unknown
+        // key of that name, bound by its manifest but never interpreted; it must not be
+        // read as an epoch from now on, so it is the one unknown key a version 3 vault
+        // loses here. (The writer would not emit it either, see `Header::to_value`;
+        // dropping it keeps the header in memory equal to the one a reader gets back.)
+        if from < format::KEY_EPOCH_VERSION && version >= format::KEY_EPOCH_VERSION {
+            self.header.key_epoch = 0;
+            self.header
+                .extras
+                .retain(|(k, _)| k.as_text() != Some(format::KEY_EPOCH));
+        }
+        self.header.format_version = version;
     }
 
     /// Drop every plaintext unknown key that a file below
@@ -1691,6 +1806,13 @@ impl UnlockedVault {
     ///
     /// If `kek` is not exactly 32 bytes. The signature (02) has no error channel, and a
     /// mis-sized KEK is a caller bug, not a runtime condition: the caller generated it.
+    ///
+    /// **Also if the header already holds [`format::MAX_SLOTS`] slots.** That one is not a
+    /// caller bug: a file can arrive with its slot list full (anyone able to write a
+    /// never-stamped file below version 3 can fill it), and this signature cannot say so.
+    /// A slot past the cap would save a file this build refuses to parse, and returning
+    /// an id for a slot that was not added would be a lie, so the call panics, changing
+    /// nothing. Callers that must not panic use [`UnlockedVault::try_add_enclave_slot`].
     pub fn add_enclave_slot(&mut self, kek: &SecretVec<u8>, now: Millis) -> Uuid {
         self.add_enclave_slot_with_created_at(kek, now / 1000, now)
     }
@@ -1700,14 +1822,52 @@ impl UnlockedVault {
     ///
     /// # Panics
     ///
-    /// If `kek` is not exactly 32 bytes.
+    /// If `kek` is not exactly 32 bytes, or if the header already holds
+    /// [`format::MAX_SLOTS`] slots (see [`UnlockedVault::add_enclave_slot`]; use
+    /// [`UnlockedVault::try_add_enclave_slot_with_created_at`] to get an error instead).
     pub fn add_enclave_slot_with_created_at(
         &mut self,
         kek: &SecretVec<u8>,
         created_at: u64,
         now: Millis,
     ) -> Uuid {
-        let kek = crypto::kek_from_bytes(kek).expect("enclave KEK must be exactly 32 bytes");
+        // Checked first so a mis-sized KEK keeps its own message.
+        crypto::kek_from_bytes(kek).expect("enclave KEK must be exactly 32 bytes");
+        match self.try_add_enclave_slot_with_created_at(kek, created_at, now) {
+            Ok(id) => id,
+            Err(e) => panic!("UnlockedVault::add_enclave_slot: {e}"),
+        }
+    }
+
+    /// [`UnlockedVault::add_enclave_slot`] that reports what that call can only panic on.
+    /// Nothing is changed on error (no slot, no stamp).
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("header.slots: more than 256 slots")` if the header already holds
+    /// [`format::MAX_SLOTS`] slots of any kind (remove one first,
+    /// [`UnlockedVault::remove_slot`]); `Malformed` if `kek` is not exactly 32 bytes.
+    pub fn try_add_enclave_slot(
+        &mut self,
+        kek: &SecretVec<u8>,
+        now: Millis,
+    ) -> Result<Uuid, VaultError> {
+        self.try_add_enclave_slot_with_created_at(kek, now / 1000, now)
+    }
+
+    /// [`UnlockedVault::add_enclave_slot_with_created_at`] with the errors of
+    /// [`UnlockedVault::try_add_enclave_slot`]. The one place a slot is added to a header:
+    /// every other call replaces slots one for one or removes some.
+    pub fn try_add_enclave_slot_with_created_at(
+        &mut self,
+        kek: &SecretVec<u8>,
+        created_at: u64,
+        now: Millis,
+    ) -> Result<Uuid, VaultError> {
+        let kek = crypto::kek_from_bytes(kek)?;
+        if self.header.slots.len() >= format::MAX_SLOTS {
+            return Err(format::too_many_slots());
+        }
         let slot = new_slot(
             self.header.format_version,
             self.header.vault_id,
@@ -1719,7 +1879,7 @@ impl UnlockedVault {
         let id = slot.id;
         self.header.slots.push(Slot::Key(slot));
         self.bump_slots_stamp(now);
-        id
+        Ok(id)
     }
 
     /// Remove a key slot by id (opaque unknown-kind slots included). Refuses to remove the
@@ -1786,11 +1946,41 @@ impl UnlockedVault {
     /// valid, independent vault under the old password and old enclave KEKs, and holds
     /// every item and every attachment key as of then.
     ///
-    /// **Not a ratchet.** Across devices a rotation is last-writer-wins on the header (03
-    /// §5, [`UnlockedVault::merge_from`] "Key rotation"): a vault from before the rotation
-    /// whose header carries a LATER stamp (a slot change made elsewhere afterwards), merged
-    /// in afterwards, brings the old slots and the old key back. Callers must not promise
-    /// revocation while another device may still hold the old key unsynced.
+    /// **Below version 4 a rotation is also the upgrade** (security review of format 4, W1).
+    /// On a vault at format version 1, 2 or 3 this call first moves the vault to
+    /// [`FORMAT_VERSION`], exactly as [`UnlockedVault::upgrade_format`] would (the password
+    /// slots are wrapped under the new version's AAD, which a rotation does anyway; the
+    /// unknown plaintext keys of a file below 3 and a header key named `key_epoch` are
+    /// dropped), and then counts the rotation, all in the one infallible commit: the result
+    /// is version 4 at `key_epoch` 1, or nothing changed. It costs no Argon2 run beyond the
+    /// rotation's own. Without it the rotated vault stayed at epoch 0, and a device still
+    /// holding the pre-rotation copy that upgraded later, under the old password, won the
+    /// header merge on its stamp and brought the old key back.
+    ///
+    /// **What the epoch does and does not give.** A rotation adds 1 to `key_epoch`
+    /// ([`UnlockedVault::key_epoch`], saturating), which the header merge ranks before the
+    /// stamp (03 §5, [`UnlockedVault::merge_from`] "Key epoch"). That protects against
+    /// *honest* stale devices: one that has not seen the rotation and afterwards changes
+    /// its slot set (a Touch ID enrolment, a password change) or upgrades loses the header
+    /// merge whatever its stamp, has that change dropped and takes the rotated header and
+    /// key. It is not revocation and not an order of events:
+    ///
+    /// - The epoch is a count, authenticated only by the key of the file it is in. Whoever
+    ///   holds the old password and an old file can write that file again with any epoch
+    ///   and any stamp. A device takes such a header only when a user unlocks that file
+    ///   with the old password and it is merged, or when the device still runs on the old
+    ///   key (its cached key opens the file).
+    /// - A stale device that itself rotates twice, or once with a later stamp, wins too:
+    ///   equal epochs fall through to the stamp, the device id and the slot-set bytes.
+    /// - At `u64::MAX` the epoch no longer moves, and a header stamp at `u64::MAX` does not
+    ///   either; the device id and the slot-set bytes then decide.
+    /// - A rotation made by a build from before format version 4 was not counted. Such a
+    ///   vault arrives at version 4 with epoch 0 and still loses to a pre-rotation copy
+    ///   that is upgraded with a later stamp; rotate once more when every device is on
+    ///   version 4.
+    ///
+    /// Callers must therefore not promise revocation while another device has not taken
+    /// the rotated file, and a copy of an old file always opens with the old credentials.
     ///
     /// `header.slots_modified_at` is stamped from `now` (03 §5). On another device the
     /// rotated file no longer opens with the cached vault key; vault-sync reports that as
@@ -1824,6 +2014,9 @@ impl UnlockedVault {
     ///   with `kdf`, as [`UnlockedVault::change_password`] replaces them. Two Argon2 runs.
     ///   `kdf.salt` must differ from the header's current salt (`Malformed("kdf salt must
     ///   be fresh")`, refused first).
+    ///
+    /// The slots are wrapped for the vault's own version from 4 on and for
+    /// [`FORMAT_VERSION`] below it; the Argon2 counts are the same either way.
     fn stage_rotation(
         &self,
         old: &SecretString,
@@ -1841,7 +2034,18 @@ impl UnlockedVault {
             None => None,
         };
         let vault_key = crypto::random_key();
-        let (version, vault_id) = (self.header.format_version, self.header.vault_id);
+        // Below version 4 the rotation is also the upgrade (see `rotate_vault_key`): the
+        // slots are wrapped for the current version, under the KEKs derived above (an
+        // upgrade re-wraps under the same KEK, so it adds no Argon2 run), and a slot's
+        // unknown keys are carried only from a version that bound them.
+        let from = self.header.format_version;
+        let version = if from < format::KEY_EPOCH_VERSION {
+            FORMAT_VERSION
+        } else {
+            from
+        };
+        let keep_slot_keys = from >= format::PLAINTEXT_BINDING_VERSION;
+        let vault_id = self.header.vault_id;
         let slots = password_slots(&self.header)
             .map(|prev| {
                 let mut slot = match &new_kek {
@@ -1862,11 +2066,14 @@ impl UnlockedVault {
                         }
                     }
                 };
-                slot.extras = prev.extras.clone();
+                if keep_slot_keys {
+                    slot.extras = prev.extras.clone();
+                }
                 Slot::Key(slot)
             })
             .collect();
         Ok(Rotation {
+            format_version: version,
             slots,
             kdf: change.map(|(_, kdf)| kdf),
             vault_key,
@@ -1874,14 +2081,29 @@ impl UnlockedVault {
     }
 
     /// The infallible half of a key rotation: install what [`UnlockedVault::stage_rotation`]
-    /// built and stamp the header once. Dropping the previous `Keys` zeroizes the old vault
-    /// key and its subkeys.
+    /// built, count the rotation and stamp the header once. Dropping the previous `Keys`
+    /// zeroizes the old vault key and its subkeys.
+    ///
+    /// A vault below version 4 is moved to the version the slots were staged for first,
+    /// with everything [`UnlockedVault::upgrade_format`] applies ([`UnlockedVault::enter_version`]),
+    /// so every rotation leaves a vault that counts it.
+    ///
+    /// The one place `key_epoch` moves (01 §2): plus 1, saturating at `u64::MAX`. All three
+    /// rotation entry points end here, and nothing else does. (The version test below can
+    /// no longer be false after the move; it stays so that no path could ever write an
+    /// epoch into a header below version 4.)
     fn commit_rotation(&mut self, rotation: Rotation, now: Millis) {
+        if rotation.format_version != self.header.format_version {
+            self.enter_version(rotation.format_version);
+        }
         self.header.slots = rotation.slots;
         if let Some(kdf) = rotation.kdf {
             self.header.kdf = kdf;
         }
         self.keys = Keys::from_vault_key(rotation.vault_key, self.header.vault_id);
+        if self.header.format_version >= format::KEY_EPOCH_VERSION {
+            self.header.key_epoch = self.header.key_epoch.saturating_add(1);
+        }
         self.bump_slots_stamp(now);
     }
 
@@ -1896,8 +2118,9 @@ impl UnlockedVault {
     /// from `OsRng` is wrapped under the KEK derived from `new` with `kdf` into one fresh
     /// `password` slot (new id and nonce, `created_at` and unknown keys carried over) per
     /// `password` slot the header had; `enclave`, `recovery` and opaque slots are dropped as
-    /// a rotation drops them; `kdf` becomes the header's KDF params; the file's format
-    /// version is kept (a rotation never upgrades); the header is stamped once from `now`
+    /// a rotation drops them; `kdf` becomes the header's KDF params; the format version
+    /// is kept from version 4 on and becomes [`FORMAT_VERSION`] below it (the rotation is
+    /// then also the upgrade); the header is stamped once from `now`
     /// (the two calls would stamp it twice, one millisecond further). `new` may equal `old`:
     /// that is a rotation under a fresh salt, and the salt MUST be fresh: a `kdf` whose
     /// salt equals the header's current one is refused before any Argon2 run, because the
@@ -1912,11 +2135,13 @@ impl UnlockedVault {
     /// credentials and hold every item and every attachment key as of then; nothing here
     /// reaches them.
     ///
-    /// **Not a ratchet.** Across devices this is last-writer-wins on the header like every
-    /// slot change (see [`UnlockedVault::rotate_vault_key`]): a pre-rotation vault whose
-    /// header has a later stamp, merged in afterwards, brings the old slots and key back.
-    /// Callers must not promise revocation while another device still holds the old key
-    /// unsynced.
+    /// **Version and epoch** (see [`UnlockedVault::rotate_vault_key`] for both, and for
+    /// what the epoch does not give): a vault below format version 4 is moved to
+    /// [`FORMAT_VERSION`] by this call, in the same commit, and `key_epoch` goes up by 1,
+    /// so an honest device that has not seen the rotation loses the header merge whatever
+    /// it does to its own slot set or version afterwards. That is not revocation: a holder
+    /// of the old password and an old file is not bound by it, and callers must not
+    /// promise revocation while another device has not taken the rotated file.
     ///
     /// No new construction: the same KDF, slot AAD and key wrap as the two calls. Argon2
     /// runs twice (`old` under the current params, `new` under `kdf`); the two calls run it
@@ -2012,10 +2237,12 @@ impl UnlockedVault {
     /// an unknown kind and fields of an unknown kind are written back with their original
     /// kind string. A header without `slots_modified_at` is written stamped (see
     /// [`UnlockedVault::header_for_write`]), so every file this build saves is digest-bound.
-    /// The file keeps `header.format_version`; under version 3 the manifest additionally
-    /// records a digest of each item record's unknown plaintext keys and its AAD one of the
-    /// manifest record's (01 §4), recomputed here from what is in memory, so a merge never
-    /// needs to know about them. Never fails.
+    /// The file keeps `header.format_version` and with it its manifest entry shape; from
+    /// version 3 on the manifest additionally records a digest of each item record's unknown
+    /// plaintext keys and its AAD one of the manifest record's (01 §4), and from version 4
+    /// on each entry carries the hash of the record just sealed
+    /// ([`format::RECORD_HASH_VERSION`]). All of it is recomputed here from what is in
+    /// memory, so a merge never needs to know about them. Never fails.
     pub fn serialize(&self) -> Vec<u8> {
         let header = self.header_for_write();
         let vault_id = header.vault_id;
@@ -2031,6 +2258,7 @@ impl UnlockedVault {
             entries.push(format::ManifestEntry {
                 id: *id,
                 modified_at: item.modified_at,
+                record_hash: format::record_hash(version, &nonce, &ct),
                 extras_digest: format::item_record_digest(version, &extras),
             });
             records.push(ItemRecord {
@@ -2290,6 +2518,35 @@ mod tests {
                 .unlock(&pw)
                 .is_ok()
         );
+
+        // So does a rotation, which is the upgrade as well below version 4: the staged
+        // slots must not carry the old slots' unknown keys over the drop, and a failed one
+        // leaves everything, the planted keys included, where it was.
+        let new_pw = SecretString::new("another".into());
+        let mut kdf = KdfParams::for_tests();
+        kdf.salt = [0x5E; 32];
+        type Rotate = fn(&mut UnlockedVault, &SecretString, &SecretString, KdfParams);
+        let rotations: [Rotate; 3] = [
+            |v, old, _, _| v.rotate_vault_key(old, 6_000).unwrap(),
+            |v, old, new, kdf| v.change_password_and_rotate(old, new, kdf, 6_000).unwrap(),
+            |v, old, new, kdf| {
+                v.replace_attachment_refs_and_rotate(&[], old, Some(new), Some(kdf), 6_000)
+                    .unwrap()
+            },
+        ];
+        for rotate in rotations {
+            let mut ours = planted_v1(0xC);
+            assert!(ours.rotate_vault_key(&new_pw, 6_000).is_err());
+            assert_eq!(ours.header.format_version, 1);
+            assert!(!holds_none(&ours), "a failed rotation drops nothing");
+            rotate(&mut ours, &pw, &new_pw, kdf.clone());
+            assert_eq!(
+                (ours.header.format_version, ours.header.key_epoch),
+                (FORMAT_VERSION, 1)
+            );
+            assert!(holds_none(&ours));
+            assert!(LockedVault::parse(&ours.serialize()).is_ok());
+        }
     }
 
     /// A tombstone a foreign file can carry (the parser does not enforce 01 §4's

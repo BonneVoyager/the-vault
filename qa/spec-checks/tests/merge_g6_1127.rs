@@ -419,7 +419,9 @@ fn hg01_unstamped_peer_header_never_adopted() {
     let s = Sim::new(11, 1);
     let b = s.devs[0].serialize();
     let raw = split(&b);
-    assert_eq!(raw.version, 3);
+    // 2026-11-30, format 4 (01 §1): core writes 4 now; the v3 peer header below is re-wrapped
+    // to version 3 so the check keeps its v2-vs-v3 intent.
+    assert_eq!(raw.version, 4);
     let recs: Vec<Rec> = records(&b, &s.key)
         .into_iter()
         .map(|(id, (ma, _, p))| Rec {
@@ -441,6 +443,7 @@ fn hg01_unstamped_peer_header_never_adopted() {
             )
         });
     }
+    rewrap_password_slots(&mut h3u, &s.key, 3, FPW);
     let theirs_b = seal_file(3, &h3u, &s.key, &recs, &[]);
     let mut ours = LockedVault::parse(&ours_b)
         .unwrap()

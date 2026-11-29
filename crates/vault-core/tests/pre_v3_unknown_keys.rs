@@ -1049,7 +1049,11 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
             assert_vaults_eq(&unlock(&v.serialize()).unwrap(), &clean);
             v.upgrade_format(&pw(), T_EDIT + 3).unwrap();
             let upgraded = v.serialize();
-            assert_eq!(&upgraded[4..6], &[0, 3], "{what}");
+            assert_eq!(
+                &upgraded[4..6],
+                &vault_core::FORMAT_VERSION.to_be_bytes(),
+                "{what}"
+            );
             assert_eq!(VaultFile::parse(&upgraded).unwrap().header.slots.len(), 1);
             assert_vaults_eq(&unlock(&upgraded).unwrap(), &clean);
         }

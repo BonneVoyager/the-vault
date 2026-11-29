@@ -175,6 +175,15 @@ pub fn vault_name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::{LocalSession, LocalTag, StaleMark, Tagged};
+
+    fn tag(b: u8) -> LocalTag {
+        LocalTag([b; 32])
+    }
+
+    fn owner(b: u8, epoch: u64) -> LocalSession {
+        LocalSession { tag: tag(b), epoch }
+    }
 
     #[test]
     fn push_recent_dedups_and_caps() {
@@ -200,13 +209,16 @@ mod tests {
             retention_multiplier: 4.0,
             touch_id: [(
                 vault_core::Uuid::new_v4(),
-                crate::state::TouchIdPolicy {
-                    slot_id: vault_core::Uuid::new_v4(),
-                    enrolled_at: 1,
-                    last_password_unlock_at: 2,
-                    failed_touch_attempts: 3,
-                    stale: true,
-                },
+                Tagged::new(
+                    owner(1, 0),
+                    crate::state::TouchIdPolicy {
+                        slot_id: vault_core::Uuid::new_v4(),
+                        enrolled_at: 1,
+                        last_password_unlock_at: 2,
+                        failed_touch_attempts: 3,
+                        stale: true,
+                    },
+                ),
             )]
             .into(),
             appearance: crate::state::Appearance::Dark,
@@ -216,23 +228,30 @@ mod tests {
             show_in_dock: false,
             kdf_seen: [(
                 vault_core::Uuid::new_v4(),
-                crate::state::KdfSeen {
-                    m_cost_kib: 65536,
-                    t_cost: 3,
-                    p_cost: 4,
-                },
+                Tagged::new(
+                    owner(2, 7),
+                    crate::state::KdfSeen {
+                        m_cost_kib: 65536,
+                        t_cost: 3,
+                        p_cost: 4,
+                    },
+                ),
             )]
             .into(),
             freshness_seen: [(
                 vault_core::Uuid::new_v4(),
-                crate::state::FreshnessSeen {
+                Tagged::unclaimed(crate::state::FreshnessSeen {
                     max_item_modified_at: 1_700_000_000_123,
                     slots_modified_at: 1_700_000_000_000,
                     item_count: 3,
-                },
+                }),
             )]
             .into(),
-            stale_vaults: [vault_core::Uuid::new_v4()].into(),
+            stale_vaults: [(
+                vault_core::Uuid::new_v4(),
+                Tagged::new(owner(3, 1), StaleMark {}),
+            )]
+            .into(),
             plain_temp_dirs: vec![PathBuf::from("/Users/a/Downloads"), PathBuf::from("/tmp")],
         };
         save_settings_to(dir.path(), &settings);
@@ -415,7 +434,7 @@ mod tests {
         assert!(!s.lock_on_sleep);
         assert_eq!(s.kdf_seen.len(), 1, "{:?}", s.kdf_seen);
         assert_eq!(
-            s.kdf_seen[&good],
+            s.kdf_seen[&good].value,
             crate::state::KdfSeen {
                 m_cost_kib: 65536,
                 t_cost: 3,
@@ -446,7 +465,7 @@ mod tests {
         assert!(!s.lock_on_sleep);
         assert_eq!(s.freshness_seen.len(), 1, "{:?}", s.freshness_seen);
         assert_eq!(
-            s.freshness_seen[&good],
+            s.freshness_seen[&good].value,
             crate::state::FreshnessSeen {
                 max_item_modified_at: 5,
                 slots_modified_at: 7,
@@ -456,6 +475,94 @@ mod tests {
         );
         let s = load(r#"{"lock_on_sleep": false, "freshness_seen": "junk"}"#);
         assert!(!s.lock_on_sleep && s.freshness_seen.is_empty());
+    }
+
+    /// L-39: a settings.json from before the tags loads with every per-vault entry
+    /// unclaimed; a tagged entry round-trips; a malformed tag drops that entry alone; the
+    /// file stays 0600 and the tag is the only new key.
+    #[test]
+    fn local_state_tags_in_settings_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let (a, b) = (vault_core::Uuid::new_v4(), vault_core::Uuid::new_v4());
+        let slot = vault_core::Uuid::new_v4();
+        // As the previous build wrote it.
+        let old = format!(
+            r#"{{"lock_on_sleep": false,
+                "touch_id": {{"{a}": {{"slot_id": "{slot}", "enrolled_at": 1,
+                    "last_password_unlock_at": 2, "failed_touch_attempts": 3, "stale": false}}}},
+                "kdf_seen": {{"{a}": {{"m_cost_kib": 65536, "t_cost": 3, "p_cost": 4}}}},
+                "freshness_seen": {{"{a}": {{"max_item_modified_at": 5, "slots_modified_at": 7,
+                    "item_count": 2}}}},
+                "stale_vaults": ["{a}"]}}"#
+        );
+        fs::write(&path, &old).unwrap();
+        let s = load_settings_from(dir.path());
+        assert!(!s.lock_on_sleep);
+        assert_eq!(s.touch_id[&a].tag, None);
+        assert_eq!(s.touch_id[&a].slot_id, slot);
+        assert_eq!(s.touch_id[&a].failed_touch_attempts, 3);
+        assert_eq!(s.kdf_seen[&a].tag, None);
+        assert_eq!(s.kdf_seen[&a].t_cost, 3);
+        assert_eq!(s.freshness_seen[&a].tag, None);
+        assert_eq!(s.freshness_seen[&a].item_count, 2);
+        assert_eq!(s.stale_vaults[&a].tag, None);
+
+        // Tagged, written by this build: hex tag and key epoch beside the content.
+        let mut s = s;
+        s.kdf_seen.get_mut(&a).unwrap().tag = Some(tag(0xc3));
+        s.kdf_seen.get_mut(&a).unwrap().epoch = Some(5);
+        save_settings_to(dir.path(), &s);
+        assert_eq!(mode(&path), 0o600);
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(
+            json.contains(&format!("\"tag\": \"{}\"", "c3".repeat(32))),
+            "{json}"
+        );
+        assert!(json.contains("\"epoch\": 5"), "{json}");
+        assert!(!json.contains("seen_at"), "{json}");
+        assert_eq!(load_settings_from(dir.path()), s);
+
+        // A malformed tag or epoch, or one without the other, drops only its entry, in
+        // every store.
+        let good_tag = "11".repeat(32);
+        let bad_owners = [
+            r#""tag": "xyz", "epoch": 1"#.to_owned(),
+            r#""tag": 7, "epoch": 1"#.to_owned(),
+            format!(r#""tag": "{}", "epoch": 1"#, "ab".repeat(31)),
+            format!(r#""tag": "{good_tag}""#),
+            r#""epoch": 2"#.to_owned(),
+            format!(r#""tag": "{good_tag}", "epoch": -1"#),
+            format!(r#""tag": "{good_tag}", "epoch": "2""#),
+            format!(r#""tag": "{good_tag}", "epoch": 2.5"#),
+            format!(r#""tag": "{good_tag}", "epoch": 99999999999999999999999"#),
+            format!(r#""tag": "{good_tag}", "epoch": null"#),
+        ];
+        for bad in &bad_owners {
+            let good = format!(r#""tag": "{good_tag}", "epoch": 3"#);
+            let json = format!(
+                r#"{{"lock_on_sleep": false,
+                    "touch_id": {{"{a}": {{{bad}, "slot_id": "{slot}"}},
+                                  "{b}": {{{good}, "slot_id": "{slot}"}}}},
+                    "kdf_seen": {{"{a}": {{{bad}, "m_cost_kib": 1, "t_cost": 1, "p_cost": 1}},
+                                  "{b}": {{"m_cost_kib": 1, "t_cost": 1, "p_cost": 1}}}},
+                    "freshness_seen": {{"{a}": {{{bad}}}, "{b}": {{}}}},
+                    "stale_vaults": {{"{a}": {{{bad}}}, "{b}": {{{good}}}}}}}"#
+            );
+            fs::write(&path, json).unwrap();
+            let s = load_settings_from(dir.path());
+            assert!(!s.lock_on_sleep, "{bad}");
+            for (store, ids) in [
+                ("touch_id", s.touch_id.keys().copied().collect::<Vec<_>>()),
+                ("kdf_seen", s.kdf_seen.keys().copied().collect()),
+                ("freshness_seen", s.freshness_seen.keys().copied().collect()),
+                ("stale_vaults", s.stale_vaults.keys().copied().collect()),
+            ] {
+                assert_eq!(ids, [b], "{store} with {bad}");
+            }
+            assert_eq!(s.touch_id[&b].tag, Some(tag(0x11)));
+            assert_eq!(s.touch_id[&b].epoch, Some(3));
+        }
     }
 
     /// `plain_temp_dirs` (I-20): strings that are absolute paths only, de-duplicated and
@@ -498,8 +605,12 @@ mod tests {
             r#"{{"lock_on_sleep": false, "stale_vaults": ["{good}", "not-a-uuid", 7, null]}}"#
         ));
         assert!(!s.lock_on_sleep);
-        assert_eq!(s.stale_vaults, [good].into());
-        let s = load(r#"{"lock_on_sleep": false, "stale_vaults": {"x": true}}"#);
+        assert_eq!(
+            s.stale_vaults,
+            [(good, Tagged::unclaimed(StaleMark {}))].into(),
+            "a list from before L-39 reads as unclaimed entries"
+        );
+        let s = load(r#"{"lock_on_sleep": false, "stale_vaults": 7}"#);
         assert!(!s.lock_on_sleep && s.stale_vaults.is_empty());
         let s = load(r#"{"lock_on_sleep": false, "auto_lock_minutes": 15}"#);
         assert!(!s.lock_on_sleep && s.stale_vaults.is_empty());

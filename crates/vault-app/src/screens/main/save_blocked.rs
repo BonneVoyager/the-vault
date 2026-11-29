@@ -1,9 +1,11 @@
 //! The strips under the title-bar band of the list and detail columns, no close button
 //! and no motion: they appear and disappear with the state. The save-blocked strip (owner
 //! decision 2026-11-07, danger) while saves are refused for a reason that persists until
-//! a save succeeds (vault too large, `SaveBlocked`); under it the stale-file strip
-//! (security review 2026-11-28 L-37, owner decision A, warning) while the open vault's
-//! file was below this Mac's freshness anchor at an unlock and not yet accepted.
+//! a save succeeds (vault too large, `SaveBlocked`); under it the foreign-vault strip
+//! (security review 2026-11-28 L-39, owner decision 2026-11-30, warning) while the unlocked
+//! vault is not the one this Mac's saved settings for its id belong to; under that the
+//! stale-file strip (L-37, owner decision A, warning) while the open vault's file was below
+//! this Mac's freshness anchor at an unlock and not yet accepted.
 //!
 //! The strip spans two columns that lay out independently, so their content is pushed
 //! down by invisible copies of the strip laid out at the same width (same wrapping, same
@@ -12,14 +14,14 @@
 //! clicks above both columns and their divider.
 
 use gpui::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, div, prelude::FluentBuilder as _, px,
+    App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 
-use crate::state::{AppState, Filter, STALE_STRIP};
+use crate::state::{AppState, Filter, STALE_STRIP, USE_THIS_VAULT};
 use crate::ui::{self, Clickable as _};
 
 /// The trailing link on the too-large strip.
@@ -49,9 +51,12 @@ struct Strip {
     tone: Tone,
     message: SharedString,
     actions: Vec<(&'static str, &'static str, Run)>,
+    /// The links track the screen's own focus handles (the foreign-vault strip).
+    tracked: bool,
 }
 
-/// The strips up now, top to bottom: save-blocked, then stale file (L-37).
+/// The strips up now, top to bottom: save-blocked, foreign vault (L-39), stale file
+/// (L-37).
 fn strips(s: &AppState) -> Vec<Strip> {
     let mut out = Vec::new();
     if let Some(notice) = s.save_blocked() {
@@ -72,6 +77,24 @@ fn strips(s: &AppState) -> Vec<Strip> {
             tone: Tone::Danger,
             message: notice.message.clone(),
             actions,
+            tracked: false,
+        });
+    }
+    if let Some(foreign) = s.foreign_strip() {
+        out.push(Strip {
+            banner: "foreign-banner",
+            message_key: "foreign-message",
+            tone: Tone::Warning,
+            message: foreign.message().into(),
+            actions: vec![
+                ("foreign-show-backups", SHOW_BACKUPS, |s, cx| {
+                    s.show_backups(cx)
+                }),
+                ("foreign-use-vault", USE_THIS_VAULT, |s, cx| {
+                    s.request_use_this_vault(cx)
+                }),
+            ],
+            tracked: true,
         });
     }
     if s.stale_strip() {
@@ -88,6 +111,7 @@ fn strips(s: &AppState) -> Vec<Strip> {
                     s.keep_this_version(cx)
                 }),
             ],
+            tracked: false,
         });
     }
     out
@@ -95,7 +119,7 @@ fn strips(s: &AppState) -> Vec<Strip> {
 
 /// Whether any strip is up (the detail column then starts below them).
 pub(super) fn any(s: &AppState) -> bool {
-    s.save_blocked().is_some() || s.stale_strip()
+    s.save_blocked().is_some() || s.foreign_strip().is_some() || s.stale_strip()
 }
 
 /// Fill, bottom border and text colour of a strip of `tone`. Tints are made opaque over
@@ -114,11 +138,13 @@ pub(super) fn colours(tone: Tone, cx: &App) -> (gpui::Hsla, gpui::Hsla, gpui::Hs
     )
 }
 
-/// A trailing link-style action on the strip; the spacer copy gets no selector.
+/// A trailing link-style action on the strip; the spacer copy gets no selector (and is
+/// never a Tab stop). `focus`: the handle the link tracks, if the screen owns one.
 fn action(
     id: &'static str,
     label: &'static str,
     spacer: bool,
+    focus: Option<&FocusHandle>,
     state: &Entity<AppState>,
     run: Run,
 ) -> gpui::Div {
@@ -127,14 +153,23 @@ fn action(
         .link()
         .small()
         .label(label)
+        .when(spacer, |b| b.tab_stop(false))
+        .when_some(focus.filter(|_| !spacer), |b, f| b.track_focus(f))
         .when(!spacer, |b| b.debug_selector(move || id.into()))
         .clickable()
         .on_click(move |_, _, cx| state.update(cx, run));
     div().flex_none().child(button)
 }
 
-/// One strip; `spacer` builds an invisible copy that only takes up its room.
-fn strip(strip: &Strip, spacer: bool, state: &Entity<AppState>, cx: &App) -> gpui::Div {
+/// One strip; `spacer` builds an invisible copy that only takes up its room. `focus`: the
+/// handles a tracked strip's links use, in order.
+fn strip(
+    strip: &Strip,
+    spacer: bool,
+    focus: Option<&[FocusHandle; 2]>,
+    state: &Entity<AppState>,
+    cx: &App,
+) -> gpui::Div {
     let (fill, border, text) = colours(strip.tone, cx);
     let key = strip.message_key;
     ui::h_flex()
@@ -159,17 +194,23 @@ fn strip(strip: &Strip, spacer: bool, state: &Entity<AppState>, cx: &App) -> gpu
             strip
                 .actions
                 .iter()
-                .map(|&(id, label, run)| action(id, label, spacer, state, run)),
+                .enumerate()
+                .map(|(i, &(id, label, run))| {
+                    let handle = focus.filter(|_| strip.tracked).and_then(|f| f.get(i));
+                    action(id, label, spacer, handle, state, run)
+                }),
         )
         .when(spacer, |el| el.invisible())
 }
 
 /// The visible strips: absolutely placed at the top of the detail slot, reaching left
-/// over the list column (`list_width`), stacked save-blocked first.
+/// over the list column (`list_width`), stacked save-blocked first. `focus`: the screen's
+/// handles for the foreign-vault strip's two links (Tab stops in the window's order).
 pub(super) fn overlay(
     s: &AppState,
     state: &Entity<AppState>,
     list_width: f32,
+    focus: &[FocusHandle; 2],
     cx: &App,
 ) -> Option<gpui::AnyElement> {
     let strips = strips(s);
@@ -187,7 +228,7 @@ pub(super) fn overlay(
                 div()
                     .id(banner)
                     .debug_selector(move || banner.into())
-                    .child(strip(st, false, state, cx))
+                    .child(strip(st, false, Some(focus), state, cx))
             }))
             .into_any_element(),
     )
@@ -215,7 +256,7 @@ pub(super) fn spacer(
                 Some(w) => el.w(px(w)),
                 None => el.ml(px(-reach_left)),
             })
-            .children(strips.iter().map(|st| strip(st, true, state, cx)))
+            .children(strips.iter().map(|st| strip(st, true, None, state, cx)))
             .into_any_element(),
     )
 }

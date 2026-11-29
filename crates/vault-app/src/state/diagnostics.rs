@@ -83,6 +83,11 @@ pub fn diagnostics_text(s: &AppState, now: SystemTime, host: &Host) -> String {
             "format version",
             header(unlocked.map(|v| v.header().format_version.to_string())),
         ),
+        // How many times the key was replaced (01 §2); never the local state tag (L-39).
+        (
+            "key epoch",
+            header(unlocked.map(|v| v.key_epoch().to_string())),
+        ),
         ("macOS version", unknown(&host.macos_version)),
         ("Mac model", unknown(&host.model)),
         (
@@ -189,9 +194,10 @@ mod tests {
     use super::super::SyncStatus;
     use super::*;
 
-    const KEYS: [&str; 19] = [
+    const KEYS: [&str; 20] = [
         "app version",
         "format version",
+        "key epoch",
         "macOS version",
         "Mac model",
         "KDF",
@@ -220,7 +226,7 @@ mod tests {
     fn expected(with_unlock_time: bool) -> Vec<&'static str> {
         let mut k = KEYS.to_vec();
         if with_unlock_time {
-            k.insert(5, "unlock time");
+            k.insert(6, "unlock time");
         }
         k
     }
@@ -315,6 +321,7 @@ mod tests {
         // A fresh vault is written at the current format version; the line reports the file's.
         let format_line = format!("format version: {}", vault_core::FORMAT_VERSION);
         assert!(text.lines().any(|l| l == format_line), "{text}");
+        assert!(text.lines().any(|l| l == "key epoch: 0"), "{text}");
         assert!(text.contains(&format!("\nbackups: {backups}\n")), "{text}");
         assert!(text.contains("last save: ") && text.contains("(2m ago), result: ok"));
         let event_line = format!(
@@ -396,7 +403,7 @@ mod tests {
             diagnostics_text(s, SystemTime::now(), &Host::default())
         });
         assert_eq!(keys(&text), expected(false), "{text}");
-        assert!(text.contains("format version: no vault open"));
+        assert!(text.contains("format version: no vault open\nkey epoch: no vault open\n"));
         assert!(text.contains("location: no vault open"));
         assert!(text.contains(&format!("app version: {}", env!("CARGO_PKG_VERSION"))));
         assert!(text.contains("last save: none this session, result: n/a"));

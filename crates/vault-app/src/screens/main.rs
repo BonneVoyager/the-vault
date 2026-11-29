@@ -197,6 +197,9 @@ pub struct MainScreen {
     /// Tracks focus inside the sidebar, so collapsing it can move that focus on.
     sidebar_focus: FocusHandle,
     detail_focus: FocusHandle,
+    /// The foreign-vault strip's two links (L-39): "Show backups", "Use this vault on
+    /// this Mac". Owned here so tests can tell which one has the focus.
+    pub(crate) foreign_focus: [FocusHandle; 2],
     list_state: ListState,
     seen_listing: u64,
     seen_selection: Option<Uuid>,
@@ -319,6 +322,8 @@ impl MainScreen {
             sort_focus,
             sidebar_focus,
             detail_focus,
+            // The Button applies its own tab stop to a handle it tracks.
+            foreign_focus: [cx.focus_handle(), cx.focus_handle()],
             list_state: ListState::new(0, ListAlignment::Top, px(200.)),
             seen_listing: u64::MAX,
             seen_selection: None,
@@ -580,7 +585,7 @@ impl Render for MainScreen {
                     list_width,
                     cx,
                 ),
-                save_blocked::overlay(s, &self.state, list_width, cx),
+                save_blocked::overlay(s, &self.state, list_width, &self.foreign_focus, cx),
             )
         };
         let blocked = blocked_strip.is_some();

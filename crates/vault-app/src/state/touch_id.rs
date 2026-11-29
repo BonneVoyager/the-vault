@@ -10,6 +10,15 @@
 //!
 //! A stale enrollment is removed (Keychain item, Secure Enclave key, enclave slot) right
 //! after the next successful master-password unlock, on the unlock's background thread.
+//!
+//! The policy entry carries the tag of the vault that enrolled (L-39, `local.rs`). Before an
+//! unlock it is a hint only: a failed Touch ID attempt may count towards the 5-failure rule,
+//! but never marks the enrollment stale or schedules the Keychain item for deletion; the
+//! attempt only stops Touch ID being offered again in this session. Staleness is decided
+//! after a master-password unlock of the vault the entry belongs to: the slot-gone check
+//! against that vault's own header, a biometry change the system reported, a missing
+//! Keychain item. Another file with the same vault id never reads, resets, removes or
+//! re-enrolls this Mac's Touch ID setup.
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,6 +30,7 @@ use vault_core::{SecretString, SecretVec, SlotKind, Uuid, VaultError};
 use vault_macos::MacError;
 use vault_sync::{SyncError, SyncedVault};
 
+use super::local::{self, Claim, LocalSession, LocalTag, claim};
 use super::security::Failure;
 use super::{AppState, Busy, Navigation, Outcome, Toast};
 use crate::biometric::Biometrics;
@@ -106,6 +116,13 @@ pub struct TouchUi {
     /// The Keychain item for this vault exists and a policy entry describes it.
     pub enrolled: bool,
     pub auto: TouchAuto,
+    /// A Touch ID unlock in this session found that the Keychain item's KEK opens no slot
+    /// of the file (L-39: possibly another file with this id). Touch ID is not offered
+    /// again until a master-password unlock; nothing is written.
+    pub suspect: bool,
+    /// The system reported a biometry change in this session: the setup is removed after
+    /// the next master-password unlock of the vault it belongs to.
+    pub biometry_changed: bool,
 }
 
 /// The Touch ID sheet's reason line for the vault whose package stem is `name`: a file
@@ -158,27 +175,79 @@ pub(super) fn kek_error_is_stale(e: &SyncError) -> bool {
     }
 }
 
-/// A stale enrollment to clean up after a password unlock: `(vault_id, slot_id)`.
-pub(super) type StaleEnrollment = Option<(Uuid, Uuid)>;
+/// The stored Touch ID entry as a password unlock starts, judged on the unlock thread once
+/// the vault is open (L-39).
+pub(super) struct TouchCheck {
+    vault_id: Option<Uuid>,
+    policy: Option<PolicyCheck>,
+    /// The session of this open vault's previous unlock.
+    prev: Option<LocalSession>,
+}
 
-/// Runs on the unlock thread after a successful password unlock.
+#[derive(Clone, Copy)]
+struct PolicyCheck {
+    slot: Uuid,
+    tag: Option<LocalTag>,
+    /// Marked stale, the Keychain item is missing, or the system reported a biometry change
+    /// in this session.
+    stale: bool,
+    /// A Touch ID attempt in this session found no slot its KEK opens ([`TouchUi::suspect`]):
+    /// stale if the vault's own header has no enclave slot of that id either.
+    suspect: bool,
+}
+
+impl TouchCheck {
+    fn claim(&self, session: Option<LocalSession>) -> Option<Claim> {
+        let p = self.policy?;
+        Some(claim(p.tag, session?, self.prev, true))
+    }
+
+    /// Whether the unlocked vault (`session`) may remove this vault id's Keychain item:
+    /// no Touch ID entry is stored, or it is not another file's.
+    pub(super) fn may_unenroll(&self, session: Option<LocalSession>) -> bool {
+        self.policy.is_none() || self.claim(session).is_some_and(|c| c != Claim::Foreign)
+    }
+}
+
+/// Runs on the unlock thread after a successful password unlock: removes a stale enrollment
+/// if the entry belongs to the vault just opened (`session`).
 pub(super) fn clean_stale(
     vault: &mut SyncedVault,
     bio: &dyn Biometrics,
-    stale: StaleEnrollment,
+    check: &TouchCheck,
+    session: Option<LocalSession>,
 ) -> Option<Result<(), String>> {
-    let (vault_id, slot) = stale?;
-    Some(remove_enrollment(vault, bio, vault_id, slot).map_err(|e| e.to_string()))
+    let p = check.policy?;
+    let gone = || {
+        !vault.vault().is_some_and(|v| {
+            v.slots()
+                .any(|(id, kind)| id == p.slot && kind == SlotKind::Enclave)
+        })
+    };
+    if !check.claim(session)?.owns() || !(p.stale || p.suspect && gone()) {
+        return None;
+    }
+    Some(remove_enrollment(vault, bio, check.vault_id?, p.slot).map_err(|e| e.to_string()))
 }
 
 impl AppState {
-    fn policy(&self) -> Option<&TouchIdPolicy> {
-        self.settings.touch_id.get(&self.vault_id?)
+    /// The stored policy for this vault id, whoever it belongs to: a hint, for the unlock
+    /// screen (whether to offer Touch ID) and the failed-attempt counter.
+    pub(super) fn policy(&self) -> Option<&TouchIdPolicy> {
+        self.settings
+            .touch_id
+            .get(&self.vault_id?)
+            .map(|t| &t.value)
     }
 
-    fn policy_mut(&mut self) -> Option<&mut TouchIdPolicy> {
-        let id = self.vault_id?;
-        self.settings.touch_id.get_mut(&id)
+    /// The policy if it belongs to the vault this session unlocked.
+    fn owned_policy(&self) -> Option<&TouchIdPolicy> {
+        local::owned(&self.settings.touch_id, self.vault_id?, self.local_tag())
+    }
+
+    pub(super) fn owned_policy_mut(&mut self) -> Option<&mut TouchIdPolicy> {
+        let (id, tag) = (self.vault_id?, self.local_tag());
+        local::owned_mut(&mut self.settings.touch_id, id, tag)
     }
 
     pub(super) fn save_policy(&self) {
@@ -202,7 +271,7 @@ impl AppState {
     /// Whether the unlock screen may offer Touch ID now.
     pub fn touch_policy(&self) -> Result<(), TouchDenied> {
         let policy = self.policy().ok_or(TouchDenied::NotEnrolled)?;
-        if policy.stale {
+        if policy.stale || self.touch.suspect || self.touch.biometry_changed {
             return Err(TouchDenied::Stale);
         }
         if !self.touch.enrolled {
@@ -236,6 +305,10 @@ impl AppState {
             Some("Unlock the vault first")
         } else if self.unlocked_with_password_at.is_none() {
             Some("Lock and unlock once with your master password first")
+        } else if self.local_foreign() {
+            // One Keychain item per vault id, and a session of another file's id writes no
+            // local state at all (L-39): the user chooses "Use this vault on this Mac" first.
+            Some(local::TOUCH_ID_FOREIGN)
         } else {
             None
         }
@@ -243,13 +316,30 @@ impl AppState {
 
     /// Touch ID is on for this vault (the Settings toggle).
     pub fn touch_enabled(&self) -> bool {
-        self.touch.enrolled && self.policy().is_some_and(|p| !p.stale)
+        self.touch.enrolled && self.owned_policy().is_some_and(|p| !p.stale)
     }
 
-    /// The stale enrollment a password unlock should clean up.
-    pub(super) fn stale_enrollment(&self) -> StaleEnrollment {
-        let policy = self.policy()?;
-        (policy.stale || !self.touch.enrolled).then_some((self.vault_id?, policy.slot_id))
+    /// This vault's own Touch ID setup is marked stale (the Settings row's caption).
+    pub fn touch_stale(&self) -> bool {
+        self.owned_policy().is_some_and(|p| p.stale)
+    }
+
+    /// The stored Touch ID entry, for the password unlock about to start.
+    pub(super) fn touch_check(&self) -> TouchCheck {
+        let policy = self
+            .vault_id
+            .and_then(|id| self.settings.touch_id.get(&id))
+            .map(|t| PolicyCheck {
+                slot: t.slot_id,
+                tag: t.tag,
+                stale: t.stale || !self.touch.enrolled || self.touch.biometry_changed,
+                suspect: self.touch.suspect,
+            });
+        TouchCheck {
+            vault_id: self.vault_id,
+            policy,
+            prev: self.local,
+        }
     }
 
     /// A master-password unlock (or create) succeeded. `session`: this session is now
@@ -258,8 +348,15 @@ impl AppState {
         if session {
             self.unlocked_with_password_at = Some(Instant::now());
         }
+        // Another file's setup keeps its clock, its failure count and this session's
+        // reasons not to offer it (L-39).
+        if self.touch_foreign() {
+            return;
+        }
+        self.touch.suspect = false;
+        self.touch.biometry_changed = false;
         let now = unix(SystemTime::now());
-        if let Some(p) = self.policy_mut() {
+        if let Some(p) = self.owned_policy_mut() {
             p.last_password_unlock_at = now;
             p.failed_touch_attempts = 0;
             self.save_policy();
@@ -271,8 +368,10 @@ impl AppState {
         match result {
             None => {}
             Some(Ok(())) => {
-                if let Some(id) = self.vault_id {
-                    self.settings.touch_id.remove(&id);
+                let tag = self.local_tag();
+                if let Some(id) = self.vault_id
+                    && local::remove_owned(&mut self.settings.touch_id, id, tag)
+                {
                     self.save_policy();
                 }
                 self.touch.enrolled = false;
@@ -296,7 +395,8 @@ impl AppState {
     /// the policy stale, the same state a fingerprint change leads to. Another device's new
     /// enclave slot changes nothing here. True when the enrollment just went stale.
     pub(super) fn recheck_touch_slot(&mut self) -> bool {
-        let Some(slot) = self.policy().filter(|p| !p.stale).map(|p| p.slot_id) else {
+        // Only this vault's own setup, against its own header (L-39).
+        let Some(slot) = self.owned_policy().filter(|p| !p.stale).map(|p| p.slot_id) else {
             return false;
         };
         let Some(vault) = self.unlocked_vault() else {
@@ -312,15 +412,22 @@ impl AppState {
         true
     }
 
+    /// Unlocked only: marks this vault's own setup stale.
     fn mark_stale(&mut self) {
-        if let Some(p) = self.policy_mut() {
+        if let Some(p) = self.owned_policy_mut() {
             p.stale = true;
             self.save_policy();
         }
     }
 
+    /// The one write to a policy entry before an unlock (L-39): the counter behind the
+    /// 5-failed-attempts rule, whichever file the attempt was made on. Reset only by a
+    /// password unlock of the vault the entry belongs to.
     fn count_touch_failure(&mut self) {
-        if let Some(p) = self.policy_mut() {
+        let Some(id) = self.vault_id else {
+            return;
+        };
+        if let Some(p) = self.settings.touch_id.get_mut(&id) {
             p.failed_touch_attempts = p.failed_touch_attempts.saturating_add(1);
             self.save_policy();
         }
@@ -375,15 +482,18 @@ impl AppState {
                 }
                 let unlocked = matches!(result, Ok(Ok(())));
                 this.touch_unlock_result(result);
+                let session = super::local_of(&vault);
                 match (outcome, unlocked) {
                     (Outcome::Fresh, true) => {
                         this.vault = Some(vault);
+                        this.claim_local(session, false);
                         this.unlocked_cx(cx);
                         this.end_unlock_toasts();
                     }
                     (_, true) => {
                         this.report_lock(None, &super::lock_vault(&mut vault));
                         this.vault = Some(vault);
+                        this.claim_local(session, false);
                     }
                     (_, false) => this.vault = Some(vault),
                 }
@@ -402,8 +512,11 @@ impl AppState {
                     "This vault's key changed on another Mac. Enter your master password.".into(),
                 );
             }
+            // The KEK opens no slot of this file: the setup may no longer fit this vault,
+            // or this file is not the vault it belongs to (L-39). Decided after the next
+            // password unlock, against the vault's own header; until then not offered.
             Ok(Err(e)) if kek_error_is_stale(&e) => {
-                self.mark_stale();
+                self.touch.suspect = true;
                 self.error = TouchDenied::Stale.hint().map(SharedString::from);
             }
             Ok(Err(e)) if let Some(blocked) = super::unlock_blocked(&e) => {
@@ -417,8 +530,9 @@ impl AppState {
             Err(MacError::NotAvailable) => {
                 self.set_toast(Toast::window(TOUCH_UNAVAILABLE));
             }
+            // Removed after the next password unlock of the vault it belongs to.
             Err(MacError::BiometryChanged) => {
-                self.mark_stale();
+                self.touch.biometry_changed = true;
                 self.set_toast(Toast::window(
                     "Touch ID enrollment is no longer valid; enter your master password",
                 ));
@@ -439,7 +553,7 @@ impl AppState {
         if self.busy.is_some() || self.touch_enable_blocker().is_some() {
             return;
         }
-        let Some(vault_id) = self.vault_id else {
+        let (Some(vault_id), Some(owner)) = (self.vault_id, self.write_owner()) else {
             return;
         };
         if !self.guard(Navigation::Security, cx) {
@@ -465,20 +579,20 @@ impl AppState {
             move |this, (mut vault, result), outcome| {
                 // The slot is on disk and the Keychain item exists whatever happened
                 // meanwhile, so the policy entry is written even if the vault was closed:
-                // keyed by the captured id, it is found again when that vault reopens.
+                // keyed by the captured id and tagged with the captured tag, it is found
+                // again when that vault reopens.
                 if let Ok(slot_id) = &result {
                     let now = unix(SystemTime::now());
-                    this.settings.touch_id.insert(
-                        vault_id,
-                        TouchIdPolicy {
-                            slot_id: *slot_id,
-                            enrolled_at: now,
-                            last_password_unlock_at: unix(password_at),
-                            failed_touch_attempts: 0,
-                            stale: false,
-                        },
-                    );
-                    this.save_policy();
+                    let policy = TouchIdPolicy {
+                        slot_id: *slot_id,
+                        enrolled_at: now,
+                        last_password_unlock_at: unix(password_at),
+                        failed_touch_attempts: 0,
+                        stale: false,
+                    };
+                    if local::put(&mut this.settings.touch_id, vault_id, owner, policy) {
+                        this.save_policy();
+                    }
                 }
                 if outcome == Outcome::Closed {
                     this.report_lock(None, &super::lock_vault(&mut vault));
@@ -509,9 +623,11 @@ impl AppState {
     /// Settings toggle off, after the master password prompt: unenroll, remove the slot,
     /// save.
     pub fn disable_touch_id(&mut self, password: SecretString, cx: &mut Context<Self>) {
-        let (Some(vault_id), Some(slot)) = (self.vault_id, self.policy().map(|p| p.slot_id)) else {
+        let (Some(vault_id), Some(slot)) = (self.vault_id, self.owned_policy().map(|p| p.slot_id))
+        else {
             return;
         };
+        let tag = self.local_tag();
         let bio = self.biometrics.clone();
         self.security_task(
             Busy::DisablingTouchId,
@@ -524,8 +640,16 @@ impl AppState {
                 remove_enrollment(vault, &*bio, vault_id, slot).map_err(Failure::Save)
             },
             move |this| {
-                this.settings.touch_id.remove(&vault_id);
-                this.save_policy();
+                // The check above may have adopted a key rotated elsewhere: the entry then
+                // carries this session's new tag (`claim_local` ran first).
+                let tag = if this.vault_id == Some(vault_id) {
+                    this.local_tag()
+                } else {
+                    tag
+                };
+                if local::remove_owned(&mut this.settings.touch_id, vault_id, tag) {
+                    this.save_policy();
+                }
                 if this.vault_id == Some(vault_id) {
                     this.touch.enrolled = false;
                 }
@@ -534,14 +658,19 @@ impl AppState {
         );
     }
 
-    /// The vault key was rotated: core dropped every enclave slot, so forget ours.
+    /// The format was upgraded: core dropped every enclave slot, so forget ours (never
+    /// another file's entry, L-39).
     pub(super) fn touch_rotated(&mut self) {
+        let tag = self.local_tag();
         if let Some(id) = self.vault_id
-            && self.settings.touch_id.remove(&id).is_some()
+            && local::remove_owned(&mut self.settings.touch_id, id, tag)
         {
             self.save_policy();
         }
-        self.touch.enrolled = false;
+        // The Keychain item went with the upgrade unless another file's setup holds it.
+        if !self.touch_foreign() {
+            self.touch.enrolled = false;
+        }
     }
 }
 
@@ -561,10 +690,16 @@ fn enroll(
     OsRng.fill_bytes(&mut bytes);
     // Zeroized when dropped at the end of this function.
     let kek = SecretVec::new(bytes);
+    // The fallible form: a header already at vault-core's slot cap (a planted old file)
+    // is refused, never a panic.
     let slot = vault
-        .edit(|v| v.add_enclave_slot(&kek, crate::text::now_millis()))
+        .edit(|v| v.try_add_enclave_slot(&kek, crate::text::now_millis()))
         .map_err(|e| EnrollError {
             message: super::error_text(&e),
+            unsaved: None,
+        })?
+        .map_err(|e| EnrollError {
+            message: format!("Could not enable Touch ID: {}", super::error_text(&e)),
             unsaved: None,
         })?;
     let fail = |vault: &mut SyncedVault, message: String| {
@@ -789,7 +924,9 @@ mod tests {
             state.read_with(cx, |s, _| assert!(!s.locked, "{:?}", s.error));
         };
         let anchor = |state: &Entity<AppState>, cx: &mut TestAppContext| {
-            state.read_with(cx, |s, _| s.settings.freshness_seen[&s.vault_id.unwrap()])
+            state.read_with(cx, |s, _| {
+                s.settings.freshness_seen[&s.vault_id.unwrap()].value
+            })
         };
         state.update(cx, |s, _| s.settings.freshness_seen.clear());
         touch(&state, cx);
@@ -907,29 +1044,29 @@ mod tests {
         });
         // Password unlock older than 7 days.
         state.update(cx, |s, _| {
-            s.policy_mut().unwrap().last_password_unlock_at = now - 8 * 24 * 3600;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now - 8 * 24 * 3600;
             assert_eq!(s.touch_policy(), Err(TouchDenied::Expired));
-            s.policy_mut().unwrap().last_password_unlock_at = now - 6 * 24 * 3600;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now - 6 * 24 * 3600;
             assert_eq!(s.touch_policy(), Ok(()));
         });
         // A password unlock in the future (edited settings.json, corrected clock): denied
         // beyond the skew allowance, allowed just within it.
         let skew = FUTURE_SKEW.as_secs();
         state.update(cx, |s, _| {
-            s.policy_mut().unwrap().last_password_unlock_at = now + 365 * 24 * 3600;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now + 365 * 24 * 3600;
             assert_eq!(s.touch_policy(), Err(TouchDenied::Expired));
-            s.policy_mut().unwrap().last_password_unlock_at = u64::MAX;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = u64::MAX;
             assert_eq!(s.touch_policy(), Err(TouchDenied::Expired));
-            s.policy_mut().unwrap().last_password_unlock_at = now + skew + 60;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now + skew + 60;
             assert_eq!(s.touch_policy(), Err(TouchDenied::Expired));
             // `now` was read before this block, so a few seconds of test time only move
             // the value further inside the allowance.
-            s.policy_mut().unwrap().last_password_unlock_at = now + skew - 60;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now + skew - 60;
             assert_eq!(s.touch_policy(), Ok(()));
             // Zero (or anything before boot) is implausible: the reboot rule denies it.
-            s.policy_mut().unwrap().last_password_unlock_at = 0;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = 0;
             assert_eq!(s.touch_policy(), Err(TouchDenied::Rebooted));
-            s.policy_mut().unwrap().last_password_unlock_at = now;
+            s.owned_policy_mut().unwrap().last_password_unlock_at = now;
             assert_eq!(s.touch_policy(), Ok(()));
         });
         // Five failed attempts, counted from real failures; a cancel is not one.
@@ -987,7 +1124,9 @@ mod tests {
                     .contains("no longer valid")
             );
             assert_eq!(s.touch_policy(), Err(TouchDenied::Stale));
-            assert!(s.policy().unwrap().stale);
+            // L-39: nothing is written before an unlock; the session remembers.
+            assert!(!s.policy().unwrap().stale);
+            assert!(s.touch.biometry_changed);
         });
         assert_eq!(enclave_slots_on_disk(&path).len(), 1);
 
@@ -1114,7 +1253,8 @@ mod tests {
         // B enrolls its own Mac: a new enclave slot arrives; ours is still there.
         let kek = SecretVec::new(vec![7u8; 32]);
         let theirs = other
-            .edit(|v| v.add_enclave_slot(&kek, crate::text::now_millis()))
+            .edit(|v| v.try_add_enclave_slot(&kek, crate::text::now_millis()))
+            .unwrap()
             .unwrap();
         other.save().unwrap();
         assert!(wait_for(&state, cx, |s| {
@@ -1313,11 +1453,17 @@ mod tests {
             assert_eq!(s.unlock_blocked, None, "a stale slot, not a blocked vault");
             assert_eq!(s.touch_policy(), Err(TouchDenied::Stale));
             assert_eq!(s.error.as_deref(), TouchDenied::Stale.hint());
+            assert!(
+                !s.policy().unwrap().stale,
+                "decided after a password unlock"
+            );
         });
     }
 
+    /// L-39: a KEK that opens no slot of the file stops Touch ID being offered in this
+    /// session but marks nothing: the file may be another one with this id.
     #[gpui::test]
-    fn wrong_kek_or_missing_slot_marks_stale(cx: &mut TestAppContext) {
+    fn wrong_kek_or_missing_slot_is_not_offered_again(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, bio, path) = setup(dir.path(), cx);
         let vault_id = state.read_with(cx, |s, _| s.vault_id.unwrap());
@@ -1338,6 +1484,10 @@ mod tests {
                 assert!(s.locked);
                 assert_eq!(s.touch_policy(), Err(TouchDenied::Stale));
                 assert_eq!(s.error.as_deref(), TouchDenied::Stale.hint());
+                assert!(
+                    !s.policy().unwrap().stale,
+                    "nothing written before an unlock"
+                );
             });
             bio.with(|i| i.enrolled.insert(vault_id, saved));
         }

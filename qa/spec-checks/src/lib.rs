@@ -201,6 +201,38 @@ pub mod indep {
     }
     /// First format version whose manifest binds every plaintext byte (I-04).
     pub const BINDING_VERSION: u16 = 3;
+    /// 2026-11-30, format 4 (01 §4 "Version 4", security review 2026-11-28 M-06): first
+    /// version whose manifest entries carry `record_hash`.
+    pub const RECORD_HASH_VERSION: u16 = 4;
+    /// 01 §4 (v4): `record_hash = SHA-256(nonce || ct)` of an ItemRecord, over the bytes as
+    /// stored.
+    pub fn record_hash(nonce: &[u8], ct: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(nonce);
+        h.update(ct);
+        h.finalize().to_vec()
+    }
+    /// 01 §4 manifest entry for `version`: v1/v2 `[id, ma]`; v3 `[id, ma(, extras_digest)]`;
+    /// v4 `[id, ma, record_hash(, extras_digest)]` (the digest only when the record has
+    /// unknown keys).
+    pub fn manifest_entry(
+        version: u16,
+        id: &[u8],
+        ma: u64,
+        nonce: &[u8],
+        ct: &[u8],
+        extras: &[(Value, Value)],
+    ) -> Value {
+        let mut e = vec![Value::Bytes(id.to_vec()), i(ma)];
+        if version >= RECORD_HASH_VERSION {
+            e.push(Value::Bytes(record_hash(nonce, ct)));
+        }
+        if version >= BINDING_VERSION && !extras.is_empty() {
+            e.push(Value::Bytes(extras_digest(extras)));
+        }
+        Value::Array(e)
+    }
     /// 01 §4 header_digest, version-dependent:
     /// - v3+: SHA-256 of the whole canonical header map (always present);
     /// - v1/v2 (v1.1 rule): SHA-256 of canonical { kdf, slots, slots_modified_at,
@@ -271,6 +303,9 @@ pub mod indep {
         Step(&'static str),
         /// v3: the item record's unknown keys do not match its manifest entry digest.
         ItemExtras(Vec<u8>),
+        /// 2026-11-30, format 4 (01 §4 "Version 4"): the record's `SHA-256(nonce || ct)`
+        /// differs from its entry's `record_hash`; maps to `Tampered(Manifest)`.
+        RecordHash(Vec<u8>),
     }
     impl std::fmt::Display for OpenError {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -281,6 +316,9 @@ pub mod indep {
                         f,
                         "01 §4 (v3): item record {id:02x?} extras digest mismatch"
                     )
+                }
+                OpenError::RecordHash(id) => {
+                    write!(f, "01 §4 (v4): item record {id:02x?} record_hash mismatch")
                 }
             }
         }
@@ -328,6 +366,7 @@ pub mod indep {
         let manifest_key = hkdf(&vault_key, &vault_id, "vault/manifest/v1");
         let mut items = Vec::new();
         let mut extras_of = Vec::new();
+        let mut hash_of = Vec::new();
         let n = raw.body.len();
         for r in &raw.body[..n - 1] {
             assert_eq!(get(r, "t").unwrap().as_text(), Some("item"));
@@ -344,6 +383,13 @@ pub mod indep {
                 "01 §4: item did not open with the spec AAD and HKDF item key",
             ))?;
             extras_of.push((id.clone(), record_extras(r, &ITEM_RECORD_KEYS)));
+            hash_of.push((
+                id.clone(),
+                record_hash(
+                    &bytes_of(get(r, "nonce").unwrap()),
+                    &bytes_of(get(r, "ct").unwrap()),
+                ),
+            ));
             items.push((id, ma, ciborium::from_reader(&pt[..]).unwrap()));
         }
         let m = &raw.body[n - 1];
@@ -372,35 +418,85 @@ pub mod indep {
             "01 §4: manifest did not open with the spec AAD",
         ))?;
         let manifest: Value = ciborium::from_reader(&pt[..]).unwrap();
-        // 01 §4 entries: [id, modified_at] or (v3 only) [id, modified_at, extras_digest(32)].
+        // 01 §4 entries: [id, modified_at]; v3 [id, modified_at(, extras_digest(32))];
+        // 2026-11-30, format 4 (01 §4 "Version 4"): v4 [id, modified_at, record_hash(32)(,
+        // extras_digest(32))]; any other shape for the version is Malformed.
         let entries = manifest.as_array().expect("01 §4 manifest is an array");
+        // (id, modified_at, record_hash, extras_digest)
+        type Entry = (Vec<u8>, u64, Option<Vec<u8>>, Option<Vec<u8>>);
+        let mut parsed: Vec<Entry> = vec![];
         for e in entries {
             let e = e.as_array().expect("01 §4 manifest entry is an array");
+            if e.len() < 2 {
+                return Err(OpenError::Step(
+                    "01 §4: manifest entry shape for its version",
+                ));
+            }
             let id = bytes_of(&e[0]);
-            let listed = match e.len() {
-                2 => None,
-                3 => {
-                    if raw.version < BINDING_VERSION {
-                        return Err(OpenError::Step(
-                            "01 §4: manifest entry digest below version 3",
-                        ));
-                    }
-                    let d = bytes_of(&e[2]);
-                    if d.len() != 32 {
-                        return Err(OpenError::Step("01 §4: manifest entry digest not 32 bytes"));
-                    }
-                    Some(d)
+            let ma = u64_of(&e[1]);
+            let d32 = |v: &Value| -> Result<Vec<u8>, OpenError> {
+                let d = v
+                    .as_bytes()
+                    .cloned()
+                    .ok_or(OpenError::Step("01 §4: manifest entry digest not bytes"))?;
+                if d.len() != 32 {
+                    return Err(OpenError::Step("01 §4: manifest entry digest not 32 bytes"));
                 }
-                _ => return Err(OpenError::Step("01 §4: manifest entry has 2 or 3 elements")),
+                Ok(d)
             };
-            if raw.version >= BINDING_VERSION {
+            let (hash, listed) = match (raw.version, e.len()) {
+                (v, 2) if v < RECORD_HASH_VERSION => (None, None),
+                (v, 3) if v == BINDING_VERSION => (None, Some(d32(&e[2])?)),
+                (v, 3) if v >= RECORD_HASH_VERSION => (Some(d32(&e[2])?), None),
+                (v, 4) if v >= RECORD_HASH_VERSION => (Some(d32(&e[2])?), Some(d32(&e[3])?)),
+                (v, 3) if v < BINDING_VERSION => {
+                    return Err(OpenError::Step(
+                        "01 §4: manifest entry digest below version 3",
+                    ));
+                }
+                _ => {
+                    return Err(OpenError::Step(
+                        "01 §4: manifest entry shape for its version",
+                    ));
+                }
+            };
+            parsed.push((id, ma, hash, listed));
+        }
+        // 01 §4: the decrypted manifest must match the (id, modified_at) pairs exactly.
+        let mut want: Vec<(Vec<u8>, u64)> = parsed
+            .iter()
+            .map(|(id, ma, _, _)| (id.clone(), *ma))
+            .collect();
+        let mut have: Vec<(Vec<u8>, u64)> =
+            items.iter().map(|(id, ma, _)| (id.clone(), *ma)).collect();
+        want.sort();
+        have.sort();
+        if want != have {
+            return Err(OpenError::Step(
+                "01 §4: manifest (id, modified_at) pairs differ from the records",
+            ));
+        }
+        // v4: after the pair check, a record whose bytes differ from its entry's hash is
+        // Tampered(Manifest). (Checked before the v3 extras rule; the spec orders neither.)
+        if raw.version >= RECORD_HASH_VERSION {
+            let mut sorted = parsed.clone();
+            sorted.sort_by(|a, b| a.0.cmp(&b.0));
+            for (id, _, hash, _) in &sorted {
+                let actual = hash_of.iter().find(|(i, _)| i == id).map(|(_, h)| h);
+                if actual != hash.as_ref() {
+                    return Err(OpenError::RecordHash(id.clone()));
+                }
+            }
+        }
+        if raw.version >= BINDING_VERSION {
+            for (id, _, _, listed) in &parsed {
                 let actual = extras_of
                     .iter()
-                    .find(|(i, _)| *i == id)
+                    .find(|(i, _)| i == id)
                     .filter(|(_, x)| !x.is_empty())
                     .map(|(_, x)| extras_digest(x));
-                if actual != listed {
-                    return Err(OpenError::ItemExtras(id));
+                if actual != *listed {
+                    return Err(OpenError::ItemExtras(id.clone()));
                 }
             }
         }
@@ -867,7 +963,7 @@ pub fn build_file(
     let item_key = indep::hkdf(vault_key, &vault_id, "vault/item/v1");
     let manifest_key = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
     let mut body = vec![];
-    let mut pairs: Vec<([u8; 16], u64)> = vec![];
+    let mut pairs: Vec<([u8; 16], Value)> = vec![];
     for (id, ma, pt) in items {
         let mut nonce = [0u8; 24];
         rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -877,6 +973,7 @@ pub fn build_file(
             &enc(&canon(pt.clone())),
             &indep::item_aad(&vault_id, id, *ma, version),
         );
+        let entry = indep::manifest_entry(version, id, *ma, &nonce, &ct, &[]);
         body.push(canon(map(vec![
             ("t", t("item")),
             ("id", Value::Bytes(id.to_vec())),
@@ -884,15 +981,10 @@ pub fn build_file(
             ("nonce", Value::Bytes(nonce.to_vec())),
             ("ct", Value::Bytes(ct)),
         ])));
-        pairs.push((*id, *ma));
+        pairs.push((*id, entry));
     }
-    pairs.sort();
-    let man = Value::Array(
-        pairs
-            .iter()
-            .map(|(id, ma)| Value::Array(vec![Value::Bytes(id.to_vec()), i(*ma)]))
-            .collect(),
-    );
+    pairs.sort_by_key(|a| a.0);
+    let man = Value::Array(pairs.into_iter().map(|(_, e)| e).collect());
     // Records written here carry no unknown keys: no entry digests, and (v3) the manifest
     // record digest is that of the empty map.
     let digest = indep::header_digest(version, header);
@@ -920,11 +1012,11 @@ pub fn build_file(
 }
 
 /// Starting points for hand-built files: (version, header, vault_key) of an empty file.
-/// v1: the committed unstamped `v1-empty.vault`; v3: a fresh core-made vault (stamped);
-/// v2: the same fresh vault with its password slots re-wrapped under the version 2 slot AAD
-/// (2026-11-27: core creates version 3 now; v2 stays covered as a supported read version).
+/// v1: the committed unstamped `v1-empty.vault`; otherwise a fresh core-made vault (stamped,
+/// at `FORMAT_VERSION`) with its password slots re-wrapped under the slot AAD of `version`
+/// (2026-11-27: core creates version 3; 2026-11-30, format 4 (01 §1): core creates 4, so 2 and
+/// 3 are both re-wrapped; a fresh header carries no `key_epoch`, 01 §2).
 pub fn empty_base(version: u16) -> (u16, Value, Vec<u8>) {
-    use rand::RngCore;
     let b = if version == 1 {
         fixture("v1-empty.vault")
     } else {
@@ -939,34 +1031,12 @@ pub fn empty_base(version: u16) -> (u16, Value, Vec<u8>) {
     let o = indep::open_file(&b, FIXTURE_PW);
     let mut header = raw.header;
     if raw.version != version {
-        assert!(version == 2 && raw.version == 3, "empty_base({version})");
-        let vault_id = bytes_of(get(&header, "vault_id").unwrap());
-        let kdf = get(&header, "kdf").unwrap().clone();
-        let kek = indep::kek_password(
-            FIXTURE_PW,
-            &bytes_of(get(&kdf, "salt").unwrap()),
-            u64_of(get(&kdf, "m_cost").unwrap()) as u32,
-            u64_of(get(&kdf, "t_cost").unwrap()) as u32,
-            u64_of(get(&kdf, "p_cost").unwrap()) as u32,
+        assert!(
+            (2..raw.version).contains(&version),
+            "empty_base({version}) from a version {} vault",
+            raw.version
         );
-        if let Some(Value::Array(slots)) = get_mut(&mut header, "slots") {
-            for s in slots.iter_mut() {
-                if get(s, "kind").unwrap().as_text() != Some("password") {
-                    continue;
-                }
-                let sid = bytes_of(get(s, "id").unwrap());
-                let mut nonce = [0u8; 24];
-                rand::rngs::OsRng.fill_bytes(&mut nonce);
-                let wk = indep::seal(
-                    &kek,
-                    &nonce,
-                    &o.vault_key,
-                    &indep::slot_aad(version, &vault_id, &sid, "password"),
-                );
-                set(s, "nonce", Value::Bytes(nonce.to_vec()));
-                set(s, "wrapped_key", Value::Bytes(wk));
-            }
-        }
+        w1127::rewrap_password_slots(&mut header, &o.vault_key, version, FIXTURE_PW);
     }
     (version, header, o.vault_key)
 }
@@ -1005,6 +1075,7 @@ pub mod w1127 {
         let item_key = indep::hkdf(vault_key, &vault_id, "vault/item/v1");
         let manifest_key = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
         let mut body = vec![];
+        let mut entries: Vec<(Vec<u8>, Value)> = vec![];
         for r in recs {
             let mut nonce = [0u8; 24];
             rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -1014,6 +1085,10 @@ pub mod w1127 {
                 &enc(&canon(r.plain.clone())),
                 &indep::item_aad(&vault_id, &r.id, r.ma, version),
             );
+            entries.push((
+                r.id.clone(),
+                indep::manifest_entry(version, &r.id, r.ma, &nonce, &ct, &r.extras),
+            ));
             let mut m = vec![
                 (t("t"), t("item")),
                 (t("id"), Value::Bytes(r.id.clone())),
@@ -1024,20 +1099,8 @@ pub mod w1127 {
             m.extend(r.extras.iter().cloned());
             body.push(canon(Value::Map(m)));
         }
-        let mut sorted = recs.to_vec();
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        let man = Value::Array(
-            sorted
-                .iter()
-                .map(|r| {
-                    let mut e = vec![Value::Bytes(r.id.clone()), i(r.ma)];
-                    if version >= 3 && !r.extras.is_empty() {
-                        e.push(Value::Bytes(indep::extras_digest(&r.extras)));
-                    }
-                    Value::Array(e)
-                })
-                .collect(),
-        );
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let man = Value::Array(entries.into_iter().map(|(_, e)| e).collect());
         let digest = indep::header_digest(version, header);
         let rd = (version >= 3).then(|| indep::extras_digest(manifest_extras));
         let mut nonce = [0u8; 24];
@@ -1294,7 +1357,7 @@ pub mod w1129 {
         let item_key = indep::hkdf(vault_key, &vault_id, "vault/item/v1");
         let manifest_key = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
         let mut body = vec![];
-        let mut pairs: Vec<([u8; 16], u64)> = vec![];
+        let mut pairs: Vec<([u8; 16], Value)> = vec![];
         for (id, ma, pt) in items {
             let mut nonce = [0u8; 24];
             rand::rngs::OsRng.fill_bytes(&mut nonce);
@@ -1304,6 +1367,7 @@ pub mod w1129 {
                 pt,
                 &indep::item_aad(&vault_id, id, *ma, version),
             );
+            let entry = indep::manifest_entry(version, id, *ma, &nonce, &ct, &[]);
             body.push(canon(map(vec![
                 ("t", t("item")),
                 ("id", Value::Bytes(id.to_vec())),
@@ -1311,15 +1375,10 @@ pub mod w1129 {
                 ("nonce", Value::Bytes(nonce.to_vec())),
                 ("ct", Value::Bytes(ct)),
             ])));
-            pairs.push((*id, *ma));
+            pairs.push((*id, entry));
         }
-        pairs.sort();
-        let man = Value::Array(
-            pairs
-                .iter()
-                .map(|(id, ma)| Value::Array(vec![Value::Bytes(id.to_vec()), i(*ma)]))
-                .collect(),
-        );
+        pairs.sort_by_key(|a| a.0);
+        let man = Value::Array(pairs.into_iter().map(|(_, e)| e).collect());
         let digest = indep::header_digest(version, &header);
         let rd = (version >= indep::BINDING_VERSION).then(|| indep::extras_digest(&[]));
         let mut nonce = [0u8; 24];
@@ -1342,5 +1401,81 @@ pub mod w1129 {
             ("ct", Value::Bytes(ct)),
         ])));
         join(version, &header, &body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2026-11-30 additions (format 4, 01 §4 "Version 4", security review 2026-11-28 M-06): read and
+// re-seal a file's manifest under a known vault key, so a check can write any entry shape (or a
+// stale hash or digest) under the key; the independent `local_state_tag`.
+// ---------------------------------------------------------------------------
+pub mod w1130 {
+    use super::*;
+    use rand::RngCore;
+
+    /// The manifest AAD of `bytes` as the spec defines it for the file's own version (01 §4).
+    pub fn manifest_aad_of(raw: &RawFile) -> Vec<u8> {
+        let vault_id = bytes_of(get(&raw.header, "vault_id").unwrap());
+        let n = raw.body.len();
+        let digest = indep::header_digest(raw.version, &raw.header);
+        let rd = (raw.version >= indep::BINDING_VERSION).then(|| {
+            indep::extras_digest(&indep::record_extras(
+                &raw.body[n - 1],
+                &indep::MANIFEST_RECORD_KEYS,
+            ))
+        });
+        indep::manifest_aad(
+            &vault_id,
+            (n - 1) as u32,
+            raw.version,
+            digest.as_deref(),
+            rd.as_deref(),
+        )
+    }
+
+    /// The decrypted manifest entries of `bytes` (vault key known, no Argon2).
+    pub fn entries(bytes: &[u8], vault_key: &[u8]) -> Vec<Value> {
+        let raw = split(bytes);
+        let vault_id = bytes_of(get(&raw.header, "vault_id").unwrap());
+        let mk = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
+        let m = raw.body.last().unwrap();
+        let pt = indep::open(
+            &mk,
+            &bytes_of(get(m, "nonce").unwrap()),
+            &bytes_of(get(m, "ct").unwrap()),
+            &manifest_aad_of(&raw),
+        )
+        .expect("manifest opens with the spec AAD");
+        let v: Value = ciborium::from_reader(&pt[..]).unwrap();
+        v.as_array().unwrap().clone()
+    }
+
+    /// Re-seals the manifest of `bytes` under `vault_key` after `edit` changed its entries
+    /// (header, item records and manifest-record keys untouched, so the AAD is the same).
+    pub fn edit_manifest(
+        bytes: &[u8],
+        vault_key: &[u8],
+        edit: impl FnOnce(&mut Vec<Value>),
+    ) -> Vec<u8> {
+        let mut e = entries(bytes, vault_key);
+        edit(&mut e);
+        let raw = split(bytes);
+        let vault_id = bytes_of(get(&raw.header, "vault_id").unwrap());
+        let mk = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
+        let mut nonce = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = indep::seal(&mk, &nonce, &enc(&Value::Array(e)), &manifest_aad_of(&raw));
+        let mut body = raw.body.clone();
+        let n = body.len();
+        set(&mut body[n - 1], "nonce", Value::Bytes(nonce.to_vec()));
+        set(&mut body[n - 1], "ct", Value::Bytes(ct));
+        let body: Vec<Value> = body.into_iter().map(canon).collect();
+        join(raw.version, &raw.header, &body)
+    }
+
+    /// 01 §3: `local_state_tag = HKDF-SHA256(ikm=vault_key, salt=vault_id,
+    /// info="vault/local-state/v1")`, 32 bytes.
+    pub fn local_state_tag(vault_key: &[u8], vault_id: &[u8]) -> [u8; 32] {
+        indep::hkdf(vault_key, vault_id, "vault/local-state/v1")
     }
 }

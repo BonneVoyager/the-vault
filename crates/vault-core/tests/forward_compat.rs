@@ -32,15 +32,24 @@ fn opaque(id: u128) -> OpaqueSlot {
 
 /// A populated file whose header has an opaque slot *before* its password slot, written
 /// by a holder of the vault key (`rewrite_with_key`: the manifest vouches for the slot
-/// set), as a newer build would. `version` 1 gives a stamped version 1 file, 3 a fresh
-/// one. An opaque slot spliced by hand into a never-stamped file is not preserved any
+/// set), as a newer build would. `version` 1 gives a stamped version 1 file, 3 the
+/// version 3 fixture saved again, anything else a fresh one. An opaque slot spliced by hand into a never-stamped file is not preserved any
 /// more: nothing vouches for it and the unlock drops it (2026-11-29,
 /// `pre_v3_unknown_keys.rs`).
 fn with_opaque_first_at(version: u16) -> (Vec<u8>, Uuid) {
-    let mut v = if version >= 3 {
-        new_vault()
-    } else {
-        unstamped_vault()
+    let mut v = match version {
+        1 => unstamped_vault(),
+        3 => {
+            // `v3-basic` holds two items already.
+            let v = v3_vault();
+            let saved = v.serialize();
+            assert_eq!(&saved[4..6], &[0, 3]);
+            let bytes = rewrite_with_key(&saved, |f| {
+                f.header.slots.insert(0, Slot::Opaque(opaque(0x55)));
+            });
+            return (bytes, Uuid::from_u128(0x55));
+        }
+        _ => new_vault(),
     };
     populate(&mut v, 2);
     let saved = v.serialize();
@@ -52,9 +61,13 @@ fn with_opaque_first_at(version: u16) -> (Vec<u8>, Uuid) {
 }
 
 /// [`with_opaque_first_at`] for both bindings: the v1.1 digest of a stamped version 1
-/// header and the version 3 whole-header digest.
-fn with_opaque_first() -> [(Vec<u8>, Uuid); 2] {
-    [with_opaque_first_at(1), with_opaque_first_at(3)]
+/// header and the whole-header digest of versions 3 and 4.
+fn with_opaque_first() -> [(Vec<u8>, Uuid); 3] {
+    [
+        with_opaque_first_at(1),
+        with_opaque_first_at(3),
+        with_opaque_first_at(FORMAT_VERSION),
+    ]
 }
 
 #[test]
@@ -460,8 +473,9 @@ fn unknown_kind_strings_are_exact_matches_only() {
 
 #[test]
 fn opaque_slots_survive_slot_management_and_keep_order() {
-    // Under the v1.1 digest of a stamped version 1 header and under version 3.
+    // Under the v1.1 digest of a stamped version 1 header and under versions 3 and 4.
     opaque_slots_survive_slot_management(&stamped_v1_bytes());
+    opaque_slots_survive_slot_management(&v3_vault().serialize());
     opaque_slots_survive_slot_management(&new_vault().serialize());
 }
 

@@ -154,6 +154,18 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   per-item caps, `otpauth://`/name/`sshKey`/`details.password` masking), `src/lib.rs` `w1129`
   (re-seal after a header edit, raw CBOR writer, raw-plaintext sealer) and `dev::Past`, and a
   `run_all.sh` section for the exit code with stderr a closed pipe (L-43).
+- 2026-11-30 (format 4; security review 2026-11-28 M-06, owner decision): the independent opener
+  and writers in `src/lib.rs` read and write v4 entries (`[id, modified_at, record_hash(,
+  extras_digest)]`, `indep::manifest_entry`, `OpenError::RecordHash`) and now also check the
+  `(id, modified_at)` pairs; `empty_base(2|3)` re-wraps a fresh v4 vault; `w1130` re-seals a
+  manifest under a known key and computes `local_state_tag`. Re-expected by design with dated
+  comments: "new vault / upgrade target is 3" (now 4), "a newer build's file" (now
+  `FORMAT_VERSION + 1`), `f06` (another serialize's manifest is `Tampered(Manifest)` at v4; the old
+  rule kept on a v3 file); `v3_format_1127` and `binding_v3` pin each rule on a ledger-made v3 file
+  and on a v4 file. New: `v4_format_1130` `v4a`–`v4k` (entry shapes, record_hash, M-06 splice,
+  relabels, upgrades 1/2/3→4, plain save, `key_epoch` counting/Malformed/tamper/ratchet/below-4
+  LWW, `local_state_tag`) and `run_all.sh` `c4-01`–`c4-04` (init writes 4, upgrade hint, upgrade
+  2/3→4).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

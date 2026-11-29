@@ -27,6 +27,13 @@
 //! [`MAX_UNKNOWN_ITEMS_PER_FILE`]. The body is decoded one record at a time. Decrypted
 //! payloads are authenticated and are not capped.
 //!
+//! The header's bounds ([`MAX_SLOTS`], [`MAX_HEADER_FOREIGN_BYTES`] and the caps above)
+//! are chosen so that no call or sequence of calls on an open vault turns a header that
+//! parsed into one this build refuses. The one call outside that promise is
+//! [`UnlockedVault::header_extras_mut`](crate::UnlockedVault::header_extras_mut): it
+//! gives direct access to the unknown header entries, bypasses every bound, and is for
+//! tests and tools only.
+//!
 //! # Forward compatibility (01 §9)
 //!
 //! Besides unknown keys, unknown *enum strings* are tolerated so an older build can open a file
@@ -54,6 +61,14 @@
 //! digest of its item record's unknown plaintext keys (`[id, modified_at, digest]`; the
 //! digest is omitted for a record without unknown keys, so the manifest does not grow).
 //! See [`Header::digest`], [`manifest_aad`], [`ManifestEntry`] and [`extras_digest`].
+//!
+//! # Format version 4 (every manifest entry binds its record's bytes, M-06)
+//!
+//! One shape changes: a manifest entry carries `record_hash = SHA-256(nonce || ct)` of its
+//! item record as its third element ([`RECORD_HASH_VERSION`], [`record_hash`]); the digest
+//! of the record's unknown plaintext keys, when there are any, moves to a fourth. Everything
+//! version 3 binds is bound the same way. See [`ManifestEntry`] for why the three-element
+//! entries of versions 3 and 4 cannot be taken for one another.
 
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
@@ -98,7 +113,12 @@ pub const MAGIC: [u8; 4] = *b"RVLT";
 /// version (and its weaker, version-dependent binding). New vaults start at version 3;
 /// [`UnlockedVault::upgrade_format`](crate::UnlockedVault::upgrade_format) moves an
 /// older file up explicitly (the app runs it on the next password unlock, 01 §9).
-pub const FORMAT_VERSION: u16 = 3;
+///
+/// **Version 4 (security review 2026-11-28 M-06, 2026-11-30):** every manifest entry also
+/// carries a hash of its record's stored bytes, see [`RECORD_HASH_VERSION`]. A version 1, 2
+/// or 3 file reads exactly as before and a plain save keeps its version and its entry
+/// shape. New vaults start at version 4; `upgrade_format` moves an older file up.
+pub const FORMAT_VERSION: u16 = 4;
 /// From this format version on, every plaintext byte of the file is bound into an AEAD tag
 /// (security review 2026-11-26 I-04):
 ///
@@ -115,6 +135,18 @@ pub const FORMAT_VERSION: u16 = 3;
 /// unauthenticated. `magic` and `format_version` stay outside the digest: the version is
 /// already in every AAD and the magic is fixed.
 pub const PLAINTEXT_BINDING_VERSION: u16 = 3;
+/// From this format version on, every manifest entry carries [`record_hash`] of its item
+/// record (01 §4 "Version 4"; security review 2026-11-28 M-06), so the manifest vouches for
+/// the record's stored bytes and not only for its `(id, modified_at)` pair: a record can be
+/// replaced only by itself. Below this version the pair alone identifies a record, and two
+/// devices that each merged a different version of the other's file both save `max + 1`
+/// with different content, either of which opens in place of the other.
+pub const RECORD_HASH_VERSION: u16 = 4;
+/// From this format version on the header carries `key_epoch` (01 §2), the number of times
+/// the vault key has been replaced; see [`Header::key_epoch`]. Below it the key does not
+/// exist: a header key of that name is an unknown key like any other and is never
+/// interpreted.
+pub const KEY_EPOCH_VERSION: u16 = 4;
 /// `magic(4) || format_version(2) || header_len(4)`.
 pub const PREFIX_LEN: usize = 10;
 /// The only KDF algorithm the format knows.
@@ -176,11 +208,12 @@ pub fn item_aad(
 ///
 /// `format_version` is the version from the file prefix; `item_count` is the number of
 /// `ItemRecord`s in the body (tombstones included). `header_digest` is [`Header::digest`]:
-/// under version 3 ([`PLAINTEXT_BINDING_VERSION`]) always present, over the whole header;
+/// from version 3 on ([`PLAINTEXT_BINDING_VERSION`]) always present, over the whole header;
 /// under versions 1 and 2 present only for a stamped header, over `kdf`/`slots`/stamp (v1.1).
-/// `record_digest` is [`manifest_record_digest`]: under version 3 always present, the
+/// `record_digest` is [`manifest_record_digest`]: from version 3 on always present, the
 /// [`extras_digest`] of the manifest record's own unknown plaintext keys (the digest of an
-/// empty map when it has none, so the version 3 AAD has a fixed length of 86 bytes); never
+/// empty map when it has none, so the AAD of versions 3 and 4 has a fixed length of 86
+/// bytes, the same layout under both with the version in it); never
 /// present below version 3, where the AAD is 22 or 54 bytes. The AAD is not stored, so the
 /// fixed-size form costs nothing. Callers pass what the version-aware helpers return and
 /// never decide the version rule themselves.
@@ -220,10 +253,10 @@ pub fn extras_digest(extras: &Extras) -> [u8; DIGEST_LEN] {
     Sha256::digest(encode(&map)).into()
 }
 
-/// The digest a version 3 manifest entry carries for an item record: `Some` only under
-/// [`PLAINTEXT_BINDING_VERSION`] **and** when the record has unknown plaintext keys; a record
-/// without them has no third element (absence means "none", so the manifest does not grow
-/// for ordinary items). Always `None` below version 3 (such entries are two elements).
+/// The digest a manifest entry carries for an item record's unknown plaintext keys: `Some`
+/// only from [`PLAINTEXT_BINDING_VERSION`] on **and** when the record has such keys; a
+/// record without them has no such element (absence means "none", so the manifest does not
+/// grow for ordinary items). Always `None` below version 3 (such entries are two elements).
 pub fn item_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
     (format_version >= PLAINTEXT_BINDING_VERSION && !extras.is_empty())
         .then(|| extras_digest(extras))
@@ -234,6 +267,25 @@ pub fn item_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; D
 /// empty map otherwise, keeping the AAD fixed-size), `None` below.
 pub fn manifest_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
     (format_version >= PLAINTEXT_BINDING_VERSION).then(|| extras_digest(extras))
+}
+
+/// `record_hash` of an item record (01 §4 "Version 4"): `SHA-256(nonce || ct)` over the
+/// bytes as stored, the 24-byte nonce followed by the ciphertext with its tag. `Some` from
+/// [`RECORD_HASH_VERSION`] on, `None` below (such entries carry no hash). The writer puts it
+/// into the record's manifest entry and every unlock path recomputes it from the record it
+/// read. Both inputs are public (they are in the file), so the comparison is an ordinary
+/// one; the secret-dependent check stays the AEAD tag of the manifest that carries it.
+pub fn record_hash(
+    format_version: u16,
+    nonce: &[u8; NONCE_LEN],
+    ct: &[u8],
+) -> Option<[u8; DIGEST_LEN]> {
+    (format_version >= RECORD_HASH_VERSION).then(|| {
+        let mut hasher = Sha256::new();
+        hasher.update(nonce);
+        hasher.update(ct);
+        hasher.finalize().into()
+    })
 }
 
 /// AAD for chunk `index` of an attachment blob (01 §4 "Attachments (v1.1)"):
@@ -649,9 +701,68 @@ fn opt_text(v: Option<Value>, what: &str) -> Result<Option<String>, VaultError> 
 
 /// Longest header (the CBOR map at offset 10) this build reads: 1 MiB. A longer one is
 /// `Malformed` before a byte of it is decoded. The largest header this project has
-/// produced is a vault with 200 enclave slots, about 29 KiB (a slot is 144 bytes), so the
-/// cap leaves a factor of thirty-five; it allows about 7,000 slots.
+/// produced is a vault with 200 enclave slots, about 29 KiB (a slot is 144 bytes); the
+/// largest it *can* produce from the keys it knows is [`MAX_SLOTS`] slots, under 40 KiB.
+/// Only a header carrying unknown entries or slots of an unknown kind comes near the cap.
 pub const MAX_HEADER_LEN: usize = 1 << 20;
+/// Most key slots a header may hold, of every kind together (`password`, `enclave`,
+/// `recovery` and slots of a kind this build does not know): a header with more is
+/// `Malformed`, in every format version, and no call of this crate adds a slot past it
+/// (security review of format 4, second round).
+///
+/// Why a count and not only [`MAX_HEADER_LEN`]: slots of a known kind are small (at most
+/// 149 bytes) and survive every unlock, also of a file nothing authenticates. Without a
+/// count, anyone able to write a never-stamped file below version 3 could fill its header
+/// to the length cap with about 7,400 worthless `password` slots; the file opened with the
+/// real password, and the next save (which adds the stamp), upgrade or rotation wrote a
+/// header a few dozen bytes over the cap, a file this build's own parser refused. With
+/// the count, what a vault opened from such a file can hold is 256 slots of a known kind
+/// and nothing unknown: 38,372 bytes with every known key at its widest, however the
+/// header is changed afterwards. 256 is far above any use (one password slot, one enclave
+/// slot per enrolled device).
+pub const MAX_SLOTS: usize = 256;
+/// Room every header keeps for the keys this build knows: 64 KiB. Everything those keys can
+/// ever take is far less ([`MAX_SLOTS`] slots of a known kind and every other known key at
+/// its widest are 38,372 bytes; with the widest heads any map or array of a header can
+/// have, 40,442), so the room is never used up.
+pub const HEADER_KNOWN_RESERVE: usize = 64 * 1024;
+/// Most bytes of a header that may be **anything other than a known key at a size this
+/// build can write it at**: [`MAX_HEADER_LEN`] less [`HEADER_KNOWN_RESERVE`], 983,040
+/// bytes. More is `Malformed`, in every format version (security review of format 4,
+/// third round). Counted, over the header map, its `kdf` map and every element of `slots`:
+///
+/// - every entry whose key is not a known key of that map (the unknown entries this build
+///   preserves, which for a slot of an unknown kind is its whole content but `id` and
+///   whichever of `kind`, `nonce`, `wrapped_key` and `created_at` have a known size);
+/// - every entry of a known key whose value holds an array or a map;
+/// - every entry of a known key that is longer than the longest this build writes for
+///   that key (an over-long `kind` of an unknown slot, a non-integer `key_epoch` in a file
+///   below version 4, any value spelled wider than it needs to be);
+/// - every element of `slots` that is not a map;
+///
+/// each at its length as the file spells it, plus what an indefinite-length array or map
+/// inside it gains when it is written back with a definite head (one byte from 256
+/// elements, three from 65,536), so that the count never grows by this build's own save.
+/// Not counted: the heads of those maps and of the `slots` array, the keys `kdf` and
+/// `slots`, and the entries of known keys at a known size.
+///
+/// Why. The other bounds limit each map; this one limits the header as a whole against
+/// the length cap, so that **a header that parses can never be turned into one that does
+/// not** by any call, or any sequence of calls, of this crate, whoever wrote it, with one
+/// exception by name: [`UnlockedVault::header_extras_mut`](crate::UnlockedVault::header_extras_mut),
+/// which hands out the unknown header entries themselves and checks nothing (tests and
+/// tools only; see there). What a
+/// call can add to a header is known keys only (the stamp pair, `key_epoch`, a slot of a
+/// known kind up to [`MAX_SLOTS`], wider integers), and all known keys together stay
+/// under the reserve; what is counted here is never added to by a call (a merge that
+/// adopts a header takes the peer's counted content in place of ours, and that header
+/// passed this bound when it was parsed) and never grows when it is written back. So
+/// length after = counted + known <= 983,040 + 65,536 = [`MAX_HEADER_LEN`].
+pub const MAX_HEADER_FOREIGN_BYTES: usize = MAX_HEADER_LEN - HEADER_KNOWN_RESERVE;
+/// The most the known keys of a header can take, with every head at its widest (pinned
+/// against the writer by a unit test): it must fit the reserve.
+const MAX_HEADER_KNOWN_BYTES: usize = 40_442;
+const _: () = assert!(MAX_HEADER_KNOWN_BYTES <= HEADER_KNOWN_RESERVE);
 
 /// The body array may declare at most `body_len / 64` records (`body_len` counted after
 /// the array head). No record that can pass its AEAD check is shorter than 65 bytes: the
@@ -712,8 +823,9 @@ pub const MAX_UNKNOWN_ITEMS_PER_FILE: usize = 1 << 20;
 /// under this build's own save would make an item differ from its own file.
 mod scan {
     use super::{
-        MAX_HEADER_LEN, MAX_UNKNOWN_BYTES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_ITEMS,
-        MAX_UNKNOWN_ITEMS_PER_FILE, MIN_RECORD_LEN, VaultError, malformed,
+        KEY_EPOCH, MAX_HEADER_FOREIGN_BYTES, MAX_HEADER_LEN, MAX_SLOTS, MAX_UNKNOWN_BYTES,
+        MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_ITEMS, MAX_UNKNOWN_ITEMS_PER_FILE, MIN_RECORD_LEN,
+        VaultError, malformed, too_many_slots,
     };
 
     /// The plaintext map being walked; decides which keys are known there.
@@ -728,8 +840,10 @@ mod scan {
     /// What the value of a known key is expected to be.
     #[derive(Clone, Copy)]
     enum Known {
-        /// A scalar: exempt from the caps when it holds no array or map.
-        Scalar,
+        /// A scalar: exempt from the caps when it holds no array or map. The number is
+        /// the longest entry (key and value) this build writes for the key; a longer one
+        /// counts toward [`MAX_HEADER_FOREIGN_BYTES`].
+        Scalar(usize),
         /// The `kdf` map, walked as its own site.
         Kdf,
         /// The `slots` array, each element walked as a slot.
@@ -747,28 +861,64 @@ mod scan {
             }
         }
 
+        /// The longest value this build writes: an unsigned integer (nine bytes), a
+        /// `u32` (five), and a byte or text string of `n` bytes with its head.
         fn known(self, key: &[u8]) -> Option<Known> {
-            let scalars: &[&str] = match self {
+            const U64: usize = 9;
+            const U32: usize = 5;
+            const fn string(n: usize) -> usize {
+                n + if n < 24 { 1 } else { 2 }
+            }
+            let scalars: &[(&str, usize)] = match self {
                 Site::Header => match key {
                     b"kdf" => return Some(Known::Kdf),
                     b"slots" => return Some(Known::Slots),
+                    // Every key `Header::to_value` can write, in every version, whether
+                    // or not the file at hand has it yet: a key this build adds later
+                    // (the stamp pair on a first save, `key_epoch` on the first rotation)
+                    // must cost nothing, or a header that parsed at a cap would be
+                    // written back as one this very walk refuses (security review of
+                    // format 4, W3). The walk does not know the version, so `key_epoch`
+                    // is exempt below 4 too, where it is an unknown key: one scalar,
+                    // bounded by the header cap like every known scalar.
                     _ => &[
-                        "vault_id",
-                        "created_at",
-                        "slots_modified_at",
-                        "slots_device_id",
+                        ("vault_id", string(16)),
+                        ("created_at", U64),
+                        ("slots_modified_at", U64),
+                        ("slots_device_id", string(16)),
+                        (KEY_EPOCH, U64),
                     ],
                 },
-                Site::Kdf => &["alg", "m_cost", "t_cost", "p_cost", "salt"],
+                Site::Kdf => &[
+                    ("alg", string(8)), // "argon2id"
+                    ("m_cost", U32),
+                    ("t_cost", U32),
+                    ("p_cost", U32),
+                    ("salt", string(32)),
+                ],
                 // For an opaque slot only `id` and `kind` are interpreted; the other three
                 // are named here so that a slot of a known kind costs nothing.
-                Site::Slot => &["id", "kind", "nonce", "wrapped_key", "created_at"],
-                Site::Record => &["t", "id", "modified_at", "nonce", "ct"],
+                Site::Slot => &[
+                    ("id", string(16)),
+                    ("kind", string(8)), // "password", "recovery"
+                    ("nonce", string(24)),
+                    ("wrapped_key", string(48)),
+                    ("created_at", U64),
+                ],
+                // A record's sizes are not bounded here (a ciphertext has no limit) and
+                // nothing of a record counts toward the header.
+                Site::Record => &[
+                    ("t", usize::MAX),
+                    ("id", usize::MAX),
+                    ("modified_at", usize::MAX),
+                    ("nonce", usize::MAX),
+                    ("ct", usize::MAX),
+                ],
             };
             scalars
                 .iter()
-                .any(|name| name.as_bytes() == key)
-                .then_some(Known::Scalar)
+                .find(|(name, _)| name.as_bytes() == key)
+                .map(|(name, value)| Known::Scalar(value.saturating_add(string(name.len()))))
         }
     }
 
@@ -813,21 +963,44 @@ mod scan {
         Break,
     }
 
-    /// Items seen in one walk, and whether any of them was an array or a map.
+    /// Items seen in one walk, whether any of them was an array or a map, and how many
+    /// bytes longer the walked data is when written back canonically than as spelled.
     #[derive(Default)]
     struct Count {
         items: usize,
         containers: bool,
+        /// The only thing a canonical rewrite makes longer: an indefinite-length array or
+        /// map costs two bytes of framing however many elements it has, a definite head
+        /// three bytes from 256 elements and five from 65,536. Charged with the bytes, so
+        /// that a byte count this walk accepts is one it accepts again after a save.
+        grown: usize,
+    }
+
+    /// Bytes a definite head of `count` elements is longer than the two bytes of
+    /// indefinite-length framing.
+    fn definite_head_gain(count: u64) -> usize {
+        match count {
+            0..0x100 => 0,
+            0x100..0x1_0000 => 1,
+            0x1_0000..0x1_0000_0000 => 3,
+            _ => 7,
+        }
     }
 
     pub(super) struct Scanner<'a> {
         bytes: &'a [u8],
         pos: usize,
+        /// Running total for [`MAX_HEADER_FOREIGN_BYTES`]; only the header's maps add to it.
+        foreign: usize,
     }
 
     impl<'a> Scanner<'a> {
         pub(super) fn new(bytes: &'a [u8]) -> Self {
-            Self { bytes, pos: 0 }
+            Self {
+                bytes,
+                pos: 0,
+                foreign: 0,
+            }
         }
 
         pub(super) fn pos(&self) -> usize {
@@ -932,7 +1105,12 @@ mod scan {
             loop {
                 match len {
                     Some(len) if done == len => return Ok(()),
-                    None if self.at_break()? => return Ok(()),
+                    None if self.at_break()? => {
+                        if container {
+                            count.grown += definite_head_gain(done);
+                        }
+                        return Ok(());
+                    }
                     _ => {}
                 }
                 for _ in 0..per_element {
@@ -975,9 +1153,13 @@ mod scan {
         pub(super) fn map(&mut self, site: Site, file_items: &mut usize) -> Result<(), VaultError> {
             let here = |reject: Reject| reject.at(site.ctx());
             let start = self.pos;
-            let (mut bytes, mut items) = (0usize, 0usize);
+            let in_header = !matches!(site, Site::Record);
+            // (bytes, items) of this map's unknown entries, and the same bytes for the
+            // header-wide total.
+            let (mut bytes, mut items, mut foreign) = (0usize, 0usize, 0usize);
             let mut charge = |from: usize, to: usize, count: &Count| {
-                bytes += to - from;
+                bytes += to - from + count.grown;
+                foreign += to - from + count.grown;
                 items += count.items;
                 match (bytes > MAX_UNKNOWN_BYTES, items > MAX_UNKNOWN_ITEMS) {
                     (true, _) => Err(here(Reject::Bytes)),
@@ -993,6 +1175,9 @@ mod scan {
                     let mut count = Count::default();
                     self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
                     let items = charge(start, self.pos, &count)?;
+                    if in_header {
+                        self.foreign += foreign;
+                    }
                     return add_to_file(file_items, items).map_err(here);
                 }
             };
@@ -1013,11 +1198,15 @@ mod scan {
                 match known {
                     Some(Known::Kdf) => self.map(Site::Kdf, file_items)?,
                     Some(Known::Slots) => self.slots(file_items)?,
-                    Some(Known::Scalar) => {
+                    Some(Known::Scalar(longest)) => {
                         self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
                         if count.containers {
                             count.items += 1; // the key
                             unknown_items = charge(entry, self.pos, &count)?;
+                        } else if self.pos - entry > longest {
+                            // Exempt from this map's caps as ever, but not a known key at
+                            // a known size: it takes room of the header as a whole.
+                            self.foreign += self.pos - entry;
                         }
                     }
                     None => {
@@ -1027,6 +1216,9 @@ mod scan {
                         unknown_items = charge(entry, self.pos, &count)?;
                     }
                 }
+            }
+            if in_header {
+                self.foreign += foreign;
             }
             add_to_file(file_items, unknown_items).map_err(here)
         }
@@ -1051,6 +1243,11 @@ mod scan {
                     _ => {}
                 }
                 done += 1;
+                // Every element counts, whatever it is: the walk stops at the first one
+                // past the cap, so a long array costs no more than a full one.
+                if done > MAX_SLOTS as u64 {
+                    return Err(too_many_slots());
+                }
                 if self.bytes.get(self.pos).is_some_and(|b| b >> 5 == 5) {
                     self.map(Site::Slot, file_items)?;
                 } else {
@@ -1059,6 +1256,7 @@ mod scan {
                     if self.pos - from > MAX_UNKNOWN_BYTES {
                         return Err(here(Reject::Bytes));
                     }
+                    self.foreign += self.pos - from;
                 }
             }
             add_to_file(file_items, strays.items).map_err(here)
@@ -1094,9 +1292,26 @@ mod scan {
         Ok(())
     }
 
-    /// The bounds on a header: its length, a definite-length map at the top, and the
-    /// unknown-entry caps on it, its `kdf` map and its slots.
+    /// The bounds on a header: its length, a definite-length map at the top, the
+    /// unknown-entry caps on it, its `kdf` map and its slots, the slot count, and the room
+    /// kept for known keys ([`MAX_HEADER_FOREIGN_BYTES`]).
     pub(super) fn header(bytes: &[u8], file_items: &mut usize) -> Result<(), VaultError> {
+        let foreign = header_foreign_bytes(bytes, file_items)?;
+        if foreign > MAX_HEADER_FOREIGN_BYTES {
+            return Err(malformed(format!(
+                "header: {foreign} bytes of unknown content, more than the \
+                 {MAX_HEADER_FOREIGN_BYTES} this build reads"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The walk behind [`header`]: every bound but the last, and the count for it (what
+    /// [`MAX_HEADER_FOREIGN_BYTES`] limits).
+    pub(super) fn header_foreign_bytes(
+        bytes: &[u8],
+        file_items: &mut usize,
+    ) -> Result<usize, VaultError> {
         if bytes.len() > MAX_HEADER_LEN {
             return Err(malformed(format!(
                 "header: {} bytes, more than the {MAX_HEADER_LEN} this build reads",
@@ -1106,7 +1321,9 @@ mod scan {
         if bytes.first() == Some(&0xbf) {
             return Err(malformed("header: indefinite-length map"));
         }
-        Scanner::new(bytes).map(Site::Header, file_items)
+        let mut scanner = Scanner::new(bytes);
+        scanner.map(Site::Header, file_items)?;
+        Ok(scanner.foreign)
     }
 }
 
@@ -1373,7 +1590,36 @@ pub struct Header {
     /// a missing id sorts below any present one. Written only when `Some` (set together with
     /// the stamp).
     pub slots_device_id: Option<Uuid>,
-    /// Unknown top-level header keys.
+    /// How many times the vault key has been replaced (01 §2 `key_epoch`, format version 4
+    /// only, [`KEY_EPOCH_VERSION`]). Every rotation adds 1, saturating, and the header
+    /// merge ranks it right after `format_version` (03 §5), so a header from before a
+    /// rotation never wins again.
+    ///
+    /// Read and written only in a file at version 4 or later. There, absent reads as 0 and
+    /// 0 is written as absent, so absence is the **only** spelling of 0: an explicit
+    /// `"key_epoch": 0` is `Malformed` (stricter reading of "writers omit it while it is
+    /// 0"; a second spelling would be plaintext that the header digest, which hashes the
+    /// re-encoded header, could not tell from the first), as is any value that is not a
+    /// `u64`. The digest covers it like every header key ([`Header::digest`]).
+    ///
+    /// Below version 4 this field is always 0 and is never written; a `key_epoch` key in
+    /// such a file is not read here: it stays in `extras` under that version's rules for
+    /// unknown keys (dropped at unlock below 3, preserved and digest-bound at 3). The
+    /// pre-scan (`scan`) lists the name as a known scalar in every version (it does not
+    /// know the version): the key must not count against the unknown-entry caps, or the
+    /// first rotation of a vault whose header sits at a cap would save a file this build
+    /// refuses to parse. The price is that a scalar under this name in a file below 4 is
+    /// bounded by the header cap instead of the unknown-entry caps.
+    ///
+    /// **Unauthenticated until unlock.** Like the rest of the header this is plaintext,
+    /// and what [`crate::LockedVault::header`] shows of it is whatever the file says: only
+    /// a successful unlock proves that a holder of the vault key wrote it. Nothing may be
+    /// decided from the epoch of a locked file. An unlock in turn proves only that: the
+    /// epoch is a count kept by whoever holds that file's key, not an order of events.
+    pub key_epoch: u64,
+    /// Unknown top-level header keys. From [`KEY_EPOCH_VERSION`] on an entry named
+    /// `key_epoch` here is never written (the name is the known key's, also while that is
+    /// 0 and omitted).
     pub extras: Extras,
 }
 
@@ -1473,7 +1719,19 @@ impl Header {
         if let Some(by) = self.slots_device_id {
             known.push(("slots_device_id", bytes(by.as_bytes())));
         }
-        build_map(known, &self.extras)
+        if self.format_version < KEY_EPOCH_VERSION {
+            return build_map(known, &self.extras);
+        }
+        // Version 4: the name is the known key's whether or not it is written (0 is
+        // absent), so an unknown entry of that name can never be emitted in its place and
+        // read back as an epoch.
+        if self.key_epoch != 0 {
+            known.push((KEY_EPOCH, Value::from(self.key_epoch)));
+            return build_map(known, &self.extras);
+        }
+        let mut extras = self.extras.clone();
+        extras.retain(|(k, _)| k.as_text() != Some(KEY_EPOCH));
+        build_map(known, &extras)
     }
 
     /// Canonical CBOR bytes of the header map (without the 10-byte file prefix).
@@ -1505,7 +1763,13 @@ impl Header {
         kdf.validate()?;
         let kdf_extras = k.finish()?;
 
-        let slots = as_array(m.required("slots")?, "header.slots")?
+        let slots = as_array(m.required("slots")?, "header.slots")?;
+        // The pre-scan refuses this before anything is decoded; repeated here for a
+        // caller that hands in a value it decoded itself.
+        if slots.len() > MAX_SLOTS {
+            return Err(too_many_slots());
+        }
+        let slots = slots
             .into_iter()
             .map(Slot::from_value)
             .collect::<Result<Vec<_>, _>>()?;
@@ -1530,6 +1794,19 @@ impl Header {
             None | Some(Value::Null) => None,
             Some(v) => Some(as_uuid(v, "header.slots_device_id")?),
         };
+        // Version 4 only (01 §2). Below it the key is not taken: it stays in the map and
+        // lands in `extras` like any unknown key, uninterpreted.
+        let key_epoch = if format_version < KEY_EPOCH_VERSION {
+            0
+        } else {
+            match m.take(KEY_EPOCH) {
+                None => 0,
+                Some(v) => match as_u64(v, "header.key_epoch")? {
+                    0 => return Err(malformed("header.key_epoch: 0 is written as absent")),
+                    epoch => epoch,
+                },
+            }
+        };
         Ok(Self {
             format_version,
             vault_id,
@@ -1539,6 +1816,7 @@ impl Header {
             slots,
             slots_modified_at,
             slots_device_id,
+            key_epoch,
             extras: m.finish()?,
         })
     }
@@ -1566,6 +1844,15 @@ impl Header {
 // ---------------------------------------------------------------------------------------------
 // Body records
 // ---------------------------------------------------------------------------------------------
+
+/// The error for a header with more than [`MAX_SLOTS`] slots, from the pre-scan, the typed
+/// parser and the slot-adding calls alike.
+pub(crate) fn too_many_slots() -> VaultError {
+    malformed(format!("header.slots: more than {MAX_SLOTS} slots"))
+}
+
+/// The header key of [`Header::key_epoch`].
+pub(crate) const KEY_EPOCH: &str = "key_epoch";
 
 const RECORD_ITEM: &str = "item";
 const RECORD_MANIFEST: &str = "manifest";
@@ -2226,77 +2513,120 @@ pub fn decode_item_plain(
 }
 
 /// One entry of the manifest payload (01 §4): what the manifest vouches for about one item
-/// record. On disk `[id, modified_at]` or, from version 3 on and only for a record with
-/// unknown plaintext keys, `[id, modified_at, extras_digest]`.
+/// record. On disk, by the file's format version:
+///
+/// - 1 and 2: `[id, modified_at]`;
+/// - 3: `[id, modified_at]`, or `[id, modified_at, extras_digest]` for a record with
+///   unknown plaintext keys;
+/// - 4 ([`RECORD_HASH_VERSION`]): `[id, modified_at, record_hash]`, or `[id, modified_at,
+///   record_hash, extras_digest]` for a record with unknown plaintext keys.
+///
+/// **The three-element entries of versions 3 and 4 look alike** (a 32-byte string in third
+/// place: `extras_digest` under 3, `record_hash` under 4). The file's version decides which
+/// it is, and nothing else can: the version is in the AAD of every slot, every item record
+/// and the manifest itself, so a manifest sealed under one version does not open under the
+/// other and a relabelled file opens nothing on any path. No entry is therefore ever read
+/// under the wrong rule. [`decode_manifest_for`] takes the version for that reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestEntry {
     pub id: Uuid,
     pub modified_at: Millis,
+    /// [`record_hash`] of the record: `Some` in every entry of a file at
+    /// [`RECORD_HASH_VERSION`] or later, `None` in every entry below. A record whose stored
+    /// bytes hash to anything else is `Tampered(Manifest)` at unlock.
+    pub record_hash: Option<[u8; DIGEST_LEN]>,
     /// [`item_record_digest`] of the record's unknown plaintext keys (`ItemRecord::extras`).
     /// `None` on disk means the record has none; the unlock check treats a record with
-    /// unknown keys but no digest (or vice versa) as `Tampered(Item(id))` under version 3.
+    /// unknown keys but no digest (or vice versa) as `Tampered(Item(id))` from version 3 on.
     pub extras_digest: Option<[u8; DIGEST_LEN]>,
 }
 
 /// Canonical CBOR of the manifest payload: `[[id, modified_at], ...]` in the order given,
-/// no digests (the version 1 and 2 shape; also what version 3 writes for records without
-/// unknown keys). Callers must pass pairs sorted by id (01 §4).
+/// no hashes or digests (the version 1 and 2 shape; also what version 3 writes for records
+/// without unknown keys). Callers must pass pairs sorted by id (01 §4).
 pub fn encode_manifest(pairs: &[(Uuid, Millis)]) -> Vec<u8> {
     let entries: Vec<ManifestEntry> = pairs
         .iter()
         .map(|&(id, modified_at)| ManifestEntry {
             id,
             modified_at,
+            record_hash: None,
             extras_digest: None,
         })
         .collect();
     encode_manifest_entries(&entries)
 }
 
-/// Canonical CBOR of the manifest payload: `[[id, modified_at(, extras_digest)], ...]` in
-/// the order given; the third element is written only when `Some`. Callers must pass
-/// entries sorted by id (01 §4) and must pass `extras_digest: None` throughout below
-/// version 3 (see [`item_record_digest`]).
+/// Canonical CBOR of the manifest payload, in the order given: per entry `id`,
+/// `modified_at`, then `record_hash` and `extras_digest`, each written only when `Some`.
+/// The shape is therefore the caller's: entries must be sorted by id (01 §4) and built for
+/// the file's version with [`record_hash`] and [`item_record_digest`], which return `None`
+/// exactly where that version has no such element.
 pub fn encode_manifest_entries(entries: &[ManifestEntry]) -> Vec<u8> {
     let arr = entries
         .iter()
         .map(|e| {
             let mut v = vec![bytes(e.id.as_bytes()), Value::from(e.modified_at)];
-            if let Some(d) = &e.extras_digest {
-                v.push(bytes(d));
-            }
+            v.extend(e.record_hash.iter().map(|h| bytes(h)));
+            v.extend(e.extras_digest.iter().map(|d| bytes(d)));
             Value::Array(v)
         })
         .collect();
     encode(&Value::Array(arr))
 }
 
-/// Decode a decrypted manifest payload, preserving its order. Each entry is `[id,
-/// modified_at]` or `[id, modified_at, bytes(32)]`; anything else is `Malformed`. The
-/// version rule for the third element (never below version 3) is enforced by the unlock
-/// check, which knows the file's version.
+/// Decode a decrypted manifest payload of a file **below [`RECORD_HASH_VERSION`]**,
+/// preserving its order. Each entry is `[id, modified_at]` or `[id, modified_at,
+/// extras_digest]`; anything else, a fourth element included, is `Malformed`. The rule that
+/// versions 1 and 2 never carry the digest is enforced by the unlock check. Use
+/// [`decode_manifest_for`] when the file's version is known.
 pub fn decode_manifest(plain: &[u8]) -> Result<Vec<ManifestEntry>, VaultError> {
+    decode_manifest_shape(plain, false)
+}
+
+/// Decode a decrypted manifest payload of a file at `format_version`, preserving its order.
+/// From [`RECORD_HASH_VERSION`] on each entry is `[id, modified_at, record_hash]` or `[id,
+/// modified_at, record_hash, extras_digest]`; below it the shapes of [`decode_manifest`].
+/// An entry of any other shape for that version is `Malformed`: a version 4 entry without a
+/// hash, and a four-element entry in a file below 4. A three-element entry is read by the
+/// version's own rule (see [`ManifestEntry`] for why that is safe).
+pub fn decode_manifest_for(
+    format_version: u16,
+    plain: &[u8],
+) -> Result<Vec<ManifestEntry>, VaultError> {
+    decode_manifest_shape(plain, format_version >= RECORD_HASH_VERSION)
+}
+
+fn decode_manifest_shape(plain: &[u8], hashed: bool) -> Result<Vec<ManifestEntry>, VaultError> {
+    let shape = if hashed {
+        "manifest[]: expected [id, modified_at, record_hash(, digest)]"
+    } else {
+        "manifest[]: expected [id, modified_at(, digest)]"
+    };
     as_array(decode_exact(plain, "manifest")?, "manifest")?
         .into_iter()
         .map(|entry| {
             let mut parts = as_array(entry, "manifest[]")?.into_iter();
             let (Some(id), Some(m)) = (parts.next(), parts.next()) else {
-                return Err(malformed(
-                    "manifest[]: expected [id, modified_at(, digest)]",
-                ));
+                return Err(malformed(shape));
+            };
+            // Only a version 4 entry has a hash, always, in third place; below that the
+            // optional digest is read from the same position as it always was.
+            let record_hash = if hashed {
+                let h = parts.next().ok_or_else(|| malformed(shape))?;
+                Some(as_fixed::<DIGEST_LEN>(h, "manifest[].record_hash")?)
+            } else {
+                None
             };
             let extras_digest = match (parts.next(), parts.next()) {
                 (None, _) => None,
                 (Some(d), None) => Some(as_fixed::<DIGEST_LEN>(d, "manifest[].digest")?),
-                (Some(_), Some(_)) => {
-                    return Err(malformed(
-                        "manifest[]: expected [id, modified_at(, digest)]",
-                    ));
-                }
+                (Some(_), Some(_)) => return Err(malformed(shape)),
             };
             Ok(ManifestEntry {
                 id: as_uuid(id, "manifest[].id")?,
                 modified_at: as_u64(m, "manifest[].modified_at")?,
+                record_hash,
                 extras_digest,
             })
         })
@@ -2311,6 +2641,11 @@ mod tests {
     fn hex(d: &[u8]) -> String {
         d.iter().map(|b| format!("{b:02x}")).collect()
     }
+
+    /// See `record_hash_known_answer_and_version_gate`; computed with an independent
+    /// SHA-256 (Python `hashlib`), not with this crate.
+    const RECORD_HASH_VECTOR: &str =
+        "7fc530ac2fe3dda47a205903fbe6011938707444372e3e9c5dacfdfa86a7c6f0";
 
     /// Bug hunt 2026-11-27 N9: the wrong-length error names the real length (`Vec::zeroize`
     /// truncates, so it used to say 0) and never the bytes.
@@ -2678,6 +3013,7 @@ mod tests {
             ],
             slots_modified_at: None,
             slots_device_id: None,
+            key_epoch: 0,
             extras: vec![(text("x_header"), Value::Null)],
         };
         assert_eq!(header.digest(), None, "no stamp, no digest");
@@ -2786,6 +3122,7 @@ mod tests {
             })],
             slots_modified_at: None,
             slots_device_id: None,
+            key_epoch: 0,
             extras: vec![(text("x_header"), Value::Null)],
         };
         let unstamped = header.digest().expect("v3: digest even without a stamp");
@@ -2843,6 +3180,230 @@ mod tests {
         assert_ne!(v2.digest().unwrap(), v3.digest().unwrap());
     }
 
+    /// `key_epoch` (01 §2): read and written from version 4 on, 0 as absent; below that
+    /// the field is never written and a key of that name stays an unknown key. The version
+    /// 4 digest covers it.
+    #[test]
+    fn key_epoch_is_a_header_key_from_version_4_only() {
+        assert_eq!(KEY_EPOCH_VERSION, 4);
+        let header = |format_version: u16, key_epoch: u64, extras: Extras| Header {
+            format_version,
+            vault_id: Uuid::from_u128(0x11),
+            created_at: 1,
+            kdf: KdfParams {
+                m_cost_kib: 8192,
+                t_cost: 1,
+                p_cost: 1,
+                salt: [3; 32],
+            },
+            kdf_extras: Vec::new(),
+            slots: vec![Slot::Key(KeySlot {
+                id: Uuid::from_u128(0x22),
+                kind: SlotKind::Password,
+                nonce: [7; NONCE_LEN],
+                wrapped_key: [9; WRAPPED_KEY_LEN],
+                created_at: 5,
+                extras: Vec::new(),
+            })],
+            slots_modified_at: Some(9),
+            slots_device_id: None,
+            key_epoch,
+            extras,
+        };
+        let has_key = |h: &Header| h.to_bytes().windows(10).any(|w| w == b"ikey_epoch");
+        let reread = |h: &Header| Header::from_bytes(&h.to_bytes(), h.format_version).unwrap();
+
+        // Version 4: written when not 0, read back, and a different epoch is a different
+        // digest; 0 is absent.
+        let zero = header(4, 0, Vec::new());
+        let seven = header(4, 7, Vec::new());
+        assert!(!has_key(&zero) && has_key(&seven));
+        assert_eq!(reread(&zero), zero);
+        assert_eq!(reread(&seven), seven);
+        assert_eq!(reread(&header(4, u64::MAX, Vec::new())).key_epoch, u64::MAX);
+        assert_ne!(zero.digest(), seven.digest());
+        assert_ne!(seven.digest(), header(4, 8, Vec::new()).digest());
+
+        // Below 4: the field is never written, whatever it holds.
+        for v in [1, 2, 3] {
+            let h = header(v, 7, Vec::new());
+            assert!(!has_key(&h), "version {v}");
+            assert_eq!(h.to_bytes(), header(v, 0, Vec::new()).to_bytes());
+            assert_eq!(reread(&h).key_epoch, 0);
+        }
+        // Below 4 a key of that name is an unknown key: kept as it is, never read.
+        let unknown = vec![(text(KEY_EPOCH), Value::Integer(7.into()))];
+        for v in [1, 2, 3] {
+            let h = reread(&header(v, 0, unknown.clone()));
+            assert_eq!((h.key_epoch, &h.extras), (0, &unknown), "version {v}");
+        }
+        // At 4 the same bytes are the known key; an unknown entry of that name is never
+        // written, with or without a count beside it.
+        let as_v4 = Header::from_bytes(&header(3, 0, unknown.clone()).to_bytes(), 4).unwrap();
+        assert_eq!((as_v4.key_epoch, as_v4.extras.len()), (7, 0));
+        assert_eq!(
+            header(4, 0, unknown.clone()).to_bytes(),
+            zero.to_bytes(),
+            "not emitted while the epoch is 0"
+        );
+        assert_eq!(header(4, 7, unknown).to_bytes(), seven.to_bytes());
+        // An explicit 0 and a non-integer are structural damage at version 4.
+        for bad in [Value::Integer(0.into()), Value::Null, text("1")] {
+            let bytes = header(3, 0, vec![(text(KEY_EPOCH), bad)]).to_bytes();
+            assert!(matches!(
+                Header::from_bytes(&bytes, 4),
+                Err(VaultError::Malformed(_))
+            ));
+            assert!(Header::from_bytes(&bytes, 3).is_ok());
+        }
+    }
+
+    /// The largest header this build can write from the keys it knows: [`MAX_SLOTS`] slots
+    /// of a known kind and every known key at its widest encoding. That is the most a
+    /// vault holds whose file carried nothing unknown, or whose unknown content the unlock
+    /// dropped (a never-stamped file below version 3), whatever is done to it afterwards.
+    #[test]
+    fn the_largest_header_of_known_keys_is_far_below_the_length_cap() {
+        let slot = |i: u128| {
+            Slot::Key(KeySlot {
+                id: Uuid::from_u128(i),
+                kind: SlotKind::Password, // 8 characters, like "recovery": the longest
+                nonce: [7; NONCE_LEN],
+                wrapped_key: [9; WRAPPED_KEY_LEN],
+                created_at: u64::MAX,
+                extras: Vec::new(),
+            })
+        };
+        let header = Header {
+            format_version: FORMAT_VERSION,
+            vault_id: Uuid::from_u128(0x11),
+            created_at: u64::MAX,
+            kdf: KdfParams {
+                m_cost_kib: u32::MAX,
+                t_cost: u32::MAX,
+                p_cost: u32::MAX,
+                salt: [3; 32],
+            },
+            kdf_extras: Vec::new(),
+            slots: (0..MAX_SLOTS as u128).map(slot).collect(),
+            slots_modified_at: Some(u64::MAX),
+            slots_device_id: Some(Uuid::from_u128(0x22)),
+            key_epoch: u64::MAX,
+            extras: Vec::new(),
+        };
+        let one_slot = encode(&canonicalize(slot(0).to_value())).len();
+        assert_eq!(one_slot, 149);
+        let len = header.to_bytes().len();
+        assert_eq!(
+            len, 38_372,
+            "256 slots of 149 bytes and 228 bytes of the rest"
+        );
+        assert!(len * 27 < MAX_HEADER_LEN);
+
+        // The room every header keeps for known keys ([`HEADER_KNOWN_RESERVE`]) holds all
+        // of this, also with every one of its 258 maps and arrays (the header, `kdf`, the
+        // `slots` array and 256 slots; one or three bytes of head above) given the widest
+        // head there is, nine bytes, as when thousands of unknown entries sit beside the
+        // known ones.
+        assert_eq!(HEADER_KNOWN_RESERVE, 65_536);
+        assert_eq!(MAX_HEADER_FOREIGN_BYTES, 983_040);
+        let heads_here = 1 + 1 + 3 + MAX_SLOTS; // header, kdf, slots array, each slot
+        let widest_heads = (3 + MAX_SLOTS) * 9;
+        assert_eq!(len - heads_here + widest_heads, MAX_HEADER_KNOWN_BYTES);
+        // And the pre-scan counts none of it: every known key at its widest is a known
+        // key at a known size. (The scan's table of sizes is tied to the writer here.)
+        let foreign = |bytes: &[u8]| scan::header_foreign_bytes(bytes, &mut 0).unwrap();
+        assert_eq!(foreign(&header.to_bytes()), 0);
+        // One byte wider than this build writes it, and the entry counts in full: a
+        // slot kind of nine characters (so an unknown kind), entry of 5 + 10 bytes.
+        let mut wider = header.clone();
+        wider.slots[0] =
+            Slot::Opaque(OpaqueSlot::new(Uuid::from_u128(0), "passwords", Vec::new()).unwrap());
+        assert_eq!(foreign(&wider.to_bytes()), 15);
+        // An unknown entry counts with its key; one inside `kdf` and one in a slot too.
+        let mut unknown = header.clone();
+        unknown.extras = vec![(text("x"), bytes(&[0; 100]))];
+        unknown.kdf_extras = vec![(text("y"), Value::Null)];
+        unknown.slots[7].as_key_mut().unwrap().extras = vec![(text("zz"), Value::Bool(true))];
+        assert_eq!(
+            foreign(&unknown.to_bytes()),
+            (2 + 2 + 100) + (2 + 1) + (3 + 1)
+        );
+
+        // One more slot is a header this build refuses, by count, long before length.
+        let mut over = header.clone();
+        // (With KDF costs the parser accepts: the widest ones above are past its range.)
+        over.kdf = KdfParams {
+            m_cost_kib: 8192,
+            t_cost: 1,
+            p_cost: 1,
+            salt: [3; 32],
+        };
+        over.slots.push(slot(MAX_SLOTS as u128));
+        let value = decode_exact(&over.to_bytes(), "h").unwrap();
+        assert!(matches!(
+            Header::from_value(value, FORMAT_VERSION),
+            Err(VaultError::Malformed(m)) if m == "header.slots: more than 256 slots"
+        ));
+        assert!(Header::from_bytes(&over.to_bytes(), FORMAT_VERSION).is_err());
+    }
+
+    /// What the pre-scan charges for unknown bytes never grows when this build writes the
+    /// header back. The one thing a canonical rewrite makes longer is an indefinite-length
+    /// array or map of 256 elements or more (two bytes of framing become a three- or
+    /// five-byte head), so the walk charges that gain up front.
+    #[test]
+    fn the_unknown_byte_count_of_a_header_does_not_grow_by_a_rewrite() {
+        let header = Header {
+            format_version: 3,
+            vault_id: Uuid::from_u128(0x11),
+            created_at: 1,
+            kdf: KdfParams {
+                m_cost_kib: 8192,
+                t_cost: 1,
+                p_cost: 1,
+                salt: [3; 32],
+            },
+            kdf_extras: Vec::new(),
+            slots: vec![Slot::Key(KeySlot {
+                id: Uuid::from_u128(0x22),
+                kind: SlotKind::Password,
+                nonce: [7; NONCE_LEN],
+                wrapped_key: [9; WRAPPED_KEY_LEN],
+                created_at: 5,
+                extras: Vec::new(),
+            })],
+            slots_modified_at: Some(9),
+            slots_device_id: None,
+            key_epoch: 0,
+            extras: Vec::new(),
+        };
+        let foreign = |bytes: &[u8]| scan::header_foreign_bytes(bytes, &mut 0).unwrap();
+        let clean = header.to_bytes();
+        assert_eq!(clean[0], 0xa5, "a map of five entries");
+        assert_eq!(foreign(&clean), 0);
+        // One more entry, appended by hand: "x" -> an array of `n` zeros in
+        // indefinite-length spelling, 2 + (1 + n + 1) bytes.
+        for (n, gain) in [(0usize, 0usize), (23, 0), (255, 0), (256, 1), (2_000, 1)] {
+            let mut spelled = clean.clone();
+            spelled[0] += 1;
+            spelled.extend_from_slice(&[0x61, b'x', 0x9f]);
+            spelled.extend(std::iter::repeat_n(0u8, n));
+            spelled.push(0xff);
+            let charged = foreign(&spelled);
+            assert_eq!(charged, 2 + n + 2 + gain, "{n} elements");
+            let rewritten = Header::from_bytes(&spelled, 3).unwrap().to_bytes();
+            assert!(foreign(&rewritten) <= charged, "{n} elements");
+            assert!(
+                rewritten.len() - clean.len() <= charged,
+                "{n}: the rewrite is no longer than what was charged"
+            );
+            if n >= 256 {
+                assert_eq!(rewritten.len() - clean.len(), charged, "{n}: exactly");
+            }
+        }
+    }
+
     /// `extras_digest`: SHA-256 of the canonical map; order-insensitive; the empty map is
     /// `0xa0`. `item_record_digest` is absent for no extras or below version 3;
     /// `manifest_record_digest` is present under version 3 even for no extras.
@@ -2895,17 +3456,20 @@ mod tests {
             pairs
         );
         assert!(decoded.iter().all(|e| e.extras_digest.is_none()));
+        assert!(decoded.iter().all(|e| e.record_hash.is_none()));
         // Three-element entries: the digest is written only when Some, so the bytes of a
         // digest-less entry are exactly the two-element bytes.
         let entries = vec![
             ManifestEntry {
                 id: Uuid::from_u128(1),
                 modified_at: 5,
+                record_hash: None,
                 extras_digest: Some([0xAB; DIGEST_LEN]),
             },
             ManifestEntry {
                 id: Uuid::from_u128(2),
                 modified_at: 7,
+                record_hash: None,
                 extras_digest: None,
             },
         ];
@@ -2938,6 +3502,114 @@ mod tests {
         ));
     }
 
+    /// `record_hash`: SHA-256 of the nonce followed by the ciphertext, from version 4 on.
+    #[test]
+    fn record_hash_known_answer_and_version_gate() {
+        assert_eq!(RECORD_HASH_VERSION, 4);
+        let (nonce, ct) = ([0x11u8; NONCE_LEN], [0x22u8; 40]);
+        for v in [1, 2, 3] {
+            assert_eq!(record_hash(v, &nonce, &ct), None);
+        }
+        let mut input = nonce.to_vec();
+        input.extend_from_slice(&ct);
+        let expected: [u8; DIGEST_LEN] = Sha256::digest(&input).into();
+        assert_eq!(record_hash(4, &nonce, &ct), Some(expected));
+        assert_eq!(record_hash(5, &nonce, &ct), Some(expected), "and up");
+        // Pinned vector (derived once, 2026-11-29): SHA-256(24 x 0x11 || 40 x 0x22).
+        assert_eq!(hex(&expected), RECORD_HASH_VECTOR);
+        // Every input byte counts, and the boundary between the two is fixed by the
+        // nonce's length (a byte cannot move from one to the other).
+        let mut other = nonce;
+        other[23] ^= 1;
+        assert_ne!(record_hash(4, &other, &ct), Some(expected));
+        assert_ne!(record_hash(4, &nonce, &ct[..39]), Some(expected));
+    }
+
+    /// The manifest entry shapes by version (01 §4): what each decoder accepts, what it
+    /// refuses, and that a three-element entry is read by the version's own rule.
+    #[test]
+    fn manifest_entry_shapes_by_version() {
+        let (hash, digest) = ([0xA1; DIGEST_LEN], [0xB2; DIGEST_LEN]);
+        let entry = |record_hash, extras_digest| ManifestEntry {
+            id: Uuid::from_u128(1),
+            modified_at: 5,
+            record_hash,
+            extras_digest,
+        };
+        let two = encode_manifest_entries(&[entry(None, None)]);
+        let three_v3 = encode_manifest_entries(&[entry(None, Some(digest))]);
+        let three_v4 = encode_manifest_entries(&[entry(Some(hash), None)]);
+        let four = encode_manifest_entries(&[entry(Some(hash), Some(digest))]);
+        assert_eq!(three_v4.len(), three_v3.len(), "the two look alike");
+
+        // Version 4: three or four elements, nothing else.
+        assert_eq!(
+            decode_manifest_for(4, &three_v4).unwrap(),
+            [entry(Some(hash), None)]
+        );
+        assert_eq!(
+            decode_manifest_for(4, &four).unwrap(),
+            [entry(Some(hash), Some(digest))]
+        );
+        assert!(matches!(
+            decode_manifest_for(4, &two),
+            Err(VaultError::Malformed(_))
+        ));
+        // Below 4: two or three elements, and the third is the digest of the unknown keys.
+        for v in [1, 2, 3] {
+            assert_eq!(decode_manifest_for(v, &two).unwrap(), [entry(None, None)]);
+            assert_eq!(
+                decode_manifest_for(v, &three_v3).unwrap(),
+                [entry(None, Some(digest))]
+            );
+            assert!(matches!(
+                decode_manifest_for(v, &four),
+                Err(VaultError::Malformed(_))
+            ));
+        }
+        // The same three-element bytes under the other version's rule: the 32 bytes land
+        // in the other field. Only the file's version, which every AAD binds, tells them
+        // apart (`tests/v4_binding.rs` shows a relabelled file opens nothing).
+        assert_eq!(
+            decode_manifest_for(3, &three_v4).unwrap(),
+            [entry(None, Some(hash))]
+        );
+        assert_eq!(
+            decode_manifest_for(4, &three_v3).unwrap(),
+            [entry(Some(digest), None)]
+        );
+        // Wrong lengths and a fifth element are structural damage under version 4 too.
+        let raw = |parts: Vec<Value>| encode(&Value::Array(vec![Value::Array(parts)]));
+        let (id, at) = (bytes(&[1; 16]), Value::from(5u64));
+        for bad in [
+            raw(vec![id.clone(), at.clone(), bytes(&[0; 31])]),
+            raw(vec![
+                id.clone(),
+                at.clone(),
+                bytes(&[0; 32]),
+                bytes(&[0; 33]),
+            ]),
+            raw(vec![id.clone(), at.clone(), bytes(&[0; 32]), Value::Null]),
+            raw(vec![
+                id.clone(),
+                at.clone(),
+                bytes(&[0; 32]),
+                bytes(&[0; 32]),
+                bytes(&[0; 32]),
+            ]),
+            raw(vec![id.clone()]),
+        ] {
+            assert!(matches!(
+                decode_manifest_for(4, &bad),
+                Err(VaultError::Malformed(_))
+            ));
+        }
+        assert_eq!(
+            decode_manifest(&three_v3),
+            decode_manifest_for(3, &three_v3)
+        );
+    }
+
     #[test]
     fn aad_layouts() {
         let vid = Uuid::from_u128(0x11);
@@ -2945,8 +3617,8 @@ mod tests {
         let aad = slot_aad(FORMAT_VERSION, vid, sid, &SlotKind::Password);
         assert_eq!(aad.len(), 4 + 2 + 16 + 16 + 8);
         assert_eq!(&aad[..4], b"RVLT");
-        assert_eq!(FORMAT_VERSION, 3);
-        assert_eq!(&aad[4..6], &[0, 3]);
+        assert_eq!(FORMAT_VERSION, 4);
+        assert_eq!(&aad[4..6], &[0, 4]);
         assert_eq!(&slot_aad(1, vid, sid, &SlotKind::Password)[4..6], &[0, 1]);
         assert_eq!(&aad[6..22], vid.as_bytes());
         assert_eq!(&aad[22..38], sid.as_bytes());
@@ -2955,7 +3627,7 @@ mod tests {
         let aad = item_aad(FORMAT_VERSION, vid, sid, 0x0102);
         assert_eq!(aad.len(), 16 + 16 + 8 + 2);
         assert_eq!(&aad[32..40], &[0, 0, 0, 0, 0, 0, 1, 2]);
-        assert_eq!(&aad[40..], &[0, 3]);
+        assert_eq!(&aad[40..], &[0, 4]);
         assert_eq!(&item_aad(1, vid, sid, 0x0102)[40..], &[0, 1]);
 
         // Versions 1 and 2: vault_id || item_count_be32 || version_be16 (22 bytes), plus
@@ -2970,16 +3642,18 @@ mod tests {
         assert_eq!(with.len(), 16 + 4 + 2 + 32);
         assert_eq!(&with[..22], &aad[..]);
         assert_eq!(&with[22..], &digest);
-        // Version 3: vault_id || item_count_be32 || version_be16 || header_digest(32) ||
-        // manifest_record_digest(32), always 86 bytes.
+        // Versions 3 and 4: vault_id || item_count_be32 || version_be16 ||
+        // header_digest(32) || manifest_record_digest(32), always 86 bytes.
         let record = [0xCD; DIGEST_LEN];
-        let v3 = manifest_aad(FORMAT_VERSION, vid, 3, Some(&digest), Some(&record));
-        assert_eq!(v3.len(), 16 + 4 + 2 + 32 + 32);
-        assert_eq!(&v3[..16], vid.as_bytes());
-        assert_eq!(&v3[16..20], &[0, 0, 0, 3]);
-        assert_eq!(&v3[20..22], &[0, 3]);
-        assert_eq!(&v3[22..54], &digest);
-        assert_eq!(&v3[54..], &record);
+        for version in [3, FORMAT_VERSION] {
+            let aad = manifest_aad(version, vid, 3, Some(&digest), Some(&record));
+            assert_eq!(aad.len(), 16 + 4 + 2 + 32 + 32);
+            assert_eq!(&aad[..16], vid.as_bytes());
+            assert_eq!(&aad[16..20], &[0, 0, 0, 3]);
+            assert_eq!(&aad[20..22], &version.to_be_bytes());
+            assert_eq!(&aad[22..54], &digest);
+            assert_eq!(&aad[54..], &record);
+        }
 
         // vault_id || ref.id || index_be32 || chunk_count_be32 || attachment_version_be16
         assert_eq!(ATTACHMENT_VERSION, 1);

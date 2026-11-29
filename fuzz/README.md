@@ -18,9 +18,9 @@ cargo +nightly install cargo-fuzz --locked
 
 | target          | entry point                                                             |
 |-----------------|-------------------------------------------------------------------------|
-| `vault_parse`   | `LockedVault::parse`, header accessors, `unlock_with_kek` (all-zero KEK), `unlock_with_key` with the real key of `v2-basic.vault`; an accepted file must re-parse after `format::VaultFile::to_bytes` and the second write must be byte-equal (01 section 1; `LockedVault` has no re-emit of its own, so the target parses with `VaultFile` too); every `Malformed` text is at most 200 characters |
-| `vault_unlock_key` | `v3-basic.vault` patched by the input (3-byte records: u16 offset, XOR mask), `unlock_with_key` with its real key; on success `serialize` -> `parse` -> `unlock_with_key` must succeed with equal items. The base is the fixture, not a per-process vault, so a crash reproduces |
-| `inner_payload` | `format::decode_item_plain` under every version `1..=FORMAT_VERSION` and `format::decode_manifest`; input is the bare plaintext CBOR |
+| `vault_parse`   | `LockedVault::parse`, header accessors, `unlock_with_kek` (all-zero KEK), `unlock_with_key` with the real keys of `v2-basic.vault` and `v4-basic.vault`; an accepted file must re-parse after `format::VaultFile::to_bytes` and the second write must be byte-equal (01 section 1; `LockedVault` has no re-emit of its own, so the target parses with `VaultFile` too); every `Malformed` text is at most 200 characters |
+| `vault_unlock_key` | `v3-basic.vault` and, separately, `v4-basic.vault` (format 4, record hashes in the manifest) patched by the same input (3-byte records: u16 offset, XOR mask), `unlock_with_key` with each fixture's real key; on success `serialize` -> `parse` -> `unlock_with_key` must succeed with equal items. The base is the fixture, not a per-process vault, so a crash reproduces |
+| `inner_payload` | `format::decode_item_plain` and the version-aware `format::decode_manifest_for` under every version `1..=FORMAT_VERSION`; a decoded manifest must carry `record_hash` in every entry from version 4 on and in none below, and must decode to the same entries after `encode_manifest_entries`; input is the bare plaintext CBOR |
 | `import_1pux`   | `import_1pux(bytes)` on the raw zip                                     |
 | `import_csv`    | `import_csv(bytes, CsvMapping::default())`, as the app and CLI call it  |
 | `totp_uri`      | `Totp::parse_uri` on UTF-8 input, then `code(1_700_000_000)` when it parses |
@@ -34,10 +34,10 @@ session, which a libFuzzer process does not have.
 
 The corpus is gitignored and rebuilt by `seed.sh` from the committed fixtures
 (`crates/vault-core/tests/fixtures`) and the committed `seeds/` folder: vault fixtures are
-copied, and `src/bin/seed.rs` decrypts the vaults into `inner_payload` seeds and builds sample
+copied, and `src/bin/seed.rs` decrypts the vaults into `inner_payload` seeds (each item plaintext, and the manifest plaintext in the shape of the fixture's own version, rebuilt from its stored records: v4 entries carry the real `record_hash`) and builds sample
 archives for `import_1pux`.
 
-`seeds/<target>/` holds the committed seeds of `vault_parse` (a copy of every `tests/fixtures/*.vault`, v1 to v3, made by `seed.sh`), `vault_unlock_key` (an empty patch list and a one-byte patch), `import_csv` (a three-row CSV, stored as `.txt`
+`seeds/<target>/` holds the committed seeds of `vault_parse` (a copy of every `tests/fixtures/*.vault`, v1 to v4, made by `seed.sh`), `vault_unlock_key` (an empty patch list and a one-byte patch), `import_csv` (a three-row CSV, stored as `.txt`
 because the root `.gitignore` excludes `*.csv`), `totp_uri` (two otpauth URIs, one with
 `period=60`), `attachment_blob` (one blob sealed under the fixed reference) and
 `export_csv_roundtrip` (one minimal login item, three mixed items). `src/bin/seed.rs` regenerates

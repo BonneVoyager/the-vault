@@ -474,16 +474,16 @@ fn v1_migration_is_deterministic_and_matches_the_uuid_v5_formula() {
 
 #[test]
 fn new_vaults_are_current_version_and_version_1_still_reads() {
-    assert_eq!(FORMAT_VERSION, 3);
+    assert_eq!(FORMAT_VERSION, 4);
     assert_eq!(MIN_FORMAT_VERSION, 1);
     let v = new_vault();
-    assert_eq!(v.header().format_version, 3);
+    assert_eq!(v.header().format_version, 4);
     let bytes = v.serialize();
-    assert_eq!(&bytes[4..6], &[0, 3], "prefix version 3");
-    assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 3);
+    assert_eq!(&bytes[4..6], &[0, 4], "prefix version 4");
+    assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 4);
     assert!(unlock(&bytes).is_ok());
 
-    // Version 1 still parses and unlocks; a save keeps it at 1; version 4 is refused.
+    // Version 1 still parses and unlocks; a save keeps it at 1; version 5 is refused.
     let mut v1 = unstamped_vault();
     assert_eq!(v1.header().format_version, 1);
     let id = v1.insert(sample_item(3, 10), 10);
@@ -493,11 +493,11 @@ fn new_vaults_are_current_version_and_version_1_still_reads() {
     assert_eq!(re.header().format_version, 1);
     assert_vaults_eq(&v1, &re);
     assert_eq!(re.get(id).unwrap().fields.len(), 5);
-    let mut v4 = again.clone();
-    v4[5] = 4;
+    let mut v5 = again.clone();
+    v5[5] = 5;
     assert_eq!(
-        LockedVault::parse(&v4).unwrap_err(),
-        VaultError::UnsupportedVersion(4)
+        LockedVault::parse(&v5).unwrap_err(),
+        VaultError::UnsupportedVersion(5)
     );
 }
 

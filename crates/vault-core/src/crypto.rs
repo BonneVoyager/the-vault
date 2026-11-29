@@ -36,6 +36,7 @@ pub(crate) type Nonce = [u8; NONCE_LEN];
 const HKDF_INFO_ITEM: &[u8] = b"vault/item/v1";
 const HKDF_INFO_MANIFEST: &[u8] = b"vault/manifest/v1";
 const HKDF_INFO_ATTACHMENT: &[u8] = b"vault/attachment/v1";
+const HKDF_INFO_LOCAL_STATE: &[u8] = b"vault/local-state/v1";
 
 /// Fresh 24-byte nonce from the OS RNG (01 §5).
 pub(crate) fn random_nonce() -> Nonce {
@@ -109,6 +110,14 @@ pub(crate) struct Keys {
     /// spec completeness; attachments arrive in v1.1 so it is unused today.
     #[allow(dead_code)]
     pub attach_key: Key32,
+    /// `HKDF-SHA256(ikm=vault_key, salt=vault_id, info="vault/local-state/v1")` (01 §3,
+    /// security review 2026-11-28 L-39). **Not a key and never used as one**: nothing is
+    /// sealed, wrapped or derived under it. It is a value only a holder of `vault_key` can
+    /// compute, handed out by `UnlockedVault::local_state_tag` for an application to
+    /// store beside its per-vault state and compare for equality. Its own HKDF label keeps
+    /// it independent of the three subkeys above; held in the same wiping type as they
+    /// are, although it is not a secret.
+    pub local_state_tag: Key32,
 }
 
 impl Keys {
@@ -116,11 +125,13 @@ impl Keys {
         let item_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_ITEM);
         let manifest_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_MANIFEST);
         let attach_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_ATTACHMENT);
+        let local_state_tag = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_LOCAL_STATE);
         Self {
             vault_key,
             item_key,
             manifest_key,
             attach_key,
+            local_state_tag,
         }
     }
 }
@@ -238,5 +249,62 @@ mod tests {
         assert_ne!(a.item_key.as_ref(), a.manifest_key.as_ref());
         assert_ne!(a.item_key.as_ref(), a.attach_key.as_ref());
         assert_ne!(a.item_key.as_ref(), b.item_key.as_ref());
+    }
+
+    /// 01 §3 for a fixed key and id: each of the four outputs is HKDF-SHA256 with the vault
+    /// id as salt and its own label, computed here with the `hkdf` crate directly and
+    /// pinned as hex from a second implementation (Python `hmac`/`hashlib`, RFC 5869 by
+    /// hand; 2026-11-29). `local_state_tag` differs from the vault key and from each of
+    /// the three subkeys.
+    #[test]
+    fn local_state_tag_known_answer_and_independence_from_the_subkeys() {
+        let vault_key = Zeroizing::new([0x42u8; KEY_LEN]);
+        let vault_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let keys = Keys::from_vault_key(vault_key.clone(), vault_id);
+        let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let direct = |info: &[u8]| {
+            let mut out = [0u8; 32];
+            Hkdf::<Sha256>::new(Some(vault_id.as_bytes()), vault_key.as_ref())
+                .expand(info, &mut out)
+                .unwrap();
+            out
+        };
+        let outputs = [
+            (
+                "vault/local-state/v1",
+                keys.local_state_tag.as_ref(),
+                "07f348f728aada344cd2fb05b8509eb36b915445986b44a8016375c54a78e0a0",
+            ),
+            (
+                "vault/item/v1",
+                keys.item_key.as_ref(),
+                "fc8da11d85f4ac51a7f64236bf9dd899fb80059b8ff612985f8b6399fcb33c22",
+            ),
+            (
+                "vault/manifest/v1",
+                keys.manifest_key.as_ref(),
+                "9cb6adc5a0f246fc382bf29b8707222987110a2c876f97c35ca6b7dac7c02734",
+            ),
+            (
+                "vault/attachment/v1",
+                keys.attach_key.as_ref(),
+                "a9ae4833f3abbea6aa97f1e98aa949bc004ee4569dd96207f4d92a585a2215ef",
+            ),
+        ];
+        for (info, got, pinned) in outputs {
+            assert_eq!(got, &direct(info.as_bytes()), "{info}: hkdf crate");
+            assert_eq!(hex(got), pinned, "{info}: pinned vector");
+        }
+        let tag = keys.local_state_tag.as_ref();
+        assert_ne!(tag, keys.vault_key.as_ref());
+        assert_ne!(tag, keys.item_key.as_ref());
+        assert_ne!(tag, keys.manifest_key.as_ref());
+        assert_ne!(tag, keys.attach_key.as_ref());
+
+        // Another key under the same vault id, and the same key under another id.
+        let other_key = Keys::from_vault_key(Zeroizing::new([0x43u8; KEY_LEN]), vault_id);
+        assert_ne!(other_key.local_state_tag.as_ref(), tag);
+        let other_id = Keys::from_vault_key(vault_key, Uuid::from_u128(1));
+        assert_ne!(other_id.local_state_tag.as_ref(), tag);
     }
 }

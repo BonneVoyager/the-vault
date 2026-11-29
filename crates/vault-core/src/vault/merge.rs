@@ -103,13 +103,14 @@ impl UnlockedVault {
     /// whatever the tuple below says (L-02, 2026-11-26): the stamp is what binds a header
     /// into its manifest (01 §4), so only a stamped header of an [`UnlockedVault`] is known
     /// to come from a holder of the vault key. Otherwise the winner is chosen by the tuple
-    /// `(format_version, slots_modified_at, slots_device_id, canonical CBOR of the slot set)`:
-    /// if theirs is greater (a missing stamp reads as 0, a missing device id sorts below any
+    /// `(format_version, key_epoch, slots_modified_at, slots_device_id, canonical CBOR of
+    /// the slot set)`: if theirs is greater (`key_epoch` is 0 in every header below version
+    /// 4, so it decides only between two version 4 headers; a missing stamp reads as 0, a missing device id sorts below any
     /// present one, greater device-id bytes win like item metadata, and the canonical slot
     /// bytes break an otherwise-exact tie so two divergent headers from a cloned device id in
     /// the same millisecond still converge — D-9, 2026-11-06), our **format version**, whole slot set (key
     /// slots *and* opaque slots, in their order), KDF parameters (with the unknown keys of
-    /// the `kdf` map), stamp and device id are replaced by theirs and
+    /// the `kdf` map), `key_epoch`, stamp and device id are replaced by theirs and
     /// `report.header_updated` is set; otherwise ours stay. The version leads the tuple
     /// because every slot is wrapped under an AAD that binds it (01 §2): slots and version
     /// are one unit, a file written with one side's version and the other side's slots opens
@@ -140,9 +141,30 @@ impl UnlockedVault {
     /// after a merge that reports `header_updated`, any `VaultKeyHandle` exported earlier may
     /// be stale and items are re-encrypted under the adopted key on the next `serialize`.
     /// vault-sync reaches this path only after `unlock_with_key` failed on the rotated file
-    /// (`KeyRotatedOnDisk`) and the user re-entered a credential; if our stamp is the greater
-    /// one (a later local slot change), the rotation is undone by the merge and the other
-    /// device will in turn see `KeyRotatedOnDisk`. That is the LWW rule applied to keys.
+    /// (`KeyRotatedOnDisk`) and the user re-entered a credential.
+    ///
+    /// **Key epoch** (format version 4, 03 §5). Every rotation adds 1 to the header's
+    /// `key_epoch` (and moves a vault below version 4 to version 4 first, see
+    /// [`UnlockedVault::rotate_vault_key`]), which ranks second in the tuple, so between
+    /// two version 4 headers the one with the greater count wins whatever the stamps say.
+    /// A device still on the old key that changed its slot set afterwards (a Touch ID
+    /// enrolment, a password change) or upgraded has that change dropped here, takes the
+    /// rotated header and key, and re-unlocks with the current password. Two devices that
+    /// rotated concurrently hold the same epoch and fall through to the stamp, the device
+    /// id and the slot-set bytes as before: one key wins on both.
+    ///
+    /// The epoch is a count, not a causal order, and it is authenticated only by the key
+    /// of the vault it comes with: `other` being an [`UnlockedVault`] says that a holder of
+    /// *its* key wrote its header, nothing more. The rule therefore settles what honest
+    /// devices do. It does not bind someone who holds the old password and an old file
+    /// (they can write that file with any epoch and stamp, and this function adopts it
+    /// when such a file is unlocked and passed in), a stale device that rotates twice or
+    /// once with a later stamp wins as well, and at `u64::MAX` the count stops. Two
+    /// headers that both sit at epoch 0, which is every header below version 4 and every
+    /// vault whose rotations were made by a build from before version 4, are under the old
+    /// rule: if our stamp is the greater one (a later local slot change or upgrade), the
+    /// rotation is undone by the merge and the other device will in turn see
+    /// `KeyRotatedOnDisk`. That is the LWW rule applied to keys.
     ///
     /// **A record that replaces ours gets a stamp no earlier record shares** (security
     /// review 2026-11-26 M-01). For an id on both sides the merged result is compared with
@@ -172,6 +194,13 @@ impl UnlockedVault {
     /// adopted at a stamp our own pre-merge record used). Equal stamps are systematic, not
     /// a coincidence: every write stamps `max(now, prev + 1)` and the restamp itself
     /// produces them, so the equal-stamp branch is load-bearing.
+    ///
+    /// From format version 4 on the manifest entry also carries a hash of the record's
+    /// stored bytes (01 §4, security review 2026-11-28 M-06). That closes what no stamp
+    /// rule can: two devices that each merge a *different* version of the other's file both
+    /// stamp `max + 1` over different content. The rule above is unchanged by it and still
+    /// needed: convergence rests on the restamp, and below version 4 it is the whole of the
+    /// guarantee.
     ///
     /// Both sides of a true merge compute the same stamp, so a conflict converges in one
     /// exchange; a tie case (the result equals one input) stays one-sided and converges on
@@ -295,20 +324,27 @@ impl UnlockedVault {
         // key) could win that tie-break and be written back by the next save, after which
         // the correct password no longer opened the file. The first `serialize` stamps such
         // a header (see there), so this branch only matters until the file is saved once.
+        //
+        // `key_epoch` ranks right after the version (03 §5 "Key epoch"): it counts key
+        // rotations, exists from version 4 on and is 0 in every header below, so it can
+        // only decide between two version 4 headers, where it makes a rotation final.
         let theirs_newer = other.header.slots_modified_at.is_some()
             && (
                 other.header.format_version,
+                other.header.key_epoch,
                 other.header.slots_stamp(),
                 other.header.slots_device_id,
                 other.header.slots_canonical_bytes(),
             ) > (
                 self.header.format_version,
+                self.header.key_epoch,
                 self.header.slots_stamp(),
                 self.header.slots_device_id,
                 self.header.slots_canonical_bytes(),
             );
         if theirs_newer {
             self.header.format_version = other.header.format_version;
+            self.header.key_epoch = other.header.key_epoch;
             self.header.slots = other.header.slots.clone();
             self.header.kdf = other.header.kdf.clone();
             self.header.kdf_extras = other.header.kdf_extras.clone();

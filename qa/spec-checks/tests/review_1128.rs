@@ -136,7 +136,8 @@ fn pv01_canonical_duplicate_keys_are_malformed() {
     single.push(0x01);
     let equiv = [(t("x_dupkey"), i(1))];
     let mut bad = vec![];
-    for version in [1u16, 3] {
+    // 2026-11-30, format 4 (01 §1 "in every version"): version 4 added beside 1 and 3.
+    for version in [1u16, 3, 4] {
         for site in SITES {
             let r = unlock_pw(&build(version, site, &dup, 2, &equiv));
             match &r {
@@ -183,7 +184,8 @@ fn pv02_write_and_reread_rule() {
     let mut bn = text_key("x_bignum", true);
     bn.extend_from_slice(&[0xC2, 0x5F, 0x41, 0x01, 0xFF]);
     let mut bad = vec![];
-    for version in [1u16, 3] {
+    // 2026-11-30, format 4 (01 §1 "in every version"): version 4 added beside 1 and 3.
+    for version in [1u16, 3, 4] {
         for site in SITES {
             let f = build(version, site, &bn, 1, &[]);
             let parsed = LockedVault::parse(&f);

@@ -52,6 +52,9 @@ pub enum SecurityForm {
     RotateKey,
     /// Master password prompt before turning Touch ID off.
     DisableTouchId,
+    /// "Use this vault on this Mac" (L-39): the danger confirm for an older file, then the
+    /// master password prompt ([`SecurityUi::use_confirmed`]).
+    UseThisVault,
 }
 
 /// Argon2 costs of a measurement (the salt does not affect timing).
@@ -80,6 +83,9 @@ pub struct SecurityUi {
     pub notice: Option<SharedString>,
     /// The key replacement in progress, if any (`rotation.rs`).
     pub replacing: Option<super::rotation::KeyReplacement>,
+    /// [`SecurityForm::UseThisVault`] shows the password prompt (the file is not older, or
+    /// its danger confirm was accepted).
+    pub use_confirmed: bool,
     /// Tests: cancel as if the user pressed Cancel when blob `n` is about to start.
     #[cfg(test)]
     pub cancel_at: Option<usize>,
@@ -106,6 +112,7 @@ impl Default for SecurityUi {
             replace_key: false,
             notice: None,
             replacing: None,
+            use_confirmed: false,
             #[cfg(test)]
             cancel_at: None,
             #[cfg(test)]
@@ -144,12 +151,17 @@ fn vault_error_message(e: &VaultError) -> String {
 }
 
 impl AppState {
-    /// Records `seen` as the current vault's last-seen costs in settings.json (L-01).
+    /// Records `seen` as the current vault's last-seen costs in settings.json (L-01), under
+    /// the tag of the vault this session unlocked; never over another file's entry (L-39).
     pub(super) fn remember_kdf(&mut self, seen: Option<KdfSeen>, cx: &mut Context<Self>) {
-        if let (Some(id), Some(seen)) = (self.vault_id, seen) {
-            self.update_settings(cx, |s| {
-                s.kdf_seen.insert(id, seen);
-            });
+        if let (Some(id), Some(owner), Some(seen)) = (self.vault_id, self.write_owner(), seen) {
+            let unchanged =
+                super::local::owned(&self.settings.kdf_seen, id, Some(owner.tag)) == Some(&seen);
+            if !unchanged {
+                self.update_settings(cx, |s| {
+                    super::local::put(&mut s.kdf_seen, id, owner, seen);
+                });
+            }
         }
     }
 
@@ -157,7 +169,11 @@ impl AppState {
     /// password when `on_disk` differs from the costs recorded for this vault, otherwise
     /// the usual message.
     pub(super) fn unlock_error_message(&self, e: &SyncError, on_disk: Option<KdfSeen>) -> String {
-        let recorded = self.vault_id.and_then(|id| self.settings.kdf_seen.get(&id));
+        // Before an unlock the entry is a hint, whoever it belongs to (L-39).
+        let recorded = self
+            .vault_id
+            .and_then(|id| self.settings.kdf_seen.get(&id))
+            .map(|t| &t.value);
         match (e, recorded, on_disk) {
             (SyncError::Vault(VaultError::WrongPassword), Some(seen), Some(now))
                 if *seen != now =>
@@ -368,13 +384,17 @@ impl AppState {
                 (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
-                    let seen = kdf_seen_of(&vault);
+                    let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
                     let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     let save_error = match result {
                         Ok(()) => {
-                            this.remember_kdf(seen, cx);
+                            // The password was checked; the key may have been adopted from
+                            // another device meanwhile (L-39). `done` before the KDF record:
+                            // "Use this vault on this Mac" makes the entries writable.
+                            this.claim_local(session, true);
                             let message = done(this);
+                            this.remember_kdf(seen, cx);
                             this.set_toast(Toast::window(message));
                             None
                         }
@@ -385,12 +405,13 @@ impl AppState {
                     this.report_lock(save_error.as_deref(), &lock);
                 }
                 (Outcome::Fresh, Ok(())) => {
-                    let seen = kdf_seen_of(&vault);
+                    let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
                     this.vault = Some(vault);
-                    this.remember_kdf(seen, cx);
-                    this.record_save(Ok(()));
+                    this.claim_local(session, true);
                     this.security.form = None;
                     let message = done(this);
+                    this.remember_kdf(seen, cx);
+                    this.record_save(Ok(()));
                     this.set_toast(Toast::window(message));
                 }
                 (Outcome::Fresh, Err(Failure::Refused(message))) => {
@@ -617,7 +638,7 @@ mod tests {
         state.read_with(cx, |s, _| {
             let id = s.vault_id.unwrap();
             assert_eq!(
-                s.settings.kdf_seen[&id],
+                s.settings.kdf_seen[&id].value,
                 KdfSeen::from(&after),
                 "L-01 record"
             );

@@ -1,6 +1,8 @@
 //! Settings ▸ Security tab (specs/05-ui.md §2.5).
 //!
-//! Rows: Touch ID (toggle; turning it off asks for the master password), master password
+//! Rows: while the unlocked vault is not the one this Mac's saved settings belong to (L-39),
+//! "Use this vault on this Mac" with its danger confirm and password prompt;
+//! Touch ID (toggle; turning it off asks for the master password), master password
 //! with an inline change form, encryption strength with an inline re-calibrate prompt, and an "Advanced"
 //! disclosure holding the red rotate-vault-key confirm. The state lives in
 //! `AppState::security`; this view owns only the password inputs and clears them whenever
@@ -27,7 +29,7 @@ use super::settings::{SectionRow, section};
 use crate::state::diagnostics::{DIAGNOSTICS_COPIED, Host, diagnostics_text};
 use crate::state::{
     AppState, Busy, KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT, SECURITY_TAB,
-    SecurityForm,
+    SecurityForm, USE_OLD_FILE, USE_THIS_VAULT, USE_THIS_VAULT_PROMPT,
 };
 use crate::ui::{self, Clickable as _};
 
@@ -52,13 +54,16 @@ struct Prompt {
     submit: Submit,
 }
 
-const PROMPTS: [(SecurityForm, Submit); 3] = [
+const PROMPTS: [(SecurityForm, Submit); 4] = [
     (SecurityForm::Recalibrate, |s, pw, cx| {
         s.recalibrate_kdf(pw, cx)
     }),
     (SecurityForm::RotateKey, |s, pw, cx| s.rotate_key(pw, cx)),
     (SecurityForm::DisableTouchId, |s, pw, cx| {
         s.disable_touch_id(pw, cx)
+    }),
+    (SecurityForm::UseThisVault, |s, pw, cx| {
+        s.use_this_vault(pw, cx)
     }),
 ];
 
@@ -89,6 +94,9 @@ pub struct SecurityView {
     prompts: Vec<Prompt>,
     /// Live strength and confirmation checks on the new password.
     check: ui::MasterPasswordCheck,
+    /// The "Use this vault on this Mac" prompt was showing at the last state change: it
+    /// takes the focus when it appears (it is opened from the main window's strip).
+    use_prompt_shown: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -119,15 +127,24 @@ impl SecurityView {
                 }
             }),
             cx.observe_in(&state, window, |this, state, window, cx| {
-                let (form, visible, unlocked) = {
+                let (form, visible, unlocked, use_confirmed) = {
                     let s = state.read(cx);
                     (
                         s.security.form,
                         s.settings_open && s.settings_tab == SECURITY_TAB,
                         !s.locked,
+                        s.security.use_confirmed,
                     )
                 };
                 let form = form.filter(|_| visible);
+                let use_prompt = form == Some(SecurityForm::UseThisVault) && use_confirmed;
+                if use_prompt
+                    && !std::mem::replace(&mut this.use_prompt_shown, true)
+                    && let Some(input) = this.prompt(SecurityForm::UseThisVault)
+                {
+                    ui::focus_input(input, window, cx);
+                }
+                this.use_prompt_shown = use_prompt;
                 if form != Some(SecurityForm::ChangePassword) {
                     this.clear_change_form(window, cx);
                 }
@@ -160,6 +177,7 @@ impl SecurityView {
             confirm,
             prompts,
             check: ui::MasterPasswordCheck::default(),
+            use_prompt_shown: false,
             _subscriptions: subscriptions,
         }
     }
@@ -365,10 +383,7 @@ impl SecurityView {
     fn touch_id_row(&self, cx: &mut Context<Self>) -> SectionRow {
         let s = self.state.read(cx);
         let enabled = s.touch_enabled();
-        let stale = s
-            .vault_id
-            .and_then(|id| s.settings.touch_id.get(&id))
-            .is_some_and(|p| p.stale);
+        let stale = s.touch_stale();
         let blocker = s.touch_enable_blocker();
         let busy = s.busy;
         let disabling = s.security.form == Some(SecurityForm::DisableTouchId);
@@ -447,6 +462,103 @@ impl SecurityView {
                     ),
             );
         (touch_row, Some(prompt.into_any_element()))
+    }
+
+    /// The "Use this vault on this Mac" row (L-39), shown while the vault is foreign to this
+    /// Mac's saved settings: its caption is the strip's text; the button opens the danger
+    /// confirm (an older file) or straight the password prompt.
+    fn use_vault_row(&self, cx: &mut Context<Self>) -> Option<SectionRow> {
+        let s = self.state.read(cx);
+        let open = s.security.form == Some(SecurityForm::UseThisVault);
+        let strip_up = s.foreign_strip();
+        if strip_up.is_none() && !open {
+            return None;
+        }
+        let busy = s.busy;
+        let working = busy == Some(Busy::UsingThisVault);
+        let confirmed = s.security.use_confirmed;
+        let error = s.security.error.clone().filter(|_| open);
+        let confirm_text = s.use_confirm_message();
+        let button = Button::new("use-vault")
+            .small()
+            .label(format!("{USE_THIS_VAULT}\u{2026}"))
+            .disabled(busy.is_some() || open)
+            .clickable_when(!(busy.is_some() || open))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.state.update(cx, |s, cx| s.request_use_this_vault(cx))
+            }));
+        let row = row(
+            USE_THIS_VAULT,
+            strip_up.map(|f| f.message().to_owned()),
+            button.into_any_element(),
+            cx,
+        );
+        if !open {
+            return Some((row, None));
+        }
+        let cancel = |id: &'static str, cx: &mut Context<Self>| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .label("Cancel")
+                .disabled(working)
+                .clickable_when(!working)
+                .on_click(cx.listener(|this, _, w, cx| this.open(None, w, cx)))
+        };
+        let form = if !confirmed {
+            // Always the danger confirm first (owner decision 2026-11-30).
+            strip(true, cx)
+                .child(
+                    div()
+                        .text_sm()
+                        .debug_selector(|| "use-vault-confirm".into())
+                        .child(confirm_text),
+                )
+                .child(
+                    ui::h_flex()
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(cancel("use-vault-confirm-cancel", cx))
+                        .child(
+                            Button::new("use-vault-old-file")
+                                .danger()
+                                .small()
+                                .label(USE_OLD_FILE)
+                                .clickable()
+                                .debug_selector(|| "use-vault-old-file".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| s.confirm_use_old_file(cx))
+                                })),
+                        ),
+                )
+        } else {
+            ui::refuse_plain_copy(strip(false, cx))
+                .child(div().text_sm().child(USE_THIS_VAULT_PROMPT))
+                .children(
+                    self.prompt(SecurityForm::UseThisVault)
+                        .map(|i| ui::input(i).small().mask_toggle()),
+                )
+                .children(error_line(error, cx))
+                .child(
+                    ui::h_flex()
+                        .gap(px(8.))
+                        .justify_end()
+                        .child(cancel("use-vault-cancel", cx))
+                        .child(
+                            Button::new("use-vault-submit")
+                                .primary()
+                                .small()
+                                .label("Use This Vault")
+                                .loading(working)
+                                .clickable_when(!working)
+                                .debug_selector(|| "use-vault-submit".into())
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.submit_prompt(SecurityForm::UseThisVault, w, cx)
+                                })),
+                        ),
+                )
+        };
+        Some((row, Some(form.into_any_element())))
     }
 
     fn change_form(
@@ -621,6 +733,7 @@ impl SecurityView {
 
 impl Render for SecurityView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let use_vault_row = self.use_vault_row(cx);
         let touch_row = self.touch_id_row(cx);
         let s = self.state.read(cx);
         if s.locked || s.vault_path.is_none() {
@@ -729,7 +842,8 @@ impl Render for SecurityView {
             )
             .into_any_element()
         });
-        let rows = vec![
+        let mut rows: Vec<SectionRow> = use_vault_row.into_iter().collect();
+        rows.extend([
             touch_row,
             (
                 row(
@@ -752,7 +866,7 @@ impl Render for SecurityView {
                 ),
                 recalibrate_form,
             ),
-        ];
+        ]);
         let mut body = ui::v_flex()
             .child(section("security", rows, cx))
             .child(div().pt(px(8.)).child(disclosure));
@@ -1052,17 +1166,72 @@ mod tests {
     fn password_prompts_refuse_plain_copy(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, view, mut vcx) = window(dir.path(), cx);
-        state.update(&mut vcx, |s, cx| s.toggle_security_advanced(cx));
+        state.update(&mut vcx, |s, cx| {
+            s.toggle_security_advanced(cx);
+            // "Use this vault on this Mac" past its confirm: the prompt is showing.
+            s.security.use_confirmed = true;
+        });
         for form in [
             SecurityForm::DisableTouchId,
             SecurityForm::Recalibrate,
             SecurityForm::RotateKey,
+            SecurityForm::UseThisVault,
         ] {
             vcx.update(|w, cx| view.update(cx, |v, cx| v.open(Some(form), w, cx)));
             vcx.run_until_parked();
             let input = view.read_with(&vcx, |v, _| v.prompt(form).unwrap().clone());
             ui::assert_revealed_copy_refused(&input, &mut vcx);
         }
+    }
+
+    /// L-39 "Use this vault on this Mac" in the Security tab: for an older file the danger
+    /// confirm first, then the shared single-password prompt, focused; the right password
+    /// makes this vault the owner and the row goes.
+    #[gpui::test]
+    fn use_this_vault_confirm_then_prompt(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            let id = s.vault_id.unwrap();
+            let other = crate::state::LocalSession {
+                tag: crate::state::LocalTag([0x5a; 32]),
+                epoch: 2,
+            };
+            s.settings.stale_vaults.insert(
+                id,
+                crate::state::Tagged::new(other, crate::state::StaleMark {}),
+            );
+            assert!(s.foreign_strip().unwrap().rollback);
+            s.request_use_this_vault(cx);
+        });
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(shown("use-vault-confirm", &mut vcx));
+        assert!(!shown("use-vault-submit", &mut vcx));
+        click("use-vault-old-file", &mut vcx);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(shown("use-vault-submit", &mut vcx));
+        let input = view.read_with(&vcx, |v, _| {
+            v.prompt(SecurityForm::UseThisVault).unwrap().clone()
+        });
+        assert!(
+            vcx.update(|w, cx| { gpui::Focusable::focus_handle(input.read(cx), cx).is_focused(w) })
+        );
+        vcx.simulate_input(PW);
+        click("use-vault-submit", &mut vcx);
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| {
+            assert!(s.foreign_strip().is_none());
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "This Mac now uses this vault."
+            );
+            assert_eq!(s.security.form, None);
+        });
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(!shown("use-vault-confirm", &mut vcx));
     }
 
     /// "Copy diagnostics" sits below Encryption strength at the bottom of the tab; a

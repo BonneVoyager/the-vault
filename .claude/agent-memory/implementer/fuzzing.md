@@ -20,3 +20,10 @@ Gotchas (2026-11-17):
 - `cargo fuzz cmin` renames every file to a content hash and may drop named seeds; copy fixtures back.
 - Seed generators belong outside the repo (/tmp crate with a path dep on vault-core).
 - Baseline 2026-11-17 (2 targets in parallel): ~4.7k-7.8k exec/s, no crashes in 90/120 s runs.
+
+2026-11-30 (format 4): vault_unlock_key patches v3-basic AND v4-basic with the same input (keys via
+OnceLock unlock + export_vault_key); vault_parse tries v2-basic and v4-basic keys; inner_payload
+uses public `format::decode_manifest_for(version, plain)` for 1..=FORMAT_VERSION; seed.rs rebuilds
+manifest seeds from `VaultFile::parse` + public `record_hash`/`item_record_digest` +
+`encode_manifest_entries`. 120 s parallel runs: parse ~8.3k, unlock_key ~2.6k, inner ~4.8k exec/s.
+Pre-existing clippy lint: vault_unlock_key `chunks_exact(3)` (as_chunks).

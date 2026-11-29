@@ -52,6 +52,24 @@ pub fn stamped_v1_bytes() -> Vec<u8> {
     bytes
 }
 
+/// A **version 3** vault: the committed `v3-basic.vault` (two items stamped `T0 + 120`, a
+/// header stamped at creation, no unknown keys) unlocked as `device()`. `create` makes
+/// version 4 vaults since 2026-11-30 and nothing moves a vault down, so this is where the
+/// tests get the previous version from; a plain save keeps it at 3.
+pub fn v3_vault() -> UnlockedVault {
+    let mut v = unlock(include_bytes!("../fixtures/v3-basic.vault")).expect("v3-basic opens");
+    assert_eq!(v.header().format_version, 3);
+    v.set_device_id(device());
+    v
+}
+
+/// `bytes` with the prefix version replaced by `version`, nothing else touched.
+pub fn relabel(bytes: &[u8], version: u16) -> Vec<u8> {
+    let mut out = bytes.to_vec();
+    out[4..6].copy_from_slice(&version.to_be_bytes());
+    out
+}
+
 pub fn secret(s: impl Into<String>) -> SecretString {
     SecretString::new(s.into())
 }
@@ -508,7 +526,7 @@ impl RawFile {
     pub fn sealed_spelled(&self, key: &[u8; 32], seed: u64) -> Option<Vec<u8>> {
         use ciborium::Value;
         let parsed = VaultFile::parse(&self.to_bytes_spelled(seed)).ok()?;
-        let (nonce, ct) = seal_manifest(key, &parsed);
+        let (nonce, ct) = seal_manifest(key, &parsed, |_| ());
         let mut sealed = self.clone();
         let Some(Value::Map(manifest)) = sealed.body.last_mut() else {
             panic!("manifest record");
@@ -612,8 +630,8 @@ pub fn with_record_keys(
 /// [`rewrite`] by a writer that holds the vault key: `edit` is applied to the parsed file
 /// and the manifest is sealed again over the result, so whatever plaintext the file's
 /// version binds through the manifest (01 §4: the header digest, from version 3 the digest
-/// of each record's unknown keys and of the manifest record's own) is vouched for. Item
-/// ciphertexts are untouched. This is how the tests obtain plaintext keys that are *bound*,
+/// of each record's unknown keys and of the manifest record's own, from version 4 the hash
+/// of each record's stored bytes) is vouched for. Item ciphertexts are untouched. This is how the tests obtain plaintext keys that are *bound*,
 /// as opposed to planted by a plain [`rewrite`].
 pub fn rewrite_with_key(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<u8> {
     reseal(&manifest_key(bytes), bytes, edit)
@@ -626,15 +644,36 @@ pub fn rewrite_with_key(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<
 pub fn reseal(key: &[u8; 32], bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<u8> {
     let mut file = VaultFile::parse(bytes).expect("parse for rewrite");
     edit(&mut file);
-    let (nonce, ct) = seal_manifest(key, &file);
+    let (nonce, ct) = seal_manifest(key, &file, |_| ());
+    file.manifest.nonce = nonce;
+    file.manifest.ct = ct;
+    file.to_bytes()
+}
+
+/// `bytes` with its manifest sealed again by a key holder over **entries of the caller's
+/// choosing**: `edit` gets the entries this file's version calls for (sorted by id) and may
+/// change their shape or content. The file itself is untouched. This is the manifest a
+/// buggy or hostile writer *with the vault key* would produce, the only way a manifest
+/// whose entries do not fit the file's version comes about (01 §4: `Malformed`).
+pub fn reseal_entries(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut Vec<vault_core::format::ManifestEntry>),
+) -> Vec<u8> {
+    let mut file = VaultFile::parse(bytes).expect("parse for rewrite");
+    let (nonce, ct) = seal_manifest(&manifest_key(bytes), &file, edit);
     file.manifest.nonce = nonce;
     file.manifest.ct = ct;
     file.to_bytes()
 }
 
 /// A fresh `(nonce, ct)` for the manifest record of `file`, sealed under `key` over what
-/// the file's version binds (01 §4), computed from `file` as parsed.
-fn seal_manifest(key: &[u8; 32], file: &VaultFile) -> ([u8; 24], Vec<u8>) {
+/// the file's version binds (01 §4), computed from `file` as parsed; `edit` may then
+/// change the entries ([`reseal_entries`]).
+fn seal_manifest(
+    key: &[u8; 32],
+    file: &VaultFile,
+    edit: impl FnOnce(&mut Vec<vault_core::format::ManifestEntry>),
+) -> ([u8; 24], Vec<u8>) {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format::{self, ManifestEntry};
 
@@ -645,14 +684,16 @@ fn seal_manifest(key: &[u8; 32], file: &VaultFile) -> ([u8; 24], Vec<u8>) {
         .map(|r| ManifestEntry {
             id: r.id,
             modified_at: r.modified_at,
+            record_hash: format::record_hash(version, &r.nonce, &r.ct),
             extras_digest: format::item_record_digest(version, &r.extras),
         })
         .collect();
     entries.sort_by_key(|e| e.id);
+    edit(&mut entries);
     let aad = format::manifest_aad(
         version,
         file.header.vault_id,
-        u32::try_from(entries.len()).unwrap(),
+        u32::try_from(file.items.len()).unwrap(),
         file.header.digest().as_ref(),
         format::manifest_record_digest(version, &file.manifest.extras).as_ref(),
     );
@@ -673,13 +714,38 @@ fn seal_manifest(key: &[u8; 32], file: &VaultFile) -> ([u8; 24], Vec<u8>) {
 
 /// The `manifest_key` of the vault in `bytes` (01 §3: HKDF-SHA256 of the vault key, salt
 /// `vault_id`, info `vault/manifest/v1`), for the test-side writer and reader of manifests.
-/// The vault key comes out of an enclave slot added to a throwaway copy under a KEK chosen
-/// here, which is the public API's own way for a KEK holder to reach it.
 pub fn manifest_key(bytes: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    let vault_id = VaultFile::parse(bytes)
+        .expect("file parses")
+        .header
+        .vault_id;
+    hkdf_of(
+        &vault_key_with(bytes, &pw()),
+        vault_id,
+        b"vault/manifest/v1",
+    )
+}
+
+/// `HKDF-SHA256(ikm = vault_key, salt = vault_id, info)`, 32 bytes (01 §3), computed with
+/// the `hkdf` crate directly.
+pub fn hkdf_of(vault_key: &[u8; 32], vault_id: Uuid, info: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    hkdf::Hkdf::<sha2::Sha256>::new(Some(vault_id.as_bytes()), vault_key)
+        .expand(info, out.as_mut())
+        .expect("32 bytes");
+    out
+}
+
+/// The vault key of the file in `bytes`, which `password` opens. It comes out of an
+/// enclave slot added to a throwaway copy under a KEK chosen here, which is the public
+/// API's own way for a KEK holder to reach it.
+pub fn vault_key_with(bytes: &[u8], password: &SecretString) -> zeroize::Zeroizing<[u8; 32]> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 
     let kek = vault_core::SecretVec::new(vec![0x4B; 32]);
-    let mut probe = unlock(bytes).expect("file opens");
+    let mut probe = LockedVault::parse(bytes)
+        .and_then(|l| l.unlock(password))
+        .expect("file opens");
     let slot_id = probe.add_enclave_slot(&kek, 1);
     let header = probe.header();
     let slot = header
@@ -703,15 +769,13 @@ pub fn manifest_key(bytes: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
             .expect("slot unwraps"),
     );
     let mut key = zeroize::Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<sha2::Sha256>::new(Some(header.vault_id.as_bytes()), &vault_key)
-        .expand(b"vault/manifest/v1", key.as_mut())
-        .expect("32 bytes");
+    key.copy_from_slice(&vault_key);
     key
 }
 
-/// The decrypted manifest entries of the file in `bytes` (`key` from [`manifest_key`]): a
-/// third element (`extras_digest`) is present iff the manifest vouches for record-level
-/// unknown keys of that record (01 §4, version 3).
+/// The decrypted manifest entries of the file in `bytes` (`key` from [`manifest_key`]):
+/// `extras_digest` is present iff the manifest vouches for record-level unknown keys of
+/// that record (01 §4, from version 3), `record_hash` in every entry from version 4 on.
 pub fn manifest_entries(key: &[u8; 32], bytes: &[u8]) -> Vec<vault_core::format::ManifestEntry> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format;
@@ -735,7 +799,7 @@ pub fn manifest_entries(key: &[u8; 32], bytes: &[u8]) -> Vec<vault_core::format:
             },
         )
         .expect("manifest opens");
-    format::decode_manifest(&plain).expect("manifest decodes")
+    format::decode_manifest_for(version, &plain).expect("manifest decodes")
 }
 
 /// The record-level unknown keys `v` writes for item `id`, as `(name, integer)` pairs in
@@ -753,4 +817,83 @@ pub fn record_keys(v: &UnlockedVault, id: Uuid) -> Vec<(String, u64)> {
             )
         })
         .collect()
+}
+
+/// What a build **from before format version 4** leaves when it rotates the key of the
+/// file in `bytes` (below version 4; `old` opens it): a fresh vault key, every record
+/// sealed again under it, one `password` slot wrapping it under the KEK of `new` with
+/// `kdf`, the header stamped `stamp` by `device`, and the file's version unchanged, so no
+/// `key_epoch`. Pass the file's own password and KDF parameters for a plain
+/// `rotate_vault_key`, other ones for a password change with rotation.
+///
+/// This build's own rotation moves such a vault to version 4 (security review of format 4,
+/// W1), so files like this come only from older builds; the writer here follows 01 §2 to
+/// §4 with the RustCrypto crates directly. `new` must be ASCII (NFC is then the identity).
+pub fn rotated_by_an_older_build(
+    bytes: &[u8],
+    old: &SecretString,
+    new: &str,
+    kdf: KdfParams,
+    stamp: u64,
+    device: Uuid,
+) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use rand::RngCore;
+    use vault_core::format;
+
+    let seal = |key: &[u8; 32], aad: &[u8], msg: &[u8]| -> ([u8; 24], Vec<u8>) {
+        let mut nonce = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
+            .unwrap()
+            .encrypt(
+                chacha20poly1305::XNonce::from_slice(&nonce),
+                Payload { msg, aad },
+            )
+            .expect("seals");
+        (nonce, ct)
+    };
+    let open = LockedVault::parse(bytes)
+        .and_then(|l| l.unlock(old))
+        .expect("the old password opens the file");
+    let (version, vault_id) = (open.header().format_version, open.vault_id());
+    assert!(version < 4, "an older build never wrote version {version}");
+    assert!(new.is_ascii());
+
+    let mut vault_key = zeroize::Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng.fill_bytes(vault_key.as_mut());
+    let mut kek = zeroize::Zeroizing::new([0u8; 32]);
+    let params = argon2::Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32)).unwrap();
+    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
+        .hash_password_into(new.as_bytes(), &kdf.salt, kek.as_mut())
+        .expect("argon2id");
+    let slot_id = Uuid::new_v4();
+    let kind = vault_core::SlotKind::Password;
+    let (nonce, wrapped) = seal(
+        &kek,
+        &format::slot_aad(version, vault_id, slot_id, &kind),
+        vault_key.as_ref(),
+    );
+    let slot = vault_core::Slot::Key(vault_core::KeySlot {
+        id: slot_id,
+        kind,
+        nonce,
+        wrapped_key: wrapped.try_into().expect("48 bytes"),
+        created_at: 0,
+        extras: Vec::new(),
+    });
+    let item_key = hkdf_of(&vault_key, vault_id, b"vault/item/v1");
+    let manifest_key = hkdf_of(&vault_key, vault_id, b"vault/manifest/v1");
+    reseal(&manifest_key, bytes, |file| {
+        for record in &mut file.items {
+            let item = open.get(record.id).expect("every record is an item");
+            let plain = format::encode_item_plain(item);
+            let aad = format::item_aad(version, vault_id, record.id, record.modified_at);
+            (record.nonce, record.ct) = seal(&item_key, &aad, &plain);
+        }
+        file.header.slots = vec![slot];
+        file.header.kdf = kdf;
+        file.header.slots_modified_at = Some(stamp);
+        file.header.slots_device_id = Some(device);
+    })
 }

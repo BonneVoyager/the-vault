@@ -488,7 +488,11 @@ const STALE: &str = "stale-banner";
 fn flag_stale(state: &gpui::Entity<AppState>, vcx: &mut VisualTestContext) {
     state.update(vcx, |s, cx| {
         let id = s.vault_id.unwrap();
-        s.settings.stale_vaults.insert(id);
+        let tag = s.local_session().unwrap();
+        s.settings.stale_vaults.insert(
+            id,
+            crate::state::Tagged::new(tag, crate::state::StaleMark {}),
+        );
         cx.notify();
     });
     frame(vcx);
@@ -632,4 +636,200 @@ fn stacked_strips_follow_the_search_row_at_the_largest_text_size(cx: &mut TestAp
         stale.bottom()
     ));
     assert_eq!(bounds("list-search", &mut vcx), search);
+}
+
+const FOREIGN: &str = "foreign-banner";
+
+/// Makes the open session foreign (L-39): a `kdf_seen` entry of another file with this
+/// vault's id, at `epoch`.
+fn make_foreign(state: &gpui::Entity<AppState>, epoch: u64, vcx: &mut VisualTestContext) {
+    state.update(vcx, |s, cx| {
+        let id = s.vault_id.unwrap();
+        let other = crate::state::LocalSession {
+            tag: crate::state::LocalTag([0x5a; 32]),
+            epoch,
+        };
+        s.settings.kdf_seen.insert(
+            id,
+            crate::state::Tagged::new(
+                other,
+                crate::state::KdfSeen {
+                    m_cost_kib: 8,
+                    t_cost: 1,
+                    p_cost: 1,
+                },
+            ),
+        );
+        cx.notify();
+    });
+    frame(vcx);
+}
+
+/// The foreign-vault strip (L-39): warning, in the shared strip geometry, stacked
+/// save-blocked, foreign, stale; both links work; gone while locked.
+#[gpui::test]
+fn foreign_strip_order_links_and_lock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    vcx.simulate_resize(size(px(900.), px(640.)));
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(FOREIGN).is_none(), "an owning session");
+    // The stale flag first (written while this session still owned every entry).
+    flag_stale(&state, &mut vcx);
+    make_foreign(&state, 0, &mut vcx);
+    let foreign = bounds(FOREIGN, &mut vcx);
+    assert!(near(foreign.top(), px(ui::TOP_BAND_HEIGHT)), "{foreign:?}");
+    assert!(near(foreign.right(), px(900.)));
+    assert!(foreign.contains(&bounds("foreign-message", &mut vcx).center()));
+    state.read_with(&vcx, |s, _| {
+        assert_eq!(
+            s.foreign_strip().unwrap().message(),
+            "This Mac's saved settings are for a different version of this vault. If you \
+             replaced the vault key on another device, choose Use this vault on this Mac."
+        );
+    });
+
+    // All three: save-blocked, then foreign, then stale; content under all of them.
+    refuse_for_size(&state, &mut vcx);
+    let blocked = bounds(BANNER, &mut vcx);
+    let foreign = bounds(FOREIGN, &mut vcx);
+    let stale = bounds(STALE, &mut vcx);
+    assert!(near(blocked.top(), px(ui::TOP_BAND_HEIGHT)));
+    assert!(
+        near(foreign.top(), blocked.bottom()),
+        "{foreign:?} vs {blocked:?}"
+    );
+    assert!(
+        near(stale.top(), foreign.bottom()),
+        "{stale:?} vs {foreign:?}"
+    );
+    assert!(near(blocked.left(), foreign.left()) && near(foreign.right(), stale.right()));
+    assert!(near(bounds("item-list", &mut vcx).top(), stale.bottom()));
+    assert!(near(
+        bounds("detail-column", &mut vcx).top(),
+        stale.bottom()
+    ));
+
+    // "Show backups": the Sync & Backup tab, the strip stays.
+    let link = bounds("foreign-show-backups", &mut vcx);
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    frame(&mut vcx);
+    state.update(&mut vcx, |s, cx| {
+        assert!(s.settings_open && s.settings_tab == crate::state::SYNC_TAB);
+        s.open_settings(false, cx);
+    });
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(FOREIGN).is_some());
+
+    // "Use this vault on this Mac": Settings ▸ Security with the password prompt.
+    assert_eq!(crate::state::USE_THIS_VAULT, "Use this vault on this Mac");
+    let link = bounds("foreign-use-vault", &mut vcx);
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    frame(&mut vcx);
+    state.update(&mut vcx, |s, cx| {
+        assert!(s.settings_open && s.settings_tab == crate::state::SECURITY_TAB);
+        assert_eq!(
+            s.security.form,
+            Some(crate::state::SecurityForm::UseThisVault)
+        );
+        assert!(
+            !s.security.use_confirmed,
+            "the confirm comes first in every case"
+        );
+        assert_eq!(
+            s.use_confirm_message(),
+            "Use this file as the vault this Mac remembers? It may be your vault after its key \
+             was replaced on another device, an older copy of it, or a different file with the \
+             same identity. Touch ID will need to be enabled again."
+        );
+        s.open_settings(false, cx);
+    });
+
+    state.update(&mut vcx, |s, cx| s.lock(cx));
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(FOREIGN).is_none(), "locked");
+}
+
+/// The rollback wording when the stored epoch is higher; the action then opens the danger
+/// confirm first.
+#[gpui::test]
+fn foreign_strip_rollback_wording(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    make_foreign(&state, 3, &mut vcx);
+    assert!(vcx.debug_bounds(FOREIGN).is_some());
+    state.update(&mut vcx, |s, cx| {
+        let strip = s.foreign_strip().unwrap();
+        assert!(strip.rollback);
+        assert_eq!(
+            strip.message(),
+            "This vault file is from before the newest vault key this Mac has seen for it. It \
+             may be an old copy."
+        );
+        s.request_use_this_vault(cx);
+        assert!(!s.security.use_confirmed, "the danger confirm comes first");
+        assert_eq!(
+            s.use_confirm_message(),
+            "This Mac has seen a newer vault key for this vault. Use this file as the vault \
+             this Mac remembers? It may be your vault after its key was replaced on another \
+             device, an older copy of it, or a different file with the same identity. Touch ID \
+             will need to be enabled again."
+        );
+    });
+}
+
+/// Both links are Tab stops in the window's order: Tab from the first reaches the second,
+/// Shift-Tab goes back, and Tab from the search field reaches them.
+#[gpui::test]
+fn foreign_strip_links_are_tab_stops(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, main, mut vcx) = open(true, dir.path(), cx);
+    make_foreign(&state, 0, &mut vcx);
+    let [backups, use_vault] = vcx.update(|_, cx| main.read(cx).foreign_focus.clone());
+    let focused =
+        |h: &gpui::FocusHandle, vcx: &mut VisualTestContext| vcx.update(|w, _| h.is_focused(w));
+    let tab = |keys: &str, vcx: &mut VisualTestContext| {
+        vcx.simulate_keystrokes(keys);
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+    };
+    // From the search field, Tab reaches the strip's first link.
+    vcx.update(|w, cx| {
+        let search = main.read(cx).search.clone();
+        ui::focus_input(&search, w, cx);
+    });
+    frame(&mut vcx);
+    let mut reached = false;
+    for _ in 0..40 {
+        tab("tab", &mut vcx);
+        if focused(&backups, &mut vcx) {
+            reached = true;
+            break;
+        }
+    }
+    assert!(reached, "Tab reaches \"Show backups\"");
+    tab("tab", &mut vcx);
+    assert!(
+        focused(&use_vault, &mut vcx),
+        "then \"Use this vault on this Mac\""
+    );
+    tab("shift-tab", &mut vcx);
+    assert!(focused(&backups, &mut vcx));
+    // Space on the focused link runs it.
+    tab("tab", &mut vcx);
+    assert!(focused(&use_vault, &mut vcx));
+    let keystroke = gpui::Keystroke::parse("space").unwrap();
+    vcx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    vcx.simulate_event(gpui::KeyUpEvent { keystroke });
+    vcx.run_until_parked();
+    state.read_with(&vcx, |s, _| {
+        assert_eq!(
+            s.security.form,
+            Some(crate::state::SecurityForm::UseThisVault)
+        );
+    });
 }

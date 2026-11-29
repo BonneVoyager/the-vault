@@ -421,7 +421,8 @@ fn rp01_repair_cases() {
     {
         let (_d, pkg, mut a) = setup("r3");
         let mut b = std::fs::read(primary(&pkg)).unwrap();
-        b[4..6].copy_from_slice(&4u16.to_be_bytes());
+        // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+        b[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
         std::fs::write(primary(&pkg), &b).unwrap();
         plant_backups_file(&pkg);
         let r = a.s.repair_package();
@@ -542,7 +543,17 @@ fn retention_with_forgeries(forge: bool) -> (BTreeSet<String>, usize, Vec<String
     }
     a.s.backup_now().unwrap();
     let after: BTreeSet<String> = ls(&bd).into_iter().collect();
-    let kept: BTreeSet<String> = names.intersection(&after).cloned().collect();
+    // 2026-11-30 (ledger flake, not a product change): the control and the forged run are two
+    // setups whose file names come from their own `now`; when a second boundary fell between
+    // them every name differed and the comparison reported "lost" snapshots. Kept snapshots are
+    // identified by their age instead (same ages in both runs).
+    let kept: BTreeSet<String> = ages
+        .iter()
+        .rev()
+        .zip(&snaps)
+        .filter(|(_, (n, _))| names.contains(n) && after.contains(n))
+        .map(|(age, _)| format!("age {}d", age / DAY))
+        .collect();
     let forged_kept = forged_names.iter().filter(|n| after.contains(*n)).count();
     (kept, forged_kept, forged_names)
 }

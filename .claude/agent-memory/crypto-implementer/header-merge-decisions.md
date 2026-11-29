@@ -142,3 +142,5 @@ produced via the API then spliced — tolerated because the file is unstamped) a
 device/snapshot opens with `unlock_with_kek`; `change_password` + password `dup()` had cost
 ~290 s. `Sim::apply` also asserts a merge never lowers `slots_stamp()`. Coordinator review 2026-11-27: SHIP; vault-sync
 follow-up assigned elsewhere.
+
+**2026-11-29 update (format version 4):** the winner tuple is now `(format_version, key_epoch, slots_stamp, slots_device_id, slots_canonical_bytes)` and adoption copies `key_epoch`; "a later local slot change undoes a remote rotation" holds only below version 4. See [[v4-format-decisions]].

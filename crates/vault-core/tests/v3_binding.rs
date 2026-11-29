@@ -4,7 +4,13 @@
 //! keys, and each manifest entry carries a digest of its item record's unknown plaintext
 //! keys. A by-hand edit anywhere in the plaintext is therefore `Tampered(Manifest)` (header,
 //! manifest record) or `Tampered(Item(id))` (item record). Version 1 and 2 files keep the
-//! v1.1 binding until `upgrade_format` moves them to 3.
+//! v1.1 binding until `upgrade_format` moves them up.
+//!
+//! Since 2026-11-30 new vaults are version 4, which binds everything version 3 binds the
+//! same way (and each record's bytes on top, `tests/v4_binding.rs`). The tests here
+//! therefore run on a fresh file of the current version **and** on the committed version 3
+//! fixtures (or a version 3 file saved by this build, [`saved_v3_bytes`]), so the version 3
+//! tamper map stays pinned on real version 3 files.
 
 mod common;
 
@@ -33,26 +39,37 @@ fn item(id: Uuid) -> VaultError {
     VaultError::Tampered(TamperKind::Item(id))
 }
 
-/// A fresh (version 3) vault with three items, saved.
-fn fresh_v3_bytes() -> Vec<u8> {
+/// A fresh vault (the current version, which binds all that version 3 binds) with three
+/// items, saved.
+fn fresh_bytes() -> Vec<u8> {
     let mut v = new_vault();
     populate(&mut v, 3);
     let bytes = v.serialize();
-    assert_eq!(&bytes[4..6], &[0, 3]);
+    assert_eq!(&bytes[4..6], &FORMAT_VERSION.to_be_bytes());
+    bytes
+}
+
+/// A **version 3** file saved by this build: `v3-basic` with three more items.
+fn saved_v3_bytes() -> Vec<u8> {
+    let mut v = v3_vault();
+    populate(&mut v, 3);
+    let bytes = v.serialize();
+    assert_eq!(&bytes[4..6], &[0, 3], "a plain save keeps version 3");
     bytes
 }
 
 #[test]
 fn version_constants() {
-    assert_eq!(FORMAT_VERSION, 3);
+    assert_eq!(FORMAT_VERSION, 4);
     assert_eq!(PLAINTEXT_BINDING_VERSION, 3);
-    assert_eq!(new_vault().header().format_version, 3);
+    assert_eq!(new_vault().header().format_version, FORMAT_VERSION);
 }
 
 #[test]
 fn tampered_header_created_at_is_tampered_manifest() {
     for (name, bytes) in [
-        ("fresh", fresh_v3_bytes()),
+        ("fresh", fresh_bytes()),
+        ("saved v3", saved_v3_bytes()),
         ("v3-basic", V3_BASIC.to_vec()),
         ("v3-meta", V3_META.to_vec()),
     ] {
@@ -75,7 +92,8 @@ fn tampered_header_created_at_is_tampered_manifest() {
 #[test]
 fn injected_altered_or_removed_unknown_header_key_is_tampered_manifest() {
     for (name, bytes) in [
-        ("fresh", fresh_v3_bytes()),
+        ("fresh", fresh_bytes()),
+        ("saved v3", saved_v3_bytes()),
         ("v3-basic", V3_BASIC.to_vec()),
         ("v3-meta", V3_META.to_vec()),
     ] {
@@ -113,31 +131,36 @@ fn injected_altered_or_removed_unknown_header_key_is_tampered_manifest() {
 
 #[test]
 fn stripping_or_moving_the_header_stamp_in_a_v3_file_is_tampered_manifest() {
-    let bytes = fresh_v3_bytes();
-    let stripped = rewrite(&bytes, |f| {
-        f.header.slots_modified_at = None;
-        f.header.slots_device_id = None;
-    });
-    assert!(
-        VaultFile::parse(&stripped)
-            .unwrap()
-            .header
-            .digest()
-            .is_some(),
-        "version 3 is digest-bound even without a stamp, so the strip cannot evade the check"
-    );
-    assert_eq!(unlock(&stripped).unwrap_err(), manifest());
-    let raised = rewrite(&bytes, |f| {
-        f.header.slots_modified_at = Some(f.header.slots_modified_at.unwrap() + 1);
-    });
-    assert_eq!(unlock(&raised).unwrap_err(), manifest());
-    let other_device = rewrite(&bytes, |f| f.header.slots_device_id = Some(Uuid::nil()));
-    assert_eq!(unlock(&other_device).unwrap_err(), manifest());
+    for (name, bytes) in [("fresh", fresh_bytes()), ("saved v3", saved_v3_bytes())] {
+        let stripped = rewrite(&bytes, |f| {
+            f.header.slots_modified_at = None;
+            f.header.slots_device_id = None;
+        });
+        assert!(
+            VaultFile::parse(&stripped)
+                .unwrap()
+                .header
+                .digest()
+                .is_some(),
+            "version 3 is digest-bound even without a stamp, so the strip cannot evade the check"
+        );
+        assert_eq!(unlock(&stripped).unwrap_err(), manifest(), "{name}");
+        let raised = rewrite(&bytes, |f| {
+            f.header.slots_modified_at = Some(f.header.slots_modified_at.unwrap() + 1);
+        });
+        assert_eq!(unlock(&raised).unwrap_err(), manifest(), "{name}");
+        let other_device = rewrite(&bytes, |f| f.header.slots_device_id = Some(Uuid::nil()));
+        assert_eq!(unlock(&other_device).unwrap_err(), manifest(), "{name}");
+    }
 }
 
 #[test]
 fn injected_unknown_item_record_key_is_tampered_item_naming_that_record() {
-    for (name, bytes) in [("fresh", fresh_v3_bytes()), ("v3-basic", V3_BASIC.to_vec())] {
+    for (name, bytes) in [
+        ("fresh", fresh_bytes()),
+        ("saved v3", saved_v3_bytes()),
+        ("v3-basic", V3_BASIC.to_vec()),
+    ] {
         let file = VaultFile::parse(&bytes).unwrap();
         assert!(file.items.len() >= 2);
         assert!(file.items.iter().all(|r| r.extras.is_empty()));
@@ -196,22 +219,31 @@ fn altered_or_removed_unknown_item_record_key_is_tampered_item() {
 
     // A dropped record is still Manifest (the pair check runs first), and a flipped
     // ciphertext byte is still the record's own tag failure (02 guarantee 4).
-    let bytes = fresh_v3_bytes();
-    let file = VaultFile::parse(&bytes).unwrap();
-    let dropped = rewrite(&bytes, |f| {
-        f.items.remove(1);
-    });
-    assert_eq!(unlock(&dropped).unwrap_err(), manifest());
-    let flipped = rewrite(&bytes, |f| {
-        f.items[1].ct[0] ^= 1;
-        f.items[1].extras.push((t("x"), Value::Null));
-    });
-    assert_eq!(unlock(&flipped).unwrap_err(), item(file.items[1].id));
+    for (name, bytes) in [("fresh", fresh_bytes()), ("saved v3", saved_v3_bytes())] {
+        let file = VaultFile::parse(&bytes).unwrap();
+        let dropped = rewrite(&bytes, |f| {
+            f.items.remove(1);
+        });
+        assert_eq!(unlock(&dropped).unwrap_err(), manifest(), "{name}");
+        let flipped = rewrite(&bytes, |f| {
+            f.items[1].ct[0] ^= 1;
+            f.items[1].extras.push((t("x"), Value::Null));
+        });
+        assert_eq!(
+            unlock(&flipped).unwrap_err(),
+            item(file.items[1].id),
+            "{name}"
+        );
+    }
 }
 
 #[test]
 fn injected_altered_or_removed_unknown_manifest_record_key_is_tampered_manifest() {
-    for (name, bytes) in [("fresh", fresh_v3_bytes()), ("v3-basic", V3_BASIC.to_vec())] {
+    for (name, bytes) in [
+        ("fresh", fresh_bytes()),
+        ("saved v3", saved_v3_bytes()),
+        ("v3-basic", V3_BASIC.to_vec()),
+    ] {
         let injected = rewrite(&bytes, |f| {
             f.manifest.extras.push((t("x_man"), Value::Null))
         });
@@ -234,37 +266,40 @@ fn injected_altered_or_removed_unknown_manifest_record_key_is_tampered_manifest(
 #[cfg(feature = "sync")]
 #[test]
 fn key_path_reports_the_same_tamper_kinds() {
-    let mut v = new_vault();
-    populate(&mut v, 2);
-    let key = v.export_vault_key();
-    let bytes = v.serialize();
-    let open = |b: &[u8]| {
-        LockedVault::parse(b)
-            .unwrap()
-            .unlock_with_key(&key, device())
-    };
-    assert!(open(&bytes).is_ok());
-    let id = VaultFile::parse(&bytes).unwrap().items[1].id;
-    let created = rewrite(&bytes, |f| f.header.created_at += 1);
-    assert_eq!(open(&created).unwrap_err(), manifest());
-    let header_key = rewrite(&bytes, |f| f.header.extras.push((t("x"), Value::Null)));
-    assert_eq!(open(&header_key).unwrap_err(), manifest());
-    let record_key = rewrite(&bytes, |f| f.items[1].extras.push((t("x"), Value::Null)));
-    assert_eq!(open(&record_key).unwrap_err(), item(id));
-    let manifest_key = rewrite(&bytes, |f| f.manifest.extras.push((t("x"), Value::Null)));
-    assert_eq!(open(&manifest_key).unwrap_err(), manifest());
-    // Prefix downgrade on the key path: every AAD binds the version, so the first item
-    // record fails before anything authenticated; the probe then opens the manifest under
-    // the relabelled version's AAD, which fails too, and the 2026-11-21 L1 rule maps
-    // "nothing authenticates under this key" to `WrongPassword` (vault-sync re-verifies
-    // with the password, which is `WrongPassword` as well, see below).
-    for version in [2u16, 1] {
-        let downgraded = with_prefix_version(&bytes, version);
-        assert_eq!(
-            open(&downgraded).unwrap_err(),
-            VaultError::WrongPassword,
-            "key path, relabelled {version}"
-        );
+    let mut fresh = new_vault();
+    populate(&mut fresh, 2);
+    for (name, v) in [("fresh", fresh), ("v3", v3_vault())] {
+        let key = v.export_vault_key();
+        let bytes = v.serialize();
+        let own = v.header().format_version;
+        let open = |b: &[u8]| {
+            LockedVault::parse(b)
+                .unwrap()
+                .unlock_with_key(&key, device())
+        };
+        assert!(open(&bytes).is_ok(), "{name}");
+        let id = VaultFile::parse(&bytes).unwrap().items[1].id;
+        let created = rewrite(&bytes, |f| f.header.created_at += 1);
+        assert_eq!(open(&created).unwrap_err(), manifest(), "{name}");
+        let header_key = rewrite(&bytes, |f| f.header.extras.push((t("x"), Value::Null)));
+        assert_eq!(open(&header_key).unwrap_err(), manifest(), "{name}");
+        let record_key = rewrite(&bytes, |f| f.items[1].extras.push((t("x"), Value::Null)));
+        assert_eq!(open(&record_key).unwrap_err(), item(id), "{name}");
+        let manifest_key = rewrite(&bytes, |f| f.manifest.extras.push((t("x"), Value::Null)));
+        assert_eq!(open(&manifest_key).unwrap_err(), manifest(), "{name}");
+        // Prefix relabel on the key path: every AAD binds the version, so the first item
+        // record fails before anything authenticated; the probe then opens the manifest
+        // under the relabelled version's AAD, which fails too, and the 2026-11-21 L1 rule
+        // maps "nothing authenticates under this key" to `WrongPassword` (vault-sync
+        // re-verifies with the password, which is `WrongPassword` as well, see below).
+        for version in (1..=FORMAT_VERSION).filter(|v| *v != own) {
+            let relabelled = with_prefix_version(&bytes, version);
+            assert_eq!(
+                open(&relabelled).unwrap_err(),
+                VaultError::WrongPassword,
+                "{name}: key path, relabelled {version}"
+            );
+        }
     }
 
     let empty = new_vault();
@@ -286,9 +321,9 @@ fn key_path_reports_the_same_tamper_kinds() {
     );
 }
 
-/// A version 3 file with its prefix relabelled as 2 or 1 (the only way to downgrade a file
-/// by hand). It parses (both are supported versions) but nothing opens: the slot AAD binds
-/// the version, so the password path is `WrongPassword` (01 §7: a slot tag failure on a
+/// A file with its prefix relabelled as another supported version (the only way to move a
+/// file between versions by hand). It parses but nothing opens: the slot AAD binds the
+/// version, so the password path is `WrongPassword` (01 §7: a slot tag failure on a
 /// cleanly parsed header is never `Tampered`), and so is `unlock_with_kek`.
 fn with_prefix_version(bytes: &[u8], version: u16) -> Vec<u8> {
     let mut b = bytes.to_vec();
@@ -299,12 +334,14 @@ fn with_prefix_version(bytes: &[u8], version: u16) -> Vec<u8> {
 #[test]
 fn prefix_downgrade_of_a_v3_file_opens_nothing() {
     for (name, bytes) in [
-        ("fresh", fresh_v3_bytes()),
+        ("fresh", fresh_bytes()),
+        ("saved v3", saved_v3_bytes()),
         ("v3-basic", V3_BASIC.to_vec()),
         ("v3-meta", V3_META.to_vec()),
         ("empty", new_vault().serialize()),
     ] {
-        for version in [2u16, 1] {
+        let own = u16::from_be_bytes([bytes[4], bytes[5]]);
+        for version in (1..own).rev() {
             let downgraded = with_prefix_version(&bytes, version);
             let locked = LockedVault::parse(&downgraded)
                 .unwrap_or_else(|e| panic!("{name} as {version}: {e}"));
@@ -316,17 +353,21 @@ fn prefix_downgrade_of_a_v3_file_opens_nothing() {
             );
         }
     }
-    // The genuine prefix still opens, and a relabel to a newer version is refused.
+    // The genuine prefix still opens, and a relabel above what this build reads is
+    // refused. (Until 2026-11-30 that was 4; a version 3 file relabelled 4 now parses and
+    // opens nothing, `tests/v4_binding.rs`.)
     assert!(unlock(V3_BASIC).is_ok());
+    let next = FORMAT_VERSION + 1;
     assert_eq!(
-        LockedVault::parse(&with_prefix_version(V3_BASIC, 4)).unwrap_err(),
-        VaultError::UnsupportedVersion(4)
+        LockedVault::parse(&with_prefix_version(V3_BASIC, next)).unwrap_err(),
+        VaultError::UnsupportedVersion(next)
     );
 }
 
 /// A version 2 file reads and saves exactly as before (version 2, v1.1 binding, so the
 /// header `created_at` and record-level unknown keys are *not* yet bound), and
-/// `upgrade_format` is what moves it to 3 and closes that.
+/// `upgrade_format` is what moves it up (to 4 since 2026-11-30, which binds all that 3
+/// binds) and closes that.
 #[test]
 fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
     let v2 = unlock(V2_BASIC).unwrap();
@@ -349,17 +390,17 @@ fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
         "v2: kdf bound (v1.1)"
     );
 
-    // The upgrade: same items, same key, version 3, everything bound.
+    // The upgrade: same items, same key, the current version, everything bound.
     let mut up = unlock(&saved).unwrap();
     up.set_device_id(device());
     let before_stamp = up.header().slots_stamp();
     up.upgrade_format(&pw(), before_stamp + 10).unwrap();
-    assert_eq!(up.header().format_version, 3);
+    assert_eq!(up.header().format_version, FORMAT_VERSION);
     assert_eq!(up.header().slots_modified_at, Some(before_stamp + 10));
     let v3 = up.serialize();
-    assert_eq!(&v3[4..6], &[0, 3]);
+    assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes());
     let re = unlock(&v3).unwrap();
-    assert_eq!(re.header().format_version, 3);
+    assert_eq!(re.header().format_version, FORMAT_VERSION);
     assert_vaults_eq(&v2, &re);
     assert_eq!(re.header().created_at, v2.header().created_at);
     let closed_created = rewrite(&v3, |f| f.header.created_at += 1);
@@ -371,7 +412,7 @@ fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
     let id = VaultFile::parse(&v3).unwrap().items[0].id;
     let closed_record = rewrite(&v3, |f| f.items[0].extras.push((t("x"), Value::Null)));
     assert_eq!(unlock(&closed_record).unwrap_err(), item(id), "v3: bound");
-    // Idempotent: already at 3.
+    // Idempotent: already at the current version.
     assert_eq!(up.upgrade_format(&secret("whatever"), 1), Ok(()));
     assert_eq!(up.header().slots_modified_at, Some(before_stamp + 10));
 }
@@ -494,7 +535,7 @@ fn v1_forward_stays_v1_on_a_plain_save_and_no_unknown_plaintext_key_survives_the
         up.set_device_id(device());
         up.upgrade_format(&pw(), 5_000).unwrap();
         let v3 = up.serialize();
-        assert_eq!(&v3[4..6], &[0, 3], "{name}");
+        assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         let f3 = VaultFile::parse(&v3).unwrap();
         assert_eq!(unknown_key_sites(&f3), [0, 0, 0, 0], "{name}");
         assert!(f3.items[0].extras.is_empty(), "{name}");
@@ -541,7 +582,7 @@ fn upgrade_from_a_stamped_v2_header_drops_every_unknown_key_too() {
 
     v.upgrade_format(&pw(), stamp.unwrap() + 10).unwrap();
     let v3 = v.serialize();
-    assert_eq!(&v3[4..6], &[0, 3]);
+    assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes());
     let f3 = VaultFile::parse(&v3).unwrap();
     assert!(!evil_anywhere(&f3));
     assert_eq!(unknown_key_sites(&f3), [0, 0, 0, 0]);
@@ -604,15 +645,22 @@ fn no_step_before_the_upgrade_gets_a_planted_key_into_a_v3_file() {
         v.set_device_id(device());
         let stamped_bytes = v.serialize();
         let stamped = VaultFile::parse(&stamped_bytes).unwrap();
-        assert_eq!(stamped.header.format_version, 1, "{name}");
+        // A rotation below version 4 is also the upgrade (since 2026-11-30, security
+        // review of format 4); every other step leaves the file at version 1.
+        let after_step = if name == "rotate_vault_key" {
+            FORMAT_VERSION
+        } else {
+            1
+        };
+        assert_eq!(stamped.header.format_version, after_step, "{name}");
         assert!(stamped.header.slots_modified_at.is_some(), "{name}");
         assert!(!evil_anywhere(&stamped), "{name}: gone below 3 already");
         assert_eq!(unknown_key_sites(&stamped), [0, 0, 0, 0], "{name}");
-        assert!(unlock(&stamped_bytes).is_ok(), "{name}: the v1 save opens");
+        assert!(unlock(&stamped_bytes).is_ok(), "{name}: the save opens");
 
         v.upgrade_format(&pw(), 5_000).unwrap();
         let v3 = v.serialize();
-        assert_eq!(&v3[4..6], &[0, 3], "{name}");
+        assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         let f3 = VaultFile::parse(&v3).unwrap();
         assert!(!evil_anywhere(&f3), "{name}");
         assert_eq!(unknown_key_sites(&f3), [0, 0, 0, 0], "{name}");
@@ -733,7 +781,7 @@ fn adopting_a_v3_header_takes_the_peer_header_keys_and_drops_our_manifest_record
         let report = ours.merge_from(&peer).unwrap();
         assert!(report.header_updated, "{name}");
         let saved = ours.serialize();
-        assert_eq!(&saved[4..6], &[0, 3], "{name}");
+        assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         let file = VaultFile::parse(&saved).unwrap();
         assert_eq!(file.header.extras, one_key("x_peer"), "{name}");
         assert!(file.manifest.extras.is_empty(), "{name}");
@@ -748,8 +796,12 @@ fn adopting_a_v3_header_takes_the_peer_header_keys_and_drops_our_manifest_record
     }
 }
 
-/// A vault already at version 3 keeps every unknown key (they are all bound) through a
-/// no-op `upgrade_format` and a merge with its own copy.
+/// A version 3 vault keeps every unknown key (they are all bound) through a merge with its
+/// own copy and through `upgrade_format`. Until 2026-11-30 that upgrade was a no-op on a
+/// version 3 vault and the header came out identical; it now moves the vault to version 4
+/// (01 §9: "from 3 nothing is dropped beyond the slots"), so the header differs in exactly
+/// what an upgrade changes (version, the re-wrapped password slot, the stamp) and in
+/// nothing else, and the no-op is what a second call on the upgraded vault is.
 #[test]
 fn a_v3_vault_keeps_every_unknown_key_through_a_no_op_upgrade_and_a_self_merge() {
     let before = VaultFile::parse(V3_META).unwrap();
@@ -757,14 +809,39 @@ fn a_v3_vault_keeps_every_unknown_key_through_a_no_op_upgrade_and_a_self_merge()
     assert_eq!(before.items[0].extras.len(), 1);
     let mut v = unlock(V3_META).unwrap();
     v.set_device_id(device());
-    v.upgrade_format(&pw(), 9_000_000_000_000).unwrap();
     assert!(!v.merge_from(&unlock(V3_META).unwrap()).unwrap().changed());
+    let unchanged = VaultFile::parse(&v.serialize()).unwrap();
+    assert_eq!(unchanged.header, before.header, "a self-merge and a save");
+
+    v.upgrade_format(&pw(), 9_000_000_000_000).unwrap();
     let saved = v.serialize();
     let after = VaultFile::parse(&saved).unwrap();
-    assert_eq!(after.header, before.header);
+    assert_eq!(after.header.format_version, FORMAT_VERSION);
+    assert_eq!(unknown_key_sites(&after), [1, 1, 1, 1], "nothing dropped");
+    assert_eq!(after.header.extras, before.header.extras);
+    assert_eq!(after.header.kdf_extras, before.header.kdf_extras);
+    assert_eq!(after.header.kdf, before.header.kdf);
+    assert_eq!(after.header.vault_id, before.header.vault_id);
+    assert_eq!(after.header.created_at, before.header.created_at);
+    let (slot_a, slot_b) = (
+        after.header.slots[0].as_key().unwrap(),
+        before.header.slots[0].as_key().unwrap(),
+    );
+    assert_eq!(after.header.slots.len(), 1);
+    assert_eq!(
+        (slot_a.id, &slot_a.kind, slot_a.created_at, &slot_a.extras),
+        (slot_b.id, &slot_b.kind, slot_b.created_at, &slot_b.extras)
+    );
+    assert_ne!(slot_a.wrapped_key, slot_b.wrapped_key, "re-wrapped for 4");
+    assert_eq!(after.header.slots_modified_at, Some(9_000_000_000_000));
     assert_eq!(after.manifest.extras, before.manifest.extras);
     assert_eq!(after.items[0].extras, before.items[0].extras);
-    assert!(unlock(&saved).is_ok());
+    assert_vaults_eq(&unlock(&saved).unwrap(), &unlock(V3_META).unwrap());
+
+    // The no-op: a second call on the upgraded vault, with any password.
+    let header = v.header().clone();
+    assert_eq!(v.upgrade_format(&secret("whatever"), u64::MAX), Ok(()));
+    assert_eq!(v.header(), &header);
 }
 
 /// Header merge: unknown header keys travel with the winning header (whole header = one

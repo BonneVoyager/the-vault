@@ -42,9 +42,11 @@ fn f01_layout_matches_spec() {
     let raw = split(&b);
     // Rewritten 2026-10-31: 01 §9 "Version 2 (2026-10-31) adds the required field id"; README
     // "Vault format 2 ... is written for new vaults". (01 §1 still says "currently 1"; see report.)
+    // 2026-11-30, format 4 (01 §1 "new vaults are written as 4 since 2026-11-30"; security
+    // review 2026-11-28 M-06 / owner decision).
     assert_eq!(
-        raw.version, 3,
-        "01 §9 new vaults are format_version 3 (I-04, 2026-11-27)"
+        raw.version, 4,
+        "01 §9 new vaults are format_version 4 (M-06, 2026-11-30)"
     );
     let h = &raw.header;
     assert_eq!(bytes_of(get(h, "vault_id").unwrap()).len(), 16);
@@ -172,10 +174,11 @@ fn f03_parser_rejections() {
     m[0] = b'X';
     assert!(matches!(LockedVault::parse(&m), Err(VaultError::BadMagic)));
     let mut m = b.clone();
-    m[4..6].copy_from_slice(&4u16.to_be_bytes());
+    // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
+    m[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
     assert!(matches!(
         LockedVault::parse(&m),
-        Err(VaultError::UnsupportedVersion(4))
+        Err(VaultError::UnsupportedVersion(5))
     ));
     let mut m = b.clone();
     m[6..10].copy_from_slice(&(b.len() as u32).to_be_bytes());
@@ -297,14 +300,32 @@ fn f06_drop_rollback_duplicate_reorder() {
         "duplicate: {:?}",
         r.err()
     );
-    // swap manifests between serializations of the same vault: still valid (same content) -> must unlock
+    // swap manifests between serializations of the same vault.
+    // 2026-11-30, format 4 (01 §4 "Version 4", security review 2026-11-28 M-06): a v4 entry
+    // carries SHA-256(nonce || ct) and every serialize draws fresh nonces, so another
+    // serialize's manifest no longer matches these records: Tampered(Manifest). The old rule
+    // (pairs alone, same content -> must unlock) still holds below 4: kept on a v3 file (the
+    // committed v3-basic fixture, saved twice; a plain save keeps the version).
     let mut body = rn.body.clone();
     let n = body.len();
     let rn2 = split(&v.serialize());
+    assert_eq!(rn.version, 4);
     body[n - 1] = rn2.body[n - 1].clone();
+    let r = unlock(&join(rn.version, &rn.header, &body));
     assert!(
-        unlock(&join(rn.version, &rn.header, &body)).is_ok(),
-        "manifest from another serialize of same state"
+        matches!(r, Err(VaultError::Tampered(TamperKind::Manifest))),
+        "v4: manifest from another serialize of same state: {:?}",
+        r.err()
+    );
+    let v3 = unlock(&fixture("v3-basic.vault")).unwrap();
+    let (a3, b3) = (split(&v3.serialize()), split(&v3.serialize()));
+    assert_eq!(a3.version, 3, "plain save keeps version 3");
+    let mut body = a3.body.clone();
+    let n3 = body.len();
+    body[n3 - 1] = b3.body[n3 - 1].clone();
+    assert!(
+        unlock(&join(a3.version, &a3.header, &body)).is_ok(),
+        "v3: manifest from another serialize of same state"
     );
     // whole-file rollback (old file) is a valid older file: accepted by design.
     assert!(unlock(&old).is_ok());
@@ -752,9 +773,13 @@ fn f15_slot_kinds() {
     );
     let stamped = std::fs::read(dir.join("v1-stamped.vault")).unwrap();
     assert!(get(&split(&stamped).header, "slots_modified_at").is_some());
-    let v3 = v.serialize();
+    // 2026-11-30, format 4 (01 §1): `v` serializes as 4 now; the v3 side is kept on the
+    // committed v3-basic fixture.
+    let v4 = v.serialize();
+    assert_eq!(version_of(&v4), 4);
+    let v3 = fixture("v3-basic.vault");
     assert_eq!(version_of(&v3), 3);
-    for (label, base) in [("stamped v1", stamped), ("v3", v3)] {
+    for (label, base) in [("stamped v1", stamped), ("v3", v3), ("v4", v4)] {
         let f = w1129::reseal(&base, PW, |h| w1129::insert_slot(h, 0, opaque.clone()));
         let u = unlock(&f).unwrap_or_else(|e| panic!("{label}: opaque slot skipped: {e:?}"));
         let out = split(&u.serialize());

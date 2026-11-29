@@ -100,6 +100,39 @@
 //! (`v3_meta_regenerator_is_historical`). The fixture stays as the committed example of a
 //! version 3 file whose manifest vouches for unknown keys at all of those sites, which
 //! only a newer writer holding the vault key would produce now.
+//!
+//! # Format version 4 (every manifest entry binds its record's bytes, M-06, 2026-11-30)
+//!
+//! `FORMAT_VERSION` is 4: a manifest entry carries `record_hash = SHA-256(nonce || ct)` of
+//! its record in third place, and the digest of the record's unknown plaintext keys, when
+//! it has any, in fourth (01 §4, `format::RECORD_HASH_VERSION`). **Every `v3-*.vault` above
+//! is frozen**: a plain save keeps them at version 3 with two- and three-element entries,
+//! `upgrade_format` moves them to 4, and `regenerate_v3_basic_fixture` is historical too.
+//!
+//! `v4-basic.vault`: two items (a login with a TOTP field and a note), no unknown keys
+//! anywhere, stamped header (created at version 4), so every manifest entry has exactly
+//! three elements. Password `correct horse battery staple` (`PASSWORD`), KDF
+//! `KdfParams::for_tests()`. Built by `regenerate_v4_basic_fixture`.
+//!
+//! `v4-meta.vault`: one item, with unknown keys at all eight sites `v1-forward` has
+//! (header, `header.kdf`, an opaque slot in first position, the password slot, the item
+//! record, the item payload, a field with an unknown kind, the manifest record), every one
+//! of them bound by the manifest, so its entry has four elements. The item is written
+//! through the API; the plaintext sites are written by a holder of the vault key on the
+//! test side (`common::rewrite_with_key`), because no API of this build writes them and
+//! `upgrade_format` no longer carries them up from an older file. No legacy `kind` entry.
+//! Same password and KDF. Built by `regenerate_v4_meta_fixture`; the tamper tests on both
+//! are in `tests/v4_binding.rs`.
+//!
+//! `v4-epoch.vault` (01 §2 `key_epoch`, version 4 only): one item in a vault whose key was
+//! replaced twice through the API (`rotate_vault_key`, then `change_password_and_rotate`
+//! back to the shared password under a fresh salt), so its header carries `key_epoch: 2`,
+//! the one header key of version 4 the other two fixtures do not have (they are at epoch
+//! 0, which is written as absent). Same password; the KDF costs are the test ones and the
+//! salt is the second rotation's. Built by `regenerate_v4_epoch_fixture`; the rules are
+//! tested in `tests/key_epoch.rs`.
+
+mod common;
 
 use std::io::Cursor;
 
@@ -195,6 +228,36 @@ const V3_NOTES: [u8; 16] = [0x30; 16];
 const V3_AT: u64 = T0 + 120;
 /// `v3-meta.vault`: the stamp `upgrade_format` gave the header.
 const V3M_AT: u64 = T0 + 130;
+
+/// `v4-basic.vault`: the two items and the login's field ids, in field order.
+const V4_LOGIN_ID: [u8; 16] = [0x17; 16];
+const V4_NOTE_ID: [u8; 16] = [0x18; 16];
+const V4_USERNAME: [u8; 16] = [0x31; 16];
+const V4_PASSWORD: [u8; 16] = [0x32; 16];
+const V4_TOTP: [u8; 16] = [0x33; 16];
+const V4_NOTES: [u8; 16] = [0x34; 16];
+const V4_AT: u64 = T0 + 140;
+/// `v4-meta.vault`: the item, its two field ids and its stamp.
+const V4M_ITEM_ID: [u8; 16] = [0x19; 16];
+const V4M_FUTURE: [u8; 16] = [0x35; 16];
+const V4M_USERNAME: [u8; 16] = [0x36; 16];
+const V4M_AT: u64 = T0 + 150;
+/// `v4-epoch.vault`: the item, its field, its stamp, and the stamps of the two rotations.
+const V4E_ITEM_ID: [u8; 16] = [0x1A; 16];
+const V4E_FIELD: [u8; 16] = [0x37; 16];
+const V4E_AT: u64 = T0 + 160;
+const V4E_ROTATED_AT: [u64; 2] = [T0 + 170, T0 + 180];
+const V4E_SALT: [u8; 32] = [0xE4; 32];
+
+/// `v3-basic.vault` is frozen (see the module docs): `new_vault()` creates a version 4
+/// vault now, so its regenerator must never run again.
+fn v3_regenerators_are_historical() {
+    if FORMAT_VERSION != 3 {
+        panic!(
+            "historical: this regenerator built a v3 fixture; FORMAT_VERSION is now {FORMAT_VERSION} and the v3 fixtures are frozen (01 §9)"
+        );
+    }
+}
 
 /// Every `v2-*.vault` is frozen too (see the module docs): `new_vault()` creates a version
 /// 3 vault now, so a v2 regenerator must never run again. Each one calls this first.
@@ -1060,6 +1123,7 @@ fn v2_field_icon_opens_with_all_three_shapes() {
 #[test]
 #[ignore]
 fn regenerate_v3_basic_fixture() {
+    v3_regenerators_are_historical();
     let mut vault = new_vault();
     assert_eq!(vault.header().format_version, 3);
     let with_id = |id: [u8; 16], name: &str, kind: FieldKind, value: &str| -> Field {
@@ -1240,6 +1304,319 @@ fn v3_meta_opens_with_every_unknown_key_intact_and_bound() {
     assert_eq!(item.extras, b.extras);
     assert_eq!(item.fields[0].extras, b.fields[0].extras);
     assert_eq!(reopened.header(), vault.header());
+}
+
+/// Builds `v4-basic.vault` (see the module docs). The first version 4 fixture.
+#[test]
+#[ignore]
+fn regenerate_v4_basic_fixture() {
+    let mut vault = new_vault();
+    assert_eq!(vault.header().format_version, 4);
+    let with_id = |id: [u8; 16], name: &str, kind: FieldKind, value: &str| -> Field {
+        let mut f = field(name, kind, value, V4_AT);
+        f.id = Uuid::from_bytes(id);
+        f
+    };
+    let mut login = Item::new("Login with TOTP", device(), V4_AT);
+    login.id = Uuid::from_bytes(V4_LOGIN_ID);
+    login.tags = vec!["login".into()];
+    login.fields = vec![
+        with_id(
+            V4_USERNAME,
+            "username",
+            FieldKind::Text,
+            "chris@example.com",
+        ),
+        with_id(V4_PASSWORD, "password", FieldKind::Password, "hunter2"),
+        with_id(
+            V4_TOTP,
+            "totp",
+            FieldKind::Totp,
+            "otpauth://totp/Example:chris?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+        ),
+    ];
+    vault.insert(login, V4_AT);
+    let mut note = Item::new("Plain note", device(), V4_AT);
+    note.id = Uuid::from_bytes(V4_NOTE_ID);
+    note.tags = vec!["note".into()];
+    note.fields = vec![with_id(
+        V4_NOTES,
+        "notes",
+        FieldKind::Notes,
+        "nothing special",
+    )];
+    vault.insert(note, V4_AT);
+    std::fs::write(format!("{FIXTURE_DIR}/v4-basic.vault"), vault.serialize()).unwrap();
+}
+
+/// What a version 4 manifest says about each record of `bytes`, checked against the
+/// records as stored: every entry carries `SHA-256(nonce || ct)` of its record (computed
+/// here with the `sha2` crate, not with the crate under test), and a digest of the
+/// record's unknown keys exactly when the record has any. Returns how many do.
+fn assert_v4_manifest_entries(bytes: &[u8]) -> usize {
+    use sha2::{Digest, Sha256};
+    let file = VaultFile::parse(bytes).unwrap();
+    let entries = common::manifest_entries(&common::manifest_key(bytes), bytes);
+    assert_eq!(entries.len(), file.items.len());
+    for (entry, record) in entries.iter().zip(&file.items) {
+        assert_eq!(
+            (entry.id, entry.modified_at),
+            (record.id, record.modified_at)
+        );
+        let mut hasher = Sha256::new();
+        hasher.update(record.nonce);
+        hasher.update(&record.ct);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(entry.record_hash, Some(expected), "record_hash");
+        assert_eq!(entry.extras_digest.is_some(), !record.extras.is_empty());
+    }
+    entries.iter().filter(|e| e.extras_digest.is_some()).count()
+}
+
+#[test]
+fn v4_basic_opens_and_a_save_keeps_everything_at_version_4() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v4-basic.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 4], "prefix version 4");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let header = locked.header();
+    assert_eq!(header.format_version, 4);
+    assert_eq!(header.created_at, 1_700_000_000);
+    assert_eq!(header.slots_modified_at, Some(1_700_000_000_000));
+    assert_eq!(header.slots_device_id, Some(device()));
+    assert!(header.extras.is_empty());
+    assert!(header.digest().is_some(), "digest-bound like version 3");
+    let file = VaultFile::parse(&bytes).unwrap();
+    assert_eq!(file.items.len(), 2);
+    assert!(file.items.iter().all(|r| r.extras.is_empty()));
+    assert!(file.manifest.extras.is_empty());
+    assert_eq!(assert_v4_manifest_entries(&bytes), 0, "three elements each");
+
+    let vault = locked.unlock(&pw()).unwrap();
+    assert_eq!(vault.items().count(), 2);
+    let login = vault.get(Uuid::from_bytes(V4_LOGIN_ID)).unwrap();
+    assert_eq!(login.title, "Login with TOTP");
+    assert_eq!(login.modified_at, V4_AT);
+    assert!(login.extras.is_empty());
+    assert_eq!(
+        login.fields.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [V4_USERNAME, V4_PASSWORD, V4_TOTP].map(Uuid::from_bytes)
+    );
+    assert_fields(
+        login,
+        &[
+            ("username", FieldKind::Text, "chris@example.com"),
+            ("password", FieldKind::Password, "hunter2"),
+            (
+                "totp",
+                FieldKind::Totp,
+                "otpauth://totp/Example:chris?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+            ),
+        ],
+    );
+    let note = vault.get(Uuid::from_bytes(V4_NOTE_ID)).unwrap();
+    assert_eq!(note.fields.len(), 1);
+    assert_eq!(note.fields[0].id, Uuid::from_bytes(V4_NOTES));
+    assert_eq!(note.fields[0].value.expose_secret(), "nothing special");
+
+    // A save by this build keeps everything exactly, at version 4, and hashes the records
+    // it wrote (fresh nonces, so other hashes than the committed file's).
+    let again = vault.serialize();
+    assert_eq!(&again[4..6], &[0, 4]);
+    assert_eq!(assert_v4_manifest_entries(&again), 0);
+    let reopened = LockedVault::parse(&again).unwrap().unlock(&pw()).unwrap();
+    assert_eq!(reopened.header(), vault.header());
+    let l2 = reopened.get(Uuid::from_bytes(V4_LOGIN_ID)).unwrap();
+    assert_eq!(
+        l2.fields.iter().map(|f| f.id).collect::<Vec<_>>(),
+        login.fields.iter().map(|f| f.id).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        l2.field("totp").unwrap().value.expose_secret(),
+        login.field("totp").unwrap().value.expose_secret()
+    );
+}
+
+/// Builds `v4-meta.vault` (see the module docs): the item through the API, then the
+/// plaintext unknown keys and the opaque slot by a writer that holds the vault key.
+#[test]
+#[ignore]
+fn regenerate_v4_meta_fixture() {
+    let mut vault = new_vault();
+    assert_eq!(vault.header().format_version, 4);
+    vault.header_extras_mut().push(header_extra());
+
+    let mut future = Item::new("Future thing", device(), V4M_AT);
+    future.id = Uuid::from_bytes(V4M_ITEM_ID);
+    future.tags = vec!["future".into()];
+    let mut f = field("future", FieldKind::Other, "future-value", V4M_AT);
+    f.id = Uuid::from_bytes(V4M_FUTURE);
+    f.kind_raw = Some(FUTURE_FIELD_KIND.to_owned());
+    f.extras.push(field_extra());
+    let mut username = field("username", FieldKind::Text, "chris@example.com", V4M_AT);
+    username.id = Uuid::from_bytes(V4M_USERNAME);
+    future.fields = vec![f, username];
+    future.extras.push(item_extra());
+    vault.insert(future, V4M_AT);
+
+    // The opaque slot goes FIRST so its position is part of what the fixture pins.
+    let bytes = common::rewrite_with_key(&vault.serialize(), |file| {
+        file.header.kdf_extras.push(kdf_extra());
+        file.header.slots[0]
+            .as_key_mut()
+            .expect("the password slot")
+            .extras
+            .push(key_slot_extra());
+        file.header.slots.insert(0, Slot::Opaque(future_slot()));
+        assert_eq!(file.items.len(), 1);
+        file.items[0].extras.push(record_extra());
+        file.manifest.extras.push(manifest_extra());
+    });
+    std::fs::write(format!("{FIXTURE_DIR}/v4-meta.vault"), bytes).unwrap();
+}
+
+/// The six plaintext unknown-key sites of `v4-meta.vault` (the other two are inside the
+/// encrypted item), as the parser hands them back.
+fn assert_v4_meta_plaintext(file: &VaultFile) {
+    let header = &file.header;
+    assert_eq!(header.format_version, 4);
+    assert_eq!(header.extras, vec![header_extra()], "header");
+    assert_eq!(header.kdf_extras, vec![kdf_extra()], "kdf");
+    assert_eq!(header.slots.len(), 2);
+    assert_eq!(
+        header.slots[0],
+        Slot::Opaque(future_slot()),
+        "opaque slot first"
+    );
+    assert!(header.slots[1].is_key_of(SlotKind::Password));
+    assert_eq!(
+        header.slots[1].as_key().unwrap().extras,
+        vec![key_slot_extra()],
+        "known slot"
+    );
+    assert_eq!(header.slots_modified_at, Some(1_700_000_000_000));
+    assert_eq!(header.slots_device_id, Some(device()));
+    assert_forward_records(file);
+}
+
+#[test]
+fn v4_meta_opens_with_every_unknown_key_intact_and_bound() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v4-meta.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 4]);
+    let file = VaultFile::parse(&bytes).unwrap();
+    assert_v4_meta_plaintext(&file);
+    assert_eq!(assert_v4_manifest_entries(&bytes), 1, "four elements");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let vault = locked.unlock(&pw()).unwrap();
+    let check_item = |vault: &UnlockedVault| {
+        let items: Vec<_> = vault.items_including_deleted().collect();
+        assert_eq!(items.len(), 1);
+        let item = items[0];
+        assert_eq!(item.id, Uuid::from_bytes(V4M_ITEM_ID));
+        assert_eq!(item.modified_at, V4M_AT);
+        assert_eq!(item.extras, vec![item_extra()], "no legacy kind");
+        assert_eq!(
+            item.fields.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [V4M_FUTURE, V4M_USERNAME].map(Uuid::from_bytes)
+        );
+        let f = item.field("future").unwrap();
+        assert_eq!(f.kind, FieldKind::Other);
+        assert_eq!(f.kind_raw.as_deref(), Some(FUTURE_FIELD_KIND));
+        assert_eq!(f.value.expose_secret(), "future-value");
+        assert_eq!(f.extras, vec![field_extra()]);
+        assert_eq!(item.field("username").unwrap().kind, FieldKind::Text);
+    };
+    check_item(&vault);
+
+    // A save keeps all eight sites, the opaque slot and the version; the reopened file is
+    // identical in every plaintext respect but the nonces and ciphertexts.
+    let again = vault.serialize();
+    assert_eq!(&again[4..6], &[0, 4]);
+    let file2 = VaultFile::parse(&again).unwrap();
+    assert_v4_meta_plaintext(&file2);
+    assert_eq!(file2.header, file.header, "header unchanged by a save");
+    assert_eq!(assert_v4_manifest_entries(&again), 1);
+    let reopened = LockedVault::parse(&again).unwrap().unlock(&pw()).unwrap();
+    check_item(&reopened);
+    assert_eq!(reopened.header(), vault.header());
+}
+
+/// Builds `v4-epoch.vault` (see the module docs): everything through the API.
+#[test]
+#[ignore]
+fn regenerate_v4_epoch_fixture() {
+    let mut vault = new_vault();
+    assert_eq!(vault.header().format_version, 4);
+    let mut note = Item::new("After two rotations", device(), V4E_AT);
+    note.id = Uuid::from_bytes(V4E_ITEM_ID);
+    let mut f = field("notes", FieldKind::Notes, "still here", V4E_AT);
+    f.id = Uuid::from_bytes(V4E_FIELD);
+    note.fields = vec![f];
+    vault.insert(note, V4E_AT);
+    vault.rotate_vault_key(&pw(), V4E_ROTATED_AT[0]).unwrap();
+    let mut kdf = KdfParams::for_tests();
+    kdf.salt = V4E_SALT;
+    vault
+        .change_password_and_rotate(&pw(), &pw(), kdf, V4E_ROTATED_AT[1])
+        .unwrap();
+    assert_eq!(vault.key_epoch(), 2);
+    std::fs::write(format!("{FIXTURE_DIR}/v4-epoch.vault"), vault.serialize()).unwrap();
+}
+
+#[test]
+fn v4_epoch_opens_at_epoch_2_and_a_save_keeps_it() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v4-epoch.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 4]);
+    // The key as it lies in the file, read without the crate's header reader.
+    let raw = common::RawFile::read(&bytes);
+    let epoch = raw.header.iter().find(|(k, _)| *k == t("key_epoch"));
+    assert_eq!(epoch.map(|(_, v)| v), Some(&Value::Integer(2.into())));
+
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let header = locked.header();
+    assert_eq!(header.format_version, 4);
+    assert_eq!(header.key_epoch, 2);
+    assert_eq!(header.kdf.salt, V4E_SALT);
+    assert_eq!(header.slots_modified_at, Some(V4E_ROTATED_AT[1]));
+    assert_eq!(header.slots_device_id, Some(device()));
+    assert!(header.extras.is_empty(), "a known key, not an unknown one");
+    assert_eq!(header.slots.len(), 1);
+    assert_eq!(assert_v4_manifest_entries(&bytes), 0);
+
+    let vault = locked.unlock(&pw()).unwrap();
+    assert_eq!(vault.key_epoch(), 2);
+    let note = vault.get(Uuid::from_bytes(V4E_ITEM_ID)).unwrap();
+    assert_eq!(note.modified_at, V4E_AT);
+    assert_eq!(note.fields[0].id, Uuid::from_bytes(V4E_FIELD));
+    assert_eq!(note.fields[0].value.expose_secret(), "still here");
+
+    let again = vault.serialize();
+    let file = VaultFile::parse(&again).unwrap();
+    assert_eq!(
+        file.header, *header,
+        "a save keeps the header, epoch included"
+    );
+    assert_eq!(
+        LockedVault::parse(&again)
+            .unwrap()
+            .unlock(&pw())
+            .unwrap()
+            .key_epoch(),
+        2
+    );
+    // The epoch is under the manifest: one more or one less does not open.
+    for edit in [1, 3] {
+        let tampered = rewrite(&bytes, |f| f.header.key_epoch = edit);
+        assert_eq!(
+            LockedVault::parse(&tampered)
+                .unwrap()
+                .unlock(&pw())
+                .unwrap_err(),
+            VaultError::Tampered(TamperKind::Manifest)
+        );
+    }
 }
 
 fn check_kdf(locked: &LockedVault) {
@@ -1537,12 +1914,16 @@ fn every_fixture_in_the_directory_opens() {
         .collect();
     names.sort();
     assert!(
-        names.len() >= 13,
-        "expected at least v1-attach, v1-basic, v1-empty, v1-forward, v1-icon, v1-meta, v1-stamped, v2-basic, v2-meta, v2-trash-legacy, v2-field-icon, v3-basic, v3-meta; found {names:?}"
+        names.len() >= 16,
+        "expected at least v1-attach, v1-basic, v1-empty, v1-forward, v1-icon, v1-meta, v1-stamped, v2-basic, v2-meta, v2-trash-legacy, v2-field-icon, v3-basic, v3-meta, v4-basic, v4-epoch, v4-meta; found {names:?}"
     );
-    assert!(names.iter().any(|n| n.starts_with("v1-")));
-    assert!(names.iter().any(|n| n.starts_with("v2-")));
-    assert!(names.iter().any(|n| n.starts_with("v3-")));
+    for version in 1..=FORMAT_VERSION {
+        let prefix = format!("v{version}-");
+        assert!(
+            names.iter().any(|n| n.starts_with(&prefix)),
+            "every version this build reads has a fixture: {prefix}"
+        );
+    }
     // Written after the item-kind removal (no legacy `kind` extra) and after stamp-at-create
     // (header carries `slots_modified_at`). `v3-meta` is the upgraded `v1-forward`, so it
     // keeps that file's legacy `kind` extra but carries a stamp.
@@ -1557,6 +1938,9 @@ fn every_fixture_in_the_directory_opens() {
                 | "v2-trash-legacy.vault"
                 | "v2-field-icon.vault"
                 | "v3-basic.vault"
+                | "v4-basic.vault"
+                | "v4-epoch.vault"
+                | "v4-meta.vault"
         )
     };
     let stamped = |name: &str| post_removal(name) || name == "v3-meta.vault";
@@ -1631,8 +2015,21 @@ fn every_fixture_in_the_directory_opens() {
         assert_eq!(
             file.header.digest().is_some(),
             stamped(name) || named_version >= 3,
-            "{name}: digest-bound iff stamped (v1/v2) or version 3"
+            "{name}: digest-bound iff stamped (v1/v2) or version 3 and up"
         );
+        // The manifest entry shape is the file's version's, in the committed file and in
+        // what this build saves from it (01 §4): a hash per record from version 4 on,
+        // none below.
+        let key = common::manifest_key(&bytes);
+        for saved in [bytes.clone(), vault.serialize()] {
+            let entries = common::manifest_entries(&key, &saved);
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e.record_hash.is_some() == (named_version >= 4)),
+                "{name}: record hashes iff version 4"
+            );
+        }
         // Item extras (encrypted) survive a save by this build. A save never changes the
         // prefix version (a v1 file stays v1; see `FORMAT_VERSION`).
         let again = vault.serialize();

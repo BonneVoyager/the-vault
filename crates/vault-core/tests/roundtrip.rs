@@ -224,7 +224,8 @@ fn unknown_keys_survive_roundtrip() {
     // 01 §9 forward compatibility, as it stands since 2026-11-28: a version 3 file keeps
     // every unknown key through a save by this build; below version 3 the plaintext ones are
     // dropped at unlock (`pre_v3_unknown_keys.rs`), the encrypted ones are kept as ever.
-    // So this is a version 3 vault, and the plaintext keys this build has no API for (kdf
+    // So this is a fresh vault (version 4, which keeps and binds them exactly as version 3
+    // does), and the plaintext keys this build has no API for (kdf
     // map, slot, item record, manifest record) are written by a newer writer that holds the
     // vault key (`rewrite_with_key`): by hand they would be `Tampered` (01 §4).
     let mut v = new_vault();
@@ -253,7 +254,7 @@ fn unknown_keys_survive_roundtrip() {
         Value::Text("hi".into()),
     ));
     let bytes = v.serialize();
-    assert_eq!(&bytes[4..6], &[0, 3]);
+    assert_eq!(&bytes[4..6], &FORMAT_VERSION.to_be_bytes());
 
     let bytes = rewrite_with_key(&bytes, |f| {
         f.header

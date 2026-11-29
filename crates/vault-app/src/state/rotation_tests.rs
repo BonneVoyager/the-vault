@@ -92,15 +92,19 @@ fn toast(state: &Entity<AppState>, cx: &mut TestAppContext) -> Option<(String, b
 fn enroll_touch_id(state: &Entity<AppState>, cx: &mut TestAppContext) -> Uuid {
     state.update(cx, |s, _| {
         let id = s.vault_id.unwrap();
+        let tag = s.local_session().unwrap();
         s.settings.touch_id.insert(
             id,
-            TouchIdPolicy {
-                slot_id: Uuid::new_v4(),
-                enrolled_at: 1,
-                last_password_unlock_at: 1,
-                failed_touch_attempts: 0,
-                stale: false,
-            },
+            crate::state::Tagged::new(
+                tag,
+                TouchIdPolicy {
+                    slot_id: Uuid::new_v4(),
+                    enrolled_at: 1,
+                    last_password_unlock_at: 1,
+                    failed_touch_attempts: 0,
+                    stale: false,
+                },
+            ),
         );
         id
     })

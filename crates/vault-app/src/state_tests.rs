@@ -868,7 +868,9 @@ fn weak_kdf_warns_once_per_unlock(cx: &mut TestAppContext) {
 }
 
 fn kdf_seen(state: &Entity<AppState>, cx: &mut TestAppContext) -> Option<KdfSeen> {
-    state.read_with(cx, |s, _| s.settings.kdf_seen.get(&s.vault_id?).copied())
+    state.read_with(cx, |s, _| {
+        s.settings.kdf_seen.get(&s.vault_id?).map(|t| t.value)
+    })
 }
 
 fn on_disk_costs(path: &Path) -> KdfSeen {
@@ -1100,7 +1102,9 @@ fn add_and_save(state: &Entity<AppState>, title: &str, cx: &mut TestAppContext) 
 }
 
 fn anchor(state: &Entity<AppState>, cx: &mut TestAppContext) -> FreshnessSeen {
-    state.read_with(cx, |s, _| s.settings.freshness_seen[&s.vault_id.unwrap()])
+    state.read_with(cx, |s, _| {
+        s.settings.freshness_seen[&s.vault_id.unwrap()].value
+    })
 }
 
 /// Puts `bytes` in place as `vault.bin`, renamed in so a watcher never reads half of it.
@@ -1172,7 +1176,7 @@ fn rolled_back_file_raises_a_persistent_strip(cx: &mut TestAppContext) {
         assert!(!s.locked);
         assert!(s.stale_strip());
         assert!(no_stale_toast(s), "{:?}", s.toast);
-        assert!(s.settings.stale_vaults.contains(&s.vault_id.unwrap()));
+        assert!(s.settings.stale_vaults.contains_key(&s.vault_id.unwrap()));
         s.vault_id.unwrap()
     });
     // Never lowered by the stale unlock.
@@ -1200,7 +1204,7 @@ fn rolled_back_file_raises_a_persistent_strip(cx: &mut TestAppContext) {
     state.update(cx, |s, cx| s.lock(cx));
     state.read_with(cx, |s, _| {
         assert!(!s.stale_strip());
-        assert!(s.settings.stale_vaults.contains(&id));
+        assert!(s.settings.stale_vaults.contains_key(&id));
     });
     fixture_unlock(&state, PW, cx);
     state.read_with(cx, |s, _| assert!(s.stale_strip()));
@@ -1212,7 +1216,7 @@ fn rolled_back_file_raises_a_persistent_strip(cx: &mut TestAppContext) {
     assert!(
         persist::load_settings_from(support.path())
             .stale_vaults
-            .contains(&id)
+            .contains_key(&id)
     );
     // Another vault hides it; coming back shows it again.
     state.update(cx, |s, cx| s.close_vault(cx));
@@ -1238,7 +1242,7 @@ fn keep_this_version_accepts_the_file(cx: &mut TestAppContext) {
         assert!(s.settings.stale_vaults.is_empty());
         let file = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
         assert_eq!(
-            s.settings.freshness_seen[&s.vault_id.unwrap()],
+            s.settings.freshness_seen[&s.vault_id.unwrap()].value,
             FreshnessSeen::of(&file)
         );
     });
@@ -1374,7 +1378,10 @@ fn rolled_back_old_format_file_is_judged_before_the_upgrade(cx: &mut TestAppCont
     cx.run_until_parked();
     fixture_unlock(&state, FIXTURE_PW, cx);
     state.read_with(cx, |s, _| {
-        assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), UPGRADED);
+        assert_eq!(
+            s.toast.as_ref().unwrap().message.as_ref(),
+            upgraded_message()
+        );
         assert!(s.sync.stale_file.is_none());
     });
 
@@ -1405,7 +1412,10 @@ fn rolled_back_old_format_file_is_judged_before_the_upgrade(cx: &mut TestAppCont
         // Judged as opened (the upgraded copy is newer and would pass); the strip, so
         // the upgrade toast is no longer dropped (L-37).
         assert!(s.stale_strip(), "judged the file as opened");
-        assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), UPGRADED);
+        assert_eq!(
+            s.toast.as_ref().unwrap().message.as_ref(),
+            upgraded_message()
+        );
         let v = s.unlocked_vault().unwrap();
         assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
     });
@@ -1487,8 +1497,10 @@ fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
     assert_eq!(before.item_count, 2);
     state.update(cx, |s, cx| {
         // L-37: a restore clears a stale-file flag.
-        let id = s.vault_id.unwrap();
-        s.settings.stale_vaults.insert(id);
+        let (id, tag) = (s.vault_id.unwrap(), s.local_session().unwrap());
+        s.settings
+            .stale_vaults
+            .insert(id, Tagged::new(tag, StaleMark {}));
         assert!(s.stale_strip());
         s.request_restore(backup, cx);
         s.confirm_restore(cx);
@@ -1673,7 +1685,7 @@ fn merge_raises_the_anchor_from_its_peer_only(cx: &mut TestAppContext) {
         s.settings.freshness_seen.clear();
         s.handle_sync_event(merged_from(peer), cx);
         let on_disk = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
-        let seen = s.settings.freshness_seen[&s.vault_id.unwrap()];
+        let seen = s.settings.freshness_seen[&s.vault_id.unwrap()].value;
         assert_eq!(seen, FreshnessSeen::of(&peer), "from the event's peer");
         assert_ne!(
             seen,
@@ -1720,14 +1732,17 @@ fn poisoned_stored_anchor_heals(cx: &mut TestAppContext) {
     open_and_unlock(&state, &path, cx);
     let good = anchor(&state, cx);
     state.update(cx, |s, cx| {
-        let id = s.vault_id.unwrap();
+        let (id, tag) = (s.vault_id.unwrap(), s.local_session().unwrap());
         s.settings.freshness_seen.insert(
             id,
-            FreshnessSeen {
-                max_item_modified_at: u64::MAX - 256,
-                slots_modified_at: u64::MAX - 256,
-                item_count: good.item_count,
-            },
+            Tagged::new(
+                tag,
+                FreshnessSeen {
+                    max_item_modified_at: u64::MAX - 256,
+                    slots_modified_at: u64::MAX - 256,
+                    item_count: good.item_count,
+                },
+            ),
         );
         s.lock(cx);
         s.toast = None;
@@ -1847,7 +1862,7 @@ fn stale_flag_clears_only_with_a_reset_anchor(cx: &mut TestAppContext) {
     state.update(cx, |s, _| {
         assert!(!s.reset_freshness(None));
         assert!(s.stale_strip(), "kept without a file");
-        assert_eq!(s.settings.freshness_seen[&s.vault_id.unwrap()], seen);
+        assert_eq!(s.settings.freshness_seen[&s.vault_id.unwrap()].value, seen);
         let file = s.vault.as_ref().unwrap().on_disk_freshness();
         assert!(s.reset_freshness(file));
         assert!(!s.stale_strip());
@@ -1901,7 +1916,7 @@ fn keep_this_version_saves_first_and_says_when_it_cannot(cx: &mut TestAppContext
             "the edit on screen is in the anchored file"
         );
         assert_eq!(
-            s.settings.freshness_seen[&s.vault_id.unwrap()],
+            s.settings.freshness_seen[&s.vault_id.unwrap()].value,
             FreshnessSeen::of(&file)
         );
     });

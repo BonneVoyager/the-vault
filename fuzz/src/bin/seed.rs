@@ -6,7 +6,10 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::path::Path;
 use vault_core::attachment::seal;
-use vault_core::format::{encode_item_plain, encode_manifest};
+use vault_core::format::{
+    ManifestEntry, VaultFile, encode_item_plain, encode_manifest_entries, item_record_digest,
+    record_hash,
+};
 use vault_core::{LockedVault, SecretString};
 
 #[path = "../../fuzz_targets/common/attachment.rs"]
@@ -31,14 +34,27 @@ fn main() {
         let locked = LockedVault::parse(&bytes).unwrap();
         let v = locked.unlock(&pw).unwrap();
         let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();
-        let mut pairs = Vec::new();
         for (i, item) in v.items_including_deleted().enumerate() {
             let out = encode_item_plain(item).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}")), out).unwrap();
-            pairs.push((item.id, item.modified_at));
         }
-        pairs.sort();
-        let out = encode_manifest(&pairs);
+        // The manifest plaintext exactly as the file's version shapes it (01 section 4):
+        // `[id, modified_at]`, v3 `(, extras_digest)`, v4 `[id, modified_at, record_hash(,
+        // extras_digest)]`, rebuilt from the stored records (2026-11-30, format 4).
+        let file = VaultFile::parse(&bytes).unwrap();
+        let version = file.header.format_version;
+        let mut entries: Vec<ManifestEntry> = file
+            .items
+            .iter()
+            .map(|r| ManifestEntry {
+                id: r.id,
+                modified_at: r.modified_at,
+                record_hash: record_hash(version, &r.nonce, &r.ct),
+                extras_digest: item_record_digest(version, &r.extras),
+            })
+            .collect();
+        entries.sort_by_key(|e| e.id);
+        let out = encode_manifest_entries(&entries);
         std::fs::write(inner.join(format!("{stem}-manifest")), out).unwrap();
     }
     for (name, data) in [

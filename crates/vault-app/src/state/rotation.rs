@@ -28,8 +28,9 @@ use gpui::{Context, SharedString};
 use vault_core::{KdfParams, SecretString, UnlockedVault, Uuid, VaultError};
 use vault_sync::{ResealControl, ResealProgress, RotateOutcome, SyncError, SyncedVault};
 
+use super::local::{self, LocalSession};
 use super::security::kdf_seen_of;
-use super::{AppState, Busy, Navigation, Outcome, Toast, VaultLock, lock_vault};
+use super::{AppState, Busy, Navigation, Outcome, Toast, VaultLock, local_of, lock_vault};
 
 /// The change-password form's checkbox and its two-line hint (owner decision 2026-11-28).
 pub const REPLACE_KEY_LABEL: &str = "Also replace the vault key";
@@ -317,6 +318,9 @@ impl AppState {
         let Some(vault_id) = self.vault_id else {
             return;
         };
+        // L-39: the session the rotation starts from (its entries move to the new tag), and
+        // whether this vault id's Keychain item is ours to remove (not another file's).
+        let (start, unenroll) = (self.local, !self.touch_foreign());
         let Some(mut vault) = self.vault.take() else {
             return;
         };
@@ -384,6 +388,7 @@ impl AppState {
                         // Core dropped every enclave slot; this Mac's Keychain item goes
                         // with it.
                         if matches!(result, Ok(RotateOutcome::Rotated { .. }))
+                            && unenroll
                             && let Err(e) = bio.unenroll(vault_id)
                         {
                             eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
@@ -394,7 +399,7 @@ impl AppState {
                         drop(vault);
                         // The enclave slot may be gone with the old key: the Keychain item
                         // goes either way (harmless if nothing changed).
-                        if let Err(e) = bio.unenroll(vault_id) {
+                        if unenroll && let Err(e) = bio.unenroll(vault_id) {
                             eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
                         }
                         let locked = SyncedVault::open(&path, device, crate::cloud::hooks());
@@ -406,7 +411,7 @@ impl AppState {
                 done
             },
             move |this, done, outcome, cx| {
-                this.key_replaced(vault_id, done, outcome, &finish_control, cx)
+                this.key_replaced(vault_id, start, done, outcome, &finish_control, cx)
             },
         );
         cx.spawn(async move |this, cx| {
@@ -474,7 +479,9 @@ impl AppState {
         self.end_replacement(control);
         if self.busy == Some(Busy::RotatingKey) {
             self.busy = None;
-            if let Err(e) = self.biometrics.unenroll(vault_id) {
+            if !self.touch_foreign()
+                && let Err(e) = self.biometrics.unenroll(vault_id)
+            {
                 eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
             }
             let outcome = if self.locked {
@@ -482,32 +489,49 @@ impl AppState {
             } else {
                 Outcome::Fresh
             };
-            self.replacement_panicked(vault_id, None, outcome, cx);
+            self.replacement_panicked(vault_id, self.local, None, outcome, cx);
         }
         cx.notify();
     }
 
-    /// This Mac's Touch ID setup for vault `id` (settings entry; the Keychain item is
-    /// removed by the caller).
-    fn forget_touch_id(&mut self, id: Uuid) {
-        if self.settings.touch_id.remove(&id).is_some() {
+    /// This Mac's Touch ID setup for vault `id` if it belongs to the session `old` (settings
+    /// entry; the Keychain item is removed by the caller). Another file's setup stays.
+    fn forget_touch_id(&mut self, id: Uuid, old: Option<LocalSession>) {
+        if local::remove_owned(&mut self.settings.touch_id, id, old.map(|o| o.tag)) {
             self.save_policy();
         }
-        if self.vault_id == Some(id) {
+        if self.vault_id == Some(id) && !self.touch_foreign() {
             self.touch.enrolled = false;
         }
     }
 
     /// Touch ID setup, last-seen KDF costs and the freshness anchor of the vault `id` the
-    /// rotation ran on, whatever is showing now. `vault` is still unlocked.
-    fn rotation_effects(&mut self, id: Uuid, vault: &SyncedVault, cx: &mut Context<Self>) {
-        self.forget_touch_id(id);
-        if let Some(seen) = kdf_seen_of(vault) {
+    /// rotation ran on, whatever is showing now. `vault` is still unlocked. The entries of
+    /// the session `old` move to the new key's tag in the same step (L-39).
+    fn rotation_effects(
+        &mut self,
+        id: Uuid,
+        old: Option<LocalSession>,
+        vault: &mut SyncedVault,
+        cx: &mut Context<Self>,
+    ) {
+        self.forget_touch_id(id, old);
+        let new = local_of(vault);
+        self.rekey_local(id, old.map(|o| o.tag), new);
+        // `rekey_local` re-pointed the fallback of `self.vault`; this one is in hand.
+        vault.set_fallback_dir(self.session_fallback_dir());
+        // Not after a rotation run by a session that owned nothing (another file's id).
+        let Some(owner) = new.filter(|_| self.write_owner().is_some()) else {
+            return;
+        };
+        if let Some(seen) = kdf_seen_of(vault)
+            && local::owned(&self.settings.kdf_seen, id, Some(owner.tag)) != Some(&seen)
+        {
             self.update_settings(cx, |s| {
-                s.kdf_seen.insert(id, seen);
+                local::put(&mut s.kdf_seen, id, owner, seen);
             });
         }
-        self.anchor_freshness_for(id, vault.on_disk_freshness(), false);
+        self.anchor_freshness_for(id, owner, vault.on_disk_freshness(), false);
     }
 
     /// Shows `toast` the next time the vault is unlocked (05 §3 held toasts).
@@ -522,6 +546,7 @@ impl AppState {
     fn key_replaced(
         &mut self,
         vault_id: Uuid,
+        old: Option<LocalSession>,
         done: Finished,
         outcome: Outcome,
         control: &Arc<RotationControl>,
@@ -531,7 +556,7 @@ impl AppState {
         let (mut vault, result) = match done {
             Finished::Done(vault, result) => (vault, result),
             Finished::Panicked(locked) => {
-                return self.replacement_panicked(vault_id, locked, outcome, cx);
+                return self.replacement_panicked(vault_id, old, locked, outcome, cx);
             }
         };
         let rotated = match &result {
@@ -543,7 +568,7 @@ impl AppState {
             _ => None,
         };
         if rotated.is_some() {
-            self.rotation_effects(vault_id, &vault, cx);
+            self.rotation_effects(vault_id, old, &mut vault, cx);
         }
         // Built while the vault is still unlocked: titles come from it.
         let failure = result
@@ -595,14 +620,17 @@ impl AppState {
     /// the choose screen. Never an unlocked vault, never the main screen. This Mac's Touch
     /// ID setup for `vault_id` goes; `kdf_seen` and the anchor stay (the outcome is
     /// unknown). The danger toast shows now and, locked, again at the next unlock.
+    /// The reopened handle keeps the session `old` (L-39): if the new key landed, the next
+    /// password unlock re-claims the entries as after a rotation elsewhere.
     fn replacement_panicked(
         &mut self,
         vault_id: Uuid,
+        old: Option<LocalSession>,
         locked: Option<SyncedVault>,
         outcome: Outcome,
         cx: &mut Context<Self>,
     ) {
-        self.forget_touch_id(vault_id);
+        self.forget_touch_id(vault_id, old);
         let was_locked = self.locked || outcome == Outcome::Locked;
         self.close_vault(cx);
         if was_locked
@@ -610,6 +638,7 @@ impl AppState {
             && let Some(vault) = locked
         {
             self.install(vault, true);
+            self.local = old;
             self.screen = super::Screen::Unlock;
             self.hold_for_unlock(Toast::danger(PANICKED));
         }

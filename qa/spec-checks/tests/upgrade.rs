@@ -71,7 +71,8 @@ fn u01_upgrade_drops_non_password_slots() {
     let key_before = indep::open_file(&before, FPW).vault_key;
     v.upgrade_format(&pw(FPW), 5_000).unwrap();
     let after = v.serialize();
-    assert_eq!(version_of(&after), 3, "upgraded file is version 3");
+    // 2026-11-30, format 4 (01 §9 "Version 4": `upgrade_format` moves a file to 4, same contract).
+    assert_eq!(version_of(&after), 4, "upgraded file is version 4");
     assert_eq!(
         slot_kinds(&after),
         vec!["password"],
@@ -150,6 +151,9 @@ fn u04_upgrade_fixture() {
         "v1-forward.vault",
         "v1-meta.vault",
         "v1-icon.vault",
+        // 2026-11-30, format 4 (01 §9 "Version 4"): 3 -> 4 too.
+        "v3-basic.vault",
+        "v3-meta.vault",
     ] {
         let b = fixture(name);
         let mut v = LockedVault::parse(&b).unwrap().unlock(&pw(FPW)).unwrap();
@@ -158,7 +162,8 @@ fn u04_upgrade_fixture() {
         v.upgrade_format(&pw(FPW), 1_900_000_000_000)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let out = v.serialize();
-        assert_eq!(version_of(&out), 3, "{name}");
+        // 2026-11-30, format 4 (01 §9 "Version 4": `upgrade_format` goes to 4).
+        assert_eq!(version_of(&out), 4, "{name}");
         let u = LockedVault::parse(&out)
             .unwrap()
             .unlock(&pw(FPW))
@@ -213,7 +218,8 @@ fn u05_merge_across_versions_stays_openable() {
     let out = up.serialize();
     match LockedVault::parse(&out).and_then(|l| l.unlock(&pw(FPW))) {
         Ok(u) => {
-            if version_of(&out) != 3 {
+            // 2026-11-30, format 4 (01 §9 "Version 4": the upgraded side is 4).
+            if version_of(&out) != 4 {
                 bad.push(format!(
                     "v2 <- v1: went back to version {}",
                     version_of(&out)
@@ -264,9 +270,10 @@ fn u05_merge_across_versions_stays_openable() {
         ("v2 <- newer v1 header", up2.serialize()),
         ("v1 (newer header) <- v2", c.serialize()),
     ] {
-        if version_of(&out) != 3 {
+        // 2026-11-30, format 4 (01 §9 "Version 4": the upgraded side is 4).
+        if version_of(&out) != 4 {
             bad.push(format!(
-                "{label}: merged file is version {}, want 3",
+                "{label}: merged file is version {}, want 4",
                 version_of(&out)
             ));
         }
@@ -335,7 +342,8 @@ fn metadata_block_case(upgraded: bool) {
     }
     // 2026-11-27: upgraded -> 3; the u06b variant keeps the v2 fixture's version (a save never
     // changes it).
-    let want = if upgraded { 3 } else { 2 };
+    // 2026-11-30, format 4 (01 §9 "Version 4"): upgraded -> 4.
+    let want = if upgraded { 4 } else { 2 };
     assert_eq!(version_of(&std::fs::read(primary(&pkg)).unwrap()), want);
     b.s.edit(|v| v.update(id, now_ms(), |it| it.title = "edited on B".into()))
         .unwrap()
@@ -416,7 +424,8 @@ fn u07_sync_upgrade_seen_by_watcher() {
     let disk = std::fs::read(primary(&pkg)).unwrap();
     let u = LockedVault::parse(&disk).and_then(|l| l.unlock(&pw(FPW)));
     assert!(
-        r.is_ok() && u.is_ok() && version_of(&disk) == 3,
+        // 2026-11-30, format 4 (01 §9 "Version 4": `upgrade_format` goes to 4).
+        r.is_ok() && u.is_ok() && version_of(&disk) == 4,
         "save {r:?}; version {}; opens {:?}; events {:?}",
         version_of(&disk),
         u.as_ref().err(),
