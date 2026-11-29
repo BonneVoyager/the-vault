@@ -74,6 +74,24 @@ pub struct SecurityUi {
     pub measuring: bool,
     /// Target of "Re-calibrate" (01 §6). Tests lower it so calibration stops at once.
     pub calibration_target: Duration,
+    /// The change-password form's "Also replace the vault key" checkbox (off by default).
+    pub replace_key: bool,
+    /// Muted line under the form (a cancelled key replacement).
+    pub notice: Option<SharedString>,
+    /// The key replacement in progress, if any (`rotation.rs`).
+    pub replacing: Option<super::rotation::KeyReplacement>,
+    /// Tests: cancel as if the user pressed Cancel when blob `n` is about to start.
+    #[cfg(test)]
+    pub cancel_at: Option<usize>,
+    /// Tests: every progress call that reached the main thread.
+    #[cfg(test)]
+    pub progress_log: Vec<(vault_sync::ResealProgress, bool)>,
+    /// Tests: `rotate_key` panics before it starts.
+    #[cfg(test)]
+    pub panic_in_task: bool,
+    /// Tests: the task panics right after `rotate_key` returned (the switch saved).
+    #[cfg(test)]
+    pub panic_after_switch: bool,
 }
 
 impl Default for SecurityUi {
@@ -85,6 +103,17 @@ impl Default for SecurityUi {
             kdf_timing: None,
             measuring: false,
             calibration_target: KDF_TARGET,
+            replace_key: false,
+            notice: None,
+            replacing: None,
+            #[cfg(test)]
+            cancel_at: None,
+            #[cfg(test)]
+            progress_log: Vec::new(),
+            #[cfg(test)]
+            panic_in_task: false,
+            #[cfg(test)]
+            panic_after_switch: false,
         }
     }
 }
@@ -195,10 +224,16 @@ impl AppState {
         }
         self.security.form = form;
         self.security.error = None;
+        self.security.notice = None;
+        self.security.replace_key = false;
         cx.notify();
     }
 
     pub fn toggle_security_advanced(&mut self, cx: &mut Context<Self>) {
+        // A running rotation shows its progress inside the disclosure.
+        if self.key_replacing() {
+            return;
+        }
         self.security.advanced_open = !self.security.advanced_open;
         if !self.security.advanced_open && self.security.form == Some(SecurityForm::RotateKey) {
             self.security.form = None;
@@ -211,6 +246,8 @@ impl AppState {
     pub(super) fn reset_security_forms(&mut self) {
         self.security.form = None;
         self.security.error = None;
+        self.security.notice = None;
+        self.security.replace_key = false;
         self.security.advanced_open = false;
     }
 
@@ -234,6 +271,10 @@ impl AppState {
             return self.security_error("The new passwords do not match.", cx);
         }
         drop(confirm);
+        // Ticked: the password change and the key rotation are one operation (L-29).
+        if self.security.replace_key {
+            return self.replace_vault_key(current, Some(new), cx);
+        }
         self.security_op(
             Busy::ChangingPassword,
             cx,
@@ -264,35 +305,10 @@ impl AppState {
         );
     }
 
-    /// "Rotate Key": a fresh vault key; core drops any Touch ID (enclave) slot.
+    /// "Rotate Key": a fresh vault key under the same password, every attachment
+    /// re-sealed (03 §1.2); this Mac's Touch ID setup goes with the old key.
     pub fn rotate_key(&mut self, password: SecretString, cx: &mut Context<Self>) {
-        // Core drops every enclave slot; this Mac's Keychain item goes with it.
-        let had_touch_id = self.touch_enabled()
-            || self
-                .vault_id
-                .is_some_and(|id| self.settings.touch_id.contains_key(&id));
-        let (bio, vault_id) = (self.biometrics.clone(), self.vault_id);
-        self.security_op(
-            Busy::RotatingKey,
-            cx,
-            move |v| {
-                v.rotate_vault_key(&password, crate::text::now_millis())?;
-                if let Some(id) = vault_id
-                    && let Err(e) = bio.unenroll(id)
-                {
-                    eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
-                }
-                Ok(())
-            },
-            move |this| {
-                this.touch_rotated();
-                if had_touch_id {
-                    "Vault key rotated. Touch ID must be re-enrolled.".into()
-                } else {
-                    "Vault key rotated".into()
-                }
-            },
-        );
+        self.replace_vault_key(password, None, cx);
     }
 
     /// Runs `op` on the vault in the background, then saves there. `done` builds the toast.
@@ -349,11 +365,11 @@ impl AppState {
                 (vault, result)
             },
             move |this, (mut vault, result), outcome, cx| match (outcome, result) {
-                (Outcome::Closed, _) => this.report_lock(None, &vault.lock()),
+                (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
                     let seen = kdf_seen_of(&vault);
-                    let lock = vault.lock();
+                    let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     let save_error = match result {
                         Ok(()) => {
@@ -560,8 +576,7 @@ mod tests {
             assert!(s.security.error.is_none());
             assert_eq!(
                 s.toast.as_ref().unwrap().message.as_ref(),
-                "Vault key rotated",
-                "no enclave slot, so no Touch ID note"
+                super::super::rotation::REPLACED
             );
         });
         assert_eq!(titles(&state, cx), ["Bank", "GitHub"]);

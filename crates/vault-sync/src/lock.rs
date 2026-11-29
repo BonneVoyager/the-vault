@@ -16,9 +16,11 @@
 //! unavailable); that save then silently runs without the lock too. A lock file that cannot
 //! be opened for lack of permission (EACCES, EPERM, EROFS, or ENOENT in a read-only package
 //! that has none) also means "no lock", logged at warn for a write. Every other open error
-//! (EMFILE, ENOSPC, a directory named `.lock`, EIO, ...) fails the save or open.
+//! (EMFILE, ENOSPC, EIO, ...) fails the save or open. A `.lock` that is a directory, symlink
+//! or other non-regular file is [`SyncError::UnsafePackageEntry`]; `repair_package_at` moves it
+//! aside without needing the lock (L-33).
 
-use std::fs::{File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
@@ -99,14 +101,112 @@ impl PackageLock {
         Self::take(package, false)
     }
 
-    fn take(package: &Path, exclusive: bool) -> Result<Self, SyncError> {
-        let path = package::lock_file(package);
-        let Some(file) = open_lock_file(&path, exclusive)? else {
-            return Ok(Self { _file: None });
+    /// Repair's lock (L-33): an exclusive `flock` on the package directory itself, so two
+    /// `repair_package_at` calls never inspect and move the same entry at once. Savers do not
+    /// take it (they use `.lock`); it guards the lock-free move of a broken `.lock`. A volume
+    /// without locking, or a directory that cannot be opened for lack of permission, yields a
+    /// no-op guard like [`PackageLock::exclusive`].
+    pub(crate) fn repair(package: &Path) -> Result<Self, SyncError> {
+        use rustix::fs::OFlags;
+        // Small positive flag bits; the cast cannot truncate.
+        let flags = (OFlags::NOFOLLOW | OFlags::DIRECTORY).bits() as i32;
+        let dir = match OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(package)
+        {
+            Ok(d) => d,
+            Err(e) if is_permission(&e) => {
+                tracing::warn!(path = %package.display(), error = %e, "cannot open the package to lock it for repair; repairing without that lock");
+                return Ok(Self { _file: None });
+            }
+            Err(e) => return Err(SyncError::io(package, e)),
         };
-        acquire(file, &path, exclusive, lock_timeout(), |f, x| {
-            if x { f.try_lock() } else { f.try_lock_shared() }
-        })
+        // Directory `flock` on SMB/FUSE may fail with errnos `is_unsupported` does not know
+        // (EINVAL, EBADF, EACCES, ...): for this lock any error but "would block" means "no
+        // locking here", warned once per process with its own flag (the save lock's one
+        // warning stays for saves).
+        let deadline = Instant::now() + lock_timeout();
+        let mut wait = Duration::from_millis(1);
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return Ok(Self { _file: Some(dir) }),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Error(e)) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(TryLockError::Error(e)) => {
+                    if !WARNED_FOLDER_UNSUPPORTED.swap(true, Ordering::Relaxed) {
+                        tracing::warn!(path = %package.display(), error = %e, "folder locking unavailable on this volume; repairing without it");
+                    }
+                    return Ok(Self { _file: None });
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(SyncError::SaveLockTimeout(package.to_owned()));
+            }
+            thread::sleep(wait.min(deadline - now));
+            wait = (wait * 2).min(Duration::from_millis(50));
+        }
+    }
+
+    fn take(package: &Path, exclusive: bool) -> Result<Self, SyncError> {
+        take_with(package, exclusive, lock_timeout(), real_try_lock)
+    }
+
+    /// Whether `path` still names the regular file this guard has locked (dev + inode of an
+    /// `lstat` of the path equal the handle's `fstat`). A no-op guard always passes.
+    fn still_named(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Some(file) = &self._file else {
+            return true;
+        };
+        match (fs::symlink_metadata(path), file.metadata()) {
+            (Ok(named), Ok(held)) => {
+                named.file_type().is_file()
+                    && named.dev() == held.dev()
+                    && named.ino() == held.ino()
+            }
+            _ => false,
+        }
+    }
+}
+
+fn real_try_lock(f: &File, exclusive: bool) -> Result<(), TryLockError> {
+    if exclusive {
+        f.try_lock()
+    } else {
+        f.try_lock_shared()
+    }
+}
+
+/// Open `.lock`, lock it, then re-check (L-33) that the path still names the file locked: if
+/// `.lock` was renamed or replaced between the open and the `flock` (a holder's file moved
+/// aside, a directory put in its place), the lock is dropped and the whole sequence retried
+/// until `timeout`, then [`SyncError::SaveLockTimeout`]. A non-regular `.lock` found on retry
+/// is [`SyncError::UnsafePackageEntry`] as usual.
+fn take_with(
+    package: &Path,
+    exclusive: bool,
+    timeout: Duration,
+    mut try_lock: impl FnMut(&File, bool) -> Result<(), TryLockError>,
+) -> Result<PackageLock, SyncError> {
+    let path = package::lock_file(package);
+    let deadline = Instant::now() + timeout;
+    loop {
+        let Some(file) = open_lock_file(&path, exclusive)? else {
+            return Ok(PackageLock { _file: None });
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let lock = acquire(file, &path, exclusive, left, &mut try_lock)?;
+        if lock.still_named(&path) {
+            return Ok(lock);
+        }
+        drop(lock);
+        tracing::warn!(path = %path.display(), "the vault lock file was replaced while locking; retrying");
+        if Instant::now() >= deadline {
+            return Err(SyncError::SaveLockTimeout(path));
+        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -124,15 +224,19 @@ fn open_lock_file(path: &Path, exclusive: bool) -> Result<Option<File>, SyncErro
         Err(e) if package::is_unsafe_entry(&e) => Err(unsafe_entry()),
         Err(e) => Err(SyncError::io(path, e)),
     };
+    // A directory named `.lock` fails the open with EISDIR (L-33): unsafe, and repairable by
+    // `repair_package_at`, never the no-lock fallback.
+    let is_unsafe =
+        |e: &io::Error| package::is_unsafe_entry(e) || e.kind() == ErrorKind::IsADirectory;
     let err = match open_rw(path) {
         Ok(f) => return regular(f),
-        Err(e) if package::is_unsafe_entry(&e) => return Err(unsafe_entry()),
+        Err(e) if is_unsafe(&e) => return Err(unsafe_entry()),
         Err(e) if is_permission(&e) => e,
         Err(e) => return Err(SyncError::io(path, e)),
     };
     match open_ro(path) {
         Ok(f) => regular(f),
-        Err(e) if package::is_unsafe_entry(&e) => Err(unsafe_entry()),
+        Err(e) if is_unsafe(&e) => Err(unsafe_entry()),
         // Not writable, and either unreadable or absent (read-only package without one).
         Err(e) if is_permission(&e) || e.kind() == ErrorKind::NotFound => {
             if exclusive {
@@ -176,6 +280,9 @@ fn is_unsupported(e: &io::Error) -> bool {
 }
 
 static WARNED_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+/// Repair's folder lock has its own once-per-process warning (see `PackageLock::repair`).
+static WARNED_FOLDER_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 
 /// Test-only count of "locking unavailable" warnings actually logged (03 §2: once per
 /// process). The crate has no log-capture support, so tests observe this instead.
@@ -243,7 +350,7 @@ mod tests {
     use super::*;
 
     fn real(f: &File, x: bool) -> Result<(), TryLockError> {
-        if x { f.try_lock() } else { f.try_lock_shared() }
+        real_try_lock(f, x)
     }
 
     fn try_acquire(dir: &Path, exclusive: bool) -> Result<PackageLock, SyncError> {
@@ -353,12 +460,17 @@ mod tests {
         assert!(exclusive.unwrap()._file.is_none());
         assert!(shared.unwrap()._file.is_none());
 
-        // A directory in its place is not a permission problem: error, never unlocked.
+        // A directory in its place is not a permission problem: an unsafe entry (L-33, so
+        // Repair applies), never unlocked.
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
-        let err = PackageLock::exclusive(dir.path()).unwrap_err();
-        assert!(matches!(err, SyncError::Io { .. }), "{err:?}");
-        assert!(PackageLock::shared(dir.path()).is_err());
+        for exclusive in [true, false] {
+            let err = PackageLock::take(dir.path(), exclusive).unwrap_err();
+            assert!(
+                matches!(&err, SyncError::UnsafePackageEntry(p) if p == &path),
+                "{err:?}"
+            );
+        }
     }
 
     /// Finding [1]: a `.lock` symlink (dangling or not) or a FIFO is refused with
@@ -471,5 +583,74 @@ mod tests {
         }
         assert!(WARNED_UNSUPPORTED.load(Ordering::Relaxed));
         assert_eq!(UNSUPPORTED_WARNINGS.load(Ordering::Relaxed), 1);
+    }
+
+    fn ino(p: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).unwrap().ino()
+    }
+
+    fn held_ino(lock: &PackageLock) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        lock._file.as_ref().unwrap().metadata().unwrap().ino()
+    }
+
+    /// L-33: `.lock` renamed away between the open and the `flock` (the file another holder
+    /// may keep): the locker drops it and locks the file the path names now.
+    #[test]
+    fn lock_file_moved_before_flock_is_dropped_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = package::lock_file(dir.path());
+        fs::write(&path, b"").unwrap();
+        let aside = dir.path().join("moved-lock");
+        let mut calls = 0;
+        let lock = take_with(dir.path(), true, LOCK_TIMEOUT, |f, x| {
+            calls += 1;
+            if calls == 1 {
+                fs::rename(&path, &aside).unwrap();
+            }
+            real(f, x)
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(lock.still_named(&path));
+        assert_eq!(held_ino(&lock), ino(&path));
+        assert_ne!(held_ino(&lock), ino(&aside));
+    }
+
+    /// A directory put in place of `.lock` while locking: the retry refuses it as unsafe.
+    #[test]
+    fn lock_file_replaced_by_a_directory_while_locking_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = package::lock_file(dir.path());
+        fs::write(&path, b"").unwrap();
+        let mut first = true;
+        let err = take_with(dir.path(), false, LOCK_TIMEOUT, |f, x| {
+            if std::mem::take(&mut first) {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            real(f, x)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(&err, SyncError::UnsafePackageEntry(p) if p == &path),
+            "{err:?}"
+        );
+    }
+
+    /// Two repairs exclude each other through the package directory's lock; savers do not
+    /// take it.
+    #[test]
+    fn repair_lock_excludes_another_repair_but_not_savers() {
+        shorten_lock_timeout_for_tests(Duration::from_millis(100));
+        let dir = tempfile::tempdir().unwrap();
+        let held = PackageLock::repair(dir.path()).unwrap();
+        assert!(held._file.is_some());
+        let err = PackageLock::repair(dir.path()).unwrap_err();
+        assert!(matches!(err, SyncError::SaveLockTimeout(_)), "{err:?}");
+        assert!(PackageLock::exclusive(dir.path()).is_ok());
+        drop(held);
+        assert!(PackageLock::repair(dir.path()).is_ok());
     }
 }

@@ -1404,3 +1404,122 @@ fn failures_keep_their_exit_code_when_stderr_is_a_closed_pipe() {
     // A successful command is still a success.
     assert_eq!(exit_code_with_closed_stderr(&f, PW, &["list"]), 0);
 }
+
+#[test]
+fn export_sweeps_only_stale_own_temps() {
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    let out_dir = dir.path().join("o");
+    std::fs::create_dir(&out_dir).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let make = |name: &str, age_old: bool| {
+        let p = out_dir.join(name);
+        std::fs::write(&p, "partial plaintext").unwrap();
+        if age_old {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        p
+    };
+    let stale = make(".vault-export-0123abcd.tmp", true);
+    let fresh = make(".vault-export-4567cdef.tmp", false);
+    let other_old = make(".vault-export-0123ABCE.tmp", true);
+    let plain_old = make(".env.tmp-1-2", true);
+    let dir_named = out_dir.join(".vault-export-deadbeef.tmp");
+    std::fs::create_dir(&dir_named).unwrap();
+    let target = make("target.txt", true);
+    let link = out_dir.join(".vault-export-cafebabe.tmp");
+    symlink(&target, &link).unwrap();
+    // A matching temp inside a subdirectory is never reached.
+    let nested = dir_named.join(".vault-export-00000000.tmp");
+    std::fs::write(&nested, "x").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&nested)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    let out = out_dir.join("export.csv");
+    ok(&vault(
+        &f,
+        PW,
+        &["export", "--out", out.to_str().unwrap(), "--yes"],
+    ));
+    assert!(!stale.exists(), "stale matching temp must go");
+    assert!(fresh.exists(), "fresh temp must stay");
+    assert!(other_old.exists() && plain_old.exists() && target.exists());
+    assert!(dir_named.is_dir() && nested.exists());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(out.exists());
+    let leftovers: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".vault-export-") && n != ".vault-export-4567cdef.tmp")
+        .collect();
+    assert_eq!(
+        leftovers.len(),
+        3,
+        "only the planted survivors: {leftovers:?}"
+    );
+    let help = String::from_utf8(
+        Command::new(env!("CARGO_BIN_EXE_vault"))
+            .args(["export", "--help"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(help.contains("next export removes it"));
+}
+
+#[test]
+fn export_without_force_refuses_existing_and_leaves_only_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--template", "login", "--title", "GitHub"],
+    ));
+    let out_dir = dir.path().join("o");
+    std::fs::create_dir(&out_dir).unwrap();
+    let out = out_dir.join("e.csv");
+    let names = || -> Vec<String> {
+        std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect()
+    };
+    std::fs::write(&out, "mine").unwrap();
+    let r = vault(&f, PW, &["export", "--out", out.to_str().unwrap(), "--yes"]);
+    assert!(!r.status.success());
+    assert!(String::from_utf8_lossy(&r.stderr).contains("use --force to overwrite"));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+    assert_eq!(names(), vec!["e.csv"], "no temp after a refusal");
+    std::fs::remove_file(&out).unwrap();
+    ok(&vault(
+        &f,
+        PW,
+        &["export", "--out", out.to_str().unwrap(), "--yes"],
+    ));
+    assert_eq!(names(), vec!["e.csv"], "no temp after success");
+    assert_eq!(
+        std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(std::fs::read_to_string(&out).unwrap().contains("GitHub"));
+}

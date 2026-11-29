@@ -53,9 +53,12 @@ pub(crate) fn random_key() -> Key32 {
 
 /// `Argon2id(NFC(password), salt, m, t, p) -> 32 bytes` (01 §2).
 ///
-/// Returns [`VaultError::Malformed`] if the parameters fail [`KdfParams::validate`] or are
-/// rejected by Argon2 (e.g. `m_cost` smaller than `8 * p_cost`), which can only happen with a
-/// damaged or hostile header.
+/// Returns [`VaultError::Malformed`] if the parameters fail [`KdfParams::validate`]. That
+/// range includes everything Argon2 requires of the parameters (e.g. `m_cost >= 8 * p_cost`;
+/// security review 2026-11-28 I-26), and the parser runs the same check, so a header that
+/// parsed never fails here: the `Params::new` arm below is unreachable after `validate`, and
+/// the derivation itself can then only refuse a password longer than `u32::MAX` bytes (the
+/// output and salt lengths are this crate's constants).
 pub(crate) fn derive_kek(password: &SecretString, params: &KdfParams) -> Result<Key32, VaultError> {
     params.validate()?;
     // The NFC pass has to materialise a new String; it is moved (not copied) into Zeroizing.

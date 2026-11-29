@@ -26,12 +26,14 @@ use crate::listing::{Counts, Listing};
 use crate::{cloud, persist};
 
 mod attachments;
+mod confirm;
 pub mod diagnostics;
 mod edit;
 mod generator;
 mod icon_images;
 mod prefs;
 mod qr;
+mod rotation;
 mod security;
 mod session;
 mod sync;
@@ -43,6 +45,7 @@ mod viewer;
 pub use attachments::{
     AttachmentStore, AttachmentsUi, PreviewContent, PreviewKind, preview_kind, state_label,
 };
+use confirm::CONFIRM_GUARD;
 pub use edit::{ADDABLE_KINDS, EditBuffer, Navigation, kind_name};
 pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
@@ -50,9 +53,13 @@ pub use generator::{
 pub use icon_images::IconImages;
 pub use prefs::{LoginRow, set_dock_icon};
 pub use qr::QrScanner;
+pub use rotation::{KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT};
+#[cfg(test)]
+pub use rotation::{enter_final_for_tests, rotation_control_for_tests};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};
+pub use sync::BACKUPS_TRUNCATED;
 #[cfg(test)]
 pub use sync::{BACKUPS_NEED_REPAIR, NOTHING_TO_REPAIR, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
@@ -292,6 +299,12 @@ pub struct Settings {
     /// secrets. A malformed entry is dropped alone.
     #[serde(deserialize_with = "lenient_set")]
     pub stale_vaults: BTreeSet<Uuid>,
+    /// Folders of the last plaintext writes (CSV export, "Save decrypted copy…"), newest
+    /// first, at most `plain_temps::MAX_DIRS`: swept for stale temps at launch and after
+    /// each unlock (security review 2026-11-28 I-20). Folders only, never a file name. A
+    /// malformed entry is dropped alone.
+    #[serde(deserialize_with = "lenient_dirs")]
+    pub plain_temp_dirs: Vec<PathBuf>,
 }
 
 /// The freshness anchor of one vault: the largest stamps and record count of a file version
@@ -400,6 +413,21 @@ fn lenient_set<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Uuid>,
         .iter()
         .filter_map(|v| v.as_str()?.parse().ok())
         .collect())
+}
+
+/// [`lenient_map`] for the list of folders to sweep: absolute paths only, de-duplicated,
+/// at most `plain_temps::MAX_DIRS`.
+fn lenient_dirs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
+    let serde_json::Value::Array(dirs) = serde_json::Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for dir in dirs.iter().filter_map(|v| v.as_str()).map(PathBuf::from) {
+        if dir.is_absolute() && !out.contains(&dir) && out.len() < crate::plain_temps::MAX_DIRS {
+            out.push(dir);
+        }
+    }
+    Ok(out)
 }
 
 fn shown() -> bool {
@@ -515,6 +543,7 @@ impl Default for Settings {
             kdf_seen: BTreeMap::new(),
             freshness_seen: BTreeMap::new(),
             stale_vaults: BTreeSet::new(),
+            plain_temp_dirs: Vec::new(),
         }
     }
 }
@@ -667,6 +696,11 @@ pub struct AppState {
     /// [`MIN_UNLOCK_HOLD`] in the app. Zero in tests unless a test opts in: gpui's
     /// `run_until_parked` does not fire timers, and most tests unlock that way.
     pub(crate) unlock_hold: Duration,
+    /// When the last inline destructive confirm appeared (fake clock in tests), and how
+    /// long its confirm button ignores activation: [`CONFIRM_GUARD`] in the app, zero in
+    /// tests unless one opts in (I-21, see `confirm.rs`).
+    confirm_armed_at: Option<Instant>,
+    pub(crate) confirm_guard: Duration,
     /// Tests: fake-clock time every background task takes before its work runs.
     #[cfg(test)]
     pub(crate) fake_work_time: Duration,
@@ -691,6 +725,13 @@ pub struct AppState {
     /// The window toast was set while no main window was up: its clock has not started
     /// (05 §3 "Toasts without a window"). The next main window releases it.
     toast_held: bool,
+    /// A toast for the next unlock of this vault: the result of a key replacement that
+    /// ended while the vault was locked (`rotation.rs`). Dropped with the vault.
+    pending_unlock_toast: Option<Toast>,
+    /// The toast up is that held key-replacement result, released by the unlock now
+    /// finishing: the unlock's own later toasts do not replace it (danger ones are
+    /// appended, others dropped). Cleared at the end of that unlock and on lock.
+    protect_toast: bool,
 }
 
 impl AppState {
@@ -784,6 +825,12 @@ impl AppState {
             } else {
                 MIN_UNLOCK_HOLD
             },
+            confirm_armed_at: None,
+            confirm_guard: if cfg!(test) {
+                Duration::ZERO
+            } else {
+                CONFIRM_GUARD
+            },
             #[cfg(test)]
             fake_work_time: Duration::ZERO,
             lock_gen: 0,
@@ -804,6 +851,8 @@ impl AppState {
             background_done: None,
             toast_dismiss: None,
             toast_held: false,
+            pending_unlock_toast: None,
+            protect_toast: false,
         }
     }
 
@@ -846,15 +895,24 @@ impl AppState {
         if open && !self.main_active() {
             return;
         }
+        // The sheet stays up while a key replacement runs (05 §2.5); the notify makes the
+        // root reopen it should the dialog have closed itself. Lock closes it directly.
+        if !open && self.key_replacing() {
+            cx.notify();
+            return;
+        }
         if open {
             self.help_open = false;
         }
+        // Reopening never finds a confirm still armed (I-21): the list reload below clears
+        // it too, for the paths that close the sheet without coming through here.
         if open && !self.settings_open {
             self.refresh_backups();
             self.refresh_touch();
             self.refresh_login_item();
         }
         if !open {
+            self.sync.delete_confirm = None;
             self.sync.restore = None;
             self.sync.export_confirm = false;
             self.reset_security_forms();
@@ -867,6 +925,10 @@ impl AppState {
 
     /// Help ▸ Vault Help / ⌘? (05 §2.5): opening replaces an open Settings sheet.
     pub fn open_help(&mut self, open: bool, cx: &mut Context<Self>) {
+        // Help would replace the Settings sheet, which stays up during a key replacement.
+        if open && self.key_replacing() {
+            return;
+        }
         if open {
             self.open_settings(false, cx);
         }
@@ -962,6 +1024,16 @@ impl AppState {
     /// up for its full time. A held danger toast (no window has shown it yet) drops the
     /// ordinary one instead. Returns whether `toast` became the toast shown.
     pub(super) fn set_toast(&mut self, toast: Toast) -> bool {
+        if self.protect_toast
+            && let Some(current) = self.toast.as_mut()
+        {
+            if toast.danger && !current.message.contains(toast.message.as_ref()) {
+                current.message = format!("{} {}", current.message, toast.message).into();
+                current.danger = true;
+                current.ttl = current.ttl.max(toast.ttl);
+            }
+            return false;
+        }
         if !toast.danger && self.danger_toast_showing() {
             if !self.toast_held
                 && let Some(current) = self.toast.as_mut()
@@ -974,6 +1046,31 @@ impl AppState {
         self.toast = Some(toast);
         self.toast_held = false;
         true
+    }
+
+    /// A held key-replacement result at unlock: appended to a danger toast still standing
+    /// (shown or held), one danger toast with both sentences; otherwise it replaces the
+    /// toast up and is protected for the rest of this unlock (`protect_toast`).
+    fn release_unlock_toast(&mut self) {
+        let Some(mut toast) = self.pending_unlock_toast.take() else {
+            return;
+        };
+        if self.danger_toast_showing()
+            && let Some(current) = self.toast.as_mut()
+        {
+            if !current.message.contains(toast.message.as_ref()) {
+                current.message = format!("{} {}", current.message, toast.message).into();
+            }
+            return;
+        }
+        toast.shown_at = Instant::now();
+        self.set_toast(toast);
+        self.protect_toast = true;
+    }
+
+    /// The unlock that released a held result is over: toasts behave as usual again.
+    pub(super) fn end_unlock_toasts(&mut self) {
+        self.protect_toast = false;
     }
 
     /// Stops the clock of the window toast up now if no main window exists; held, it
@@ -1042,7 +1139,7 @@ impl AppState {
 
     /// Opens the vault package at `path` (locked) and shows the unlock screen.
     pub fn open_vault(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_replacing(cx) || self.busy.is_some() {
             return;
         }
         self.close_vault(cx);
@@ -1083,6 +1180,11 @@ impl AppState {
                                 this.legacy_recents.insert(path.clone());
                                 message = LEGACY_LAYOUT.into();
                             }
+                            // A broken `.lock` or `vault.bin` (L-33). A Repair action
+                            // would attach to this error on the choose screen.
+                            SyncError::UnsafePackageEntry(entry) => {
+                                message = damaged_entry_message(entry);
+                            }
                             _ => {}
                         }
                         this.error = Some(message.into());
@@ -1094,7 +1196,7 @@ impl AppState {
 
     /// Calibrates the KDF, creates a new vault at `path` and shows it unlocked.
     pub fn create_vault(&mut self, path: PathBuf, password: SecretString, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        if self.refuse_while_replacing(cx) || self.busy.is_some() {
             return;
         }
         self.close_vault(cx);
@@ -1116,19 +1218,20 @@ impl AppState {
                             this.install(vault, false);
                             this.remember_kdf(seen, cx);
                             this.unlocked_cx(cx);
+                            this.end_unlock_toasts();
                             this.password_unlocked(true);
                             this.show_onboarding = true;
                         }
                         Outcome::Locked => {
                             let seen = kdf_seen_of(&vault);
-                            let outcome = vault.lock();
+                            let outcome = lock_vault(&mut vault);
                             this.report_lock(None, &outcome);
                             this.install(vault, true);
                             this.remember_kdf(seen, cx);
                             this.screen = Screen::Unlock;
                         }
                         // Dropping zeroizes the keys.
-                        Outcome::Closed => this.report_lock(None, &vault.lock()),
+                        Outcome::Closed => this.report_lock(None, &lock_vault(&mut vault)),
                     }
                 }
                 Err(e) if outcome != Outcome::Closed => {
@@ -1183,7 +1286,7 @@ impl AppState {
                 outcome, result,
             ) {
                 // The user switched or closed the vault meanwhile; dropping zeroizes it.
-                (Outcome::Closed, _) => this.report_lock(None, &vault.lock()),
+                (Outcome::Closed, _) => this.report_lock(None, &lock_vault(&mut vault)),
                 (Outcome::Fresh, Ok(())) => {
                     let seen = kdf_seen_of(&vault);
                     this.vault = Some(vault);
@@ -1197,10 +1300,11 @@ impl AppState {
                     if this.recheck_touch_slot() {
                         this.set_toast(Toast::window(touch_id::SLOT_GONE));
                     }
+                    this.end_unlock_toasts();
                 }
                 (Outcome::Locked, Ok(())) => {
                     let seen = kdf_seen_of(&vault);
-                    let outcome = vault.lock();
+                    let outcome = lock_vault(&mut vault);
                     this.report_lock(None, &outcome);
                     this.vault = Some(vault);
                     this.remember_kdf(seen, cx);
@@ -1382,6 +1486,9 @@ impl AppState {
             self.set_stale_flag(true);
         }
         self.raise_freshness_to(opened);
+        self.sweep_plain_temps(cx);
+        // Last in here, and protected from the unlock's later toasts.
+        self.release_unlock_toast();
     }
 
     /// Shows the unlocked vault. Returns how many trashed items the sweep stripped (the
@@ -1413,6 +1520,10 @@ impl AppState {
     /// Save if dirty, lock, clear selection and edit buffer, show the unlock screen.
     /// Safe to call at any time, including while locked or while an unlock is in flight.
     pub fn lock(&mut self, cx: &mut Context<Self>) {
+        // A key replacement still re-sealing stops at its next blob; one in its final phase
+        // finishes. Either way the task locks the vault when it returns (`rotation.rs`).
+        self.cancel_replacement_for_lock();
+        self.protect_toast = false;
         self.lock_gen = self.lock_gen.wrapping_add(1);
         // A file panel opened in this session closes with it (M-04). Its callback only
         // spawns, and the result is dropped by the `lock_gen` check.
@@ -1446,7 +1557,7 @@ impl AppState {
         if let Some(vault) = self.vault.as_mut() {
             // The watcher keeps running: vault-sync needs it to see changes made while
             // locked, and it holds no key material.
-            let outcome = vault.lock();
+            let outcome = lock_vault(vault);
             self.report_lock(save_error.as_deref(), &outcome);
         }
         self.hold_toast_if_windowless(cx);
@@ -1478,6 +1589,12 @@ impl AppState {
 
     /// Locks and forgets the current vault, then shows the choose-vault screen (⌘O).
     pub fn close_vault(&mut self, cx: &mut Context<Self>) {
+        // A key replacement owns the vault until its task returns (`rotation.rs`).
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
+        self.pending_unlock_toast = None;
+        self.security.replacing = None;
         self.lock(cx);
         self.forget_icon_drops();
         if let Some(vault) = self.vault.as_mut() {
@@ -1502,6 +1619,9 @@ impl AppState {
     /// ⌘O / File ▸ Open Vault, and File ▸ New Vault.
     /// Goes through the unsaved-changes guard; lock and quit do not.
     pub fn switch_vault(&mut self, intent: ChooseIntent, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.guard(Navigation::SwitchVault(intent), cx) {
             return;
         }
@@ -1526,11 +1646,20 @@ impl AppState {
     /// returned, so its writes (re-verify saves the pending edits) reach the disk before
     /// the process exits. gpui gives async quit handlers only 200 ms, less than Argon2.
     pub fn wait_for_background(&mut self) {
-        if self.busy.is_some()
-            && let Some(rx) = self.background_done.take()
-        {
+        // A key replacement past its last Cancel point must not be cut short mid-switch:
+        // wait for it however long its save takes. Earlier, it cancels at its next blob.
+        let wait = self.quit_wait();
+        if let Some(rx) = self.background_done.take() {
             // Disconnected (task gone) returns at once.
-            let _ = rx.recv_timeout(BACKGROUND_QUIT_WAIT);
+            match wait {
+                rotation::QuitWait::Nothing => {}
+                rotation::QuitWait::Bounded(d) => {
+                    let _ = rx.recv_timeout(d);
+                }
+                rotation::QuitWait::Unbounded => {
+                    let _ = rx.recv();
+                }
+            }
         }
     }
 
@@ -1702,7 +1831,7 @@ enum Upgrade {
     Failed {
         error: String,
         /// `None`: re-opened from disk. `Some`: could not be, so the vault was locked.
-        locked: Option<LockOutcome>,
+        locked: Option<VaultLock>,
     },
 }
 
@@ -1765,7 +1894,7 @@ fn upgrade_format(
         // later edit (the lock's unsaved snapshot goes to backups/, never the file).
         Err(_) => Some(Upgrade::Failed {
             error,
-            locked: Some(vault.lock()),
+            locked: Some(lock_vault(vault)),
         }),
     }
 }
@@ -1827,6 +1956,15 @@ fn legacy_files(recent: &[PathBuf]) -> HashSet<PathBuf> {
     recent.iter().filter(|p| p.is_file()).cloned().collect()
 }
 
+/// Opening refused a package entry that is a link, a folder or a special file (L-33). The
+/// name comes from disk: cleaned and cut by `disk_name`.
+pub fn damaged_entry_message(entry: &Path) -> String {
+    format!(
+        "This vault package has a damaged entry (\u{201c}{}\u{201d}) and cannot be opened yet.",
+        disk_name(entry)
+    )
+}
+
 /// User-facing text for a failed vault operation. Never contains secrets.
 fn error_message(e: &SyncError) -> String {
     match e {
@@ -1852,19 +1990,37 @@ fn error_message(e: &SyncError) -> String {
 
 /// Lock toast: unsaved edits went to an Unsaved backup.
 pub const LOCK_KEPT: &str = "Unsaved changes were kept in the backups folder.";
+/// Lock toast: unsaved edits went to the local fallback folder (L-05), not the package
+/// (security review 2026-11-28 I-26).
+pub const LOCK_KEPT_LOCAL: &str = "Unsaved changes were kept on this Mac (Settings \u{25b8} Sync & \
+     Backup lists it as Unsaved edits).";
 /// Lock toast (danger): unsaved edits could be neither saved nor backed up.
 pub const LOCK_LOST: &str = "Could not save or back up your unsaved changes before locking.";
 
 /// The toast for a lock. `save_error` is a failed save right before it; `outcome` is what
-/// `SyncedVault::lock` did with unsaved edits (03 §8). Preservation is claimed only for
-/// [`LockOutcome::Snapshotted`]; a clean lock after a good save shows nothing.
-fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> {
+/// `SyncedVault::lock` did with unsaved edits (03 §8); `unsaved_dir` is the local fallback
+/// folder, which tells a copy kept there from one in the package's backups folder.
+/// Preservation is claimed only for [`LockOutcome::Snapshotted`]; a clean lock after a
+/// good save shows nothing.
+fn lock_toast(
+    save_error: Option<&str>,
+    outcome: &LockOutcome,
+    unsaved_dir: Option<&Path>,
+) -> Option<Toast> {
     // L-36: every caller's save error is cleaned here, whatever it passed.
     let save_error = save_error.map(error_text);
+    let kept = |path: &Path| {
+        if unsaved_dir.is_some_and(|d| path.starts_with(d)) {
+            LOCK_KEPT_LOCAL
+        } else {
+            LOCK_KEPT
+        }
+    };
     match (outcome, save_error.as_deref()) {
-        (LockOutcome::Snapshotted(_), None) => Some(Toast::window(LOCK_KEPT)),
-        (LockOutcome::Snapshotted(_), Some(e)) => Some(Toast::window(format!(
-            "Could not save before locking ({e}). {LOCK_KEPT}"
+        (LockOutcome::Snapshotted(path), None) => Some(Toast::window(kept(path))),
+        (LockOutcome::Snapshotted(path), Some(e)) => Some(Toast::window(format!(
+            "Could not save before locking ({e}). {}",
+            kept(path)
         ))),
         // Not transient: say why, so the user knows what to shrink before editing on.
         (LockOutcome::Unpreserved(SyncError::VaultTooLarge { bytes, cap }), _) => {
@@ -1882,15 +2038,55 @@ fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> 
     }
 }
 
+/// Lock toast (danger): the Unsaved copy is only inside the package, the local one could
+/// not be written (security review 2026-11-28 L-34).
+pub const LOCK_LOCAL_MISSED: &str = "Unsaved changes were kept only inside the vault folder; \
+     the copy on this Mac could not be written.";
+
+/// What a `SyncedVault::lock` did, with vault-sync's L-34 flag read from the same handle
+/// right after it (it describes that lock, and the handle may be dropped next).
+pub(crate) struct VaultLock {
+    pub outcome: LockOutcome,
+    pub local_missed: bool,
+}
+
+/// Locks `vault` and reads [`VaultLock::local_missed`] before anything else can.
+pub(crate) fn lock_vault(vault: &mut SyncedVault) -> VaultLock {
+    let outcome = vault.lock();
+    VaultLock {
+        outcome,
+        local_missed: vault.local_copy_missed(),
+    }
+}
+
+/// [`lock_toast`], except that a kept copy whose local twin could not be written is the
+/// [`LOCK_LOCAL_MISSED`] danger toast instead of the ordinary kept text.
+fn vault_lock_toast(
+    save_error: Option<&str>,
+    lock: &VaultLock,
+    unsaved_dir: Option<&Path>,
+) -> Option<Toast> {
+    match (&lock.outcome, lock.local_missed) {
+        (LockOutcome::Snapshotted(_), true) => Some(Toast::danger(match save_error {
+            Some(e) => format!(
+                "Could not save before locking ({}). {LOCK_LOCAL_MISSED}",
+                error_text(e)
+            ),
+            None => LOCK_LOCAL_MISSED.to_owned(),
+        })),
+        (outcome, _) => lock_toast(save_error, outcome, unsaved_dir),
+    }
+}
+
 impl AppState {
-    /// Shows [`lock_toast`] for a `SyncedVault::lock` outcome, if there is one. The
+    /// Shows [`vault_lock_toast`] for a `SyncedVault::lock`, if there is one. The
     /// `SyncEvent::Error` vault-sync also emits for an Unpreserved lock must not replace
     /// the danger toast (see the event handler).
-    pub(super) fn report_lock(&mut self, save_error: Option<&str>, outcome: &LockOutcome) {
-        if let LockOutcome::Unpreserved(e) = outcome {
+    pub(super) fn report_lock(&mut self, save_error: Option<&str>, lock: &VaultLock) {
+        if let LockOutcome::Unpreserved(e) = &lock.outcome {
             eprintln!("vault: unsaved changes lost at lock: {e}");
         }
-        if let Some(toast) = lock_toast(save_error, outcome) {
+        if let Some(toast) = vault_lock_toast(save_error, lock, self.unsaved_dir.as_deref()) {
             self.set_toast(toast);
         }
     }

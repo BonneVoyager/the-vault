@@ -3,12 +3,16 @@
 
 mod attachments;
 mod reconcile;
+mod rotate;
+
+pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
 
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -202,6 +206,9 @@ pub struct SyncedVault {
     /// Local folder for Unsaved copies when `backups/` is unusable (L-05); copies go into
     /// its `<vault_id>/` subdirectory. `None` (the default): no fallback.
     fallback_dir: Option<PathBuf>,
+    /// The last Unsaved preservation needed a local copy (L-34) and only the package copy was
+    /// written. Reset by the next preservation that writes.
+    local_copy_missed: AtomicBool,
 }
 
 impl fmt::Debug for SyncedVault {
@@ -275,6 +282,7 @@ impl SyncedVault {
             blob_checks: Mutex::default(),
             before_write: None,
             fallback_dir: None,
+            local_copy_missed: AtomicBool::new(false),
         };
         let written = match this.write(&bytes, Mode::NoReplace) {
             Ok(durable) => durable.map_err(|e| (e, true)),
@@ -302,7 +310,9 @@ impl SyncedVault {
     ///
     /// [`SyncError::NoVault`] if `path` or its `vault.bin` does not exist;
     /// [`SyncError::NotAPackage`] if `path` is a regular file (the pre-package single-file
-    /// layout, which is not migrated).
+    /// layout, which is not migrated). [`SyncError::UnsafePackageEntry`] naming
+    /// `<package>/vault.bin` or `<package>/.lock` when that entry is a directory, symlink or
+    /// other non-regular file (L-33): [`SyncedVault::repair_package_at`] moves it aside.
     ///
     /// A symlink to a package is resolved: the package's real location becomes [`path`], so
     /// the watcher observes the directory the package actually lives in.
@@ -333,8 +343,9 @@ impl SyncedVault {
             Err(e) => return Err(SyncError::io(path, e)),
         }
         let file = package::vault_file(path);
+        // L-33: a directory is never a vault file; Repair moves it aside.
         if fs::symlink_metadata(&file).is_ok_and(|m| m.is_dir()) {
-            return Err(SyncError::NoVault(file));
+            return Err(SyncError::UnsafePackageEntry(file));
         }
         hooks.ensure_downloaded(&file, DOWNLOAD_TIMEOUT)?;
         // Shared lock around the read and the stat (03 §2): never between a writer's read and
@@ -387,6 +398,7 @@ impl SyncedVault {
             blob_checks: Mutex::default(),
             before_write: None,
             fallback_dir: None,
+            local_copy_missed: AtomicBool::new(false),
         })
     }
 
@@ -536,6 +548,8 @@ impl SyncedVault {
         self.dirty_from_corrupt = false;
         self.key_mismatch = false;
         self.orphan_pass = None;
+        self.reset_truncation_note();
+        self.local_copy_missed.store(false, Ordering::Relaxed);
     }
 
     /// Drop the unlocked vault (zeroizing its keys and items). The app is expected to `save`
@@ -548,8 +562,12 @@ impl SyncedVault {
     /// dirty or not: our last saved state is then no longer on disk either), the in-memory
     /// vault is first written, encrypted, to the backups directory as
     /// `<name>-<timestamp>-unsaved.vault.bin` ([`BackupKind::Unsaved`], never pruned;
-    /// [`SyncEvent::BackupTaken`]), unless the newest Unsaved file already holds all of it. It
-    /// opens with the password that unlocked this session. A clean vault that can be saved
+    /// [`SyncEvent::BackupTaken`]), unless one of the newest Unsaved files that authenticate
+    /// under the session's key already holds all of it (L-34). It opens with the password that
+    /// unlocked this session. With a fallback folder set, the copy also goes there when saving
+    /// is blocked, a key mismatch stands or the primary is missing, and
+    /// [`LockOutcome::Snapshotted`] then names the local copy (see
+    /// [`set_fallback_dir`](SyncedVault::set_fallback_dir)). A clean vault that can be saved
     /// (the usual save-then-lock) writes nothing.
     ///
     /// Always locks. The returned [`LockOutcome`] says whether anything needed preserving and
@@ -571,7 +589,10 @@ impl SyncedVault {
                     LockOutcome::Unpreserved(e)
                 }
             },
-            _ => LockOutcome::Clean,
+            _ => {
+                self.local_copy_missed.store(false, Ordering::Relaxed);
+                LockOutcome::Clean
+            }
         };
         // A corrupt primary seen while unlocked was scheduled for rewrite only through `dirty`,
         // which locking discards; carry it over so the next unlock still rewrites the file.
@@ -600,6 +621,7 @@ impl SyncedVault {
         self.dirty = false;
         self.key_mismatch = false;
         self.primary_missing = false;
+        self.reset_truncation_note();
         outcome
     }
 
@@ -618,33 +640,110 @@ impl SyncedVault {
         self.dirty || self.key_mismatch || self.save_blocked.is_some() || self.primary_missing
     }
 
-    /// Write `vault`, encrypted, as a [`BackupKind::Unsaved`] backup unless the newest one
+    /// Write `vault`, encrypted, as a [`BackupKind::Unsaved`] backup unless an existing one
     /// already holds all of it (then that one's path). A file written but not confirmed
     /// durable counts as kept (it is there) and is reported as [`SyncEvent::Error`].
+    ///
+    /// Where (L-05, L-34): normally into `backups/`, and into the local fallback folder only
+    /// when that write fails. When the reason to preserve is hostile to the package (saving is
+    /// blocked, a key mismatch stands, or the primary is missing) and a fallback folder is set,
+    /// the copy goes to both, so whoever blocks saving cannot also remove the only copy from
+    /// the sync folder; the local path is returned then. Each location is covered separately
+    /// ([`backup::Expect::find_covering`]): no new copy where one already holds the state.
     fn preserve_unsaved(&self, vault: &UnlockedVault) -> Result<PathBuf, SyncError> {
-        if let Some(path) = self.newest_unsaved_covering(vault) {
+        let fallback = self.fallback_vault_dir();
+        let hostile = self.key_mismatch || self.save_blocked().is_some() || self.primary_missing;
+        let both = hostile && fallback.is_some();
+        let expect = self.expect(None);
+        let key = vault.export_vault_key();
+        let vault_id = self.locked.vault_id();
+        // Byte comparison cannot work (every `serialize` uses fresh nonces): a copy covers
+        // when it opens with our key, has our slots, and merging `vault` into it changes nothing.
+        let covers = |bytes: &[u8]| {
+            let locked = LockedVault::parse(bytes).ok()?;
+            if locked.vault_id() != vault_id {
+                return None;
+            }
+            let mut copy = locked.unlock_with_key(&key, self.device_id).ok()?;
+            let covered = copy.slots().eq(vault.slots())
+                && copy.merge_from(vault).is_ok_and(|r| !r.changed());
+            Some((Freshness::of(&locked), covered))
+        };
+        // The local folder first, each location with its own budget: big forged copies in
+        // the sync folder must not use up the check of the folder they cannot reach.
+        let (mut local_budget, mut package_budget) = (backup::AUTH_BUDGET, backup::AUTH_BUDGET);
+        let in_fallback = fallback
+            .as_ref()
+            .and_then(|dir| backup::list_fallback(dir, &expect).ok())
+            .and_then(|list| expect.find_covering(&list, &mut local_budget, &covers));
+        let in_package = backup::list_backups(&self.path, &expect, false)
+            .ok()
+            .and_then(|list| expect.find_covering(&list, &mut package_budget, &covers));
+        self.note_backups_truncated();
+        // Set again below only if this preservation misses its local copy.
+        self.local_copy_missed.store(false, Ordering::Relaxed);
+        if !both && let Some(path) = in_package.clone().or_else(|| in_fallback.clone()) {
             return Ok(path);
         }
         let bytes = vault.serialize();
         let now = SystemTime::now();
-        let (path, durable) = match self.snapshot_unconfirmed(&bytes, now, BackupKind::Unsaved) {
-            Ok(written) => written,
-            Err(e) => {
+        let mut package_err = None;
+        let mut package_copy = in_package;
+        if package_copy.is_none() {
+            match self.snapshot_unconfirmed(&bytes, now, BackupKind::Unsaved) {
+                Ok((path, durable)) => {
+                    self.report_undurable(&path, durable);
+                    package_copy = Some(path);
+                }
+                Err(e) => package_err = Some(e),
+            }
+        }
+        let mut local_copy = in_fallback;
+        if let Some(dir) = fallback.filter(|_| local_copy.is_none())
+            && (both || package_copy.is_none())
+        {
+            if let Some(e) = &package_err {
                 // L-05: a planted `backups` entry (or any other failure there) must not cost
                 // the session's edits; keep them in the local fallback folder instead.
-                let Some(dir) = self.fallback_vault_dir() else {
-                    return Err(e);
-                };
                 tracing::warn!(error = %e, "unsaved backup in the package failed; writing the local fallback copy");
-                match self.write_fallback(&dir, &bytes, now) {
-                    Ok(written) => written,
-                    Err(fallback) => {
-                        tracing::error!(error = %fallback, "local fallback copy failed too");
-                        return Err(e);
-                    }
+            }
+            match self.write_fallback(&dir, &bytes, now) {
+                Ok((path, durable)) => {
+                    self.report_undurable(&path, durable);
+                    local_copy = Some(path);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "local fallback copy of unsaved changes failed")
                 }
             }
+        }
+        if both
+            && local_copy.is_none()
+            && let Some(path) = &package_copy
+        {
+            // L-34: the only copy is where whoever blocked saving can remove it.
+            self.local_copy_missed.store(true, Ordering::Relaxed);
+            self.emit(SyncEvent::Error(format!(
+                    "unsaved changes were kept only in the vault folder ({}); the copy in the local folder could not be written",
+                    path.display()
+                )));
+        }
+        let kept = if both {
+            local_copy.or(package_copy)
+        } else {
+            package_copy.or(local_copy)
         };
+        match (kept, package_err) {
+            (Some(path), _) => Ok(path),
+            (None, Some(e)) => Err(e),
+            // Unreachable: no package copy means its write was tried and failed.
+            (None, None) => Err(SyncError::io(&self.path, ErrorKind::Other.into())),
+        }
+    }
+
+    /// Report an Unsaved copy that was written but whose directory entry is not confirmed
+    /// durable.
+    fn report_undurable(&self, path: &Path, durable: Result<(), SyncError>) {
         if let Err(e) = durable {
             tracing::warn!(path = %path.display(), error = %e, "unsaved backup written but not confirmed durable");
             self.emit(SyncEvent::Error(format!(
@@ -652,31 +751,6 @@ impl SyncedVault {
                 path.display()
             )));
         }
-        Ok(path)
-    }
-
-    /// The newest [`BackupKind::Unsaved`] file if it already holds everything in `vault`
-    /// (same key and slots, and merging `vault` into it changes nothing), so locking again
-    /// need not write another. Byte comparison cannot work: every `serialize` uses fresh
-    /// nonces. Any failure to read or open it counts as "not covered", and so does an evicted
-    /// (cloud-only) file: `lock` must not block on a download, so it writes a new one.
-    fn newest_unsaved_covering(&self, vault: &UnlockedVault) -> Option<PathBuf> {
-        let list = self.all_backups(&self.expect(None), false).ok()?;
-        let newest = list.into_iter().find(|b| b.kind == BackupKind::Unsaved)?;
-        if self.hooks.is_evicted(&newest.path) {
-            return None;
-        }
-        let Ok(Some(ReadParsed {
-            parsed: Ok(locked), ..
-        })) = self.read_parsed(&newest.path)
-        else {
-            return None;
-        };
-        let mut copy = locked
-            .unlock_with_key(&vault.export_vault_key(), self.device_id)
-            .ok()?;
-        (copy.slots().eq(vault.slots()) && copy.merge_from(vault).is_ok_and(|r| !r.changed()))
-            .then_some(newest.path)
     }
 
     pub fn vault(&self) -> Option<&UnlockedVault> {
@@ -984,6 +1058,7 @@ impl SyncedVault {
         {
             tracing::warn!(error = %e, "backup retention failed");
         }
+        self.note_backups_truncated();
         Ok((path, durable))
     }
 
@@ -999,27 +1074,14 @@ impl SyncedVault {
     /// fallback copy is listed; the app raises its Repair strip on it
     /// ([`SyncedVault::repair_package`]), after which the listing works again.
     pub fn backups(&self) -> Result<Vec<BackupInfo>, SyncError> {
-        self.all_backups(&self.expect(None), true)
-    }
-
-    /// [`SyncedVault::backups`] with the given validation. With `strict` false, a failing
-    /// package listing counts as empty (used by `newest_unsaved_covering`, so repeated locks
-    /// while `backups/` is planted reuse a covering fallback copy).
-    fn all_backups(
-        &self,
-        expect: &backup::Expect,
-        strict: bool,
-    ) -> Result<Vec<BackupInfo>, SyncError> {
-        let in_package = backup::list_backups(&self.path, expect, false);
+        let expect = self.expect(None);
+        let in_package = backup::list_backups(&self.path, &expect, false);
+        self.note_backups_truncated();
+        let mut list = in_package?;
         let Some(dir) = self.fallback_vault_dir() else {
-            return in_package;
+            return Ok(list);
         };
-        let mut list = match in_package {
-            Ok(list) => list,
-            Err(e) if strict => return Err(e),
-            Err(_) => Vec::new(),
-        };
-        let fallback = backup::list_fallback(&dir, expect).unwrap_or_else(|e| {
+        let fallback = backup::list_fallback(&dir, &expect).unwrap_or_else(|e| {
             tracing::warn!(error = %e, "could not list the local fallback copies");
             Vec::new()
         });
@@ -1028,13 +1090,75 @@ impl SyncedVault {
         Ok(list)
     }
 
+    /// Whether the last `lock` (or `restore_from`) that preserved unsaved changes for a
+    /// reason hostile to the package (blocked save, key mismatch, missing primary) with a
+    /// fallback folder set could write only the copy inside the package, not the local one
+    /// (L-34). [`LockOutcome::Snapshotted`] then names the package copy and a
+    /// [`SyncEvent::Error`] was emitted; the app should warn that the only copy is in the
+    /// sync folder. Reset by every later preservation that has its local copy (written or
+    /// already there), by a lock that needed none, and by a successful unlock.
+    pub fn local_copy_missed(&self) -> bool {
+        self.local_copy_missed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the latest listing of `backups/` stopped at the 10,000-entry cap (L-32): then
+    /// the list [`backups`](SyncedVault::backups) returned is partial (entries past the cap in
+    /// directory order are missing) and retention is skipped. Valid after a `backups()` call;
+    /// also updated by every save that ran a retention pass, by `lock`'s Unsaved check and by
+    /// `delete_backup`, which list the same folder.
+    pub fn backups_truncated(&self) -> bool {
+        self.backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncated
+    }
+
+    /// Log a truncated `backups/` listing once per session (L-32; reset by lock and unlock).
+    fn note_backups_truncated(&self) {
+        let mut checks = self
+            .backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if checks.truncated && !checks.truncation_noted {
+            checks.truncation_noted = true;
+            checks.truncation_notices += 1;
+            drop(checks);
+            tracing::warn!(
+                cap = crate::attachments::MAX_DIR_ENTRIES,
+                "backups folder holds more entries than one listing reads; the list is partial and retention is skipped"
+            );
+        }
+    }
+
+    /// Forget that a truncated listing was reported, so the next one is reported again.
+    fn reset_truncation_note(&self) {
+        self.backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncation_noted = false;
+    }
+
+    /// Tests only: how many times a truncated `backups/` listing was reported (L-32).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn backups_truncation_notices_for_tests(&self) -> usize {
+        self.backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncation_notices
+    }
+
     /// Where Unsaved copies go when the package's `backups/` is unusable (security review
     /// 2026-11-26, L-05): a local folder outside the sync location, chosen by the app. Copies
     /// are written to `<dir>/<vault_id>/` (created 0700; `dir` itself is created if missing)
     /// with the same names as in `backups/`, files 0600, never pruned. Any failure of the
-    /// package snapshot (a planted entry, a full disk, an I/O error) falls back here. Growth is
-    /// bounded by the covering check: a new copy is written only when no existing Unsaved copy
-    /// (in either place) already holds the edits. `None` (the default)
+    /// package snapshot (a planted entry, a full disk, an I/O error) falls back here. When the
+    /// reason to preserve is a blocked save (any [`SaveBlocked`]), a key mismatch or a missing
+    /// primary, the copy is written here as well as to `backups/` (L-34: whoever blocks saving
+    /// could otherwise delete the only copy from the sync folder), and the local path is the
+    /// one reported. Growth is bounded by the covering check: no new copy is written to a
+    /// location where one of its newest Unsaved copies that authenticate already holds the
+    /// edits (a copy that does not authenticate is skipped, never trusted or deleted). `None` (the default)
     /// turns the fallback off. Listed by [`backups`](SyncedVault::backups), and accepted by
     /// [`restore_from`](SyncedVault::restore_from) and
     /// [`delete_backup`](SyncedVault::delete_backup).
@@ -1103,34 +1227,99 @@ impl SyncedVault {
         Err(refuse())
     }
 
-    /// Move a planted `backups` or `attachments` entry that is not a real directory (a plain
-    /// file, or a symlink of any kind) out of the way (security review 2026-11-26, L-05): it
-    /// is renamed within the package to `<name>.quarantined-<unix seconds>` (`-2`, `-3`, ...
-    /// on collision). A symlink is renamed itself, never followed; nothing is deleted, and
-    /// nothing else in the package (`vault.bin` included) is touched. Returns the new paths of
-    /// what was moved, empty if nothing needed it. Works locked or unlocked; takes the save
-    /// lock. The next save recreates the directories.
+    /// Move planted package entries out of the way, quarantine-only (security review
+    /// 2026-11-26 L-05, 2026-11-28 L-33): see [`SyncedVault::repair_package_at`]. When it
+    /// moved a non-regular `vault.bin` while unlocked, the vault is marked dirty and
+    /// [`SyncEvent::PrimaryMissing`] is emitted, so the next save recreates the file from memory.
     pub fn repair_package(&mut self) -> Result<Vec<PathBuf>, SyncError> {
-        let _lock = PackageLock::exclusive(&self.path)?;
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let mut moved = Vec::new();
-        for name in [package::BACKUPS_DIR, package::ATTACHMENTS_DIR] {
-            let entry = self.path.join(name);
-            match fs::symlink_metadata(&entry) {
-                Ok(m) if m.file_type().is_dir() => continue,
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::NotFound => continue,
-                Err(e) => return Err(SyncError::io(&entry, e)),
-            }
-            let dest = quarantine_entry(&entry, &format!("{name}.quarantined-{secs}"))?;
-            tracing::warn!(from = %entry.display(), to = %dest.display(), "quarantined a package entry that is not a directory");
-            moved.push(dest);
+        // This session opened the folder as a package: no name check (`open` accepts any name
+        // and resolves a symlinked path to its target).
+        let moved = repair_in(&self.path)?;
+        let primary = format!("{}.quarantined-", package::VAULT_FILE_NAME);
+        if moved
+            .iter()
+            .any(|p| package::file_name(p).starts_with(&primary))
+        {
+            self.primary_seen = None;
+            self.note_primary_missing();
         }
         Ok(moved)
     }
 
+    /// Repair the package at `package` without opening it (for a package `open` refuses with
+    /// [`SyncError::UnsafePackageEntry`]). Each of these entries that is not what it must be is
+    /// renamed within the package to `<name>.quarantined-<unix seconds>` (`-2`, `-3`, ... on
+    /// collision): `.lock` and `vault.bin` when not a regular file (a directory, a symlink of
+    /// any kind, a FIFO), `backups` and `attachments` when not a real directory. A symlink is
+    /// renamed itself, never followed; renames never replace an existing entry; nothing is
+    /// deleted; a regular `vault.bin` is never touched, whatever its content. Returns the new
+    /// paths, empty if nothing needed it.
+    ///
+    /// `package` must look like a vault package or nothing is touched or created. A symlinked
+    /// path is resolved first, as `open` does. The result must be a directory holding at least
+    /// one of `vault.bin`, `backups`, `attachments` or `.lock` (any type), and the name given
+    /// or the resolved directory's name must end in `.vault` (case- and
+    /// normalisation-insensitive). Otherwise [`SyncError::NotAPackage`] for a regular file,
+    /// else [`SyncError::NoVault`]. The in-session [`SyncedVault::repair_package`] skips the
+    /// name rule.
+    ///
+    /// Mutual exclusion: repairs exclude each other through a `flock` on the package
+    /// directory. The save lock lives in `.lock`, so a broken `.lock` is moved WITHOUT that
+    /// lock: nobody can hold it through an entry that is not a regular file, and while the
+    /// broken entry exists no locker can create a regular one in its place. After the no-replace
+    /// rename the moved entry's type is checked again; if it is a regular file after all, it is
+    /// moved back, and if a new `.lock` already took its place it is left under the quarantine
+    /// name and listed in the result. Lockers re-check after `flock` that `.lock` still names
+    /// the file they locked, but only while acquiring: an outside actor who swaps a regular
+    /// `.lock` in within the microseconds between the check and the rename, while a saver locks
+    /// it, can still leave two holders (as can deleting a held `.lock` at any time); the
+    /// primary's `ReplaceIf` rename still refuses to overwrite a file changed under a save.
+    /// Then the exclusive lock is taken normally (creating a fresh `.lock`) for the other
+    /// entries.
+    /// Afterwards a missing `vault.bin` stays missing: an unlocked session's next save
+    /// recreates it ([`SyncedVault::repair_package`]); a fresh `open` reports
+    /// [`SyncError::NoVault`].
+    pub fn repair_package_at(package: &Path) -> Result<Vec<PathBuf>, SyncError> {
+        let resolved = check_repairable(package)?;
+        repair_in(&resolved)
+    }
+}
+
+/// [`SyncedVault::repair_package_at`] on a package already accepted (a real directory path).
+fn repair_in(package: &Path) -> Result<Vec<PathBuf>, SyncError> {
+    if !fs::symlink_metadata(package).is_ok_and(|m| m.is_dir()) {
+        return Err(SyncError::NoVault(package.to_owned()));
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // Repairs exclude each other for the whole call (lock on the package directory).
+    let _repair = PackageLock::repair(package)?;
+    let mut moved = Vec::new();
+    moved.extend(quarantine_lock_entry(package, secs)?);
+    let _lock = PackageLock::exclusive(package)?;
+    let entries = [
+        (package::VAULT_FILE_NAME, false),
+        (package::BACKUPS_DIR, true),
+        (package::ATTACHMENTS_DIR, true),
+    ];
+    for (name, dir) in entries {
+        let entry = package.join(name);
+        match fs::symlink_metadata(&entry) {
+            Ok(m) if dir && m.file_type().is_dir() => continue,
+            Ok(m) if !dir && m.file_type().is_file() => continue,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(SyncError::io(&entry, e)),
+        }
+        let dest = quarantine_entry(&entry, &format!("{name}.quarantined-{secs}"))?;
+        tracing::warn!(from = %entry.display(), to = %dest.display(), "quarantined a package entry of the wrong type");
+        moved.push(dest);
+    }
+    Ok(moved)
+}
+
+impl SyncedVault {
     /// Delete one backup (user-initiated, 03 §8): a snapshot or unsaved file, or an absorbed
     /// conflict package directory (removed recursively; symlinks inside are removed, not
     /// followed). Any [`BackupKind`] may be deleted, including `Unsaved` and `Conflict`, which
@@ -1575,6 +1764,119 @@ fn quarantine_entry(entry: &Path, base: &str) -> Result<PathBuf, SyncError> {
     Err(SyncError::AlreadyExists(dir.join(base)))
 }
 
+/// Move `<package>/.lock` aside if it is not a regular file, without the lock (see
+/// [`SyncedVault::repair_package_at`]); the new path if it moved.
+fn quarantine_lock_entry(package: &Path, secs: u64) -> Result<Option<PathBuf>, SyncError> {
+    let entry = package::lock_file(package);
+    match fs::symlink_metadata(&entry) {
+        Ok(m) if m.file_type().is_file() => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SyncError::io(&entry, e)),
+    }
+    repair_hook(RepairStage::BeforeLockRename);
+    let base = format!("{}.quarantined-{secs}", package::LOCK_FILE_NAME);
+    let dest = match quarantine_entry(&entry, &base) {
+        Ok(dest) => dest,
+        Err(SyncError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_file()) {
+        // The entry became a regular lock file between the check and the rename: never keep
+        // a lock file moved aside.
+        repair_hook(RepairStage::BeforeLockMoveBack);
+        return match crate::atomic::rename_no_replace(&dest, &entry) {
+            Ok(()) => {
+                tracing::warn!(path = %entry.display(), "the lock entry became a regular file during repair; moved it back");
+                Ok(None)
+            }
+            Err(e) => {
+                // A new `.lock` took its place. Residual: if an outside actor swapped this
+                // regular file in and a saver locked it in that microsecond window, it keeps
+                // holding it alongside the new `.lock` (the re-check runs only while
+                // acquiring); the primary's `ReplaceIf` rename still guards the vault file.
+                tracing::warn!(from = %dest.display(), error = %e, "could not move a regular lock file back; left it under the quarantine name");
+                Ok(Some(dest))
+            }
+        };
+    }
+    tracing::warn!(from = %entry.display(), to = %dest.display(), "quarantined a lock entry that is not a regular file");
+    Ok(Some(dest))
+}
+
+/// Accept a `repair_package_at` target that looks like a vault package (see there) and return
+/// the directory to repair (a symlinked path resolved, as `open` does).
+fn check_repairable(package: &Path) -> Result<PathBuf, SyncError> {
+    let no_vault = || SyncError::NoVault(package.to_owned());
+    let resolved = match fs::symlink_metadata(package) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::canonicalize(package).map_err(|e| match e.kind() {
+                ErrorKind::NotFound => no_vault(),
+                _ => SyncError::io(package, e),
+            })?
+        }
+        Ok(_) => package.to_owned(),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(no_vault()),
+        Err(e) => return Err(SyncError::io(package, e)),
+    };
+    let meta = fs::symlink_metadata(&resolved).map_err(|e| SyncError::io(&resolved, e))?;
+    if meta.file_type().is_file() {
+        return Err(SyncError::NotAPackage(package.to_owned()));
+    }
+    let named = |p: &Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .map(package::fold_name)
+            .is_some_and(|n| {
+                n.len() > package::PACKAGE_EXT.len() && n.ends_with(package::PACKAGE_EXT)
+            })
+    };
+    let marked = [
+        package::VAULT_FILE_NAME,
+        package::BACKUPS_DIR,
+        package::ATTACHMENTS_DIR,
+        package::LOCK_FILE_NAME,
+    ]
+    .iter()
+    .any(|n| fs::symlink_metadata(resolved.join(n)).is_ok());
+    if meta.file_type().is_dir() && (named(package) || named(&resolved)) && marked {
+        Ok(resolved)
+    } else {
+        Err(no_vault())
+    }
+}
+
+/// Points inside the lock-entry repair where unit tests interleave another party.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RepairStage {
+    BeforeLockRename,
+    BeforeLockMoveBack,
+}
+
+#[cfg(test)]
+type RepairHook = Box<dyn FnMut(RepairStage)>;
+
+#[cfg(test)]
+thread_local! {
+    static REPAIR_HOOK: std::cell::RefCell<Option<RepairHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn repair_hook(stage: RepairStage) {
+    let hook = REPAIR_HOOK.with(|h| h.borrow_mut().take());
+    if let Some(mut f) = hook {
+        f(stage);
+        REPAIR_HOOK.with(|h| *h.borrow_mut() = Some(f));
+    }
+}
+
+#[cfg(not(test))]
+fn repair_hook(_stage: RepairStage) {}
+
 fn not_found(path: &Path) -> SyncError {
     SyncError::io(path, ErrorKind::NotFound.into())
 }
@@ -1943,5 +2245,90 @@ mod tests {
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert_eq!(read_capped(&link, 4).unwrap(), b"abcd");
+    }
+
+    /// A package that passes `check_repairable`, with a directory planted as `.lock`.
+    fn package_with_lock_dir() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("t.vault");
+        fs::create_dir(&pkg).unwrap();
+        fs::write(pkg.join(package::VAULT_FILE_NAME), b"junk").unwrap();
+        let lock = package::lock_file(&pkg);
+        fs::create_dir(&lock).unwrap();
+        (dir, pkg, lock)
+    }
+
+    fn set_repair_hook(f: impl FnMut(RepairStage) + 'static) {
+        REPAIR_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+    }
+
+    fn clear_repair_hook() {
+        REPAIR_HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    fn ino(p: &Path) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+        fs::symlink_metadata(p).unwrap().ino()
+    }
+
+    /// L-33: the broken `.lock` became a regular lock file between Repair's check and its
+    /// rename: the moved regular file is put back, and nothing is reported as moved.
+    #[test]
+    fn repair_moves_a_regular_lock_file_back() {
+        let (_dir, pkg, lock) = package_with_lock_dir();
+        let l = lock.clone();
+        set_repair_hook(move |stage| {
+            if stage == RepairStage::BeforeLockRename {
+                fs::remove_dir(&l).unwrap();
+                fs::write(&l, b"").unwrap();
+            }
+        });
+        let regular = {
+            let moved = SyncedVault::repair_package_at(&pkg);
+            clear_repair_hook();
+            moved.unwrap()
+        };
+        assert!(regular.is_empty(), "{regular:?}");
+        assert!(fs::symlink_metadata(&lock).unwrap().is_file());
+        let leftovers: Vec<_> = fs::read_dir(&pkg)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.contains("quarantined"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    /// ... and when a new `.lock` took its place before the move back, the moved file stays
+    /// under its quarantine name and is reported; the new `.lock` is the one lockers use.
+    #[test]
+    fn repair_reports_a_regular_lock_file_it_could_not_move_back() {
+        let (_dir, pkg, lock) = package_with_lock_dir();
+        let l = lock.clone();
+        let first = Arc::new(Mutex::new(0u64));
+        let b_ino = first.clone();
+        set_repair_hook(move |stage| match stage {
+            RepairStage::BeforeLockRename => {
+                fs::remove_dir(&l).unwrap();
+                fs::write(&l, b"").unwrap();
+                *b_ino.lock().unwrap() = ino(&l);
+            }
+            RepairStage::BeforeLockMoveBack => fs::write(&l, b"").unwrap(),
+        });
+        let moved = SyncedVault::repair_package_at(&pkg);
+        clear_repair_hook();
+        let moved = moved.unwrap();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert!(package::file_name(&moved[0]).starts_with(".lock.quarantined-"));
+        assert_eq!(
+            ino(&moved[0]),
+            *first.lock().unwrap(),
+            "the first lock file, kept"
+        );
+        let c = ino(&lock);
+        assert_ne!(c, ino(&moved[0]));
+        // A locker now holds the file `.lock` names.
+        let guard = PackageLock::exclusive(&pkg).unwrap();
+        drop(guard);
+        assert_eq!(ino(&lock), c);
     }
 }

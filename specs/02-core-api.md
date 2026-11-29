@@ -119,11 +119,15 @@ impl UnlockedVault {
     pub fn add_passkey_slot(&mut self, kek: &SecretVec<u8>, credential_id: Vec<u8>, prf_salt: [u8; 32], rp_id: String) -> Uuid; // 01 §2; not implemented; not in the code as of 2026-11-19
     pub fn remove_slot(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError>;   // refuses to remove last password slot
     pub fn rotate_vault_key(&mut self, password: &SecretString, now: Millis) -> Result<(), VaultError>;
+    pub fn change_password_and_rotate(&mut self, old: &SecretString, new: &SecretString, kdf: KdfParams, now: Millis) -> Result<(), VaultError>;   // one atomic step (01 §3, L-29): verifies `old`, then a new vault key wrapped only under `new` in one fresh password slot per password slot the header had; enclave, recovery and opaque slots dropped; format version kept; header stamped once; two Argon2 runs; on any error the vault is exactly as before
 
     // attachments (01 §4 "Attachments"); refs only — blobs are sealed/opened by `attachment::{seal, open}` and stored by vault-sync
     pub fn add_attachment_ref(&mut self, item: Uuid, r: AttachmentRef, now: Millis) -> Result<(), VaultError>;
     pub fn remove_attachment_ref(&mut self, item: Uuid, id: Uuid, now: Millis) -> Result<(), VaultError>;
     pub fn attachment_ids(&self) -> impl Iterator<Item = Uuid>;     // all items incl. tombstones, for orphan cleanup
+    pub fn attachment_refs(&self) -> impl Iterator<Item = (Uuid, &AttachmentRef)>;   // (item id, ref) for every reference, live items and tombstones that still hold refs; for re-sealing (03 §1.2)
+    pub fn replace_attachment_refs(&mut self, swaps: &[(Uuid, Uuid, AttachmentRef)], now: Millis) -> Result<(), VaultError>;   // (item, old attachment id, new ref): for each, the old ref is removed with a removal marker and the new ref added, and an item icon of kind "image" whose value is the old id is pointed at the new one; one stamp per item; works on tombstones that still hold the ref (their `deleted_at` is untouched and they stay in the trash); all or nothing: an unknown item, a missing old id, an invalid new ref, or a new id equal to any reference or removal-marker id anywhere in the vault or to another new id in the call leaves the vault unchanged. Each touched item is stamped once at `max(stamp(now, previous), added_at of every ref removed from it)`, the markers get that stamp as `removed_at`, and a new ref's `added_at` is lowered to it if it was higher (the same clamp `add_attachment_ref` applies; a lower one, the original date, is kept); the caller supplies the complete new ref, unknown keys included
+    pub fn replace_attachment_refs_and_rotate(&mut self, swaps: &[(Uuid, Uuid, AttachmentRef)], old: &SecretString, new: Option<&SecretString>, kdf: Option<KdfParams>, now: Millis) -> Result<(), VaultError>;   // 03 §1.2 phase 3: the swap and the rotation (with the password change when `new` is given) as ONE all-or-nothing step; empty `swaps` allowed
 
     // merge (03-sync.md)
     pub fn merge_from(&mut self, other: &UnlockedVault) -> Result<MergeReport, VaultError>;   // Err on a different vault_id

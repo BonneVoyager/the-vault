@@ -14,28 +14,32 @@ use gpui::{
     prelude::FluentBuilder as _, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{InputEvent, InputState};
+use gpui_component::progress::Progress;
 use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
-use vault_core::SecretString;
+use vault_core::{ExposeSecret as _, SecretString};
 
 use super::settings::{SectionRow, section};
 use crate::state::diagnostics::{DIAGNOSTICS_COPIED, Host, diagnostics_text};
-use crate::state::{AppState, Busy, SECURITY_TAB, SecurityForm};
+use crate::state::{
+    AppState, Busy, KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT, SECURITY_TAB,
+    SecurityForm,
+};
 use crate::ui::{self, Clickable as _};
 
 /// Text of the red rotate confirm.
 pub const ROTATE_WARNING: &str = "Rotating replaces the key that encrypts every item. \
      Other Macs must re-enter the master password, and Touch ID must be set up again.";
 
-/// Muted line under the change-password fields (security review 2026-11-26 L-03): a
-/// password change re-wraps the same vault key, so the old password still opens older
-/// copies, and with them the key.
-pub const OLD_PASSWORD_HINT: &str = "Changing the password does not revoke the old one for \
-     older copies of the vault (backups, cloud history). If the old password may be known \
-     to someone, also rotate the vault key below.";
+/// Muted line under the change-password form (security review 2026-11-26 L-03; the
+/// 2026-11-28 wording, owner decision L-29 option A): older copies keep the old password
+/// whether or not the key is replaced.
+pub const OLD_PASSWORD_HINT: &str =
+    "Older copies of the vault (backups, cloud history) still open with the old password.";
 
 /// What a single-password prompt does with the password.
 type Submit = fn(&mut AppState, SecretString, &mut Context<AppState>);
@@ -205,8 +209,15 @@ impl SecurityView {
         let new = ui::input_secret(&self.new, cx);
         let confirm = ui::input_secret(&self.confirm, cx);
         // The current-password field is cleared at once; new/confirm stay so a mismatch
-        // can be fixed. All three clear when the form closes.
+        // can be fixed. All three clear when the form closes, and at once for a key
+        // replacement, whose form gives way to the progress line.
         clear(&self.current, window, cx);
+        if self.state.read(cx).security.replace_key
+            && !new.expose_secret().is_empty()
+            && new.expose_secret() == confirm.expose_secret()
+        {
+            self.clear_change_form(window, cx);
+        }
         self.state.update(cx, |s, cx| {
             s.change_master_password(current, new, confirm, cx)
         });
@@ -267,6 +278,8 @@ fn row(label: &'static str, caption: Option<String>, control: AnyElement, cx: &A
         .child(
             ui::v_flex()
                 .flex_1()
+                // A long caption wraps instead of pushing the control out of the sheet.
+                .min_w_0()
                 .gap(px(2.))
                 .child(div().text_sm().child(label))
                 .when_some(caption, |col, c| col.child(ui::muted(c, cx).text_xs())),
@@ -291,6 +304,59 @@ fn strip(danger: bool, cx: &App) -> gpui::Div {
 
 fn error_line(error: Option<gpui::SharedString>, cx: &App) -> Option<gpui::Div> {
     error.map(|e| div().text_sm().text_color(cx.theme().danger).child(e))
+}
+
+fn notice_line(notice: Option<gpui::SharedString>, cx: &App) -> Option<gpui::Div> {
+    notice.map(|n| {
+        let key = n.clone();
+        ui::muted(n, cx).debug_selector(move || format!("security-notice {key}"))
+    })
+}
+
+/// What a form's strip shows while a key replacement runs (05 §2.5): the status line, a
+/// determinate bar and Cancel while it is still live.
+fn replacing_view(
+    r: &KeyReplacement,
+    danger: bool,
+    state: &Entity<AppState>,
+    cx: &App,
+) -> gpui::Div {
+    let status = r.status();
+    let key = status.clone();
+    let state = state.clone();
+    strip(danger, cx)
+        .child(
+            div()
+                .text_sm()
+                .debug_selector(move || format!("reseal-status {key}"))
+                .child(status),
+        )
+        .child(
+            ui::h_flex()
+                .gap(px(8.))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Progress::new("reseal-progress")
+                            .value(r.percent())
+                            .accessibility_label("Re-encrypting attachments"),
+                    ),
+                )
+                .when(!r.control.is_final(), |row| {
+                    let live = r.cancellable();
+                    row.child(
+                        Button::new("reseal-cancel")
+                            .debug_selector(|| "reseal-cancel".into())
+                            .ghost()
+                            .small()
+                            .label("Cancel")
+                            .disabled(!live)
+                            .clickable_when(live)
+                            .on_click(move |_, _, cx| {
+                                state.update(cx, |s, cx| s.cancel_key_replacement(cx))
+                            }),
+                    )
+                }),
+        )
 }
 
 impl SecurityView {
@@ -390,6 +456,11 @@ impl SecurityView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let ready = self.check.ready() && !ui::input_is_empty(&self.current, cx);
+        let (replace_key, notice) = {
+            let s = self.state.read(cx);
+            (s.security.replace_key, s.security.notice.clone())
+        };
+        let toggle = self.state.clone();
         // Every input here is a master password: a revealed one is never copied out.
         ui::refuse_plain_copy(strip(false, cx))
             .child(ui::input(&self.current).small().mask_toggle())
@@ -402,10 +473,33 @@ impl SecurityView {
             ))
             .child(ui::input(&self.confirm).small().mask_toggle())
             .child(
+                ui::v_flex()
+                    .gap(px(2.))
+                    .child(
+                        Checkbox::new("replace-key")
+                            .debug_selector(move || format!("replace-key {replace_key}"))
+                            .label(REPLACE_KEY_LABEL)
+                            .checked(replace_key)
+                            .disabled(busy)
+                            .clickable_when(!busy)
+                            .on_click(move |on, _, cx| {
+                                let on = *on;
+                                toggle.update(cx, |s, cx| s.set_replace_key(on, cx))
+                            }),
+                    )
+                    .child(
+                        ui::muted(REPLACE_KEY_HINT, cx)
+                            .text_xs()
+                            .pl(px(22.))
+                            .debug_selector(|| format!("replace-key-hint: {REPLACE_KEY_HINT}")),
+                    ),
+            )
+            .child(
                 ui::muted(OLD_PASSWORD_HINT, cx)
                     .debug_selector(|| format!("change-hint: {OLD_PASSWORD_HINT}")),
             )
             .children(error_line(error, cx))
+            .children(notice_line(notice, cx))
             .child(
                 ui::h_flex()
                     .gap(px(8.))
@@ -496,6 +590,7 @@ impl SecurityView {
                     .map(|i| ui::input(i).small().mask_toggle()),
             )
             .children(error_line(error, cx))
+            .children(notice_line(self.state.read(cx).security.notice.clone(), cx))
             .child(
                 ui::h_flex()
                     .gap(px(8.))
@@ -603,7 +698,22 @@ impl Render for SecurityView {
             .on_click(move |_, _, cx| state.update(cx, |s, cx| s.toggle_security_advanced(cx)));
 
         let error_for = |f: SecurityForm| if form == Some(f) { error.clone() } else { None };
+        // A key replacement replaces the fields and buttons of the form that started it.
+        let replacing = s
+            .security
+            .replacing
+            .as_ref()
+            .map(|r| replacing_view(r, form == Some(SecurityForm::RotateKey), &self.state, cx));
+        let (mut change_replacing, mut rotate_replacing) = (None, None);
+        match (replacing, form) {
+            (Some(view), Some(SecurityForm::RotateKey)) => rotate_replacing = Some(view),
+            (Some(view), _) => change_replacing = Some(view),
+            (None, _) => {}
+        }
         let change_form = (form == Some(SecurityForm::ChangePassword)).then(|| {
+            if let Some(view) = change_replacing.take() {
+                return view.into_any_element();
+            }
             self.change_form(
                 busy == Some(Busy::ChangingPassword),
                 error_for(SecurityForm::ChangePassword),
@@ -657,6 +767,9 @@ impl Render for SecurityView {
                     cx.listener(|this, _, w, cx| this.open(Some(SecurityForm::RotateKey), w, cx)),
                 );
             let rotate_form = (form == Some(SecurityForm::RotateKey)).then(|| {
+                if let Some(view) = rotate_replacing.take() {
+                    return view.into_any_element();
+                }
                 self.rotate_form(
                     busy == Some(Busy::RotatingKey),
                     error_for(SecurityForm::RotateKey),
@@ -666,7 +779,7 @@ impl Render for SecurityView {
             });
             let rotate_row = row(
                 "Rotate vault key",
-                Some("Replace the key that encrypts every item.".to_owned()),
+                Some(ROTATE_HINT.to_owned()),
                 rotate_button.into_any_element(),
                 cx,
             );
@@ -780,10 +893,63 @@ mod tests {
         assert!(shown(key, &mut vcx));
         assert_eq!(
             OLD_PASSWORD_HINT,
-            "Changing the password does not revoke the old one for older copies of the vault \
-             (backups, cloud history). If the old password may be known to someone, also \
-             rotate the vault key below."
+            "Older copies of the vault (backups, cloud history) still open with the old password."
         );
+        // L-29: the checkbox, off by default, with its hint.
+        assert!(shown("replace-key false", &mut vcx));
+        let hint: &'static str =
+            Box::leak(format!("replace-key-hint: {REPLACE_KEY_HINT}").into_boxed_str());
+        assert!(shown(hint, &mut vcx));
+    }
+
+    /// The checkbox ticks; while a replacement runs the form gives way to the status line
+    /// with Cancel, and the final phase drops Cancel.
+    #[gpui::test]
+    fn replacement_progress_replaces_the_form(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        open_form(&view, &mut vcx);
+        click("replace-key false", &mut vcx);
+        assert!(state.read_with(&vcx, |s, _| s.security.replace_key));
+        assert!(shown("replace-key true", &mut vcx));
+        let control = std::sync::Arc::new(crate::state::rotation_control_for_tests());
+        state.update(&mut vcx, |s, cx| {
+            s.security.replacing = Some(KeyReplacement {
+                progress: Some(vault_sync::ResealProgress {
+                    done: 1,
+                    total: 3,
+                    bytes_done: 1,
+                    bytes_total: 3,
+                }),
+                control: control.clone(),
+            });
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(shown(
+            "reseal-status Re-encrypting attachments\u{2026} 1 of 3",
+            &mut vcx
+        ));
+        assert!(!shown("replace-key true", &mut vcx), "fields replaced");
+        click("reseal-cancel", &mut vcx);
+        assert!(control.cancel_requested(), "Cancel reaches the operation");
+
+        let final_phase = std::sync::Arc::new(crate::state::rotation_control_for_tests());
+        crate::state::enter_final_for_tests(&final_phase);
+        state.update(&mut vcx, |s, cx| {
+            s.security.replacing.as_mut().unwrap().control = final_phase.clone();
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(shown(
+            "reseal-status Replacing the vault key\u{2026}",
+            &mut vcx
+        ));
+        assert!(
+            !shown("reseal-cancel", &mut vcx),
+            "no Cancel in the final phase"
+        );
+        state.update(&mut vcx, |s, _| s.security.replacing = None);
     }
 
     /// Same rules as Create: weak blocks the button and Enter, strong + matching changes

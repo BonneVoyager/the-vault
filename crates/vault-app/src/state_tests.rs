@@ -494,11 +494,45 @@ fn lock_toast_never_claims_unpreserved_edits_were_kept(cx: &mut TestAppContext) 
 
 #[test]
 fn lock_toast_texts() {
-    let path = PathBuf::from("b.vault");
-    assert!(lock_toast(None, &LockOutcome::Clean).is_none());
-    let kept = lock_toast(None, &LockOutcome::Snapshotted(path)).unwrap();
+    let path = PathBuf::from("/v/b.vault/backups/u-1.vault.bin");
+    let unsaved = Path::new("/support/unsaved");
+    assert!(lock_toast(None, &LockOutcome::Clean, None).is_none());
+    let kept = lock_toast(None, &LockOutcome::Snapshotted(path.clone()), Some(unsaved)).unwrap();
     assert_eq!((kept.message.as_ref(), kept.danger), (LOCK_KEPT, false));
-    let failed = lock_toast(Some("disk full"), &LockOutcome::Clean).unwrap();
+    assert_eq!(
+        LOCK_KEPT,
+        "Unsaved changes were kept in the backups folder."
+    );
+    // I-26: a copy in the local fallback folder says so.
+    let local = unsaved.join("4e2c/u-1.vault.bin");
+    let kept = lock_toast(
+        None,
+        &LockOutcome::Snapshotted(local.clone()),
+        Some(unsaved),
+    )
+    .unwrap();
+    assert_eq!(
+        (kept.message.as_ref(), kept.danger),
+        (LOCK_KEPT_LOCAL, false)
+    );
+    assert_eq!(
+        LOCK_KEPT_LOCAL,
+        "Unsaved changes were kept on this Mac (Settings \u{25b8} Sync & Backup lists it as \
+         Unsaved edits)."
+    );
+    let kept = lock_toast(
+        Some("disk full"),
+        &LockOutcome::Snapshotted(local),
+        Some(unsaved),
+    );
+    assert_eq!(
+        kept.unwrap().message.as_ref(),
+        format!("Could not save before locking (disk full). {LOCK_KEPT_LOCAL}")
+    );
+    // No fallback folder known: the package's backups folder.
+    let kept = lock_toast(None, &LockOutcome::Snapshotted(path), None).unwrap();
+    assert_eq!(kept.message.as_ref(), LOCK_KEPT);
+    let failed = lock_toast(Some("disk full"), &LockOutcome::Clean, None).unwrap();
     assert_eq!(
         failed.message.as_ref(),
         "Could not save before locking (disk full)."
@@ -934,6 +968,9 @@ fn lock_with_planted_backups_keeps_edits_in_the_fallback_dir(cx: &mut TestAppCon
             .edit(|v| v.insert(Item::new("GitHub", device, 1), 1))
             .unwrap();
         s.lock(cx);
+        // I-26: the toast names this Mac, not the package's backups folder.
+        let toast = s.toast.as_ref().expect("a lock toast").message.to_string();
+        assert!(toast.ends_with(LOCK_KEPT_LOCAL), "{toast}");
         s.poll_sync(cx);
         s.refresh_backups();
     });
@@ -1868,4 +1905,127 @@ fn keep_this_version_saves_first_and_says_when_it_cannot(cx: &mut TestAppContext
             FreshnessSeen::of(&file)
         );
     });
+}
+
+/// L-32: a backups folder past vault-sync's 10,000-entry listing cap shows the muted line.
+/// Real files (10,001 empty ones), no seam.
+#[gpui::test]
+fn truncated_backups_listing_is_flagged(cx: &mut TestAppContext) {
+    assert_eq!(
+        BACKUPS_TRUNCATED,
+        "This folder holds more than 10,000 entries. Only part of it is listed, and old \
+         backups are not being tidied up."
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    state.update(cx, |s, _| {
+        s.refresh_backups();
+        assert!(!s.sync.backups_truncated);
+    });
+    // No FSEvents traffic for 10,001 creates: the watcher is not needed here.
+    state.update(cx, |s, _| s.vault.as_mut().unwrap().stop_watching());
+    let backups = path.join("backups");
+    std::fs::create_dir_all(&backups).unwrap();
+    for n in 0..10_001 {
+        std::fs::write(
+            backups.join(format!("t-2020-01-01T00-00-00Z-{n}.vault.bin")),
+            b"",
+        )
+        .unwrap();
+    }
+    state.update(cx, |s, _| {
+        s.refresh_backups();
+        assert!(s.sync.backups_truncated);
+    });
+}
+
+/// L-34: a kept copy whose local twin could not be written is the danger toast.
+#[test]
+fn lock_toast_when_the_local_copy_was_missed() {
+    assert_eq!(
+        LOCK_LOCAL_MISSED,
+        "Unsaved changes were kept only inside the vault folder; the copy on this Mac could \
+         not be written."
+    );
+    let kept = |missed| VaultLock {
+        outcome: LockOutcome::Snapshotted(PathBuf::from("/v/t.vault/backups/u.vault.bin")),
+        local_missed: missed,
+    };
+    let t = vault_lock_toast(None, &kept(true), Some(Path::new("/support/unsaved"))).unwrap();
+    assert_eq!((t.message.as_ref(), t.danger), (LOCK_LOCAL_MISSED, true));
+    let t = vault_lock_toast(Some("disk full"), &kept(true), None).unwrap();
+    assert_eq!(
+        t.message.as_ref(),
+        format!("Could not save before locking (disk full). {LOCK_LOCAL_MISSED}")
+    );
+    let t = vault_lock_toast(None, &kept(false), None).unwrap();
+    assert_eq!((t.message.as_ref(), t.danger), (LOCK_KEPT, false));
+}
+
+/// L-34 end to end: a save refused by a newer-version file, the local fallback folder not
+/// writable: the lock reads the flag from the handle and shows the danger toast.
+#[gpui::test]
+fn lock_with_an_unwritable_local_folder_warns(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let fallback = tempfile::tempdir().unwrap();
+    let base = fallback.path().join("unsaved");
+    std::fs::create_dir(&base).unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    state.update(cx, |s, _| s.set_unsaved_dir(base.clone()));
+    open_and_unlock(&state, &path, cx);
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // The file on disk now claims a newer format: every save is refused.
+    let bin = path.join("vault.bin");
+    let mut bytes = std::fs::read(&bin).unwrap();
+    bytes[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
+    std::fs::write(&bin, bytes).unwrap();
+    state.update(cx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("GitHub", device, 1), 1))
+            .unwrap();
+        s.lock(cx);
+        let toast = s.toast.as_ref().expect("a lock toast");
+        assert!(toast.danger, "{}", toast.message);
+        assert!(
+            toast.message.ends_with(LOCK_LOCAL_MISSED),
+            "{}",
+            toast.message
+        );
+    });
+    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// L-33: a package whose `vault.bin` is a link opens with the damaged-entry message, the
+/// name cleaned (no path).
+#[gpui::test]
+fn damaged_package_entry_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let bin = path.join("vault.bin");
+    let elsewhere = dir.path().join("elsewhere.bin");
+    std::fs::rename(&bin, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &bin).unwrap();
+    let state = new_state(cx);
+    state.update(cx, |s, cx| s.open_vault(path.clone(), cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert_eq!(
+            s.error.as_deref(),
+            Some(
+                "This vault package has a damaged entry (\u{201c}vault.bin\u{201d}) and cannot \
+                 be opened yet."
+            )
+        );
+    });
+    assert_eq!(
+        damaged_entry_message(Path::new("/x/a\u{202e}b")),
+        "This vault package has a damaged entry (\u{201c}a\u{fffd}b\u{201d}) and cannot be \
+         opened yet."
+    );
 }

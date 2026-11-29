@@ -48,7 +48,8 @@ pub use lock::shorten_lock_timeout_for_tests;
 pub use package::VAULT_FILE_NAME;
 pub use synced::{
     BeforeWrite, DOWNLOAD_TIMEOUT, LastWritten, LockOutcome, LockedSummary, MAX_VAULT_FILE_SIZE,
-    SyncedVault, read_capped, read_package_entry_capped,
+    ResealControl, ResealProgress, RotateOutcome, SyncedVault, read_capped,
+    read_package_entry_capped,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

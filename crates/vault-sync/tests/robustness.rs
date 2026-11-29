@@ -307,7 +307,11 @@ fn lock_path_occupied_by_a_directory_fails_the_save() {
     let before = fs::read(package.join(VAULT_FILE_NAME)).unwrap();
     insert(&mut v, "x");
     let err = v.save().unwrap_err();
-    assert!(matches!(err, vault_sync::SyncError::Io { .. }), "{err:?}");
+    // L-33: typed as an unsafe entry, which `repair_package` moves aside.
+    assert!(
+        matches!(err, vault_sync::SyncError::UnsafePackageEntry(_)),
+        "{err:?}"
+    );
     assert!(v.is_dirty());
     assert_eq!(fs::read(package.join(VAULT_FILE_NAME)).unwrap(), before);
 }

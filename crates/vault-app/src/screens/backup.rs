@@ -618,6 +618,7 @@ impl BackupWindow {
                 subtitle: Some(self.subtitle.clone()),
                 controls,
                 unlocking: self.busy.then_some("backup-unlocking"),
+                busy_label: None,
             },
             cx,
         );

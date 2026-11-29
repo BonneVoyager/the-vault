@@ -195,12 +195,14 @@ fn header_tamper_reports_wrong_password() {
         "no password slot left"
     );
 
-    // Invalid Argon2 params are structural damage, not a wrong password.
+    // Invalid Argon2 params are structural damage, not a wrong password, and are refused by
+    // the parser, before any KDF run (01 §2; security review 2026-11-28 I-26: `m_cost = 1`
+    // is under Argon2's 8 KiB per lane and used to be refused only at unlock).
     let t = rewrite(&bytes, |f| f.header.kdf.m_cost_kib = 1);
     assert!(matches!(unlock(&t).unwrap_err(), VaultError::Malformed(_)));
     assert!(
-        LockedVault::parse(&t).is_ok(),
-        "parse itself does not run the KDF"
+        matches!(LockedVault::parse(&t), Err(VaultError::Malformed(m)) if m.contains("m_cost")),
+        "refused at parse, not at unlock"
     );
 }
 

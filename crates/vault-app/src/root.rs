@@ -11,7 +11,7 @@ use gpui::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Task, Window, div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
-use gpui_component::{ActiveTheme as _, WindowExt as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, WindowExt as _};
 use gpui_kit_assets::IconName;
 
 use crate::actions;
@@ -20,6 +20,7 @@ use crate::persist::{self, WindowState};
 use crate::screens::help;
 use crate::screens::{ChooseScreen, ColumnsResized, MainScreen, SettingsView, UnlockScreen};
 use crate::state::{AppState, Screen, ToastPlace};
+use crate::ui::Clickable as _;
 use crate::{theme, ui};
 
 #[cfg(test)]
@@ -133,10 +134,13 @@ fn open_sheet(
     (title, close_id): (SharedString, &'static str),
     body: impl Fn(&mut gpui::App) -> AnyElement + 'static,
     close: impl Fn(&mut gpui::App) + 'static,
+    closable: impl Fn(&gpui::App) -> bool + 'static,
 ) {
     let close = std::rc::Rc::new(close);
     window.open_dialog(cx, move |dialog, _, cx| {
         let (on_click, on_close) = (close.clone(), close.clone());
+        // Rebuilt every frame: Esc, the backdrop and × follow the state.
+        let can_close = closable(cx);
         let selector = format!("sheet-title {title}");
         let header = ui::h_flex()
             .w_full()
@@ -148,11 +152,15 @@ fn open_sheet(
             )
             .child(
                 ui::icon_button(close_id, IconName::Close, "Close  Esc")
+                    .disabled(!can_close)
+                    .clickable_when(can_close)
                     .on_click(move |_, _, cx| on_click(cx)),
             );
         dialog
             .title(header)
             .close_button(false)
+            .keyboard(can_close)
+            .overlay_closable(can_close)
             .w(px(560.))
             .child(body(cx))
             .on_close(move |_, _, cx| on_close(cx))
@@ -321,12 +329,14 @@ impl VaultRoot {
             match sheet {
                 Sheet::Settings => {
                     let view = self.settings.clone();
+                    let held = state.clone();
                     open_sheet(
                         window,
                         cx,
                         ("Settings".into(), "settings-close"),
                         move |_| view.clone().into_any_element(),
                         move |cx| state.update(cx, |s, cx| s.open_settings(false, cx)),
+                        move |cx| !held.read(cx).key_replacing(),
                     );
                 }
                 Sheet::Help => {
@@ -337,6 +347,7 @@ impl VaultRoot {
                         (help::title().into(), "help-close"),
                         move |_| help::help_view(&page).into_any_element(),
                         move |cx| state.update(cx, |s, cx| s.open_help(false, cx)),
+                        |_| true,
                     );
                 }
             }

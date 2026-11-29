@@ -191,7 +191,13 @@ impl ChooseScreen {
         let state = self.state.clone();
         cx.spawn(async move |_, cx| {
             if let Some(path) = pick.await {
-                state.update(cx, |s, cx| s.open_vault(path, cx));
+                // The panel is modeless: a vault opened meanwhile (a recent row) must not
+                // be closed by a late answer, which would skip the unsaved-changes guard.
+                state.update(cx, |s, cx| {
+                    if s.screen == Screen::Choose {
+                        s.open_vault(path, cx);
+                    }
+                });
             }
         })
         .detach();
@@ -518,6 +524,7 @@ impl ChooseScreen {
                 subtitle: Some(subtitle.into()),
                 controls,
                 unlocking: None,
+                busy_label: None,
             },
             cx,
         )
@@ -673,6 +680,7 @@ impl ChooseScreen {
                 subtitle: Some(CREATE_SUBTITLE.into()),
                 controls,
                 unlocking: None,
+                busy_label: None,
             },
             cx,
         )
@@ -952,6 +960,47 @@ mod tests {
         vcx.simulate_click(open.center(), Modifiers::none());
         vcx.run_until_parked();
         assert!(vcx.did_prompt_for_paths(), "idle: the file panel opens");
+    }
+
+    /// I-26: an "Open Vault…" panel answered after the choose screen gave way (a vault
+    /// opened meanwhile) is dropped; answered on the choose screen, it opens.
+    #[gpui::test]
+    fn late_open_panel_answer_is_dropped(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("t.vault");
+        drop(
+            vault_sync::SyncedVault::create(
+                &package,
+                &vault_core::SecretString::new("pw".into()),
+                vault_core::KdfParams::for_tests(),
+                Uuid::new_v4(),
+                std::sync::Arc::new(vault_sync::NoopHooks),
+            )
+            .unwrap(),
+        );
+        let (state, view, mut vcx) = window(cx);
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.open_existing(cx)));
+        vcx.run_until_parked();
+        // Meanwhile the screen moved on (a recent row opened another vault).
+        state.update(&mut vcx, |s, _| s.screen = Screen::Unlock);
+        let pick = package.clone();
+        vcx.simulate_path_prompt_response(move |_| Some(vec![pick]));
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| {
+            assert!(s.vault_path.is_none(), "late answer dropped");
+            assert!(s.busy.is_none());
+        });
+
+        state.update(&mut vcx, |s, _| s.screen = Screen::Choose);
+        vcx.update(|_, cx| view.update(cx, |v, cx| v.open_existing(cx)));
+        vcx.run_until_parked();
+        let pick = package.clone();
+        vcx.simulate_path_prompt_response(move |_| Some(vec![pick]));
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| {
+            assert_eq!(s.vault_path.as_deref(), Some(package.as_path()));
+            assert_eq!(s.screen, Screen::Unlock);
+        });
     }
 
     fn open_create(view: &Entity<ChooseScreen>, vcx: &mut VisualTestContext) {

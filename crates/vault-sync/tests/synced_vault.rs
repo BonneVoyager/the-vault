@@ -334,9 +334,10 @@ fn vault_file_replaced_by_a_directory_is_a_clean_error() {
     let (_dir, path, mut v) = setup();
     fs::remove_file(bin(&path)).unwrap();
     fs::create_dir(bin(&path)).unwrap();
+    // L-33: typed as an unsafe entry, so the app can offer Repair.
     let err = SyncedVault::open(&path, device(), hooks()).unwrap_err();
     assert!(
-        matches!(&err, SyncError::NoVault(p) if p == &bin(&path)),
+        matches!(&err, SyncError::UnsafePackageEntry(p) if p == &bin(&path)),
         "{err:?}"
     );
     // An open vault refuses to save over it, and leaves it alone (the pre-write read only

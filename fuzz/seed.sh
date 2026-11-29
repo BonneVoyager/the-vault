@@ -6,12 +6,15 @@ here="$(cd "$(dirname "$0")" && pwd)"
 fixtures="$here/../crates/vault-core/tests/fixtures"
 corpus="$here/corpus"
 seeds="$here/seeds"
-targets="vault_parse inner_payload import_1pux import_csv totp_uri attachment_blob export_csv_roundtrip"
+targets="vault_parse vault_unlock_key inner_payload import_1pux import_csv totp_uri attachment_blob export_csv_roundtrip"
 for t in $targets; do mkdir -p "$corpus/$t"; done
-cp "$fixtures"/*.vault "$corpus/vault_parse/"
+# The vault fixtures are also kept as committed seeds (encrypted, no plaintext).
+mkdir -p "$seeds/vault_parse"
+cp "$fixtures"/*.vault "$seeds/vault_parse/"
+cp "$seeds/vault_parse"/*.vault "$corpus/vault_parse/"
 cd "$here"
 cargo +nightly run --quiet --release --bin seed -- "$fixtures" "$corpus" "$seeds"
-for t in import_csv totp_uri attachment_blob export_csv_roundtrip; do
+for t in vault_unlock_key import_csv totp_uri attachment_blob export_csv_roundtrip; do
   cp "$seeds/$t"/* "$corpus/$t/"
 done
 for t in $targets; do

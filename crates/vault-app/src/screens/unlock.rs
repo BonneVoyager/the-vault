@@ -54,6 +54,8 @@ pub struct UnlockScreen {
     password: Entity<InputState>,
     /// Whether the last state notification saw an unlock in flight.
     was_unlocking: bool,
+    /// Whether the last state notification saw a key replacement still owning the vault.
+    was_finishing_key: bool,
     seen_failures: u32,
     wheel_phase: Rc<Cell<f32>>,
     settling_from: Option<f32>,
@@ -70,6 +72,19 @@ impl UnlockScreen {
         let password = ui::password_input(ui::MASTER_PASSWORD_PLACEHOLDER, window, cx);
         let subscriptions = vec![
             cx.observe_in(&state, window, |this, state, window, cx| {
+                // A key replacement still owns the vault: no typed password survives it,
+                // and the field comes back empty when it returns.
+                let (finishing_key, on_screen) = {
+                    let s = state.read(cx);
+                    (finishing_key(s), s.screen == Screen::Unlock)
+                };
+                if finishing_key != this.was_finishing_key {
+                    this.was_finishing_key = finishing_key;
+                    ui::clear_input(&this.password, window, cx);
+                    if !finishing_key && on_screen {
+                        ui::focus_input(&this.password, window, cx);
+                    }
+                }
                 let s = state.read(cx);
                 let unlocking = is_unlocking(s);
                 if unlocking && !this.was_unlocking {
@@ -126,6 +141,7 @@ impl UnlockScreen {
             state,
             password,
             was_unlocking: false,
+            was_finishing_key: false,
             seen_failures: 0,
             wheel_phase: Rc::new(Cell::new(0.)),
             settling_from: None,
@@ -157,6 +173,14 @@ impl UnlockScreen {
         ui::clear_input(&self.password, window, cx);
         self.state.update(cx, |s, cx| s.unlock(password, cx));
     }
+}
+
+/// The overlay text while a key replacement that a lock interrupted still owns the vault.
+pub const FINISHING_KEY: &str = "Finishing key replacement…";
+
+/// Locked while a key replacement's task still holds the vault (05 §2.5).
+fn finishing_key(s: &AppState) -> bool {
+    s.locked && s.key_replacing()
 }
 
 /// A password or Touch ID unlock is being verified or finishing.
@@ -242,6 +266,9 @@ impl Render for UnlockScreen {
         let state = self.state.read(cx);
         let name = state.vault_name();
         let unlocking = is_unlocking(state);
+        let finishing_key = finishing_key(state);
+        // Either way the controls are covered and take no input.
+        let covered = unlocking || finishing_key;
         let touch = state.touch_policy();
         let touch_hint = touch.err().and_then(TouchDenied::hint);
         let failures = state.unlock_failures;
@@ -328,7 +355,7 @@ impl Render for UnlockScreen {
         let password_field = div()
             .w_full()
             .debug_selector(|| "unlock-password".into())
-            .child(ui::input(&self.password).disabled(unlocking));
+            .child(ui::input(&self.password).disabled(covered));
         // Animate only the input. The card and buttons keep their positions.
         let password_field = ui::shake_field(
             password_field,
@@ -370,8 +397,8 @@ impl Render for UnlockScreen {
                                 .primary()
                                 .w_full()
                                 .label("Unlock")
-                                .disabled(unlocking)
-                                .clickable_when(!unlocking)
+                                .disabled(covered)
+                                .clickable_when(!covered)
                                 .on_click(
                                     cx.listener(|this, _, window, cx| this.submit(window, cx)),
                                 ),
@@ -388,8 +415,8 @@ impl Render for UnlockScreen {
                                 .w_full()
                                 .icon(Icon::new(IconName::FingerprintPattern))
                                 .label("Unlock with Touch ID")
-                                .disabled(unlocking)
-                                .clickable_when(!unlocking)
+                                .disabled(covered)
+                                .clickable_when(!covered)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |s, cx| s.touch_unlock(cx));
                                 })),
@@ -408,7 +435,7 @@ impl Render for UnlockScreen {
                             "Open another vault…",
                             "Open another vault",
                             "⌘O",
-                            !unlocking,
+                            !covered,
                             cx,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -428,7 +455,12 @@ impl Render for UnlockScreen {
                 title: false,
                 subtitle: None,
                 controls,
-                unlocking: unlocking.then_some("unlocking"),
+                unlocking: if finishing_key {
+                    Some("unlock-finishing-key")
+                } else {
+                    unlocking.then_some("unlocking")
+                },
+                busy_label: finishing_key.then_some(FINISHING_KEY),
             },
             cx,
         );
@@ -614,6 +646,65 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(vcx.debug_bounds("unlock-icon"), Some(icon));
         assert!(vcx.debug_bounds("unlock-wheel-animation").is_some());
+    }
+
+    /// While a key replacement interrupted by a lock still owns the vault, the card says
+    /// "Finishing key replacement…" over its hidden controls (same overlay, same size), a
+    /// typed password is cleared, and no unlock or Touch ID attempt starts; afterwards the
+    /// card is back with an empty field.
+    #[gpui::test]
+    fn finishing_key_replacement_covers_the_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        let card = vcx.debug_bounds("unlock-card").unwrap();
+        let field = vcx.debug_bounds("unlock-password").unwrap();
+        let input = screen.read_with(&vcx, |s, _| s.password.clone());
+        vcx.update(|w, cx| ui::focus_input(&input, w, cx));
+        vcx.simulate_input("typed");
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| {
+            s.busy = Some(Busy::RotatingKey);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert_eq!(FINISHING_KEY, "Finishing key replacement\u{2026}");
+        let overlay = vcx
+            .debug_bounds("unlock-finishing-key")
+            .expect("the finishing overlay");
+        assert_eq!(overlay.top(), field.top(), "where the controls were");
+        assert_eq!(
+            vcx.debug_bounds("unlock-card"),
+            Some(card),
+            "card size unchanged"
+        );
+        assert!(
+            vcx.debug_bounds("unlock-password").is_none(),
+            "field hidden"
+        );
+        assert!(
+            vcx.update(|_, cx| ui::input_is_empty(&input, cx)),
+            "typed text cleared"
+        );
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx);
+            s.touch_unlock(cx);
+            assert_eq!(s.busy, Some(Busy::RotatingKey), "no attempt started");
+            assert!(s.locked);
+        });
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| {
+            assert_eq!(s.busy, Some(Busy::RotatingKey));
+            s.busy = None;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("unlock-finishing-key").is_none());
+        assert!(
+            vcx.debug_bounds("unlock-password").is_some(),
+            "the field is back"
+        );
+        assert!(vcx.update(|_, cx| ui::input_is_empty(&input, cx)));
     }
 
     #[gpui::test]

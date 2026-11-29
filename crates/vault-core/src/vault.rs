@@ -39,6 +39,7 @@
 //! before v1.1 lack the stamp, and `serialize` stamps such a header (with 1) on its first
 //! save; `merge_from` never adopts a peer header that lacks it (L-02, 2026-11-26).
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -166,6 +167,16 @@ fn verify_password_slots(
     let kek = crypto::derive_kek(password, &header.kdf)?;
     let vault_key = unwrap_any_password_slot(header, &kek).ok_or(VaultError::WrongPassword)?;
     Ok((kek, vault_key))
+}
+
+/// What a key rotation installs, built before the vault is touched
+/// (`UnlockedVault::stage_rotation`). No `Debug`: it holds the new vault key.
+struct Rotation {
+    /// The new slot set: `password` slots only, each wrapping `vault_key`.
+    slots: Vec<Slot>,
+    /// The header's new KDF params when the password changes with the key.
+    kdf: Option<KdfParams>,
+    vault_key: crypto::Key32,
 }
 
 /// A parsed vault: header and raw records, no key material.
@@ -501,9 +512,9 @@ impl UnlockedVault {
     ///
     /// # Panics
     ///
-    /// If `kdf` fails [`KdfParams::validate`] or is rejected by Argon2 (e.g.
-    /// `m_cost_kib < 8 * p_cost`). The constructors on [`KdfParams`] always produce valid
-    /// parameters.
+    /// If `kdf` fails [`KdfParams::validate`] (the 01 §2 range, which includes everything
+    /// Argon2 requires of the parameters, e.g. `m_cost_kib >= 8 * p_cost`). The constructors
+    /// on [`KdfParams`] always produce valid parameters.
     pub fn create(password: &SecretString, kdf: KdfParams, device_id: Uuid) -> Self {
         Self::create_with_created_at(password, kdf, device_id, 0)
     }
@@ -519,7 +530,7 @@ impl UnlockedVault {
         let vault_id = Uuid::new_v4();
         let vault_key = crypto::random_key();
         let kek = crypto::derive_kek(password, &kdf)
-            .expect("KdfParams rejected by Argon2; use KdfParams constructors");
+            .expect("KdfParams outside the accepted range; use KdfParams constructors");
 
         let slot_id = Uuid::new_v4();
         let nonce = crypto::random_nonce();
@@ -1252,6 +1263,147 @@ impl UnlockedVault {
             .flat_map(|item| item.attachments.iter().map(|a| a.id))
     }
 
+    /// `(item id, reference)` for every attachment reference in the vault, in item-id order
+    /// and, within an item, in the stored `(added_at, id)` order. Covers live items and
+    /// tombstones that still hold references (Recently Deleted); a stripped tombstone has
+    /// none. The input of a re-seal (03 §1.2); see
+    /// [`UnlockedVault::replace_attachment_refs`].
+    pub fn attachment_refs(&self) -> impl Iterator<Item = (Uuid, &AttachmentRef)> {
+        self.items
+            .iter()
+            .flat_map(|(id, item)| item.attachments.iter().map(move |a| (*id, a)))
+    }
+
+    /// Swap attachment references after a re-seal (01 §3, 03 §1.2, security review
+    /// 2026-11-28 L-29). Each swap is `(item id, old attachment id, new reference)`:
+    ///
+    /// - the old reference is removed and leaves an [`AttachmentTombstone`], as
+    ///   [`UnlockedVault::remove_attachment_ref`] does, so a peer still holding it drops it;
+    /// - the new reference is added as [`UnlockedVault::add_attachment_ref`] adds it
+    ///   (validated, `added_at` clamped to the item's new stamp, `(added_at, id)` order);
+    /// - an item `icon` of kind `image` whose `value` parses as the old id (the app writes
+    ///   the lowercase hyphenated form and reads any form `Uuid::parse_str` accepts) is
+    ///   pointed at the new id in the lowercase hyphenated form, colour and unknown keys
+    ///   kept, and `icon_modified_at` is set to the item's new stamp.
+    ///
+    /// An item is stamped ONCE however many swaps name it: `floor = max(stamp(now,
+    /// previous), added_at of every reference removed from it)`, every marker written here
+    /// gets `removed_at = floor`, and the item is restamped at `floor` with this device's
+    /// id. Tombstones are swapped like live items; `deleted_at` is not touched and nothing
+    /// is stripped. A tombstone that held a reference holds the new one afterwards, so it
+    /// still has content and stays in the trash ([`Item::is_trashed`]) wherever its
+    /// `modified_at` moved.
+    ///
+    /// The CALLER supplies each new reference complete: nothing is copied from the old one.
+    /// A re-seal must therefore carry the old reference's `name`, `size`, `added_at` and
+    /// unknown keys (`extras`, 01 §9) into the new one itself; whatever the new reference
+    /// holds is stored as given (only `added_at` is clamped), and whatever it lacks is gone.
+    ///
+    /// All or nothing: the swaps are applied to copies of the items they name and the
+    /// copies replace the originals only after the last swap succeeded. An empty slice
+    /// changes nothing (no restamp). To swap and rotate the key as one step use
+    /// [`UnlockedVault::replace_attachment_refs_and_rotate`].
+    ///
+    /// Interpretation (stricter reading of "a new id equal to any existing id"): a new id
+    /// must not equal any reference id or any removal-marker id on ANY item of the vault,
+    /// nor another new id of the same call. Blob names are vault-wide, and a marker's id may
+    /// still name a quarantined blob.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("unknown item ..")`; `Malformed("unknown attachment ..")` if the item does
+    /// not hold the old id (also the second of two swaps naming the same item and old id:
+    /// the first already removed it); `Malformed("attachment ..")` if a new reference fails
+    /// [`crate::attachment::validate_ref`]; `Malformed("duplicate attachment ..")` for a new
+    /// id that is already taken. The vault is then exactly as before the call.
+    pub fn replace_attachment_refs(
+        &mut self,
+        swaps: &[(Uuid, Uuid, AttachmentRef)],
+        now: Millis,
+    ) -> Result<(), VaultError> {
+        let items = self.stage_attachment_swaps(swaps, now)?;
+        self.items.extend(items);
+        Ok(())
+    }
+
+    /// The fallible half of [`UnlockedVault::replace_attachment_refs`]: every item the swaps
+    /// name, as it will be after them (references swapped, markers written, icon repointed,
+    /// restamped), keyed by id. `self` is not touched; committing is `self.items.extend(..)`.
+    /// Empty for an empty slice.
+    fn stage_attachment_swaps(
+        &self,
+        swaps: &[(Uuid, Uuid, AttachmentRef)],
+        now: Millis,
+    ) -> Result<BTreeMap<Uuid, Item>, VaultError> {
+        let mut done = BTreeMap::new();
+        if swaps.is_empty() {
+            return Ok(done);
+        }
+        let mut taken: BTreeSet<Uuid> = self
+            .items
+            .values()
+            .flat_map(|i| {
+                let markers = i.removed_attachments.iter().map(|t| t.id);
+                i.attachments.iter().map(|a| a.id).chain(markers)
+            })
+            .collect();
+        /// Item copy, its stamp floor, and the (old id, new id) pairs applied to it.
+        type Staged = (Item, Millis, Vec<(Uuid, Uuid)>);
+        let mut staged: BTreeMap<Uuid, Staged> = BTreeMap::new();
+        for (item_id, old, new) in swaps {
+            attachment::validate_ref(new)
+                .map_err(|e| VaultError::Malformed(format!("attachment {}: {e}", new.id)))?;
+            let (item, floor, pairs) = match staged.entry(*item_id) {
+                Entry::Occupied(e) => e.into_mut(),
+                Entry::Vacant(e) => {
+                    let item = self.items.get(item_id);
+                    let item = item.ok_or_else(|| unknown_item(*item_id))?;
+                    e.insert((item.clone(), stamp(now, item.modified_at), Vec::new()))
+                }
+            };
+            let idx = item.attachments.iter().position(|a| a.id == *old);
+            let idx = idx.ok_or_else(|| {
+                VaultError::Malformed(format!("unknown attachment {old} on item {item_id}"))
+            })?;
+            if !taken.insert(new.id) {
+                return Err(VaultError::Malformed(format!(
+                    "duplicate attachment {} on item {item_id}",
+                    new.id
+                )));
+            }
+            // Same lift as `remove_attachment_ref`: the marker must cover the removed ref.
+            *floor = (*floor).max(item.attachments.remove(idx).added_at);
+            item.attachments.push(new.clone());
+            pairs.push((*old, new.id));
+        }
+        // Nothing below can fail.
+        for (id, (mut item, floor, pairs)) in staged {
+            let was_trashed = item.is_trashed();
+            for (old, new) in pairs {
+                item.removed_attachments.push(AttachmentTombstone {
+                    id: old,
+                    removed_at: floor,
+                });
+                if let Some(added) = item.attachments.iter_mut().find(|a| a.id == new) {
+                    added.added_at = added.added_at.min(floor);
+                }
+                if let Some(icon) = &mut item.icon
+                    && icon.kind == "image"
+                    && Uuid::parse_str(&icon.value).is_ok_and(|v| v == old)
+                {
+                    icon.value = new.to_string();
+                    item.icon_modified_at = Some(floor);
+                }
+            }
+            merge::normalize_attachments(&mut item.attachments);
+            merge::normalize_attachment_tombstones(&mut item.removed_attachments);
+            restamp(&mut item, floor, self.device_id);
+            debug_assert_eq!(item.is_trashed(), was_trashed);
+            done.insert(id, item);
+        }
+        Ok(done)
+    }
+
     /// Drop every item tombstone with `deleted_at < cutoff` (strictly older) and, on every
     /// remaining item, every attachment or field removal marker with `removed_at < cutoff`
     /// and every `removed_history` stamp `< cutoff`. Returns how many *items* were removed.
@@ -1495,8 +1647,8 @@ impl UnlockedVault {
     /// # Errors
     ///
     /// `WrongPassword` if `old` unwraps no password slot; `NoUsableSlot` if there is none;
-    /// `Malformed` if `kdf` fails [`KdfParams::validate`] or is rejected by Argon2. On any
-    /// error the header is left exactly as it was.
+    /// `Malformed` if `kdf` fails [`KdfParams::validate`]. On any error the header is left
+    /// exactly as it was.
     pub fn change_password(
         &mut self,
         old: &SecretString,
@@ -1624,8 +1776,21 @@ impl UnlockedVault {
     /// treat `Malformed("no such slot ..")` from [`LockedVault::unlock_with_kek`] as "the
     /// enrolment is stale: re-enroll Touch ID", not as a corrupt file.
     ///
-    /// Bytes already written are not affected: an earlier `serialize` output remains a valid,
-    /// independent vault under the old password and old enclave KEKs.
+    /// **What still opens what.** The new file opens with the same password, and for anyone
+    /// who holds the KEK derived from it: the salt and KDF params are unchanged, so that KEK
+    /// is the same one and it wraps the new key. A rotation alone therefore does not lock
+    /// out someone who knows the password; use
+    /// [`UnlockedVault::change_password_and_rotate`] for that. What no longer opens the new
+    /// file: the old vault key, a `VaultKeyHandle` exported before, and every old enclave
+    /// KEK. Bytes already written are not affected: an earlier `serialize` output remains a
+    /// valid, independent vault under the old password and old enclave KEKs, and holds
+    /// every item and every attachment key as of then.
+    ///
+    /// **Not a ratchet.** Across devices a rotation is last-writer-wins on the header (03
+    /// §5, [`UnlockedVault::merge_from`] "Key rotation"): a vault from before the rotation
+    /// whose header carries a LATER stamp (a slot change made elsewhere afterwards), merged
+    /// in afterwards, brings the old slots and the old key back. Callers must not promise
+    /// revocation while another device may still hold the old key unsynced.
     ///
     /// `header.slots_modified_at` is stamped from `now` (03 §5). On another device the
     /// rotated file no longer opens with the cached vault key; vault-sync reports that as
@@ -1641,22 +1806,201 @@ impl UnlockedVault {
         password: &SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
-        let kek = self.verify_password(password)?;
-        let new_key = crypto::random_key();
-        let version = self.header.format_version;
-        let vault_id = self.header.vault_id;
-        self.header
-            .slots
-            .retain(|s| s.is_key_of(SlotKind::Password));
-        for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
-            let nonce = crypto::random_nonce();
-            let aad = slot_aad(version, vault_id, slot.id, &slot.kind);
-            slot.wrapped_key = crypto::wrap_key(&kek, &nonce, &aad, &new_key);
-            slot.nonce = nonce;
+        let rotation = self.stage_rotation(password, None)?;
+        self.commit_rotation(rotation, now);
+        Ok(())
+    }
+
+    /// The fallible half of a key rotation; `self` is not touched. Verifies `old`, draws a
+    /// fresh `vault_key` from `OsRng` and builds the slot set that wraps it: the header's
+    /// `password` slots only, in header order (every other slot is dropped, see
+    /// [`UnlockedVault::rotate_vault_key`]).
+    ///
+    /// - `change = None`: each slot keeps its id, `created_at` and unknown keys and is
+    ///   re-wrapped under the KEK of `old` with a FRESH nonce (the same KEK over a new
+    ///   plaintext under the old nonce would be nonce reuse). One Argon2 run.
+    /// - `change = Some((new, kdf))`: each slot is replaced by a fresh one (new id and
+    ///   nonce, `created_at` and unknown keys carried over) under the KEK derived from `new`
+    ///   with `kdf`, as [`UnlockedVault::change_password`] replaces them. Two Argon2 runs.
+    ///   `kdf.salt` must differ from the header's current salt (`Malformed("kdf salt must
+    ///   be fresh")`, refused first).
+    fn stage_rotation(
+        &self,
+        old: &SecretString,
+        change: Option<(&SecretString, KdfParams)>,
+    ) -> Result<Rotation, VaultError> {
+        // A password change that rotates must not derive under the salt already in the
+        // header: with the same password that is the very KEK a holder of the old one has,
+        // and the "new" slot would open for them. Checked before any Argon2 run.
+        if matches!(&change, Some((_, kdf)) if kdf.salt == self.header.kdf.salt) {
+            return Err(VaultError::Malformed("kdf salt must be fresh".into()));
         }
-        // Dropping the previous `Keys` zeroizes the old vault key and its subkeys.
-        self.keys = Keys::from_vault_key(new_key, vault_id);
+        let old_kek = self.verify_password(old)?;
+        let new_kek = match &change {
+            Some((new, kdf)) => Some(crypto::derive_kek(new, kdf)?),
+            None => None,
+        };
+        let vault_key = crypto::random_key();
+        let (version, vault_id) = (self.header.format_version, self.header.vault_id);
+        let slots = password_slots(&self.header)
+            .map(|prev| {
+                let mut slot = match &new_kek {
+                    Some(kek) => {
+                        let kind = SlotKind::Password;
+                        new_slot(version, vault_id, kind, kek, &vault_key, prev.created_at)
+                    }
+                    None => {
+                        let nonce = crypto::random_nonce();
+                        let aad = slot_aad(version, vault_id, prev.id, &prev.kind);
+                        KeySlot {
+                            id: prev.id,
+                            kind: prev.kind.clone(),
+                            nonce,
+                            wrapped_key: crypto::wrap_key(&old_kek, &nonce, &aad, &vault_key),
+                            created_at: prev.created_at,
+                            extras: Vec::new(),
+                        }
+                    }
+                };
+                slot.extras = prev.extras.clone();
+                Slot::Key(slot)
+            })
+            .collect();
+        Ok(Rotation {
+            slots,
+            kdf: change.map(|(_, kdf)| kdf),
+            vault_key,
+        })
+    }
+
+    /// The infallible half of a key rotation: install what [`UnlockedVault::stage_rotation`]
+    /// built and stamp the header once. Dropping the previous `Keys` zeroizes the old vault
+    /// key and its subkeys.
+    fn commit_rotation(&mut self, rotation: Rotation, now: Millis) {
+        self.header.slots = rotation.slots;
+        if let Some(kdf) = rotation.kdf {
+            self.header.kdf = kdf;
+        }
+        self.keys = Keys::from_vault_key(rotation.vault_key, self.header.vault_id);
         self.bump_slots_stamp(now);
+    }
+
+    /// Change the master password and replace `vault_key` as ONE step (01 §3, security
+    /// review 2026-11-28 L-29): the state that [`UnlockedVault::change_password`]`(old, new,
+    /// kdf, now)` followed by [`UnlockedVault::rotate_vault_key`]`(new, now)` leaves, with
+    /// nothing in between, so no `serialize` can ever emit the new key wrapped under `old`
+    /// (rotate first) or the old key wrapped under `new` (change first). This is how a
+    /// password that may be known is revoked for every file written from here on.
+    ///
+    /// `old` is verified exactly as `change_password` verifies it. Then a fresh `vault_key`
+    /// from `OsRng` is wrapped under the KEK derived from `new` with `kdf` into one fresh
+    /// `password` slot (new id and nonce, `created_at` and unknown keys carried over) per
+    /// `password` slot the header had; `enclave`, `recovery` and opaque slots are dropped as
+    /// a rotation drops them; `kdf` becomes the header's KDF params; the file's format
+    /// version is kept (a rotation never upgrades); the header is stamped once from `now`
+    /// (the two calls would stamp it twice, one millisecond further). `new` may equal `old`:
+    /// that is a rotation under a fresh salt, and the salt MUST be fresh: a `kdf` whose
+    /// salt equals the header's current one is refused before any Argon2 run, because the
+    /// same password under the same salt and params is the same KEK, which whoever held
+    /// the old one still has. Callers must re-enroll Touch ID afterwards and
+    /// re-seal attachments first ([`UnlockedVault::replace_attachment_refs`], 03 §1.2): each
+    /// attachment key lives inside its item, which a holder of the old key could read.
+    ///
+    /// **What still opens what.** The file written after this call opens only with the new
+    /// password: not with the old password, the old vault key, a `VaultKeyHandle` exported
+    /// before, or an old enclave KEK. Files written earlier still open with the old
+    /// credentials and hold every item and every attachment key as of then; nothing here
+    /// reaches them.
+    ///
+    /// **Not a ratchet.** Across devices this is last-writer-wins on the header like every
+    /// slot change (see [`UnlockedVault::rotate_vault_key`]): a pre-rotation vault whose
+    /// header has a later stamp, merged in afterwards, brings the old slots and key back.
+    /// Callers must not promise revocation while another device still holds the old key
+    /// unsynced.
+    ///
+    /// No new construction: the same KDF, slot AAD and key wrap as the two calls. Argon2
+    /// runs twice (`old` under the current params, `new` under `kdf`); the two calls run it
+    /// three times.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("kdf salt must be fresh")` first; then as `change_password`:
+    /// `WrongPassword`, `NoUsableSlot`, `Malformed` for unusable `kdf`. Every fallible step
+    /// runs before the first write, so on any error the vault (header, keys, items, stamps)
+    /// is exactly as before the call.
+    pub fn change_password_and_rotate(
+        &mut self,
+        old: &SecretString,
+        new: &SecretString,
+        kdf: KdfParams,
+        now: Millis,
+    ) -> Result<(), VaultError> {
+        let rotation = self.stage_rotation(old, Some((new, kdf)))?;
+        self.commit_rotation(rotation, now);
+        Ok(())
+    }
+
+    /// Swap re-sealed attachment references AND rotate the vault key as ONE step (03 §1.2
+    /// phase 3, security review 2026-11-28 L-29): the state that
+    /// [`UnlockedVault::replace_attachment_refs`]`(swaps, now)` followed by a rotation
+    /// leaves, with nothing in between and nothing changed on any error. Neither half is
+    /// safe to save alone: swapped references under the old key name blobs a holder of that
+    /// key can still read the keys of, and a new key over the old references leaves the old
+    /// blobs' keys in force.
+    ///
+    /// - `new = None`, `kdf = None`: the password is kept; the rotation is
+    ///   [`UnlockedVault::rotate_vault_key`]`(old, now)`. One Argon2 run.
+    /// - `new = Some(p)`, `kdf = Some(k)`: the rotation is
+    ///   [`UnlockedVault::change_password_and_rotate`]`(old, p, k, now)`; `p` may equal
+    ///   `old` (a rotation under fresh KDF params), and `k.salt` must differ from the
+    ///   header's current salt (`Malformed("kdf salt must be fresh")`). Two Argon2 runs.
+    /// - `new = Some(_)`, `kdf = None` and `new = None`, `kdf = Some(_)` are refused: a new
+    ///   password needs its own salt, and KDF params without a password to derive under them
+    ///   would be dropped silently (interpretation: an error, not "ignored").
+    ///
+    /// `swaps` may be empty (a vault without attachments): the call is then the rotation
+    /// alone. Items are stamped as by `replace_attachment_refs`, the header once.
+    ///
+    /// All or nothing across both parts: the argument combination is checked, the swaps are
+    /// applied to copies of the items, `old` is verified and every key is derived and
+    /// wrapped, all without touching the vault; only then are the copies and the new header
+    /// and key installed, by steps that cannot fail. Argon2 runs last, so a bad swap costs
+    /// no derivation.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed` for the two refused combinations; then the errors of
+    /// `replace_attachment_refs`; then those of the rotation (a stale salt, then
+    /// `WrongPassword`, `NoUsableSlot`, `Malformed` for unusable `kdf`), in that order when
+    /// several apply.
+    /// The vault (items, header, keys, stamps) is then exactly as before the call.
+    pub fn replace_attachment_refs_and_rotate(
+        &mut self,
+        swaps: &[(Uuid, Uuid, AttachmentRef)],
+        old: &SecretString,
+        new: Option<&SecretString>,
+        kdf: Option<KdfParams>,
+        now: Millis,
+    ) -> Result<(), VaultError> {
+        let change = match (new, kdf) {
+            (Some(new), Some(kdf)) => Some((new, kdf)),
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(VaultError::Malformed(
+                    "a new password needs kdf params".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(VaultError::Malformed(
+                    "kdf params given without a new password".into(),
+                ));
+            }
+        };
+        let items = self.stage_attachment_swaps(swaps, now)?;
+        let rotation = self.stage_rotation(old, change)?;
+        // Nothing below can fail.
+        self.items.extend(items);
+        self.commit_rotation(rotation, now);
         Ok(())
     }
 

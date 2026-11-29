@@ -3,7 +3,7 @@
 mod escape_table;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -119,7 +119,8 @@ enum Cmd {
     Totp { id_or_title: String },
     /// Generate a password or passphrase.
     Gen(GenArgs),
-    /// Export all items as plaintext CSV.
+    /// Export all items as plaintext CSV. An interrupted export can leave a partial hidden
+    /// file beside the output; the next export removes it.
     Export {
         #[arg(long)]
         out: PathBuf,
@@ -255,40 +256,121 @@ fn create_private(path: &Path) -> Result<fs::File> {
         .with_context(|| format!("creating {}", path.display()))
 }
 
-/// Atomically replace `path` with `bytes`: write a fresh 0600 temp file in the same
-/// directory, fsync it, then rename over `path`. Refuses to replace a symlink.
-fn replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        bail!("refusing to overwrite a symlink: {}", path.display());
+/// Age after which a leftover export temp counts as abandoned.
+const STALE_TEMP_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// True for exactly `.vault-export-<8 lowercase hex>.tmp`, the export temp of this CLI and of
+/// the app. Nothing else ever matches.
+fn is_export_temp_name(name: &str) -> bool {
+    name.strip_prefix(".vault-export-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|hex| {
+            hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Remove abandoned export temps from `dir` (security review 2026-11-28 I-20): regular files
+/// (lstat, so a symlink is never followed or removed) named like [`is_export_temp_name`],
+/// owned by `uid`, last modified at least [`STALE_TEMP_AGE`] ago. Does not recurse; every
+/// error is ignored, the sweep is best effort.
+fn sweep_stale_export_temps(dir: &Path, uid: u32) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_export_temp_name) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|m| SystemTime::now().duration_since(m).ok())
+            .is_some_and(|age| age >= STALE_TEMP_AGE);
+        if meta.file_type().is_file() && meta.uid() == uid && stale {
+            let _ = fs::remove_file(&path);
+        }
     }
-    let dir = match path.parent() {
+}
+
+/// Create the hidden 0600 export temp in `dir`, exclusively.
+fn create_export_temp(dir: &Path) -> Result<(PathBuf, fs::File)> {
+    let mut last = None;
+    for _ in 0..8 {
+        let hex = vault_core::Uuid::new_v4().simple().to_string();
+        let tmp = dir.join(format!(".vault-export-{}.tmp", &hex[..8]));
+        match create_private(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.expect("at least one attempt"))
+}
+
+fn exists_error(out: &Path) -> anyhow::Error {
+    anyhow::Error::new(std::io::Error::from_raw_os_error(17))
+        .context(format!("creating {}", out.display()))
+        .context("use --force to overwrite an existing file")
+}
+
+/// Write `bytes` to `out` through a hidden temp in the same directory (security review
+/// 2026-11-28 I-20): a kill leaves at most `.vault-export-<hex>.tmp`, which the next export
+/// sweeps, never a partial `out`. With `force` the temp is renamed over `out` (a symlink is
+/// refused); without it `out` must not exist, checked before anything is written and again
+/// by the no-replace publish.
+fn write_export(out: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    match fs::symlink_metadata(out) {
+        Ok(meta) if force && meta.file_type().is_symlink() => {
+            bail!("refusing to overwrite a symlink: {}", out.display());
+        }
+        Ok(_) if !force => return Err(exists_error(out)),
+        _ => {}
+    }
+    stage_and_publish(out, bytes, force)
+}
+
+fn stage_and_publish(out: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    let dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let name = path.file_name().context("output path has no file name")?;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let tmp = dir.join(format!(
-        ".{}.tmp-{}-{nanos}",
-        name.to_string_lossy(),
-        std::process::id()
-    ));
-    let mut f = create_private(&tmp)?;
+    out.file_name().context("output path has no file name")?;
+    let (tmp, mut f) = create_export_temp(dir)?;
+    // The current uid is that of the file this process just created (no libc, no `unsafe`).
+    if let Ok(meta) = f.metadata() {
+        sweep_stale_export_temps(dir, meta.uid());
+    }
     let result = f
         .write_all(bytes)
         .and_then(|()| f.sync_all())
         .with_context(|| format!("writing {}", tmp.display()))
-        .and_then(|()| {
-            fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
-        });
-    if result.is_err() {
-        drop(f);
-        let _ = fs::remove_file(&tmp);
+        .and_then(|()| publish(&tmp, out, bytes, force));
+    drop(f);
+    // After a rename the temp is gone already; this is a no-op then.
+    let _ = fs::remove_file(&tmp);
+    if result.is_ok()
+        && let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = d.sync_all();
     }
     result
+}
+
+fn publish(tmp: &Path, out: &Path, bytes: &[u8], force: bool) -> Result<()> {
+    if force {
+        return fs::rename(tmp, out).with_context(|| format!("replacing {}", out.display()));
+    }
+    match fs::hard_link(tmp, out) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(exists_error(out)),
+        // Volume without hard links: the previous exclusive create and copy.
+        Err(_) => write_new_private(out, &mut &bytes[..]),
+    }
 }
 
 /// Largest CSV file `import` reads: 64 MiB, the same cap vault-sync puts on a vault file.
@@ -1184,17 +1266,7 @@ fn run(cli: Cli) -> Result<()> {
             let sv = open_cli(&cli)?;
             let vault = sv.vault().context("vault is locked")?;
             let export = export_csv(vault);
-            if *force {
-                replace_private(out, &export.0)?;
-            } else {
-                write_new_private(out, &mut export.0.as_slice()).map_err(|e| {
-                    if fs::symlink_metadata(out).is_ok() {
-                        e.context("use --force to overwrite an existing file")
-                    } else {
-                        e
-                    }
-                })?;
-            }
+            write_export(out, &export.0, *force)?;
             // Warn only after the file is written: a closed stderr must not end the program
             // before the export exists.
             eprintln!(
@@ -1778,6 +1850,48 @@ mod tests {
 
     /// Security review 2026-11-26 L-25: a write that fails after the exclusive create (here a
     /// reader that errors mid-copy) leaves no partial file; a success is complete and 0600.
+    #[test]
+    fn export_temp_name_is_exact() {
+        assert!(is_export_temp_name(".vault-export-0123abcd.tmp"));
+        for bad in [
+            ".env.tmp-1-2",
+            ".x.csv.tmp-12-34",
+            ".vault-export-0123ABCD.tmp",
+            ".vault-export-0123abc.tmp",
+            ".vault-export-0123abcde.tmp",
+            ".vault-export-0123abcd.tmp2",
+            "vault-export-0123abcd.tmp",
+            ".vault-export-0123abcg.tmp",
+            "x.vault-export-0123abcd.tmp",
+        ] {
+            assert!(!is_export_temp_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn failed_publish_removes_temp_and_keeps_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("e.csv");
+        std::fs::write(&out, "mine").unwrap();
+        // Skips the early existence check, as if `out` appeared after it.
+        let e = stage_and_publish(&out, b"secret", false).unwrap_err();
+        assert!(format!("{e:#}").contains("use --force"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "mine");
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1, "temp must be gone");
+    }
+
+    #[test]
+    fn symlink_entries_are_not_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("t");
+        std::fs::write(&target, "x").unwrap();
+        let link = dir.path().join(".vault-export-0123abcd.tmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        sweep_stale_export_temps(dir.path(), 0);
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+    }
+
     #[test]
     fn write_new_private_removes_partial_file_on_failure() {
         use std::os::unix::fs::PermissionsExt as _;

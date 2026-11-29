@@ -152,6 +152,68 @@ fn parse_quarantined_name(name: &str) -> Option<(Uuid, u32)> {
         .flatten()
 }
 
+/// Delete blob `id` from `attachments_dir` and every quarantined copy of it under
+/// `orphaned/` (03 §1.2 phase 4). Only regular files are removed (`lstat`, never followed);
+/// anything else under such a name and every failed delete is logged by path. Returns whether
+/// anything of `id` may be left: a failed or refused delete, an `orphaned/` that is not a real
+/// directory or cannot be listed, or a listing cut at [`MAX_DIR_ENTRIES`] (copies past it are
+/// neither seen nor deleted).
+pub(crate) fn remove_blob_copies(attachments_dir: &Path, id: Uuid) -> bool {
+    // Whether `path` is (possibly) still there afterwards.
+    let remove = |path: &Path| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => false,
+        Ok(m) if m.file_type().is_file() => match fs::remove_file(path) {
+            Ok(()) => false,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "could not delete an old attachment blob");
+                true
+            }
+        },
+        Ok(_) => {
+            tracing::warn!(path = %path.display(), "old attachment blob name is not a regular file; left alone");
+            true
+        }
+        Err(e) => {
+            tracing::warn!(path = %path.display(), error = %e, "could not inspect an old attachment blob");
+            true
+        }
+    };
+    let mut left = remove(&attachments_dir.join(attachment::blob_file_name(id)));
+    let qdir = quarantine_dir(attachments_dir);
+    match package::check_dir(&qdir) {
+        Ok(true) => {}
+        Ok(false) => return left,
+        Err(e) => {
+            tracing::warn!(path = %qdir.display(), error = %e, "quarantine is not a real directory; its copies of an old blob were not deleted");
+            return true;
+        }
+    }
+    let Ok(entries) = fs::read_dir(&qdir) else {
+        tracing::warn!(path = %qdir.display(), "could not list quarantined blobs");
+        return true;
+    };
+    for (i, entry) in entries.enumerate() {
+        if i == MAX_DIR_ENTRIES {
+            tracing::warn!(path = %qdir.display(), cap = MAX_DIR_ENTRIES, "quarantine holds more entries than one pass reads; copies past the cap were not deleted");
+            return true;
+        }
+        let Ok(entry) = entry else {
+            left = true;
+            continue;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(parse_quarantined_name)
+            .is_some_and(|(q, _)| q == id)
+        {
+            left |= remove(&entry.path());
+        }
+    }
+    left
+}
+
 /// `.<32 hex>.bin.tmp-<8 hex>`, the tmp name `write_atomic_stream` uses for a blob.
 fn is_blob_tmp(name: &str) -> bool {
     name.strip_prefix('.')

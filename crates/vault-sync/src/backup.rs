@@ -55,7 +55,11 @@ const MAX_HEADER_LEN: usize = 16 * 1024;
 /// Bytes one retention pass may read to fully authenticate bucket winners: the cost of eight
 /// authentications at the 64 MiB read cap. Results are cached, so later passes only pay for
 /// new or changed files.
-const AUTH_BUDGET: u64 = 8 * crate::synced::MAX_VAULT_FILE_SIZE;
+pub(crate) const AUTH_BUDGET: u64 = 8 * crate::synced::MAX_VAULT_FILE_SIZE;
+/// Most Unsaved copies per location the covering check finds authentic and compares before it
+/// writes a new copy (L-34). Copies that do not authenticate are skipped without counting,
+/// bounded by [`NEWEST_PROBES`] reads and the [`AUTH_BUDGET`] bytes of the pass.
+pub(crate) const COVER_PROBES: usize = 8;
 
 /// One entry in the backups directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -442,6 +446,13 @@ pub(crate) struct Checks {
     pub(crate) header_reads: usize,
     pub(crate) authentications: usize,
     pub(crate) freshness_reads: usize,
+    /// The latest listing of `backups/` (a `backups()` call, a retention pass, a covering
+    /// check or a delete) stopped at [`MAX_DIR_ENTRIES`] (L-32).
+    pub(crate) truncated: bool,
+    /// A truncated listing was already reported this session (reset by lock and unlock).
+    pub(crate) truncation_noted: bool,
+    /// Truncation reports made so far (test observability).
+    pub(crate) truncation_notices: usize,
 }
 
 impl Checks {
@@ -473,6 +484,10 @@ impl Checks {
 /// Full authentication of a backup's bytes under the unlocked vault key: the file's
 /// [`Freshness`] if every record authenticates, `None` otherwise.
 pub(crate) type Authenticate<'a> = &'a dyn Fn(&[u8]) -> Option<Freshness>;
+
+/// The covering test of [`Expect::find_covering`]: `None` when the bytes do not authenticate,
+/// else their [`Freshness`] and whether they already hold the state to preserve.
+pub(crate) type Covers<'a> = &'a dyn Fn(&[u8]) -> Option<(Freshness, bool)>;
 
 /// Clock skew a holder's stamps may show past the time in its own name (L-30).
 pub(crate) const NAME_SKEW: Duration = Duration::from_secs(DAY);
@@ -635,6 +650,71 @@ impl Expect<'_> {
         self.record(path, stamp, verdict, state);
         fresh
     }
+
+    /// The first Unsaved entry of `list` (in its order: validated newest first) whose bytes
+    /// `covers` reports as authentic and already holding the state to preserve (L-34). `covers`
+    /// returns `None` when the bytes do not authenticate under the current key (remembered for
+    /// the session and stamp, so the entry is skipped from then on; never trusted, never
+    /// deleted), else the file's [`Freshness`] and whether it covers. Only header-validated,
+    /// local regular files are read (an evicted copy is never downloaded); at most
+    /// [`COVER_PROBES`] authentic entries are compared and [`NEWEST_PROBES`] read, all within
+    /// `budget` bytes.
+    pub(crate) fn find_covering(
+        &self,
+        list: &[BackupInfo],
+        budget: &mut u64,
+        covers: Covers<'_>,
+    ) -> Option<PathBuf> {
+        let (mut authentic, mut reads) = (0, 0);
+        for info in list
+            .iter()
+            .filter(|b| b.kind == BackupKind::Unsaved && b.validated)
+        {
+            if authentic == COVER_PROBES || reads == NEWEST_PROBES {
+                break;
+            }
+            let (Some(stamp), cached) = self.cached(&info.path) else {
+                continue;
+            };
+            if cached.is_some_and(|s| matches!(s.verdict, Verdict::Unknown | Verdict::NotAuthentic))
+            {
+                continue;
+            }
+            let Some(rest) = budget.checked_sub(stamp.len) else {
+                break;
+            };
+            *budget = rest;
+            reads += 1;
+            self.checks().authentications += 1;
+            let Some(bytes) = crate::synced::read_package_entry_capped(&info.path)
+                .ok()
+                .filter(|_| FileStamp::of(&info.path) == Some(stamp))
+            else {
+                continue;
+            };
+            match covers(&bytes) {
+                None => self.record(
+                    info.path.clone(),
+                    stamp,
+                    Verdict::NotAuthentic,
+                    Fresh::Unread,
+                ),
+                Some((fresh, covered)) => {
+                    self.record(
+                        info.path.clone(),
+                        stamp,
+                        Verdict::Authentic,
+                        Fresh::Read(fresh),
+                    );
+                    authentic += 1;
+                    if covered {
+                        return Some(info.path.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// The prefix and header of the file at `path` name a supported version and `vault_id`.
@@ -676,12 +756,19 @@ fn list_checked(
     snapshots_only: bool,
 ) -> Result<(Vec<BackupInfo>, bool), SyncError> {
     let (mut out, truncated) = scan(package)?;
+    expect.checks().truncated = truncated;
     if truncated && snapshots_only {
         // Retention skips a truncated listing; reading headers for it would be wasted.
         return Ok((out, true));
     }
     let listed: HashSet<PathBuf> = out.iter().map(checked_path).collect();
-    expect.checks().seen.retain(|p, _| listed.contains(p));
+    // Entries outside `backups/` (local fallback copies, L-34) keep their memo; that folder
+    // is capped too.
+    let home = backups_dir(package);
+    expect
+        .checks()
+        .seen
+        .retain(|p, _| listed.contains(p) || !p.starts_with(&home));
     for info in &mut out {
         if !snapshots_only || info.kind == BackupKind::Snapshot {
             info.validated = expect.admits(info);
@@ -899,11 +986,12 @@ pub(crate) fn apply_retention(
     protect: &Path,
 ) -> Result<usize, SyncError> {
     let (infos, truncated) = list_checked(package, expect, true)?;
-    // A partial listing could hide the snapshot that should hold a bucket: delete nothing.
+    // A partial listing could hide the snapshot that should hold a bucket: delete nothing. The
+    // caller reports the truncation once per session (L-32).
     if truncated {
-        tracing::warn!(
+        tracing::debug!(
             cap = MAX_DIR_ENTRIES,
-            "backups folder holds more entries than one pass reads; retention skipped"
+            "backups listing truncated; retention skipped"
         );
         return Ok(0);
     }

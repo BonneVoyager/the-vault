@@ -37,9 +37,13 @@ const TABS: [&str; 5] = [
     "About",
 ];
 
-/// Text of the red export confirm.
+/// Text of the red export confirm. The last sentence lists `vault_core::export_csv`'s
+/// columns (title, username, password, url, notes, totp; live items only) and what it
+/// leaves out (security review 2026-11-28 I-24).
 pub const EXPORT_WARNING: &str = "The CSV file contains every password in plain text. \
-     Anyone who can read the file can read your passwords.";
+     Anyone who can read the file can read your passwords. The file holds titles, \
+     usernames, passwords, one-time-code secrets, URLs and notes only: other fields, tags, \
+     history, attachments and Recently Deleted are not exported.";
 
 /// Tag shown instead of the kind on a backups-list row vault-sync could not validate
 /// (L-04).
@@ -530,6 +534,13 @@ impl SettingsView {
                 cx,
             ))
             .child(self.backups(s, cx))
+            .when(s.sync.backups_truncated, |col| {
+                col.child(
+                    ui::muted(crate::state::BACKUPS_TRUNCATED, cx)
+                        .pt(px(6.))
+                        .debug_selector(|| "backups-truncated".into()),
+                )
+            })
     }
 
     fn backups(&self, s: &AppState, cx: &App) -> gpui::AnyElement {
@@ -868,6 +879,10 @@ impl Render for SettingsView {
             .on_click(move |ix: &usize, _, cx| {
                 let ix = *ix;
                 state.update(cx, |s, cx| {
+                    // The running key replacement's progress stays in view.
+                    if s.key_replacing() {
+                        return;
+                    }
                     s.settings_tab = ix;
                     if ix == SYNC_TAB {
                         s.refresh_backups();
@@ -903,6 +918,19 @@ mod tests {
     use super::*;
     use crate::state::SecurityForm;
     use crate::theme;
+
+    /// I-24: the warning says what the file holds; the column list is checked against
+    /// `export_csv`'s header in `state::transfer`'s export test.
+    #[test]
+    fn export_warning_text() {
+        assert_eq!(
+            EXPORT_WARNING,
+            "The CSV file contains every password in plain text. Anyone who can read the \
+             file can read your passwords. The file holds titles, usernames, passwords, \
+             one-time-code secrets, URLs and notes only: other fields, tags, history, \
+             attachments and Recently Deleted are not exported."
+        );
+    }
 
     const SECTIONS: [&str; 6] = [
         "general",

@@ -121,6 +121,11 @@ pub enum SyncError {
     /// already read from that reader must be discarded.
     #[error("attachment {0} is corrupt or tampered")]
     AttachmentTampered(Uuid),
+    /// `rotate_key` (03 §1.2) found these `(item id, attachment id)` references whose blob is
+    /// not on this Mac (evicted to the cloud, or missing). Nothing was written; download or
+    /// restore them (or remove the attachments) and retry.
+    #[error("{} attachment(s) are not available on this Mac", .0.len())]
+    AttachmentsUnavailable(Vec<(Uuid, Uuid)>),
 }
 
 impl SyncError {

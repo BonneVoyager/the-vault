@@ -29,20 +29,16 @@ fn main() {
         }
         let bytes = std::fs::read(&p).unwrap();
         let locked = LockedVault::parse(&bytes).unwrap();
-        let version = locked.header().format_version;
-        let sel: u8 = if version == 1 { 1 } else { 2 };
         let v = locked.unlock(&pw).unwrap();
         let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();
         let mut pairs = Vec::new();
         for (i, item) in v.items_including_deleted().enumerate() {
-            let mut out = vec![sel];
-            out.extend_from_slice(&encode_item_plain(item));
+            let out = encode_item_plain(item).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}")), out).unwrap();
             pairs.push((item.id, item.modified_at));
         }
         pairs.sort();
-        let mut out = vec![sel];
-        out.extend_from_slice(&encode_manifest(&pairs));
+        let out = encode_manifest(&pairs);
         std::fs::write(inner.join(format!("{stem}-manifest")), out).unwrap();
     }
     for (name, data) in [
@@ -123,6 +119,9 @@ fn write_committed_seeds(seeds: &Path) {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(name), bytes).unwrap();
     };
+
+    put("vault_unlock_key", "no-patch.bin", b"");
+    put("vault_unlock_key", "one-patch.bin", &[0x40, 0x00, 0x01]);
 
     put(
         "import_csv",

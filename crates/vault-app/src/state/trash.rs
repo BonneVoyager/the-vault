@@ -80,6 +80,9 @@ impl AppState {
 
     /// ⌘⇧Z / "Recover": take the trashed item back, then show it in All Items.
     pub fn recover_selected(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.viewing_trash() {
             return;
         }

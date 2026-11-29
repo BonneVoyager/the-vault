@@ -36,7 +36,7 @@ Parsers reject: wrong magic, `format_version > SUPPORTED`, `format_version` 0 (`
 }
 ```
 
-KDF acceptance range (`kdf::MAX_T_COST`, `MAX_P_COST`, `MAX_M_COST_KIB`): every parameter must be non-zero, `t_cost <= 16`, `p_cost <= 64`, `m_cost <= 1_048_576` KiB (1 GiB). The parser rejects anything outside as `Malformed` before any Argon2 run, so a hostile header cannot make unlock allocate or iterate without bound; creation enforces the same range. The defaults and calibration (§6) stay inside it. (spec aligned to code 2026-11-19)
+KDF acceptance range (`kdf::MAX_T_COST`, `MAX_P_COST`, `MAX_M_COST_KIB`): every parameter must be non-zero, `t_cost <= 16`, `p_cost <= 64`, `m_cost <= 1_048_576` KiB (1 GiB), and `m_cost >= 8 × p_cost` KiB (the one combination rule of the pinned `argon2` crate that the ranges did not imply; security review 2026-11-28 I-26: such a header used to pass the parser and fail only at unlock). The parser rejects anything outside as `Malformed` before any Argon2 run, so a hostile header cannot make unlock allocate or iterate without bound; creation enforces the same range. The defaults and calibration (§6) stay inside it. (spec aligned to code 2026-11-19)
 
 ### KeySlot
 
@@ -70,7 +70,7 @@ manifest_key= HKDF-SHA256(ikm=vault_key, salt=vault_id, info="vault/manifest/v1"
 attach_key  = HKDF-SHA256(ikm=vault_key, salt=vault_id, info="vault/attachment/v1")   (v1.1)
 ```
 
-Changing the master password: derive new KEK, re-wrap `vault_key`, replace the password slot. Items are untouched. Rotating `vault_key` itself (re-encrypt everything) is a separate explicit operation, not part of password change.
+Changing the master password: derive new KEK, re-wrap `vault_key`, replace the password slot. Items are untouched. Rotating `vault_key` itself is a separate explicit operation: a new random key, every item re-sealed under the keys derived from it, the password slot re-wrapped, enclave, recovery and opaque slots dropped. Rotation alone does not lock out someone who knows the password, since the new key is wrapped under the password it is given; to revoke a password that may be known, the password change and the rotation are done as ONE operation with one save (`change_password_and_rotate`, 02), so no file ever exists that has the new key under the old password (security review 2026-11-28 L-29: rotating first and changing the password afterwards left exactly such a file in the sync folder and its backups). Each attachment has its own random key stored inside its item (§4 "Attachments"), so re-sealing the items does not re-encrypt a blob: a rotation also **re-seals every attachment** under a fresh id and key (owner decision 2026-11-28; 03 §1.2), after which the old blobs are deleted. What rotation cannot reach: copies of the old file and old blobs that already left this folder (backups in `backups/`, which are not rewritten, a provider's version history, an attacker's copy).
 
 ## 4. Body records
 

@@ -332,6 +332,10 @@ fn save_copy_asks_first_and_writes_0600(cx: &mut TestAppContext) {
         .collect();
     assert_eq!(names.len(), 1, "no temp file left: {names:?}");
     assert!(state.read_with(cx, |s, _| s.toast.is_some()));
+    // I-20: the folder (not the file name) is remembered for the stale-temp sweep.
+    state.read_with(cx, |s, _| {
+        assert_eq!(s.settings.plain_temp_dirs, [out.parent().unwrap()])
+    });
 }
 
 #[gpui::test]
@@ -569,4 +573,45 @@ fn lock_between_sync_and_rename_publishes_nothing() {
         0,
         "temp removed"
     );
+}
+
+/// I-20: the save-copy writer leaves no temp behind when cancelled mid-stream (lock) or
+/// when the rename fails (the target is a folder), and publishes nothing either way.
+#[test]
+fn save_copy_temp_is_removed_on_cancel_and_rename_failure() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    let own_temps = || {
+        std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| crate::plain_temps::is_own_temp(&e.as_ref().unwrap().file_name()))
+            .count()
+    };
+    // A reader that sets the cancel flag after its first chunk, as a lock would.
+    struct CancelAfterFirst<'a>(&'a AtomicBool, bool);
+    impl Read for CancelAfterFirst<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.1 {
+                return Ok(0);
+            }
+            self.1 = true;
+            self.0.store(true, Ordering::SeqCst);
+            buf[..4].copy_from_slice(b"plai");
+            Ok(4)
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let target = dir.path().join("copy.txt");
+    let done = write_plain(&mut CancelAfterFirst(&cancel, false), &target, &cancel).unwrap();
+    assert!(!done, "cancelled");
+    assert!(!target.exists());
+    assert_eq!(own_temps(), 0, "no temp after a cancel");
+
+    let folder = dir.path().join("taken");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("keep"), "x").unwrap();
+    let cancel = AtomicBool::new(false);
+    assert!(write_plain(&mut &b"plain"[..], &folder, &cancel).is_err());
+    assert!(folder.join("keep").exists());
+    assert_eq!(own_temps(), 0, "no temp after a failed rename");
 }

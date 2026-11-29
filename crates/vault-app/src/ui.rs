@@ -1684,6 +1684,9 @@ pub struct UnlockCard {
     /// `Some(overlay id)` while verifying: the controls are hidden (kept in the layout,
     /// so the card does not change size) under [`unlocking_overlay`].
     pub unlocking: Option<&'static str>,
+    /// The overlay's text instead of "Unlocking…" (the unlock card's "Finishing key
+    /// replacement…"). Same overlay, same layout.
+    pub busy_label: Option<&'static str>,
 }
 
 pub fn unlock_card(parts: UnlockCard, cx: &App) -> Div {
@@ -1697,6 +1700,7 @@ pub fn unlock_card(parts: UnlockCard, cx: &App) -> Div {
         subtitle,
         controls,
         unlocking,
+        busy_label,
     } = parts;
     let theme = cx.theme();
     let name_color = if title {
@@ -1773,7 +1777,10 @@ pub fn unlock_card(parts: UnlockCard, cx: &App) -> Div {
                 .relative()
                 .w_full()
                 .child(controls)
-                .children(unlocking.map(|id| unlocking_overlay(id, cx))),
+                .children(unlocking.map(|id| match busy_label {
+                    Some(label) => busy_overlay(id, label, Cover::Hide, cx),
+                    None => unlocking_overlay(id, cx),
+                })),
         )
 }
 

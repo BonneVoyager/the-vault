@@ -27,6 +27,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "vault_unlock_key"
+path = "fuzz_targets/vault_unlock_key.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "inner_payload"
 path = "fuzz_targets/inner_payload.rs"
 test = false

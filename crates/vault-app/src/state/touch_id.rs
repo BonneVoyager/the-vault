@@ -108,6 +108,15 @@ pub struct TouchUi {
     pub auto: TouchAuto,
 }
 
+/// The Touch ID sheet's reason line for the vault whose package stem is `name`: a file
+/// name from disk, so cleaned and cut as `disk_name` does (security review 2026-11-28 I-26).
+fn touch_reason(name: &str) -> String {
+    format!(
+        "Unlock {}",
+        crate::text::sanitize_line(name, super::sync::DISK_NAME_MAX)
+    )
+}
+
 fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -348,7 +357,7 @@ impl AppState {
             return;
         };
         let bio = self.biometrics.clone();
-        let reason = format!("Unlock {}", self.vault_name());
+        let reason = touch_reason(&self.vault_name());
         self.run_bg_timed(
             Busy::TouchUnlocking,
             cx,
@@ -361,7 +370,7 @@ impl AppState {
             |(_, result)| matches!(result, Ok(Ok(()))),
             move |this, (mut vault, result), outcome, cx| {
                 if outcome == Outcome::Closed {
-                    this.report_lock(None, &vault.lock());
+                    this.report_lock(None, &super::lock_vault(&mut vault));
                     return;
                 }
                 let unlocked = matches!(result, Ok(Ok(())));
@@ -370,9 +379,10 @@ impl AppState {
                     (Outcome::Fresh, true) => {
                         this.vault = Some(vault);
                         this.unlocked_cx(cx);
+                        this.end_unlock_toasts();
                     }
                     (_, true) => {
-                        this.report_lock(None, &vault.lock());
+                        this.report_lock(None, &super::lock_vault(&mut vault));
                         this.vault = Some(vault);
                     }
                     (_, false) => this.vault = Some(vault),
@@ -471,7 +481,7 @@ impl AppState {
                     this.save_policy();
                 }
                 if outcome == Outcome::Closed {
-                    this.report_lock(None, &vault.lock());
+                    this.report_lock(None, &super::lock_vault(&mut vault));
                     return;
                 }
                 match result {
@@ -489,7 +499,7 @@ impl AppState {
                     }
                 }
                 if outcome == Outcome::Locked {
-                    this.report_lock(None, &vault.lock());
+                    this.report_lock(None, &super::lock_vault(&mut vault));
                 }
                 this.vault = Some(vault);
             },
@@ -593,6 +603,20 @@ mod tests {
     use crate::state::Screen;
 
     const PW: &str = "correct horse";
+
+    /// I-26: the package stem reaches the system sheet cleaned and cut like `disk_name`.
+    #[test]
+    fn touch_reason_is_sanitised_and_cut() {
+        assert_eq!(touch_reason("Personal"), "Unlock Personal");
+        assert_eq!(
+            touch_reason("a\u{202e}b\nc\u{200b}"),
+            "Unlock a\u{fffd}b\u{fffd}c\u{fffd}"
+        );
+        let long = touch_reason(&"x".repeat(200));
+        // 60 characters, then the ellipsis.
+        assert_eq!(long.chars().count(), "Unlock ".len() + 61, "{long}");
+        assert!(long.ends_with('\u{2026}'), "{long}");
+    }
 
     fn secret(s: &str) -> SecretString {
         SecretString::new(s.to_owned())
@@ -1045,7 +1069,7 @@ mod tests {
         state.read_with(cx, |s, _| {
             assert!(s.policy().is_none());
             assert!(!s.touch_enabled());
-            assert!(s.toast.as_ref().unwrap().message.contains("re-enrolled"));
+            assert!(s.toast.as_ref().unwrap().message.contains("enabled again"));
         });
     }
 

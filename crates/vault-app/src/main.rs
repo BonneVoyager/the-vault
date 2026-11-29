@@ -14,6 +14,7 @@ mod icon;
 mod icon_image;
 mod listing;
 mod persist;
+mod plain_temps;
 mod root;
 mod screens;
 mod state;
@@ -118,6 +119,8 @@ fn main() {
         });
         cx.set_global(RunningVault(state.clone()));
         register_actions(&state, cx);
+        // I-20: plaintext temps a crash left in the folders of recent exports and saves.
+        state.update(cx, |s, cx| s.sweep_plain_temps(cx));
 
         // Login launch with the Dock icon off: no window and no activation; the padlock,
         // Finder or Spotlight opens it through `reopen_main_window` (05 §2.5).

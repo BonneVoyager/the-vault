@@ -40,7 +40,7 @@ Design (per vault, keyed by `vault_id`):
    e. zeroize kek.
 2. On unlock via Touch ID:
    a. Load Keychain item → { slot_id, ciphertext, domain_state }; a missing domain_state (older item) returns BiometryChanged, forcing a re-enroll (spec aligned to code 2026-11-19)
-   b. SecKeyCreateDecryptedData with the SE private key. The OS prompts Touch ID (LAContext with reason "Unlock <vault name>").
+   b. SecKeyCreateDecryptedData with the SE private key. The OS prompts Touch ID (LAContext with reason "Unlock <vault name>", the name through `text::sanitize_line` and cut at 60 characters, security review 2026-11-28 I-26).
    c. vault.unlock_with_kek(slot_id, kek); zeroize kek.
 3. On "Disable Touch ID" or on biometry change (BiometryCurrentSet invalidates the key → decryption errors):
    a. remove Keychain item, delete SE key, vault.remove_slot(slot_id) (requires master password).

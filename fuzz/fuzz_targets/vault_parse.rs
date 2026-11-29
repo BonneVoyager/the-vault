@@ -10,7 +10,17 @@
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use vault_core::{KdfParams, LockedVault, SecretString, SecretVec, Uuid, VaultKeyHandle};
+use vault_core::format::VaultFile;
+use vault_core::{
+    KdfParams, LockedVault, SecretString, SecretVec, Uuid, VaultError, VaultKeyHandle,
+};
+
+/// Error text that may reach a toast or the CLI stays short (security review 2026-11-28).
+fn bounded(err: &VaultError) {
+    if let VaultError::Malformed(text) = err {
+        assert!(text.chars().count() <= 200, "Malformed text too long");
+    }
+}
 
 const SEED_VAULT: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v2-basic.vault");
 const SEED_PASSWORD: &str = "correct horse battery staple";
@@ -29,9 +39,30 @@ fn seed_key() -> Option<&'static VaultKeyHandle> {
 
 fuzz_target!(|data: &[u8]| {
     let key = seed_key();
-    let Ok(vault) = LockedVault::parse(data) else {
-        return;
+    let vault = match LockedVault::parse(data) {
+        Ok(vault) => vault,
+        Err(err) => {
+            bounded(&err);
+            return;
+        }
     };
+    // 01 section 1: an accepted file re-parses after this build writes it, and the second
+    // write is a fixpoint. `LockedVault` exposes no re-emit, so use the `VaultFile` it wraps
+    // (same parser, same writer).
+    let file = VaultFile::parse(data).expect("LockedVault::parse accepted what VaultFile refuses");
+    let once = file.to_bytes();
+    let again = match VaultFile::parse(&once) {
+        Ok(f) => f,
+        Err(err) => {
+            bounded(&err);
+            panic!("an accepted file does not re-parse after being written: {err}");
+        }
+    };
+    assert_eq!(again.to_bytes(), once, "write is not a fixpoint");
+    if let Err(err) = LockedVault::parse(&once) {
+        bounded(&err);
+        panic!("LockedVault refuses the re-emitted file: {err}");
+    }
     let _ = vault.vault_id();
     let _: &KdfParams = vault.kdf_params();
     let header = vault.header();

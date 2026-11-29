@@ -26,6 +26,11 @@ pub const TEST_M_COST_KIB: u32 = 8 * 1024;
 pub const MAX_T_COST: u32 = 16;
 /// Upper bound accepted for `p_cost` (header parsing and construction).
 pub const MAX_P_COST: u32 = 64;
+/// Least `m_cost` in KiB per lane (`p_cost`) that Argon2 can run with: `argon2::Params::new`
+/// (0.5.3, the pinned version) refuses `m_cost < 8 * p_cost`, two blocks for each of the four
+/// slices of every lane. [`KdfParams::validate`] enforces it so the refusal happens at parse
+/// and creation, never at unlock (security review 2026-11-28 I-26).
+pub const MIN_M_COST_KIB_PER_LANE: u32 = 8;
 /// Recommended floor for `m_cost` (security review 2026-11-26 L-20): the least
 /// [`KdfParams::calibrate`] ever produces, since it starts at [`KdfParams::recommended`] and
 /// only raises `m_cost`. Advisory only; [`KdfParams::validate`] does not enforce it.
@@ -54,6 +59,15 @@ impl KdfParams {
     /// `p_cost <= 64`. A hostile header must not be able to make Argon2 allocate terabytes or
     /// iterate for minutes before the password is even checked. Files written with `t <= 16`
     /// (every file this crate ever produced; calibration keeps `t = 3`) are unaffected.
+    ///
+    /// The range is also everything Argon2 itself requires of the combination, so a header
+    /// that parses can always be derived from and unlock never fails for a parameter reason
+    /// (01 §2; security review 2026-11-28 I-26): `m_cost_kib >= 8 * p_cost`
+    /// ([`MIN_M_COST_KIB_PER_LANE`]). That is the one rule of `argon2::Params::new` (0.5.3)
+    /// the ranges above did not already imply: its absolute minimum of 8 KiB follows from
+    /// it with `p_cost >= 1`, its `t_cost >= 1` and `1 <= p_cost < 2^24` are inside the
+    /// ranges, and the output and salt lengths are this crate's constants (32 bytes each,
+    /// within its 4-byte and 8-byte minimums), not parameters.
     pub fn validate(&self) -> Result<(), VaultError> {
         let bad = |what: &str| Err(VaultError::Malformed(format!("kdf.{what}: out of range")));
         if self.m_cost_kib == 0 || self.m_cost_kib > MAX_M_COST_KIB {
@@ -64,6 +78,12 @@ impl KdfParams {
         }
         if self.p_cost == 0 || self.p_cost > MAX_P_COST {
             return bad("p_cost");
+        }
+        // After the `p_cost` range check, so the product cannot overflow (at most 512).
+        if self.m_cost_kib < MIN_M_COST_KIB_PER_LANE * self.p_cost {
+            return Err(VaultError::Malformed(
+                "kdf.m_cost: less than 8 KiB per p_cost lane".into(),
+            ));
         }
         Ok(())
     }

@@ -211,6 +211,9 @@ impl AppState {
 
     /// ⌘D: flips `favorite` on the selected item, then autosaves after the debounce.
     pub fn toggle_favorite(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return;
         }

@@ -56,6 +56,9 @@ pub struct SyncUi {
     /// The list was refused with `UnsafePackageDir` (L-05): `backups_error` holds
     /// [`BACKUPS_NEED_REPAIR`], shown muted rather than as an error.
     pub backups_unsafe: bool,
+    /// The last listing stopped at vault-sync's 10,000-entry cap (L-32): the muted
+    /// [`BACKUPS_TRUNCATED`] line shows under the list.
+    pub backups_truncated: bool,
     pub restore: Option<RestorePrompt>,
     /// The backup whose row shows the inline "Delete this backup?" confirm.
     pub delete_confirm: Option<PathBuf>,
@@ -89,6 +92,10 @@ pub struct StaleFile {
     /// The file's stamps.
     pub peer: Freshness,
 }
+
+/// Muted line under a backups list that stopped at the listing cap (L-32).
+pub const BACKUPS_TRUNCATED: &str = "This folder holds more than 10,000 entries. Only part of it \
+     is listed, and old backups are not being tidied up.";
 
 /// The stale-file strip's text, while the vault's `stale_vaults` flag is set (I-02, L-37).
 pub const STALE_STRIP: &str = "This vault file is older than the version last seen on this Mac.";
@@ -351,7 +358,19 @@ impl AppState {
     /// deliberate rollback, the one case that lowers it). Stamps more than a day ahead of
     /// the clock are ignored, and a stored anchor past that bound is healed (L-38).
     fn anchor_freshness(&mut self, file: Option<Freshness>, reset: bool) {
-        let (Some(id), Some(file)) = (self.vault_id, file) else {
+        if let Some(id) = self.vault_id {
+            self.anchor_freshness_for(id, file, reset);
+        }
+    }
+
+    /// [`Self::anchor_freshness`] for vault `id`, which need not be the one showing.
+    pub(super) fn anchor_freshness_for(
+        &mut self,
+        id: vault_core::Uuid,
+        file: Option<Freshness>,
+        reset: bool,
+    ) {
+        let Some(file) = file else {
             return;
         };
         let now = text::now_millis();
@@ -728,12 +747,12 @@ impl AppState {
                     if let Some(e) = &save_error {
                         eprintln!("vault: could not save after re-entering the password: {e}");
                     }
-                    let lock = vault.lock();
+                    let lock = super::lock_vault(&mut vault);
                     this.report_lock(save_error.as_deref(), &lock);
                 }
                 (Outcome::Locked, _) => {
                     let save_error = saved.and_then(|r| this.record_save(r));
-                    let lock = vault.lock();
+                    let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     this.report_lock(save_error.as_deref(), &lock);
                 }
@@ -756,7 +775,10 @@ impl AppState {
 
     /// Re-reads the backups directory for the Sync & Backup tab.
     pub fn refresh_backups(&mut self) {
+        // Rows may have moved under the pointer: an armed "Delete this backup?" goes (I-21).
+        self.sync.delete_confirm = None;
         self.sync.backups_unsafe = false;
+        self.sync.backups_truncated = false;
         let Some(vault) = self.vault.as_ref() else {
             self.sync.backups.clear();
             self.sync.backups_error = None;
@@ -766,6 +788,7 @@ impl AppState {
             Ok(list) => {
                 self.sync.backups = list;
                 self.sync.backups_error = None;
+                self.sync.backups_truncated = vault.backups_truncated();
             }
             // L-05: a planted `backups` hides every copy until Repair; the strip offers it,
             // the list says why in plain words (owner decision B).
@@ -802,6 +825,9 @@ impl AppState {
     /// the unsaved-changes guard first; the guard's prompt lives in the editor, so the
     /// sheet closes while it is up and reopens here after "Discard".
     pub fn request_restore(&mut self, backup: PathBuf, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if self.locked || !self.listed_and_validated(&backup) {
             return;
         }
@@ -818,6 +844,7 @@ impl AppState {
             asking_password: false,
             error: None,
         });
+        self.arm_confirm(cx);
         cx.notify();
     }
 
@@ -833,6 +860,10 @@ impl AppState {
 
     /// "Replace…" in the confirm: ask for the backup's master password next.
     pub fn confirm_restore(&mut self, cx: &mut Context<Self>) {
+        // Ignored for a moment after the prompt appears (I-21).
+        if !self.confirm_settled(cx) {
+            return;
+        }
         if let Some(r) = self.sync.restore.as_mut() {
             r.asking_password = true;
             r.error = None;
@@ -872,9 +903,9 @@ impl AppState {
                 (vault, result)
             },
             move |this, (mut vault, result), outcome| match (outcome, result) {
-                (Outcome::Closed, _) => this.report_lock(None, &vault.lock()),
+                (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
-                    let lock = vault.lock();
+                    let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     this.sync.restore = None;
                     if let Err(e) = result {
@@ -914,6 +945,7 @@ impl AppState {
         }
         self.sync.restore = None;
         self.sync.delete_confirm = Some(backup);
+        self.arm_confirm(cx);
         cx.notify();
     }
 
@@ -929,7 +961,9 @@ impl AppState {
     /// download, no lock). Taking the vault into a task would blank the list and detail
     /// while it ran.
     pub fn confirm_delete_backup(&mut self, cx: &mut Context<Self>) {
-        if self.busy.is_some() {
+        // Delete sits where the trash button was: the second click of a double-click, or
+        // a repeated key, lands here and is ignored for a moment (I-21).
+        if self.busy.is_some() || !self.confirm_settled(cx) {
             return;
         }
         let Some(backup) = self.sync.delete_confirm.take() else {
@@ -1853,7 +1887,7 @@ mod tests {
         let bytes = cap + 5 * 1024 * 1024 + 1;
         let outcome = vault_sync::LockOutcome::Unpreserved(SyncError::VaultTooLarge { bytes, cap });
         let save_error = vault_too_large_message(bytes, cap);
-        let toast = super::super::lock_toast(Some(&save_error), &outcome).unwrap();
+        let toast = super::super::lock_toast(Some(&save_error), &outcome, None).unwrap();
         assert!(toast.danger);
         assert_eq!(
             toast.message.as_ref(),
@@ -1864,7 +1898,7 @@ mod tests {
         );
         // Any other unpreserved lock keeps the generic text.
         let other = vault_sync::LockOutcome::Unpreserved(SyncError::Locked);
-        let toast = super::super::lock_toast(None, &other).unwrap();
+        let toast = super::super::lock_toast(None, &other, None).unwrap();
         assert_eq!(toast.message.as_ref(), super::super::LOCK_LOST);
     }
 
@@ -2239,6 +2273,91 @@ mod tests {
             assert!(!path.exists(), "{} still on disk", path.display());
             assert!(!listed(&state, path, cx));
         }
+    }
+
+    /// I-21: Delete ignores activation for 500 ms after the confirm appears (it sits where
+    /// the trash button was), and the armed confirm never survives a Settings close, a
+    /// list reload, a lock or a vault switch.
+    #[gpui::test]
+    fn backup_delete_confirm_is_guarded_and_never_left_armed(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let wait = |d: Duration, cx: &mut TestAppContext| {
+            cx.executor().advance_clock(d);
+            cx.run_until_parked();
+        };
+        state.update(cx, |s, cx| {
+            s.confirm_guard = super::super::CONFIRM_GUARD;
+            s.open_settings(true, cx);
+            s.request_delete_backup(snapshot.clone(), cx);
+            // The double-click's second click.
+            s.confirm_delete_backup(cx);
+            assert_eq!(
+                s.sync.delete_confirm.as_ref(),
+                Some(&snapshot),
+                "still asking"
+            );
+        });
+        wait(Duration::from_millis(490), cx);
+        state.update(cx, |s, cx| s.confirm_delete_backup(cx));
+        assert!(snapshot.exists(), "490 ms: guarded");
+        wait(Duration::from_millis(10), cx);
+        state.update(cx, |s, cx| {
+            // Closing the sheet disarms it; reopening shows the trash button again.
+            s.open_settings(false, cx);
+            assert!(s.sync.delete_confirm.is_none());
+            s.open_settings(true, cx);
+            s.confirm_delete_backup(cx);
+            // A list reload disarms it.
+            s.request_delete_backup(snapshot.clone(), cx);
+            s.refresh_backups();
+            assert!(s.sync.delete_confirm.is_none());
+            // So does a path that closes the sheet without `open_settings(false)`:
+            // the reopen reloads the list.
+            s.request_delete_backup(snapshot.clone(), cx);
+            s.settings_open = false;
+            s.open_settings(true, cx);
+            assert!(s.sync.delete_confirm.is_none());
+        });
+        assert!(snapshot.exists());
+        wait(super::super::CONFIRM_GUARD, cx);
+        state.update(cx, |s, cx| {
+            s.request_delete_backup(snapshot.clone(), cx);
+            s.lock(cx);
+            assert!(s.sync.delete_confirm.is_none(), "lock");
+            s.request_delete_backup(snapshot.clone(), cx);
+            s.close_vault(cx);
+            assert!(s.sync.delete_confirm.is_none(), "vault switch");
+        });
+        assert!(snapshot.exists());
+    }
+
+    /// I-21: Restore's "Replace…" ignores activation for 500 ms after the prompt appears.
+    #[gpui::test]
+    fn restore_replace_is_guarded(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let asking = |s: &AppState| s.sync.restore.as_ref().map(|r| r.asking_password);
+        state.update(cx, |s, cx| {
+            s.confirm_guard = super::super::CONFIRM_GUARD;
+            s.request_restore(snapshot.clone(), cx);
+            s.confirm_restore(cx);
+            assert_eq!(asking(s), Some(false), "the double-click's second click");
+        });
+        cx.executor().advance_clock(Duration::from_millis(490));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.confirm_restore(cx);
+            assert_eq!(asking(s), Some(false), "490 ms: guarded");
+        });
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.confirm_restore(cx);
+            assert_eq!(asking(s), Some(true));
+        });
     }
 
     #[gpui::test]

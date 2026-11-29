@@ -953,6 +953,7 @@ impl AppState {
             }
             Some(_) => {
                 self.discard_prompt = Some(nav);
+                self.arm_confirm(cx);
                 cx.notify();
                 false
             }
@@ -961,6 +962,10 @@ impl AppState {
 
     /// "Discard" in the prompt: drop the edit and carry on where the user was going.
     pub fn discard_changes(&mut self, cx: &mut Context<Self>) {
+        // Ignored for a moment after the prompt appears (I-21); the prompt stays up.
+        if !self.confirm_settled(cx) {
+            return;
+        }
         let Some(nav) = self.discard_prompt.take() else {
             return;
         };
@@ -989,6 +994,9 @@ impl AppState {
 
     /// ⌘E / Edit button: edit the selected item.
     pub fn begin_edit(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return;
         }
@@ -1009,6 +1017,9 @@ impl AppState {
     /// ⌘N, the New button and the empty-state buttons: show the Templates menu, pre-filling
     /// `title` into the new item ("Create '<query>'").
     pub fn open_template_picker(&mut self, title: String, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if self.main_active() {
             self.template_picker = Some(title);
             cx.notify();
@@ -1049,6 +1060,9 @@ impl AppState {
 
     /// ⌘N picker result, or "Create '<query>'": a new item of `kind` in edit mode.
     pub fn begin_new(&mut self, template: Template, title: String, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         self.template_picker = None;
         if !self.main_active() || !self.guard(Navigation::New(template, title.clone()), cx) {
             return;
@@ -1202,12 +1216,16 @@ impl AppState {
     /// ⌘⌫ / Item ▸ Delete: show the inline confirm for the selected item. Read mode only:
     /// the confirm lives in the read-mode header, and an edit must be saved or cancelled first.
     pub fn request_delete(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() || self.is_editing() {
             return;
         }
         // In Recently Deleted the same confirm deletes permanently (`confirm_delete`).
         if let Some(id) = self.viewed_item().map(|i| i.id) {
             self.delete_confirm = Some(id);
+            self.arm_confirm(cx);
             cx.notify();
         }
     }
@@ -1219,6 +1237,10 @@ impl AppState {
 
     /// "Delete" in the confirm: tombstone the item, then select the next one.
     pub fn confirm_delete(&mut self, cx: &mut Context<Self>) {
+        // Ignored for a moment after the confirm appears (I-21); the confirm stays up.
+        if !self.confirm_settled(cx) {
+            return;
+        }
         let Some(id) = self.delete_confirm.take() else {
             return;
         };

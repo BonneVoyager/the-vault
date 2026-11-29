@@ -233,6 +233,7 @@ mod tests {
             )]
             .into(),
             stale_vaults: [vault_core::Uuid::new_v4()].into(),
+            plain_temp_dirs: vec![PathBuf::from("/Users/a/Downloads"), PathBuf::from("/tmp")],
         };
         save_settings_to(dir.path(), &settings);
         assert_eq!(load_settings_from(dir.path()), settings);
@@ -455,6 +456,32 @@ mod tests {
         );
         let s = load(r#"{"lock_on_sleep": false, "freshness_seen": "junk"}"#);
         assert!(!s.lock_on_sleep && s.freshness_seen.is_empty());
+    }
+
+    /// `plain_temp_dirs` (I-20): strings that are absolute paths only, de-duplicated and
+    /// capped; a bad value empties only this key.
+    #[test]
+    fn plain_temp_dirs_settings_json_is_lenient() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |json: &str| {
+            fs::write(dir.path().join(SETTINGS_FILE), json).unwrap();
+            load_settings_from(dir.path())
+        };
+        let s = load(
+            r#"{"lock_on_sleep": false,
+                "plain_temp_dirs": ["/a", "relative", 7, null, "/b", "/a"]}"#,
+        );
+        assert!(!s.lock_on_sleep);
+        assert_eq!(
+            s.plain_temp_dirs,
+            [PathBuf::from("/a"), PathBuf::from("/b")]
+        );
+        let many: Vec<String> = (0..40).map(|i| format!("\"/d/{i}\"")).collect();
+        let s = load(&format!(r#"{{"plain_temp_dirs": [{}]}}"#, many.join(",")));
+        assert_eq!(s.plain_temp_dirs.len(), crate::plain_temps::MAX_DIRS);
+        let s = load(r#"{"lock_on_sleep": false, "plain_temp_dirs": "/a"}"#);
+        assert!(!s.lock_on_sleep && s.plain_temp_dirs.is_empty());
+        assert!(load("{}").plain_temp_dirs.is_empty());
     }
 
     /// `stale_vaults` (L-37): a bad entry is dropped alone, a bad value empties only this

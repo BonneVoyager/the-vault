@@ -22,7 +22,7 @@ use super::edit::edit_result;
 use super::sync::{TRANSFER_TAB, disk_name};
 use super::{AppState, Busy, Outcome};
 use crate::bounded_read::{MAX_1PUX_FILE_SIZE, MAX_IMPORT_FILE_SIZE, read_capped};
-use crate::{cloud, text, ui};
+use crate::{cloud, plain_temps, text, ui};
 
 /// A save-panel pick in a cloud-synced folder, waiting for the second red confirm.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,8 +64,6 @@ pub fn export_cloud_hint(provider: &str) -> String {
 /// refused rather than followed; one planted after the check is replaced by `rename`
 /// itself, never written through.
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use rand::RngCore as _;
-
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::other("refusing to overwrite a symlink"));
     }
@@ -73,15 +71,14 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".vault-export-{:08x}.tmp",
-        rand::rngs::OsRng.next_u32()
-    ));
+    let tmp_path = plain_temps::temp_path(dir, plain_temps::EXPORT_PREFIX);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
+        .open(&tmp_path)?;
+    // Ours from here: removed on every way out but the rename (I-20).
+    let tmp = plain_temps::TempFile::new(tmp_path);
     let written = (|| {
         // The umask can only narrow the mode; set it anyway in case of odd ACL defaults.
         file.set_permissions(Permissions::from_mode(0o600))?;
@@ -89,11 +86,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         file.sync_all()
     })();
     drop(file);
-    let published = written.and_then(|()| std::fs::rename(&tmp, path));
-    if published.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-        return published;
-    }
+    written?;
+    std::fs::rename(tmp.path(), path)?;
+    tmp.published();
     // Best effort: make the rename itself durable.
     if let Ok(d) = std::fs::File::open(dir) {
         let _ = d.sync_all();
@@ -104,6 +99,9 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 impl AppState {
     /// File ▸ Export…: open the Import / Export tab with the red confirm showing.
     pub fn request_export(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return self.show_toast("Unlock the vault to export it", cx);
         }
@@ -193,6 +191,34 @@ impl AppState {
         (self.epoch, self.lock_gen)
     }
 
+    /// Remembers the folder of a plaintext write to `target` for [`Self::sweep_plain_temps`]
+    /// (I-20), in settings.json through its 0600 writer. The folder only.
+    pub(super) fn remember_plain_dir(&mut self, target: &Path) {
+        let Some(dir) = plain_temps::dir_of(target) else {
+            return;
+        };
+        if plain_temps::remember(&mut self.settings.plain_temp_dirs, dir) && self.persist_recent {
+            crate::persist::save_settings(&self.settings);
+        }
+    }
+
+    /// Deletes stale plaintext temps in the remembered folders, off the main thread (a
+    /// folder may be on a slow or absent volume). Launch and every unlock (I-20).
+    pub fn sweep_plain_temps(&self, cx: &mut Context<Self>) {
+        let dirs = self.settings.plain_temp_dirs.clone();
+        if dirs.is_empty() {
+            return;
+        }
+        cx.background_executor()
+            .spawn(async move {
+                let removed = plain_temps::sweep(&dirs, std::time::SystemTime::now());
+                if removed > 0 {
+                    eprintln!("vault: removed {removed} stale plaintext temp file(s)");
+                }
+            })
+            .detach();
+    }
+
     /// Writes every live item as CSV to `path` (mode 0600). Returns whether it worked.
     pub fn export_csv_to(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
         let Some(vault) = self.unlocked_vault() else {
@@ -201,6 +227,8 @@ impl AppState {
         };
         let count = vault.items().count();
         let bytes = export_csv(vault);
+        // Before the temp exists, so a crash mid-write is swept at the next start (I-20).
+        self.remember_plain_dir(path);
         match write_private(path, &bytes.0) {
             Ok(()) => {
                 self.show_toast(format!("Exported {count} items to {}", disk_name(path)), cx);
@@ -215,6 +243,9 @@ impl AppState {
 
     /// File ▸ Import… and "Import CSV…": native open panel, then [`Self::import_csv_from`].
     pub fn choose_import_path(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return self.show_toast("Unlock the vault to import into it", cx);
         }
@@ -236,6 +267,9 @@ impl AppState {
     /// Inserts every row of the CSV at `path` as a new item. Returns how many. A file over
     /// [`MAX_IMPORT_FILE_SIZE`] is refused before it is read.
     pub fn import_csv_from(&mut self, path: &Path, cx: &mut Context<Self>) -> usize {
+        if self.refuse_while_replacing(cx) {
+            return 0;
+        }
         if !self.main_active() {
             self.show_toast("Unlock the vault to import into it", cx);
             return 0;
@@ -273,6 +307,9 @@ impl AppState {
     /// File ▸ Import 1Password (1PUX)… and the Import / Export row: open panel, then
     /// [`Self::import_1pux_bytes`].
     pub fn choose_import_1pux(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return self.show_toast("Unlock the vault to import into it", cx);
         }
@@ -298,6 +335,9 @@ impl AppState {
     /// not stall the UI. The items are inserted only if the session is still the one that
     /// started (not locked or closed meanwhile); a read or parse failure toasts.
     pub fn import_1pux_from(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.main_active() {
             return self.show_toast("Unlock the vault to import into it", cx);
         }
@@ -442,6 +482,11 @@ mod tests {
         let mode = std::fs::metadata(&csv).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let text = std::fs::read_to_string(&csv).unwrap();
+        // I-24: the columns the export warning lists, nothing else.
+        assert_eq!(
+            text.lines().next(),
+            Some("title,username,password,url,notes,totp")
+        );
         assert!(text.contains("Known Title"), "{text}");
         assert!(text.contains("Known Title-pw"));
 
@@ -707,6 +752,51 @@ mod tests {
         cx.simulate_new_path_selection(|_| Some(csv.clone()));
         cx.run_until_parked();
         assert!(csv.exists());
+    }
+
+    /// I-20: an export remembers its folder (only the folder) before writing, and the next
+    /// unlock sweeps stale temps there; a failed rename leaves no temp behind.
+    #[gpui::test]
+    fn export_remembers_its_folder_and_unlock_sweeps_it(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        assert!(state.update(cx, |s, cx| s.export_csv_to(&out.join("v.csv"), cx)));
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.settings.plain_temp_dirs, std::slice::from_ref(&out))
+        });
+
+        // What a crash between create and rename leaves, old and fresh.
+        let old = out.join(".vault-export-0badf00d.tmp");
+        let fresh = out.join(".vault-save-0000beef.tmp");
+        for p in [&old, &fresh] {
+            std::fs::write(p, "plain").unwrap();
+        }
+        let aged = std::time::SystemTime::now() - plain_temps::STALE_AFTER * 2;
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        relock(&state, cx);
+        cx.run_until_parked();
+        assert!(!old.exists(), "swept after the unlock");
+        assert!(fresh.exists(), "a fresh temp may be a write in progress");
+        assert!(out.join("v.csv").exists());
+
+        // A target that is a folder: the rename fails, the temp goes with it.
+        let blocked = out.join("blocked.csv");
+        std::fs::create_dir(&blocked).unwrap();
+        std::fs::write(blocked.join("keep"), "x").unwrap();
+        assert!(!state.update(cx, |s, cx| s.export_csv_to(&blocked, cx)));
+        let temps: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .filter(|n| plain_temps::is_own_temp(n))
+            .collect();
+        assert_eq!(temps, [fresh.file_name().unwrap()], "{temps:?}");
     }
 
     /// L-12: the save panel starts in ~/Downloads, never ~/Documents.

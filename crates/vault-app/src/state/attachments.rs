@@ -346,6 +346,9 @@ impl AppState {
 
     /// "Add file…": the open panel (several files), then [`Self::add_attachment_files`].
     pub fn pick_attachment_files(&mut self, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.can_attach() {
             return;
         }
@@ -379,6 +382,9 @@ impl AppState {
     /// Seals `paths` into the selected item (drop or open panel). Folders and files over
     /// 100 MB are skipped with a toast.
     pub fn add_attachment_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if !self.can_attach() {
             return;
         }
@@ -520,7 +526,7 @@ impl AppState {
             _ => saved.and_then(Result::err).map(super::error_text),
         };
         // Dropping after a vault switch zeroizes the keys.
-        let lock = vault.lock();
+        let lock = super::lock_vault(&mut vault);
         self.report_lock(save_error.as_deref(), &lock);
         if outcome == Outcome::Locked {
             self.vault = Some(vault);
@@ -542,8 +548,12 @@ impl AppState {
 
     /// The row's Remove button (edit mode): show the inline confirm.
     pub fn request_remove_attachment(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.refuse_while_replacing(cx) {
+            return;
+        }
         if self.can_remove_attachments() && self.shown_attachment(id).is_some() {
             self.attachments.remove_confirm = Some(id);
+            self.arm_confirm(cx);
             cx.notify();
         }
     }
@@ -557,6 +567,11 @@ impl AppState {
     /// The inline confirm's "Remove": drops the reference (the blob goes with orphan
     /// cleanup) and autosaves.
     pub fn confirm_remove_attachment(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        // The confirm took the Remove button's place: the second click of a double-click
+        // lands here and is ignored (I-21).
+        if !self.confirm_settled(cx) {
+            return;
+        }
         self.attachments.remove_confirm = None;
         if !self.can_remove_attachments() {
             cx.notify();
@@ -702,6 +717,8 @@ impl AppState {
             cx.notify();
             return;
         }
+        // Before the temp exists, so a crash mid-write is swept at the next start (I-20).
+        self.remember_plain_dir(&request.path);
         self.start_read(request.id, ReadPurpose::Save(request.path), cx);
     }
 
@@ -1158,20 +1175,22 @@ fn decode_text(mut bytes: Zeroizing<Vec<u8>>) -> ReadResult {
 /// `path`. Returns `Ok(false)` if `cancel` was set (lock); the temp file is then deleted,
 /// as on any error, so no partial plaintext is left under either name.
 fn write_plain(reader: &mut dyn Read, path: &Path, cancel: &AtomicBool) -> io::Result<bool> {
-    use rand::RngCore as _;
     use std::os::unix::fs::OpenOptionsExt as _;
 
-    let dir = path.parent().unwrap_or(Path::new("."));
-    let tmp = dir.join(format!(
-        ".vault-save-{:08x}.tmp",
-        rand::rngs::OsRng.next_u32()
-    ));
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let tmp_path = crate::plain_temps::temp_path(dir, crate::plain_temps::SAVE_PREFIX);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&tmp)?;
-    let result = (|| {
+        .open(&tmp_path)?;
+    // Ours from here: removed on every way out but the rename, a panicking reader
+    // included (I-20).
+    let tmp = crate::plain_temps::TempFile::new(tmp_path);
+    let result = (|| -> io::Result<bool> {
         let mut buf = Zeroizing::new(vec![0u8; COPY_CHUNK]);
         loop {
             if cancel.load(Ordering::SeqCst) {
@@ -1189,18 +1208,12 @@ fn write_plain(reader: &mut dyn Read, path: &Path, cancel: &AtomicBool) -> io::R
         Ok(!cancel.load(Ordering::SeqCst))
     })();
     drop(file);
-    match result {
-        Ok(true) => match std::fs::rename(&tmp, path) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(e)
-            }
-        },
-        other => {
-            let _ = std::fs::remove_file(&tmp);
-            other
-        }
+    if result? {
+        std::fs::rename(tmp.path(), path)?;
+        tmp.published();
+        Ok(true)
+    } else {
+        Ok(false)
     }
 }
 
