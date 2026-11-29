@@ -442,16 +442,20 @@ fn evil_everywhere(bytes: &[u8]) -> Vec<u8> {
     })
 }
 
-/// Version 1: a plain save of an unstamped legacy file stamps it with 1 (L-02) but keeps
-/// version 1, its binding and every unknown key. The upgrade to 3 binds every plaintext
-/// key from then on, so it drops every unknown key of the old file instead of vouching
-/// for it (owner decisions 2026-11-27): header, kdf map, slot map, item record, manifest
-/// record. That holds after the first save too: the stamp that save wrote puts the kdf
-/// and slot maps under the v1.1 digest, but it stamped them as they were read, so it says
-/// nothing about who chose their keys. (`v3-meta.vault` was built by this upgrade before
-/// those decisions and carries all of them, bound.)
+/// Version 1: a plain save of an unstamped legacy file stamps it with 1 (L-02) and keeps
+/// version 1 and its binding, but none of the file's plaintext unknown keys: the unlock
+/// dropped them (security review 2026-11-28 L-26/L-27; until then the save kept all four
+/// sites and the record key, and only the upgrade dropped them). The opaque slot of this
+/// never-stamped header goes at the same unlock (2026-11-29; it used to stay until the
+/// upgrade). The upgrade to 3 binds every plaintext key from
+/// then on and finds nothing left to drop (owner decisions 2026-11-27): header, kdf map,
+/// slot map, item record, manifest record. (`v3-meta.vault` was built by the upgrade
+/// before those decisions and carries all of them, bound.)
 #[test]
-fn v1_forward_stays_v1_on_a_plain_save_and_the_upgrade_drops_every_unknown_key() {
+fn v1_forward_stays_v1_on_a_plain_save_and_no_unknown_plaintext_key_survives_the_unlock() {
+    let committed = VaultFile::parse(V1_FORWARD).unwrap();
+    assert_eq!(unknown_key_sites(&committed), [1, 1, 1, 1], "the fixture");
+    assert_eq!(committed.items[0].extras.len(), 1);
     let v1 = unlock(V1_FORWARD).unwrap();
     assert_eq!(v1.header().format_version, 1);
     assert_eq!(v1.header().slots_modified_at, None, "unstamped fixture");
@@ -463,10 +467,26 @@ fn v1_forward_stays_v1_on_a_plain_save_and_the_upgrade_drops_every_unknown_key()
         Some(1),
         "L-02 first-save stamp"
     );
-    assert_eq!(unknown_key_sites(&file), [1, 1, 1, 1], "a save keeps all");
-    assert_eq!(file.items[0].extras.len(), 1);
-    let hole = rewrite(&saved, |f| f.items[0].extras[0].1 = Value::Null);
-    assert!(unlock(&hole).is_ok(), "v1: record keys unbound");
+    assert_eq!(unknown_key_sites(&file), [0, 0, 0, 0], "a save keeps none");
+    assert!(file.items[0].extras.is_empty());
+    assert_eq!(
+        committed.header.slots.len(),
+        2,
+        "opaque slot, password slot"
+    );
+    assert_eq!(
+        file.header.slots.len(),
+        1,
+        "the opaque slot of a never-stamped header is dropped as well (2026-11-29)"
+    );
+    assert!(file.header.slots[0].as_key().is_some());
+    // Version 1 still binds no record key: one planted in the saved file opens, and the
+    // vault that opens does not hold it.
+    let hole = rewrite(&saved, |f| f.items[0].extras = one_key("evil"));
+    let reopened = unlock(&hole).expect("v1: record keys unbound");
+    assert!(!evil_anywhere(
+        &VaultFile::parse(&reopened.serialize()).unwrap()
+    ));
 
     // Straight from the unstamped file, and from the file its first save stamped.
     for (name, bytes) in [("unstamped", V1_FORWARD), ("first save", saved.as_slice())] {
@@ -485,15 +505,19 @@ fn v1_forward_stays_v1_on_a_plain_save_and_the_upgrade_drops_every_unknown_key()
         assert_opens_on_both_paths(&v3, &up);
         // Version 3 binds what is left: none of the dropped keys can be put back by hand.
         let id = f3.items[0].id;
-        let closed = rewrite(&v3, |f| f.items[0].extras = file.items[0].extras.clone());
+        let closed = rewrite(&v3, |f| {
+            f.items[0].extras = committed.items[0].extras.clone()
+        });
         assert_eq!(unlock(&closed).unwrap_err(), item(id), "{name}");
-        let closed = rewrite(&v3, |f| f.header.extras = file.header.extras.clone());
+        let closed = rewrite(&v3, |f| f.header.extras = committed.header.extras.clone());
         assert_eq!(unlock(&closed).unwrap_err(), manifest(), "{name}");
         let closed = rewrite(&v3, |f| {
-            f.header.kdf_extras = file.header.kdf_extras.clone()
+            f.header.kdf_extras = committed.header.kdf_extras.clone()
         });
         assert_eq!(unlock(&closed).unwrap_err(), manifest(), "{name}");
-        let closed = rewrite(&v3, |f| f.manifest.extras = file.manifest.extras.clone());
+        let closed = rewrite(&v3, |f| {
+            f.manifest.extras = committed.manifest.extras.clone()
+        });
         assert_eq!(unlock(&closed).unwrap_err(), manifest(), "{name}");
     }
 }
@@ -534,9 +558,11 @@ fn upgrade_from_a_stamped_v2_header_drops_every_unknown_key_too() {
 /// Security review 2026-11-27, round 3. `v1-basic` is unstamped; keys are planted at all
 /// five sites without the vault key. Whatever a key holder does before the upgrade (a
 /// save and a fresh unlock by password or by key, a password change, a key rotation, an
-/// enclave enrolment: each of them stamps the header with the planted kdf and slot keys
-/// inside the digest), the version 3 file the upgrade leads to carries none of them and
-/// opens on both paths.
+/// enclave enrolment: each of them stamps the header), the version 3 file the upgrade
+/// leads to carries none of them and opens on both paths. Since 2026-11-28 the version 1
+/// file each step saves carries none either: the unlock dropped them, so no stamp ever
+/// takes a planted kdf or slot key into the v1.1 digest (before, every step kept all five
+/// below version 3).
 #[test]
 fn no_step_before_the_upgrade_gets_a_planted_key_into_a_v3_file() {
     const V1_BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
@@ -576,10 +602,13 @@ fn no_step_before_the_upgrade_gets_a_planted_key_into_a_v3_file() {
     for (name, step) in steps {
         let mut v = step(unlock(&planted).unwrap());
         v.set_device_id(device());
-        let stamped = VaultFile::parse(&v.serialize()).unwrap();
+        let stamped_bytes = v.serialize();
+        let stamped = VaultFile::parse(&stamped_bytes).unwrap();
         assert_eq!(stamped.header.format_version, 1, "{name}");
         assert!(stamped.header.slots_modified_at.is_some(), "{name}");
-        assert!(evil_anywhere(&stamped), "{name}: still there below 3");
+        assert!(!evil_anywhere(&stamped), "{name}: gone below 3 already");
+        assert_eq!(unknown_key_sites(&stamped), [0, 0, 0, 0], "{name}");
+        assert!(unlock(&stamped_bytes).is_ok(), "{name}: the v1 save opens");
 
         v.upgrade_format(&pw(), 5_000).unwrap();
         let v3 = v.serialize();
@@ -670,9 +699,10 @@ fn a_pre_v3_header_stamp_cannot_be_added_stripped_or_extended_without_the_key() 
     }
 }
 
-/// The merge route to version 3. Ours is below 3 with keys planted in the header's top
-/// level and in the manifest record; the peer is at 3 with bound keys of its own at both
-/// sites. The header merge adopts the peer's header whole, its unknown keys included, and
+/// The merge route to version 3. Ours is below 3, opened from a file with keys planted in
+/// the header's top level and in the manifest record (since 2026-11-28 the open vault holds
+/// neither; before, it held both until this merge); the peer is at 3 with bound keys of its
+/// own at both sites. The header merge adopts the peer's header whole, its unknown keys included, and
 /// ours' manifest-record keys are dropped: they are not merged by any rule, so the vault
 /// then has none (not the peer's). Nothing moves afterwards in either direction.
 #[test]
@@ -682,9 +712,13 @@ fn adopting_a_v3_header_takes_the_peer_header_keys_and_drops_our_manifest_record
             f.header.extras = one_key("evil");
             f.manifest.extras = one_key("evil");
         });
+        assert!(
+            evil_anywhere(&VaultFile::parse(&planted).unwrap()),
+            "{name}"
+        );
         let mut ours = unlock(&planted).unwrap();
         ours.set_device_id(device());
-        assert_eq!(ours.header().extras, one_key("evil"), "{name}");
+        assert!(ours.header().extras.is_empty(), "{name}: dropped at unlock");
 
         let mut peer = unlock(snapshot).unwrap();
         peer.set_device_id(Uuid::from_u128(0xB));

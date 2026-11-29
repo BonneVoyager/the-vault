@@ -302,3 +302,112 @@ fn export_matches_field_names_case_insensitively() {
     let text = String::from_utf8(out.0.clone()).unwrap();
     assert!(text.contains("T,alice,pw1,,,"), "{text}");
 }
+
+/// Security review 2026-11-28: the byte budget also charges a fixed cost per item, field and
+/// tag; the largest accepted import is still 100 000 minimal rows (a title only), and one more is refused. A row with two fields costs
+/// about 1 KB charged, so such a file stops near 63 000 rows.
+#[test]
+fn a_hundred_thousand_minimal_rows_are_accepted_and_one_more_is_not() {
+    let build = |rows: usize| {
+        format!(
+            "title,username,password,url,notes,totp\n{}",
+            "a,,,,,\n".repeat(rows)
+        )
+    };
+    let items = import_csv(
+        build(100_000).as_bytes(),
+        &CsvMapping::default(),
+        Uuid::nil(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(items.len(), 100_000);
+    assert!(matches!(
+        import_csv(build(100_001).as_bytes(), &CsvMapping::default(), Uuid::nil(), 1),
+        Err(ImportError::TooLarge(m)) if m == "import holds more than 100000 items"
+    ));
+}
+
+#[test]
+fn an_otpauth_cell_in_a_text_column_is_masked() {
+    let csv =
+        "title,username,password,url,notes,totp\nt,OtpAuth://totp/x?secret=ABC,,,,\nu,plain,,,,\n";
+    let items = import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1).unwrap();
+    assert_eq!(
+        items[0].field("username").unwrap().kind,
+        FieldKind::Password
+    );
+    assert_eq!(items[1].field("username").unwrap().kind, FieldKind::Text);
+}
+
+#[test]
+fn csv_field_overhead_counts() {
+    // 70 000 rows of title + username + password: the text is under 1 MiB, the charged element
+    // cost is about 75 MiB.
+    let csv = format!(
+        "title,username,password,url,notes,totp\n{}",
+        "a,b,c,,,\n".repeat(70_000)
+    );
+    assert!(matches!(
+        import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1),
+        Err(ImportError::TooLarge(m)) if m.starts_with("the import is over its size budget of 64 MiB")
+    ));
+}
+
+/// Security review 2026-11-28 (re-review): a record is bounded to 1 000 columns on the raw
+/// bytes, before the reader builds it; the header row too.
+#[test]
+fn csv_column_cap() {
+    let wide = |n: usize| ",".repeat(n - 1);
+    let too_wide = |csv: &str| {
+        matches!(
+            import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1),
+            Err(ImportError::TooLarge(m)) if m == "a CSV row has more than 1000 columns"
+        )
+    };
+    let head = "title,username,password,url,notes,totp";
+    // exactly 1 000 columns is fine, 1 001 is not; in a row, in the header, with CRLF.
+    assert!(
+        import_csv(
+            format!("{head}\r\nt{}\r\n", wide(1_000)).as_bytes(),
+            &CsvMapping::default(),
+            Uuid::nil(),
+            1
+        )
+        .is_ok()
+    );
+    assert!(too_wide(&format!("{head}\nt{}\n", wide(1_001))));
+    assert!(too_wide(&format!("{head}\r\nt{}\r\n", wide(1_001))));
+    assert!(too_wide(&format!("{head}{}\nt\n", wide(1_001))));
+    // 3 million commas (the reviewer ran 60 million): refused without building the record.
+    assert!(too_wide(&format!("{head}\nt{}\n", wide(3_000_000))));
+    // Quoted commas are not columns.
+    let quoted = format!("{head}\n\"{}\",u\n", ",".repeat(5_000));
+    assert!(import_csv(quoted.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1).is_ok());
+    // A quote inside an unquoted field does not open a quoted one, as in the reader.
+    assert!(too_wide(&format!("{head}\nab\"c{}\n", wide(1_001))));
+}
+
+#[test]
+fn text_limit_message_names_what_was_exceeded() {
+    let csv = format!(
+        "title,username,password,url,notes,totp\n{}",
+        "a,b,c,,,\n".repeat(70_000)
+    );
+    match import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1) {
+        Err(ImportError::TooLarge(m)) => {
+            assert!(m.contains("size budget of 64 MiB"), "{m}");
+            assert!(m.contains("items"), "{m}");
+        }
+        other => panic!("{:?}", other.map(|v| v.len())),
+    }
+}
+
+#[test]
+fn an_otpauth_cell_in_a_url_column_is_masked_but_notes_are_not() {
+    let csv =
+        "title,username,password,url,notes,totp\nt,,,otpauth://totp/x?secret=A,otpauth://totp/y,\n";
+    let items = import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1).unwrap();
+    assert_eq!(items[0].field("url").unwrap().kind, FieldKind::Password);
+    assert_eq!(items[0].field("notes").unwrap().kind, FieldKind::Notes);
+}

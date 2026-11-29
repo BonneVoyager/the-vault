@@ -86,3 +86,5 @@ Verified 2026-11-15 against gpui-pre =0.3.10, gpui-component =0.8.1.
 - Full suite from `target/debug/deps` ~25 s vs the same binary copied to /tmp ~16 s (deps dir had
   15.7k entries): the directory-size launch/FSEvents cost still dominates the post-audit tail.
 - Profile with `sample <pid> 3 -f out.txt` (no samply/perf installed); read "Sort by top of stack".
+
+2026-11-28: with `target/debug/deps` at ~447k files (other agents building), the full `cargo test -p vault-app` hung over 20 min at 0 % CPU, every watcher test parked in notify's `FsEventWatcher::run` recv while fseventsd ran hot. Do not `cargo clean` the shared target while others build: run the suite with `CARGO_TARGET_DIR=<scratchpad>/target` (fresh build, then 703 tests in 84 s). Use `sample <pid> 1` to tell this from a real deadlock.

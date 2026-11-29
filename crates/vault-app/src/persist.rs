@@ -232,6 +232,7 @@ mod tests {
                 },
             )]
             .into(),
+            stale_vaults: [vault_core::Uuid::new_v4()].into(),
         };
         save_settings_to(dir.path(), &settings);
         assert_eq!(load_settings_from(dir.path()), settings);
@@ -454,5 +455,27 @@ mod tests {
         );
         let s = load(r#"{"lock_on_sleep": false, "freshness_seen": "junk"}"#);
         assert!(!s.lock_on_sleep && s.freshness_seen.is_empty());
+    }
+
+    /// `stale_vaults` (L-37): a bad entry is dropped alone, a bad value empties only this
+    /// key, and a file from before the key reads as none flagged.
+    #[test]
+    fn stale_vaults_settings_json_is_lenient() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |json: &str| {
+            fs::write(dir.path().join(SETTINGS_FILE), json).unwrap();
+            load_settings_from(dir.path())
+        };
+        let good = vault_core::Uuid::new_v4();
+        let s = load(&format!(
+            r#"{{"lock_on_sleep": false, "stale_vaults": ["{good}", "not-a-uuid", 7, null]}}"#
+        ));
+        assert!(!s.lock_on_sleep);
+        assert_eq!(s.stale_vaults, [good].into());
+        let s = load(r#"{"lock_on_sleep": false, "stale_vaults": {"x": true}}"#);
+        assert!(!s.lock_on_sleep && s.stale_vaults.is_empty());
+        let s = load(r#"{"lock_on_sleep": false, "auto_lock_minutes": 15}"#);
+        assert!(!s.lock_on_sleep && s.stale_vaults.is_empty());
+        assert_eq!(s.auto_lock_minutes, Some(15));
     }
 }

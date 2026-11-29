@@ -7,6 +7,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use gpui::Context;
 use vault_core::{ExposeSecret as _, FieldKind, SecretString, Totp};
@@ -34,6 +36,29 @@ impl QrScanner for ImageScanner {
 #[cfg_attr(test, allow(dead_code))]
 pub fn image_scanner() -> Arc<dyn QrScanner> {
     Arc::new(ImageScanner)
+}
+
+/// How long a scan waits for the decoder before it reports no code found (L-35).
+pub const SCAN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Toast when a scan is asked for while an abandoned decode still runs (L-35).
+pub const STILL_SCANNING: &str = "Still finishing the previous scan.";
+
+/// Holds `qr_decoding` set for the life of one background decode, cleared on return or
+/// unwind.
+struct DecodeGuard(Arc<AtomicBool>);
+
+impl DecodeGuard {
+    fn start(flag: Arc<AtomicBool>) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for DecodeGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// The field a scan was started for.
@@ -97,7 +122,7 @@ pub fn totp_payload(payloads: Vec<SecretString>) -> Option<SecretString> {
 impl AppState {
     /// "Scan QR from image…" on the TOTP field `key`: the open panel, then the decode.
     pub fn scan_totp_qr_file(&mut self, key: u64, cx: &mut Context<Self>) {
-        if !self.is_editing() || self.qr_scanning {
+        if !self.is_editing() || self.qr_scanning || self.decode_still_running(cx) {
             return;
         }
         // Taken before the panel opens: the user may cancel the edit meanwhile.
@@ -116,6 +141,7 @@ impl AppState {
         if let Some(path) = path
             && !self.qr_scanning
             && !self.scan_outlived(&target)
+            && !self.decode_still_running(cx)
         {
             self.run_scan(target, path, cx);
         }
@@ -125,7 +151,7 @@ impl AppState {
     /// result does, minus the panel (tests).
     #[cfg(test)]
     pub fn scan_totp_qr_image(&mut self, key: u64, path: PathBuf, cx: &mut Context<Self>) {
-        if !self.is_editing() || self.qr_scanning {
+        if !self.is_editing() || self.qr_scanning || self.decode_still_running(cx) {
             return;
         }
         let target = self.scan_target(key);
@@ -150,23 +176,81 @@ impl AppState {
         self.locked || self.lock_gen != target.lock_gen || self.epoch != target.epoch
     }
 
-    /// Decodes the image file off the main thread.
+    /// Refuses a new scan while an abandoned decode (past its deadline, or from before a
+    /// lock) is still running, with a toast: at most one decode is in flight (L-35).
+    fn decode_still_running(&mut self, cx: &mut Context<Self>) -> bool {
+        let running = self.qr_decoding.load(Ordering::Acquire);
+        if running {
+            self.show_toast(STILL_SCANNING, cx);
+        }
+        running
+    }
+
+    /// The scan in progress, if any, is abandoned (lock, vault switch): the button is
+    /// usable again and its late result or deadline is discarded. A decode still running
+    /// keeps `qr_decoding` set until it returns.
+    pub(super) fn abandon_qr_scan(&mut self) {
+        self.qr_scanning = false;
+        self.qr_scan_gen = self.qr_scan_gen.wrapping_add(1);
+    }
+
+    /// Decodes the image file off the main thread. The result is awaited at most
+    /// [`SCAN_DEADLINE`]: a crafted image can keep the decoder busy for hours (security
+    /// review 2026-11-28 L-35), and the decoder cannot be interrupted, so after the
+    /// deadline the scan counts as finding nothing and the decode's late result is dropped.
     fn run_scan(&mut self, target: ScanTarget, path: PathBuf, cx: &mut Context<Self>) {
         self.qr_scanning = true;
+        self.qr_scan_gen = self.qr_scan_gen.wrapping_add(1);
+        let scan_gen = self.qr_scan_gen;
         cx.notify();
         let scanner = self.qr.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { scan_checked(&*scanner, &path) });
+        let decoding = DecodeGuard::start(self.qr_decoding.clone());
+        // Tests: a decode that has not returned yet, without blocking the test thread.
+        #[cfg(test)]
+        let gate = self.qr_gate.take();
+        let task = cx.background_executor().spawn(async move {
+            let _decoding = decoding;
+            #[cfg(test)]
+            if let Some(gate) = gate {
+                gate.await.ok();
+            }
+            scan_checked(&*scanner, &path)
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                this.qr_scanning = false;
-                this.qr_scanned(target, result, cx);
+                this.scan_finished(scan_gen, target, Some(result), cx);
             })
             .ok();
         })
         .detach();
+        let deadline = cx.background_executor().timer(SCAN_DEADLINE);
+        cx.spawn(async move |this, cx| {
+            deadline.await;
+            this.update(cx, |this, cx| {
+                this.scan_finished(scan_gen, target, None, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The decode returned (`Some`) or the deadline passed (`None`), whichever came first
+    /// for the current scan; the other, and anything from an abandoned scan, is dropped.
+    fn scan_finished(
+        &mut self,
+        scan_gen: u64,
+        target: ScanTarget,
+        result: Option<Result<Vec<SecretString>, MacError>>,
+        cx: &mut Context<Self>,
+    ) {
+        if scan_gen != self.qr_scan_gen || !self.qr_scanning {
+            // `result` (payloads are secrets) is dropped unread.
+            return;
+        }
+        self.qr_scanning = false;
+        self.qr_scanned(target, result.unwrap_or_else(|| Ok(Vec::new())), cx);
+        cx.notify();
     }
 
     fn qr_scanned(
@@ -613,5 +697,87 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(field_value(&state, cx), VALID);
+    }
+
+    /// L-35: a decode that never returns gives up after the deadline; one still running
+    /// refuses a second; its late result is dropped; the button recovers.
+    #[gpui::test]
+    fn hung_decode_hits_the_deadline_and_blocks_a_second_decode(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, key) = editing(dir.path(), cx);
+        let fake = FakeScanner::returning(Ok(vec![s(VALID)]));
+        let (release, gate) = futures::channel::oneshot::channel();
+        state.update(cx, |st, cx| {
+            st.set_qr_scanner(fake.clone());
+            st.qr_gate = Some(gate);
+            st.scan_totp_qr_image(key, png(dir.path()), cx);
+        });
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(SCAN_DEADLINE - Duration::from_millis(1));
+        state.read_with(cx, |st, _| assert!(st.qr_scanning, "still waiting"));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        state.read_with(cx, |st, _| assert!(!st.qr_scanning, "button usable again"));
+        assert_eq!(toast(&state, cx), "No TOTP QR code found in the image");
+        // The abandoned decode still runs: a second scan is refused, not queued.
+        state.update(cx, |st, cx| {
+            st.toast = None;
+            st.scan_totp_qr_image(key, png(dir.path()), cx);
+            assert!(!st.qr_scanning);
+        });
+        assert_eq!(toast(&state, cx), STILL_SCANNING);
+        // Its late result is discarded.
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(field_value(&state, cx), "", "late result dropped");
+        assert_eq!(toast(&state, cx), STILL_SCANNING);
+        // Returned: scanning works again.
+        state.update(cx, |st, cx| {
+            st.set_qr_scanner(FakeScanner::returning(Ok(vec![s(VALID)])));
+            st.scan_totp_qr_image(key, png(dir.path()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(field_value(&state, cx), VALID);
+    }
+
+    /// L-35: a lock or a vault switch resets the scanning flag at once, before the decode
+    /// returns or the deadline passes.
+    #[gpui::test]
+    fn lock_and_vault_switch_reset_the_scanning_flag(cx: &mut TestAppContext) {
+        for switch in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, key) = editing(dir.path(), cx);
+            let (release, gate) = futures::channel::oneshot::channel();
+            state.update(cx, |st, cx| {
+                st.qr_gate = Some(gate);
+                st.scan_totp_qr_image(key, png(dir.path()), cx);
+                assert!(st.qr_scanning);
+                if switch {
+                    let other = SyncedVault::create(
+                        &dir.path().join("other.vault"),
+                        &s("pw"),
+                        KdfParams::for_tests(),
+                        Uuid::new_v4(),
+                        Arc::new(NoopHooks),
+                    )
+                    .unwrap();
+                    st.install_unlocked_for_tests(other);
+                } else {
+                    st.lock(cx);
+                }
+                assert!(!st.qr_scanning, "reset by the {switch} switch");
+                st.toast = None;
+            });
+            cx.executor().advance_clock(SCAN_DEADLINE);
+            release.send(()).unwrap();
+            cx.run_until_parked();
+            state.read_with(cx, |st, _| {
+                assert!(!st.qr_scanning);
+                assert!(
+                    st.toast.is_none(),
+                    "deadline and result of the old scan dropped"
+                );
+            });
+        }
     }
 }

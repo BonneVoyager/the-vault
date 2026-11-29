@@ -91,7 +91,7 @@ impl AppState {
             return;
         };
         if let Err(e) = edit_result(vault.edit(|v| v.recover(id, now))) {
-            return self.show_toast(format!("Could not recover: {e}"), cx);
+            return self.show_toast(format!("Could not recover: {}", super::error_text(&e)), cx);
         }
         self.delete_confirm = None;
         self.leave_edit_mode();
@@ -119,7 +119,7 @@ impl AppState {
             return;
         };
         if let Err(e) = edit_result(vault.edit(|v| v.delete_permanently(id, now))) {
-            return self.show_toast(format!("Could not delete: {e}"), cx);
+            return self.show_toast(format!("Could not delete: {}", super::error_text(&e)), cx);
         }
         self.vault_changed();
         let next = next.filter(|_| self.filter == Filter::RecentlyDeleted);

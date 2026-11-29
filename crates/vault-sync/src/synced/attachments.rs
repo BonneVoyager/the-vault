@@ -10,12 +10,13 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use vault_core::attachment::{self, AttachmentError};
+use vault_core::attachment;
 use vault_core::{AttachmentRef, Millis, UnlockedVault, Uuid, VaultError};
 
 use super::{DOWNLOAD_TIMEOUT, SyncedVault};
 use crate::atomic::{Mode, write_atomic_stream};
-use crate::attachments::{self, AttachmentReader, AttachmentState};
+pub(super) use crate::attachments::sealed_len;
+use crate::attachments::{self, AttachmentReader, AttachmentState, BlobCheck, Refs};
 use crate::cloud::CloudError;
 use crate::error::SyncError;
 use crate::event::SyncEvent;
@@ -142,17 +143,15 @@ impl SyncedVault {
     /// `open_attachment` refuses such an entry with [`SyncError::UnsafePackageEntry`]; the
     /// app does not open a `Missing` attachment, so the two never disagree in the UI.
     ///
-    /// While unlocked, a referenced blob that orphan cleanup moved into quarantine is moved
-    /// back first (security review 2026-11-26, M-02), so it reports `Present`.
+    /// Only reports, so it is safe on a render path: a referenced blob that sits in quarantine
+    /// (`attachments/orphaned/`, M-02) reads as `Missing` here and is not moved back. Moving
+    /// it back authenticates the copy first (L-31), up to 17 copies of up to 100 MB each, so
+    /// that happens only at unlock, after a merge that changed our state, after key
+    /// re-adoption, after `restore_from`, at every orphan-cleanup pass and in
+    /// [`SyncedVault::open_attachment`].
     pub fn attachment_state(&self, id: Uuid) -> AttachmentState {
         let path = attachments::blob_path(&self.path, id);
-        let meta = match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound && self.rescue_from_quarantine(id) => {
-                fs::symlink_metadata(&path)
-            }
-            m => m,
-        };
-        match meta {
+        match fs::symlink_metadata(&path) {
             Ok(m) if !m.file_type().is_file() => AttachmentState::Missing,
             _ if self.hooks.is_evicted(&path) => AttachmentState::NotDownloaded,
             Ok(_) => AttachmentState::Present,
@@ -196,7 +195,7 @@ impl SyncedVault {
         let Some(vault) = &self.unlocked else {
             return;
         };
-        let wanted = wanted_lengths(vault);
+        let wanted = self.refs(vault, wanted_blobs(&[vault]));
         let now = SystemTime::now() + self.prune_clock_offset;
         match attachments::prune(&self.attachments_dir(), &wanted, now) {
             Ok(report) => {
@@ -223,7 +222,8 @@ impl SyncedVault {
         let Some(vault) = &self.unlocked else {
             return;
         };
-        match attachments::restore_quarantined(&self.attachments_dir(), &wanted_lengths(vault)) {
+        let wanted = self.refs(vault, wanted_blobs(&[vault]));
+        match attachments::restore_quarantined(&self.attachments_dir(), &wanted) {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "restored attachment blobs from quarantine"),
             Err(e) => {
@@ -232,17 +232,16 @@ impl SyncedVault {
         }
     }
 
-    /// Before reporting blob `id` missing: if the unlocked vault references it and a copy is
-    /// in quarantine, move it back. Returns whether the blob is in place now.
+    /// Before `open_attachment` reports blob `id` missing: if the unlocked vault references it
+    /// and a copy in quarantine authenticates, move it back. Returns whether a copy moved.
     fn rescue_from_quarantine(&self, id: Uuid) -> bool {
-        let Some(len) = self
-            .unlocked
-            .as_ref()
-            .and_then(|v| wanted_blobs(&[v]).get(&id).map(|r| sealed_len(r)))
-        else {
+        let Some(vault) = self.unlocked.as_ref() else {
             return false;
         };
-        let wanted = HashMap::from([(id, len)]);
+        let Some(r) = wanted_blobs(&[vault]).get(&id).copied() else {
+            return false;
+        };
+        let wanted = self.refs(vault, HashMap::from([(id, r)]));
         match attachments::restore_quarantined(&self.attachments_dir(), &wanted) {
             Ok(n) => n > 0,
             Err(e) => {
@@ -250,6 +249,31 @@ impl SyncedVault {
                 false
             }
         }
+    }
+
+    /// Orphan cleanup's view of `refs`, authenticated under `vault`'s id with this session's
+    /// memo (L-31).
+    fn refs<'a>(
+        &'a self,
+        vault: &UnlockedVault,
+        refs: HashMap<Uuid, &'a AttachmentRef>,
+    ) -> Refs<'a> {
+        Refs {
+            vault_id: vault.vault_id(),
+            refs,
+            checks: &self.blob_checks,
+            hooks: &*self.hooks,
+        }
+    }
+
+    /// Tests only: full attachment blob authentications done by quarantine restore and expiry.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn blob_checks_for_tests(&self) -> usize {
+        self.blob_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .verifications
     }
 
     /// 03 §6: copy the blobs in `from`'s `attachments/` that `wanted` lists and we lack into
@@ -337,22 +361,23 @@ impl SyncedVault {
             // Bounded even if the source grows while being copied.
             let mut input = input.take(expected + 1);
             let result = write_atomic_stream(&dst, Mode::NoReplace, |file, tmp| {
-                let mut tee = Tee {
+                let tee = Tee {
                     inner: &mut input,
                     out: file,
-                    written: 0,
                 };
-                match attachment::open(vault_id, r, &mut tee, std::io::sink()) {
-                    Ok(()) if tee.written == expected => Ok(()),
-                    Ok(()) | Err(AttachmentError::Tampered | AttachmentError::InvalidRef(_)) => {
+                match attachments::authenticate_blob(vault_id, r, tee) {
+                    Ok(()) => Ok(()),
+                    Err(BlobCheck::Rejected) => {
                         rejected = true;
                         Err(SyncError::io(
                             &src,
                             std::io::Error::new(ErrorKind::InvalidData, "blob failed verification"),
                         ))
                     }
-                    Err(AttachmentError::Io(e)) => Err(SyncError::io(tmp, e)),
-                    Err(e) => Err(SyncError::io(tmp, std::io::Error::other(e.to_string()))),
+                    Err(BlobCheck::Io(e)) => Err(SyncError::io(tmp, e)),
+                    Err(BlobCheck::Other(e)) => {
+                        Err(SyncError::io(tmp, std::io::Error::other(e.to_string())))
+                    }
                 }
             });
             match result {
@@ -378,35 +403,14 @@ impl SyncedVault {
 struct Tee<'a, R> {
     inner: R,
     out: &'a mut fs::File,
-    written: u64,
 }
 
 impl<R: Read> Read for Tee<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.out.write_all(&buf[..n])?;
-        self.written += n as u64;
         Ok(n)
     }
-}
-
-/// Exact size of the sealed blob for `r`: the plaintext size plus one AEAD tag per chunk
-/// (01 §4). Parsed references are validated (`size <= MAX_ATTACHMENT_SIZE`, nonce count), so
-/// this never exceeds `MAX_ATTACHMENT_SIZE` plus its chunk overhead.
-pub(super) fn sealed_len(r: &AttachmentRef) -> u64 {
-    /// Poly1305 tag per chunk (01 §4: `ct_i = chunk_i + 16-byte tag`).
-    const TAG_LEN: u64 = 16;
-    let size = r.size.min(attachment::MAX_ATTACHMENT_SIZE);
-    size + attachment::chunk_count(size) * TAG_LEN
-}
-
-/// Every id `vault` references (live items and tombstoned ones) -> its sealed blob length:
-/// what orphan cleanup keeps and quarantine restores.
-fn wanted_lengths(vault: &UnlockedVault) -> HashMap<Uuid, u64> {
-    wanted_blobs(&[vault])
-        .into_iter()
-        .map(|(id, r)| (id, sealed_len(r)))
-        .collect()
 }
 
 /// Every attachment reference in `vaults` (live items and tombstoned ones) by id. When two

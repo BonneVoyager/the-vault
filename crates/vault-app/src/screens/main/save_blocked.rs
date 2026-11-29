@@ -1,7 +1,9 @@
-//! The save-blocked strip (owner decision 2026-11-07): a red full-width strip under the
-//! title-bar band of the list and detail columns while saves are refused for a reason
-//! that persists until a save succeeds (vault too large, `SaveBlocked`). No close button
-//! and no motion: it appears and disappears with the state.
+//! The strips under the title-bar band of the list and detail columns, no close button
+//! and no motion: they appear and disappear with the state. The save-blocked strip (owner
+//! decision 2026-11-07, danger) while saves are refused for a reason that persists until
+//! a save succeeds (vault too large, `SaveBlocked`); under it the stale-file strip
+//! (security review 2026-11-28 L-37, owner decision A, warning) while the open vault's
+//! file was below this Mac's freshness anchor at an unlock and not yet accepted.
 //!
 //! The strip spans two columns that lay out independently, so their content is pushed
 //! down by invisible copies of the strip laid out at the same width (same wrapping, same
@@ -10,23 +12,107 @@
 //! clicks above both columns and their divider.
 
 use gpui::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::ActiveTheme as _;
 use gpui_component::Sizable as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 
-use crate::state::{AppState, Filter, SaveBlockedNotice};
+use crate::state::{AppState, Filter, STALE_STRIP};
 use crate::ui::{self, Clickable as _};
 
 /// The trailing link on the too-large strip.
 pub const SHOW_TRASH: &str = "Show Recently Deleted";
 /// The trailing action on the not-a-folder strip (L-05).
 pub const REPAIR: &str = "Repair";
+/// The stale-file strip's links (security review 2026-11-28 L-37).
+pub const SHOW_BACKUPS: &str = "Show backups";
+pub const KEEP_VERSION: &str = "Keep this version";
 
 /// Text size of the strip, before the text-size preference scales it.
 const TEXT_SIZE: f32 = 13.;
+
+/// A strip's colour: danger (saves refused) or warning (stale file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Danger,
+    Warning,
+}
+
+type Run = fn(&mut AppState, &mut gpui::Context<AppState>);
+
+/// One strip: selectors for tests, tone, text and trailing link-style actions.
+struct Strip {
+    banner: &'static str,
+    message_key: &'static str,
+    tone: Tone,
+    message: SharedString,
+    actions: Vec<(&'static str, &'static str, Run)>,
+}
+
+/// The strips up now, top to bottom: save-blocked, then stale file (L-37).
+fn strips(s: &AppState) -> Vec<Strip> {
+    let mut out = Vec::new();
+    if let Some(notice) = s.save_blocked() {
+        let mut actions: Vec<(&'static str, &'static str, Run)> = Vec::new();
+        if notice.offers_trash {
+            actions.push(("save-blocked-show-trash", SHOW_TRASH, |s, cx| {
+                s.set_filter(Filter::RecentlyDeleted, cx)
+            }));
+        }
+        if notice.offers_repair {
+            actions.push(("save-blocked-repair", REPAIR, |s, cx| {
+                s.repair_vault_package(cx)
+            }));
+        }
+        out.push(Strip {
+            banner: "save-blocked-banner",
+            message_key: "save-blocked-message",
+            tone: Tone::Danger,
+            message: notice.message.clone(),
+            actions,
+        });
+    }
+    if s.stale_strip() {
+        out.push(Strip {
+            banner: "stale-banner",
+            message_key: "stale-message",
+            tone: Tone::Warning,
+            message: STALE_STRIP.into(),
+            actions: vec![
+                ("stale-show-backups", SHOW_BACKUPS, |s, cx| {
+                    s.show_backups(cx)
+                }),
+                ("stale-keep-version", KEEP_VERSION, |s, cx| {
+                    s.keep_this_version(cx)
+                }),
+            ],
+        });
+    }
+    out
+}
+
+/// Whether any strip is up (the detail column then starts below them).
+pub(super) fn any(s: &AppState) -> bool {
+    s.save_blocked().is_some() || s.stale_strip()
+}
+
+/// Fill, bottom border and text colour of a strip of `tone`. Tints are made opaque over
+/// the window colour so the column divider beneath does not show through. Warning text
+/// is the foreground colour: the amber itself is far below 4.5:1 on a light tint.
+pub(super) fn colours(tone: Tone, cx: &App) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    let theme = cx.theme();
+    let (tint, text) = match tone {
+        Tone::Danger => (theme.danger, theme.danger),
+        Tone::Warning => (theme.warning, theme.foreground),
+    };
+    (
+        theme.background.blend(tint.opacity(0.10)),
+        theme.background.blend(tint.opacity(0.35)),
+        text,
+    )
+}
 
 /// A trailing link-style action on the strip; the spacer copy gets no selector.
 fn action(
@@ -34,7 +120,7 @@ fn action(
     label: &'static str,
     spacer: bool,
     state: &Entity<AppState>,
-    run: fn(&mut AppState, &mut gpui::Context<AppState>),
+    run: Run,
 ) -> gpui::Div {
     let state = state.clone();
     let button = Button::new(id)
@@ -47,28 +133,10 @@ fn action(
     div().flex_none().child(button)
 }
 
-/// The strip itself; `spacer` builds an invisible copy that only takes up its room.
-fn strip(
-    notice: &SaveBlockedNotice,
-    spacer: bool,
-    state: &Entity<AppState>,
-    cx: &App,
-) -> gpui::Div {
-    let theme = cx.theme();
-    let trash = notice.offers_trash.then(|| {
-        action(
-            "save-blocked-show-trash",
-            SHOW_TRASH,
-            spacer,
-            state,
-            |s, cx| s.set_filter(Filter::RecentlyDeleted, cx),
-        )
-    });
-    let repair = notice.offers_repair.then(|| {
-        action("save-blocked-repair", REPAIR, spacer, state, |s, cx| {
-            s.repair_vault_package(cx)
-        })
-    });
+/// One strip; `spacer` builds an invisible copy that only takes up its room.
+fn strip(strip: &Strip, spacer: bool, state: &Entity<AppState>, cx: &App) -> gpui::Div {
+    let (fill, border, text) = colours(strip.tone, cx);
+    let key = strip.message_key;
     ui::h_flex()
         .flex_none()
         .items_center()
@@ -76,49 +144,56 @@ fn strip(
         .px(px(ui::COLUMN_PAD_X))
         .py(px(6.))
         .text_size(crate::theme::scaled(TEXT_SIZE, cx))
-        // The danger tint other danger cards use, made opaque over the window colour so
-        // the column divider beneath does not show through.
-        .bg(theme.background.blend(theme.danger.opacity(0.10)))
+        .bg(fill)
         .border_b_1()
-        .border_color(theme.background.blend(theme.danger.opacity(0.35)))
+        .border_color(border)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_color(theme.danger)
-                .when(!spacer, |d| {
-                    d.debug_selector(|| "save-blocked-message".into())
-                })
-                .child(notice.message.clone()),
+                .text_color(text)
+                .when(!spacer, |d| d.debug_selector(move || key.into()))
+                .child(strip.message.clone()),
         )
-        .children(trash)
-        .children(repair)
+        .children(
+            strip
+                .actions
+                .iter()
+                .map(|&(id, label, run)| action(id, label, spacer, state, run)),
+        )
         .when(spacer, |el| el.invisible())
 }
 
-/// The visible strip: absolutely placed at the top of the detail slot, reaching left
-/// over the list column (`list_width`).
+/// The visible strips: absolutely placed at the top of the detail slot, reaching left
+/// over the list column (`list_width`), stacked save-blocked first.
 pub(super) fn overlay(
     s: &AppState,
     state: &Entity<AppState>,
     list_width: f32,
     cx: &App,
 ) -> Option<gpui::AnyElement> {
-    let notice = s.save_blocked()?;
+    let strips = strips(s);
+    if strips.is_empty() {
+        return None;
+    }
     Some(
-        div()
-            .id("save-blocked-banner")
-            .debug_selector(|| "save-blocked-banner".into())
+        ui::v_flex()
             .absolute()
             .top(super::header_height(cx))
             .left(px(-list_width))
             .right_0()
-            .child(strip(notice, false, state, cx))
+            .children(strips.iter().map(|st| {
+                let banner = st.banner;
+                div()
+                    .id(banner)
+                    .debug_selector(move || banner.into())
+                    .child(strip(st, false, state, cx))
+            }))
             .into_any_element(),
     )
 }
 
-/// Room for the strip in a column: an invisible copy `width` wide, or (`None`) as wide
+/// Room for the strips in a column: invisible copies `width` wide, or (`None`) as wide
 /// as the column plus `reach_left`.
 pub(super) fn spacer(
     s: &AppState,
@@ -128,16 +203,19 @@ pub(super) fn spacer(
     reach_left: f32,
     cx: &App,
 ) -> Option<gpui::AnyElement> {
-    let notice = s.save_blocked()?;
+    let strips = strips(s);
+    if strips.is_empty() {
+        return None;
+    }
     Some(
-        div()
+        ui::v_flex()
             .id(id)
             .flex_none()
             .map(|el| match width {
                 Some(w) => el.w(px(w)),
                 None => el.ml(px(-reach_left)),
             })
-            .child(strip(notice, true, state, cx))
+            .children(strips.iter().map(|st| strip(st, true, state, cx)))
             .into_any_element(),
     )
 }

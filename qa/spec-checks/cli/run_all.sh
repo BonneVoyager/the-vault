@@ -558,7 +558,7 @@ cmp_deps() { # name edge flags "spec list"
   extra=$(comm -13 <(echo "$want" | tr ' ' '\n' | sed '/^$/d') <(echo "$got" | tr ' ' '\n' | sed '/^$/d') | tr '\n' ' ')
   if [ -z "$miss$extra" ]; then ok "$1 $2 dependencies match the spec list"; else bad "$1 $2 dependencies vs spec" "in code, not in spec: ${extra:-none}" "in spec, not in code: ${miss:-none}"; fi
 }
-cmp_deps vault-core normal "--features kdbx" "argon2 chacha20poly1305 hkdf sha2 rand zeroize secrecy ciborium serde uuid totp-rs unicode-normalization thiserror csv zip serde_json zxcvbn keepass"
+cmp_deps vault-core normal "" "argon2 chacha20poly1305 hkdf sha2 rand zeroize secrecy ciborium serde uuid totp-rs unicode-normalization thiserror csv zip serde_json zxcvbn"
 cmp_deps vault-sync normal "" "vault-core notify notify-debouncer-full rustix blake3 crossbeam-channel rand unicode-normalization zeroize thiserror tracing"
 (cd "$ROOT" && cargo tree -q --offline -p vault-sync -e dev --depth 1 --prefix none 2>/dev/null) | grep -q '^tempfile' && ok "vault-sync: tempfile is a dev dependency" || bad "vault-sync tempfile dev-only" "not found in dev edges"
 # 04 line 5 as corrected 2026-11-27 (bug hunt L2)
@@ -877,6 +877,31 @@ grep -qi "backup" "$T/e" && ok "planted backups file: add reports it on stderr" 
 [ "$(cat "$VAULT_FILE/backups")" = planted ] && ok "planted backups file left in place by the CLI" || bad "CLI touched the planted backups file" ""
 echo "INFO planted backups file: add rc $rc saved $saved; stderr $(sed "s|$T|<tmp>|g" "$T/e" | head -2 | tr '\n' '|')"
 export VAULT_FILE="$T/main.vault"
+
+# ---- exit code with stderr a closed pipe (2026-11-29) ------------------------------------------
+# Security review 2026-11-28 L-43: "The CLI exits 0 on any failure when stderr is a closed pipe";
+# fix "ignore the write error on stderr and keep the real exit code". No spec sentence states it;
+# the CLI contract (00-overview vault-cli line) is that a failure gives a non-zero exit code. Each
+# failing command runs with stdout to /dev/null and stderr into a pipe whose reader has already
+# exited (the 0.3 s sleep lets `true` close it first); its exit code must equal the control run
+# with stderr to /dev/null, and be non-zero.
+closed_stderr_rc() {
+  local f="$T/closed-rc"
+  rm -f "$f"
+  { sleep 0.3; "$@" >/dev/null; echo $? >"$f"; } 2>&1 | true
+  cat "$f" 2>/dev/null || echo missing
+}
+check_closed_stderr() {
+  local label="$1"; shift
+  "$@" >/dev/null 2>/dev/null; local ctl=$?
+  local got; got=$(closed_stderr_rc "$@")
+  if [ "$ctl" -ne 0 ] && [ "$got" = "$ctl" ]; then ok "closed stderr keeps the exit code: $label ($got)"
+  else bad "closed stderr keeps the exit code: $label" "control rc=$ctl, closed-pipe rc=$got"; fi
+}
+check_closed_stderr "wrong password" env CLOSEDPW="not-the-Right-one-99" "$V" --password-env CLOSEDPW list
+check_closed_stderr "missing item" "$V" --password-env MPW get "no-such-item-$$"
+check_closed_stderr "export into a missing folder" "$V" --password-env MPW export --out "$T/no-such-dir/x.csv" --yes
+check_closed_stderr "nonexistent vault" "$V" --vault "$T/never.vault" --password-env MPW list
 
 echo
 echo "CLI checks: $PASS passed, $FAIL failed"

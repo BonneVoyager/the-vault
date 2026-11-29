@@ -105,30 +105,49 @@ else
 fi
 ents="$tmp/entitlements.plist"
 
-# Extract entitlements. Newer macOS emits plain XML for ':-'; fall back to '--xml'.
-# A codesign failure is fatal; only exit 0 with empty output means "no entitlements".
+# Extract entitlements with the supported form only (never the ':-' prefix form, which codesign
+# says will stop working). Fail closed (review L-46): a codesign failure or output that does not
+# parse is a FAILED check. Only a successful run that prints nothing means "no entitlements".
 rc=0
-codesign -d --entitlements :- "$APP" > "$tmp/raw" 2> "$tmp/err" || rc=$?
-if [[ $rc -eq 0 ]] && { [[ ! -s "$tmp/raw" ]] || plutil -lint "$tmp/raw" > /dev/null 2>&1; }; then
-  :
-else
-  rc=0
-  codesign -d --entitlements - --xml "$APP" > "$tmp/raw" 2> "$tmp/err" || rc=$?
-  if [[ $rc -ne 0 ]]; then
-    cat "$tmp/err" >&2
-    echo "FAIL: codesign could not read entitlements of $APP (exit $rc)" >&2
-    exit 1
-  fi
-  if [[ -s "$tmp/raw" ]] && ! plutil -lint "$tmp/raw" > /dev/null 2>&1; then
-    echo "FAIL: could not parse entitlements of $APP" >&2
-    exit 1
-  fi
+codesign -d --entitlements - --xml "$APP" > "$tmp/raw" 2> "$tmp/err" || rc=$?
+if [[ $rc -ne 0 ]]; then
+  cat "$tmp/err" >&2
+  echo "FAIL: codesign could not read entitlements of $APP (exit $rc)" >&2
+  exit 1
+fi
+if [[ -s "$tmp/raw" ]] && ! plutil -lint "$tmp/raw" > /dev/null 2>&1; then
+  echo "FAIL: could not parse entitlements of $APP" >&2
+  exit 1
 fi
 if [[ -s "$tmp/raw" ]]; then
   cp "$tmp/raw" "$ents"
 else
   printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict/></plist>\n' > "$ents"
 fi
+
+# Independent deny-list (spec 04 section 7 step 3b, review L-46): these keys must never be
+# present and true in the signed app, whatever the expected file says. Runs before the equality
+# check so a bad key in entitlements.plist itself cannot ship with a passing check.
+FORBIDDEN=(
+  com.apple.security.get-task-allow
+  com.apple.security.cs.disable-library-validation
+  com.apple.security.cs.allow-dyld-environment-variables
+  com.apple.security.cs.allow-unsigned-executable-memory
+  com.apple.security.cs.disable-executable-page-protection
+  com.apple.security.cs.allow-jit
+  com.apple.security.cs.debugger
+)
+for key in "${FORBIDDEN[@]}"; do
+  # PlistBuddy (':' separates paths, so the dots in the key are safe; plutil -extract would
+  # split on them) exits non-zero when the key is absent; any present value other than false fails.
+  if val="$(/usr/libexec/PlistBuddy -c "Print :$key" "$ents" 2> /dev/null)"; then
+    if [[ "$val" != "false" ]]; then
+      echo "FAIL: $APP carries forbidden entitlement $key ($val); refusing to package." >&2
+      exit 1
+    fi
+  fi
+done
+echo "OK: no forbidden entitlement present"
 
 # Normalise both through plutil (XML, sorted keys, comments and whitespace dropped), then
 # require equality: any added, missing or changed entitlement fails.

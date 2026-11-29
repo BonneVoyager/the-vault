@@ -1,5 +1,5 @@
 //! Field icons (2026-11-07): 01 §4 `Field.icon`, 01 §9 fixture `v2-field-icon.vault`, 02 `Field.icon`,
-//! 03 §5 field merge, 05 §2.3 "Field icons" ("Not carried by CSV/1PUX/KDBX import or export; no CLI
+//! 03 §5 field merge, 05 §2.3 "Field icons" ("Not carried by CSV/1PUX import or export; no CLI
 //! flag"). Added 2026-11-08, written from the specs before reading the source.
 use secrecy::ExposeSecret;
 use spec_checks::dev::*;
@@ -485,27 +485,6 @@ fn fi08_v1_file_and_upgrade() {
     );
 }
 
-fn kdbx_db() -> Vec<u8> {
-    let mut db = keepass::Database::new();
-    db.config.kdf_config = keepass::config::KdfConfig::Argon2 {
-        iterations: 1,
-        memory: 1 << 20,
-        parallelism: 1,
-        version: ::argon2_rs::Version::Version13,
-    };
-    {
-        let mut root = db.root_mut();
-        let mut e = root.add_entry();
-        e.set_unprotected("Title", "Kp");
-        e.set_unprotected("UserName", "alice");
-        e.set_protected("Password", "kp-secret");
-        e.set_protected("PIN", "1234");
-    }
-    let mut out = vec![];
-    db.save(&mut out, keepass::DatabaseKey::new().with_password("k"))
-        .unwrap();
-    out
-}
 fn onepux() -> Vec<u8> {
     use std::io::Write;
     let data = br#"{"accounts":[{"attrs":{"name":"a"},"vaults":[{"attrs":{"name":"v"},"items":[
@@ -528,7 +507,7 @@ fn onepux() -> Vec<u8> {
     buf.into_inner()
 }
 
-/// 05 §2.3 "Not carried by CSV/1PUX/KDBX import or export": CSV export holds no icon name; every
+/// 05 §2.3 "Not carried by CSV/1PUX import or export": CSV export holds no icon name; every
 /// imported field has no icon.
 #[test]
 fn fi09_import_export_never_carry_icon() {
@@ -561,12 +540,6 @@ fn fi09_import_export_never_carry_icon() {
         back.iter()
             .flat_map(|i| &i.fields)
             .all(|f| f.icon.is_none())
-    );
-    let kp = import_kdbx(&kdbx_db(), &pw("k"), None, dev, 2000).unwrap();
-    assert!(!kp.is_empty());
-    assert!(
-        kp.iter().flat_map(|i| &i.fields).all(|f| f.icon.is_none()),
-        "KDBX"
     );
     match import_1pux(&onepux(), dev, 2000) {
         Ok(items) => {

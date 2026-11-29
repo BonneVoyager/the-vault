@@ -11,7 +11,6 @@ rust-version.workspace = true
 # Off by default. Feature unification may compile it into the app; the app and CLI must still
 # never obtain the raw bytes (the handle exposes none).
 sync = []
-kdbx = ["dep:keepass"]
 
 [dependencies]
 # Argon2id KEK derivation (01 §2). `alloc` for hash_password_into; `zeroize` wipes memory blocks.
@@ -47,11 +46,8 @@ zxcvbn = { version = "^3.1.1", default-features = false }
 zip = { version = "^9.6.1", default-features = false, features = ["deflate"] }
 # Parses the `export.data` JSON inside a 1PUX archive.
 serde_json = "^1.0.128"
-# KDBX 3/4 decryption and parsing for optional KeePass import.
-keepass = { version = "^0.17.0", optional = true, default-features = false }
 
 [dev-dependencies]
-keepass = { version = "^0.17.0", default-features = false, features = ["save_kdbx4"] }
 zip = { version = "^9.6.1", default-features = false, features = ["deflate"] }
 # Property tests of the merge laws (tests/merge_props.rs).
 proptest = "^1.12.0"

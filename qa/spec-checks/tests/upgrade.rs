@@ -25,19 +25,23 @@ fn field_ids(v: &UnlockedVault) -> Vec<(Uuid, Vec<Uuid>)> {
     x.sort();
     x
 }
-/// v1 file with an opaque slot spliced in (unstamped base, so the splice is legitimate, see f15),
-/// then unlocked, given an item and an enclave slot.
+/// v1 file with an opaque slot spliced in, then unlocked, given an item and an enclave slot.
+/// Re-based 2026-11-28 (01 §2 exception, security review 2026-11-28 follow-up to L-26/L-27): an
+/// unstamped pre-v3 header loses its opaque slots at unlock, so the splice goes into the stamped
+/// v1-stamped.vault, re-sealed so the v1.1 header digest covers it, where the slot is kept and
+/// only `upgrade_format` drops it.
 fn v1_with_extra_slots() -> (UnlockedVault, Uuid, SecretVec<u8>) {
-    let raw = split(&fixture("v1-empty.vault"));
-    let mut h = raw.header.clone();
-    if let Some(Value::Array(s)) = get_mut(&mut h, "slots") {
-        s.push(map(vec![
-            ("id", Value::Bytes(vec![0xAB; 16])),
-            ("kind", t("hwkey")),
-            ("zz", i(1)),
-        ]));
-    }
-    let f = join(raw.version, &h, &raw.body);
+    let base = fixture("v1-stamped.vault");
+    assert!(get(&split(&base).header, "slots_modified_at").is_some());
+    let f = w1129::reseal(&base, FPW, |h| {
+        if let Some(Value::Array(s)) = get_mut(h, "slots") {
+            s.push(map(vec![
+                ("id", Value::Bytes(vec![0xAB; 16])),
+                ("kind", t("hwkey")),
+                ("zz", i(1)),
+            ]));
+        }
+    });
     let mut v = LockedVault::parse(&f).unwrap().unlock(&pw(FPW)).unwrap();
     let dev = v.device_id();
     let mut it = Item::new("acct", dev, 1_000);

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use crossbeam_channel::Receiver;
 use tempfile::TempDir;
-use vault_core::{Item, KdfParams, LockedVault, SecretString, Uuid};
+use vault_core::{Item, KdfParams, LockedVault, SecretString, UnlockedVault, Uuid};
 use vault_sync::{
     BackupKind, CloudError, CloudHooks, LockOutcome, NoopHooks, SyncError, SyncEvent, SyncedVault,
     VAULT_FILE_NAME,
@@ -36,6 +36,22 @@ fn setup_named(name: &str) -> (TempDir, PathBuf, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    (dir, path, v)
+}
+
+/// [`setup_named`], but the vault is created (header and slot stamps) on 2019-01-01, so a
+/// snapshot planted under a later past name is not newer than its name (L-30 holder rule).
+fn setup_past(name: &str) -> (TempDir, PathBuf, SyncedVault) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("{name}.vault"));
+    fs::create_dir(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let device = Uuid::from_u128(0xD0D0);
+    let vault =
+        UnlockedVault::create_with_created_at(&pw(), KdfParams::for_tests(), device, 1_546_300_800);
+    fs::write(bin(&path), vault.serialize()).unwrap();
+    let mut v = SyncedVault::open(&path, device, Arc::new(NoopHooks)).unwrap();
+    v.unlock(&pw()).unwrap();
     (dir, path, v)
 }
 
@@ -313,7 +329,7 @@ fn conflict_files_are_listed_and_unknown_files_ignored() {
 
 #[test]
 fn retention_runs_after_a_snapshot() {
-    let (dir, path, mut v) = setup();
+    let (dir, path, mut v) = setup_past("test");
     let b = backups_dir(dir.path());
     fs::create_dir(&b).unwrap();
     // Two old snapshots in the same month beyond the weekly window: only the newer survives.
@@ -782,7 +798,7 @@ fn restore_of_a_clean_vault_writes_no_unsaved_backup() {
 /// them, and still lists a real conflict copy as a conflict.
 #[test]
 fn a_vault_named_conflict_manages_its_snapshots() {
-    let (dir, path, mut v) = setup_named("conflict");
+    let (dir, path, mut v) = setup_past("conflict");
     let b = dir.path().join("conflict.vault").join("backups");
     let rx = v.subscribe();
     insert_item(&mut v, "a");
@@ -805,9 +821,9 @@ fn a_vault_named_conflict_manages_its_snapshots() {
 
     // Retention: two old snapshots in one month beyond the weekly window, a real conflict
     // copy of this package, and a same-second `-2` snapshot.
-    let old_a = b.join("conflict-2020-01-05T00-00-00Z.vault.bin");
-    let old_b = b.join("conflict-2020-01-20T00-00-00Z.vault.bin");
-    let old_b2 = b.join("conflict-2020-01-20T00-00-00Z-2.vault.bin");
+    let old_a = b.join("conflict-2024-01-05T00-00-00Z.vault.bin");
+    let old_b = b.join("conflict-2024-01-20T00-00-00Z.vault.bin");
+    let old_b2 = b.join("conflict-2024-01-20T00-00-00Z-2.vault.bin");
     let bytes = fs::read(bin(&path)).unwrap();
     for p in [&old_a, &old_b, &old_b2] {
         fs::write(p, &bytes).unwrap();
@@ -941,13 +957,14 @@ fn copied_header_plant_does_not_evict_a_genuine_snapshot() {
 
 #[test]
 fn locked_retention_deletes_nothing() {
-    let (dir, path, mut v) = setup();
+    let (dir, path, mut v) = setup_past("test");
     insert_item(&mut v, "a");
     v.save().unwrap();
     let b = backups_dir(dir.path());
     let bytes = fs::read(bin(&path)).unwrap();
-    let older = b.join("test-2020-01-05T00-00-00Z.vault.bin");
-    let newer = b.join("test-2020-01-20T00-00-00Z.vault.bin");
+    // Named after the item's stamp (NOW, 2023-11-14): a holder may not be newer than its name.
+    let older = b.join("test-2024-01-05T00-00-00Z.vault.bin");
+    let newer = b.join("test-2024-01-20T00-00-00Z.vault.bin");
     for p in [&older, &newer] {
         fs::write(p, &bytes).unwrap();
     }

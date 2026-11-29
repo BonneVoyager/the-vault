@@ -27,19 +27,15 @@ fn name_for(prefix: &str, t: SystemTime) -> String {
     )
 }
 
+/// Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): the 200 planted
+/// snapshots are the vault as it was at their names (created 420 days ago, `dev::Past`); copies
+/// of the current file under past names are newer than their names and displace nothing.
 #[test]
 fn r01_retention_buckets() {
     let d = tempdir();
     let pkg = d.path().join("rt.vault");
-    let mut a = Dev::create(&pkg);
-    a.add_login("x", now_ms());
-    a.s.save().unwrap();
-    let bytes = std::fs::read(pkg.join("vault.bin")).unwrap();
-    let bd = pkg.join("backups");
-    for f in ls(&bd) {
-        std::fs::remove_file(bd.join(f)).unwrap();
-    }
     let now = SystemTime::now();
+    let now_s = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
     let mut ages = vec![];
     // 200 snapshots spread over 400 days, denser recently
     for i in 0..200u64 {
@@ -49,9 +45,32 @@ fn r01_retention_buckets() {
             24 + (i - 30) * 9_600 / 170
         };
         ages.push(age_h);
+    }
+    let mut past = Past::new(now_s - 420 * 86_400);
+    let mut files = vec![];
+    let mut by_age: Vec<u64> = ages.clone();
+    by_age.sort_unstable_by(|a, b| b.cmp(a));
+    by_age.dedup();
+    for &h in &by_age {
+        let t = now_s - (h * 3600 + 30);
+        files.push((h, past.at(t)));
+    }
+    past.at(now_s);
+    let mut a = past.install(&pkg);
+    a.add_login("x", now_ms());
+    a.s.save().unwrap();
+    let bytes = std::fs::read(pkg.join("vault.bin")).unwrap();
+    let bd = pkg.join("backups");
+    for f in ls(&bd) {
+        std::fs::remove_file(bd.join(f)).unwrap();
+    }
+    for (h, file) in &files {
         std::fs::write(
-            bd.join(name_for("rt", now - Duration::from_secs(age_h * 3600 + 30))),
-            &bytes,
+            bd.join(name_for(
+                "rt",
+                UNIX_EPOCH + Duration::from_secs(now_s - (h * 3600 + 30)),
+            )),
+            file,
         )
         .unwrap();
     }
@@ -67,7 +86,12 @@ fn r01_retention_buckets() {
     let kept: Vec<u64> = ages
         .iter()
         .copied()
-        .filter(|h| after.contains(&name_for("rt", now - Duration::from_secs(h * 3600 + 30))))
+        .filter(|h| {
+            after.contains(&name_for(
+                "rt",
+                UNIX_EPOCH + Duration::from_secs(now_s - (h * 3600 + 30)),
+            ))
+        })
         .collect();
     let within_24h_total = ages.iter().filter(|h| **h < 24).count();
     let within_24h_kept = kept.iter().filter(|h| **h < 24).count();
@@ -108,4 +132,130 @@ fn r01_retention_buckets() {
         "kept {} of 200: 24h={within_24h_kept} days={days_bucket} weeks={weeks} months={months}",
         kept.len()
     );
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Plant {
+    Nothing,
+    Stale,
+    Current,
+}
+
+/// Two genuine snapshots on each of four past days (06:00 and 12:00 UTC, each the vault as it was
+/// then), the vault edited now, and `plant` written at 23:59:59 of each of those days; one
+/// retention pass. Returns which genuine snapshots and plants survive.
+fn daily_plants(plant: Plant) -> (Vec<bool>, Vec<bool>) {
+    const DAY: u64 = 86_400;
+    let d = tempdir();
+    let pkg = d.path().join("pl.vault");
+    let now_s = now_secs();
+    let today = now_s / DAY * DAY;
+    let mut past = Past::new(today - 10 * DAY);
+    let stale = past.at(today - 6 * DAY);
+    let mut genuine = vec![];
+    for days_ago in [5u64, 4, 3, 2] {
+        for hour in [6u64, 12] {
+            let at = today - days_ago * DAY + hour * 3600;
+            genuine.push((
+                name_for("pl", UNIX_EPOCH + Duration::from_secs(at)),
+                past.at(at),
+            ));
+        }
+    }
+    let current = past.at(now_s);
+    let mut a = past.install(&pkg);
+    let bd = pkg.join("backups");
+    for f in ls(&bd) {
+        std::fs::remove_file(bd.join(f)).unwrap();
+    }
+    for (n, b) in &genuine {
+        std::fs::write(bd.join(n), b).unwrap();
+    }
+    let mut plants = vec![];
+    if plant != Plant::Nothing {
+        for days_ago in [5u64, 4, 3, 2] {
+            let n = name_for(
+                "pl",
+                UNIX_EPOCH + Duration::from_secs(today - (days_ago - 1) * DAY - 1),
+            );
+            let b = if plant == Plant::Stale {
+                &stale
+            } else {
+                &current
+            };
+            std::fs::write(bd.join(&n), b).unwrap();
+            plants.push(n);
+        }
+    }
+    a.s.backup_now().unwrap();
+    let after = ls(&bd);
+    (
+        genuine.iter().map(|(n, _)| after.contains(n)).collect(),
+        plants.iter().map(|n| after.contains(n)).collect(),
+    )
+}
+
+/// 03 §4 (security review 2026-11-28 L-30): "Deleting a snapshot S requires every snapshot that
+/// displaces it ... to pass three tests ...: it is not newer than its own name says (its
+/// authenticated newest item stamp and slots stamp are no later than the time in its file name
+/// plus one day ...); it is not older than S ...; and it authenticates". Control: genuine
+/// snapshots alone prune to one per day (the 12:00 one holds). An authentic stale copy, and a
+/// copy of the current file, planted at 23:59:59 of each day, evict nothing and stay.
+#[test]
+fn rt02_planted_authentic_copies_evict_nothing() {
+    let (control, _) = daily_plants(Plant::Nothing);
+    assert_eq!(
+        control,
+        [false, true, false, true, false, true, false, true],
+        "control: one genuine snapshot per day"
+    );
+    for plant in [Plant::Stale, Plant::Current] {
+        let (genuine, plants) = daily_plants(plant);
+        assert!(
+            genuine.iter().all(|k| *k),
+            "{plant:?} copies under past names evicted genuine snapshots: {genuine:?}"
+        );
+        assert!(
+            plants.iter().all(|k| *k),
+            "{plant:?} plants deleted: {plants:?}"
+        );
+    }
+}
+
+/// 03 §4 (security review 2026-11-28 L-27): "A snapshot this session wrote counts as validated for
+/// the hourly rule and for retention while its file is unchanged ..., and the time of the newest
+/// one feeds the hourly rule directly, so a file whose header exceeds the 16 KiB check cannot make
+/// every save write another snapshot". A version 3 vault with 20 000 bytes of header ballast
+/// (kept: v3 binds it), empty `backups/`, three saves: one snapshot.
+#[test]
+fn rt03_own_snapshot_with_large_header_counts_for_the_hourly_rule() {
+    let d = tempdir();
+    let pkg = d.path().join("hb.vault");
+    let mut a = Dev::create(&pkg);
+    a.s.edit(|v| {
+        v.header_extras_mut()
+            .push((t("x_ballast"), Value::Bytes(vec![7; 20_000])))
+    })
+    .unwrap();
+    a.s.save().unwrap();
+    let bd = pkg.join("backups");
+    for f in ls(&bd) {
+        std::fs::remove_file(bd.join(f)).unwrap();
+    }
+    for k in 0..3 {
+        a.add_login(&format!("e{k}"), now_ms());
+        a.s.save().unwrap();
+    }
+    let snaps: Vec<String> = ls(&bd)
+        .into_iter()
+        .filter(|n| n.starts_with("hb-") && n.ends_with(".vault.bin"))
+        .collect();
+    let hlen = std::fs::read(primary(&pkg))
+        .map(|b| u32::from_be_bytes([b[6], b[7], b[8], b[9]]))
+        .unwrap();
+    assert!(
+        hlen > 16 * 1024,
+        "header {hlen} bytes: the check needs one past 16 KiB"
+    );
+    assert_eq!(snaps.len(), 1, "three saves within the hour: {snaps:?}");
 }

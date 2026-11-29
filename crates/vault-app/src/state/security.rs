@@ -110,7 +110,7 @@ impl Failure {
 fn vault_error_message(e: &VaultError) -> String {
     match e {
         VaultError::WrongPassword => "The master password is wrong.".into(),
-        other => other.to_string(),
+        other => super::error_text(other),
     }
 }
 

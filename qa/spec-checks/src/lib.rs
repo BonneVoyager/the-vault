@@ -667,6 +667,66 @@ pub mod dev {
                 .unwrap()
         }
     }
+    /// 2026-11-29 (03 §4 retention holder rule, security review 2026-11-28 L-30): a snapshot
+    /// displaces another only if it authenticates, is not newer than its own file name plus one
+    /// day, and is not older than the snapshot it displaces. A vault "created in the past"
+    /// (header and slot stamps at `created_secs`) with one item, whose files are written at
+    /// increasing times, gives genuine snapshots that are plausible under past names (the
+    /// approach of `crates/vault-sync/tests/review_1128.rs`).
+    pub struct Past {
+        pub v: vault_core::UnlockedVault,
+        pub item: uuid::Uuid,
+    }
+    impl Past {
+        pub fn new(created_secs: u64) -> Past {
+            let dev = uuid::Uuid::new_v4();
+            let mut v = vault_core::UnlockedVault::create_with_created_at(
+                &pw(PW),
+                vault_core::KdfParams::for_tests(),
+                dev,
+                created_secs,
+            );
+            let at = created_secs * 1000;
+            let item = v.insert(vault_core::Item::new("x", dev, at), at);
+            Past { v, item }
+        }
+        /// Edits the item at unix second `secs` (call with increasing times) and returns the
+        /// sealed file: its newest item stamp is `secs` (or 1 ms past the previous edit), its
+        /// slots stamp is the creation time, one record.
+        pub fn at(&mut self, secs: u64) -> Vec<u8> {
+            let ms = secs * 1000;
+            self.v
+                .update(self.item, ms, |it| it.title = format!("x{ms}"))
+                .unwrap();
+            self.v.serialize()
+        }
+        /// Adds an item at unix second `secs` (one more record) and returns the sealed file.
+        pub fn add_at(&mut self, title: &str, secs: u64) -> Vec<u8> {
+            let ms = secs * 1000;
+            let dev = self.v.device_id();
+            self.v.insert(vault_core::Item::new(title, dev, ms), ms);
+            self.v.serialize()
+        }
+        /// The current state, sealed again (same stamps, fresh nonces).
+        pub fn file(&self) -> Vec<u8> {
+            self.v.serialize()
+        }
+        /// Writes the current state as `pkg/vault.bin` (package and `backups/` 0700) and opens
+        /// it unlocked.
+        pub fn install(&self, pkg: &Path) -> Dev {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(pkg.join("backups")).unwrap();
+            for d in [pkg.to_path_buf(), pkg.join("backups")] {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            std::fs::write(primary(pkg), self.v.serialize()).unwrap();
+            Dev::open(pkg)
+        }
+    }
+    /// Unix seconds now.
+    pub fn now_secs() -> u64 {
+        now_ms() / 1000
+    }
     pub fn now_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1065,5 +1125,222 @@ pub mod w1127 {
             out.insert(id, (ma, enc(&canon(v.clone())), v));
         }
         out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2026-11-29 additions (security review 2026-11-28 ledger package): re-seal a file after a
+// header edit, keeping every record's unknown keys, so a stamped pre-v3 header (v1.1 digest) or
+// a v3 header (whole-header digest) still matches its manifest.
+// ---------------------------------------------------------------------------
+pub mod w1129 {
+    use super::w1127::{Rec, seal_file};
+    use super::*;
+
+    /// Opens `bytes` with `password` independently, applies `edit` to the header and re-seals
+    /// every record (record and manifest unknown keys kept) under the file's own version.
+    pub fn reseal(bytes: &[u8], password: &str, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let raw = split(bytes);
+        let o = indep::open_file(bytes, password);
+        let n = raw.body.len();
+        let recs: Vec<Rec> = raw.body[..n - 1]
+            .iter()
+            .map(|r| {
+                let id = bytes_of(get(r, "id").unwrap());
+                let (_, ma, plain) = o.items.iter().find(|(i, _, _)| *i == id).unwrap().clone();
+                Rec {
+                    id,
+                    ma,
+                    plain,
+                    extras: indep::record_extras(r, &indep::ITEM_RECORD_KEYS),
+                }
+            })
+            .collect();
+        let mx = indep::record_extras(&raw.body[n - 1], &indep::MANIFEST_RECORD_KEYS);
+        let mut h = raw.header.clone();
+        edit(&mut h);
+        seal_file(raw.version, &canon(h), &o.vault_key, &recs, &mx)
+    }
+
+    /// The text keys of a CBOR map, in order.
+    pub fn keys(v: &Value) -> Vec<String> {
+        match v {
+            Value::Map(e) => e
+                .iter()
+                .map(|(k, _)| k.as_text().unwrap_or("?").to_string())
+                .collect(),
+            _ => vec![],
+        }
+    }
+
+    /// Whether any key of the map `v` starts with `x_` (the fixtures' unknown-key spelling).
+    pub fn has_x_key(v: &Value) -> bool {
+        keys(v).iter().any(|k| k.starts_with("x_"))
+    }
+
+    /// An opaque slot of an unknown kind with one unknown entry (01 §2).
+    pub fn opaque_slot(id: u8) -> Value {
+        Value::Map(vec![
+            (Value::Text("id".into()), Value::Bytes(vec![id; 16])),
+            (Value::Text("kind".into()), Value::Text("hwkey".into())),
+            (
+                Value::Text("zz_extra".into()),
+                Value::Array(vec![Value::Integer(1.into())]),
+            ),
+        ])
+    }
+
+    /// Inserts `slot` at `pos` in the header's slot list.
+    pub fn insert_slot(h: &mut Value, pos: usize, slot: Value) {
+        if let Some(Value::Array(s)) = get_mut(h, "slots") {
+            s.insert(pos, slot);
+        }
+    }
+
+    /// Map entry key that `enc_raw` replaces by raw bytes: `raw_entry(n, bytes)` stands for `n`
+    /// key/value pairs spelled exactly as `bytes` (non-canonical or hostile CBOR).
+    pub const RAW_KEY_PREFIX: &str = "\u{0}raw";
+    pub fn raw_entry(pairs: usize, bytes: &[u8]) -> (Value, Value) {
+        (
+            Value::Text(format!("{RAW_KEY_PREFIX}{pairs}")),
+            Value::Bytes(bytes.to_vec()),
+        )
+    }
+
+    fn head(major: u8, n: u64, out: &mut Vec<u8>) {
+        let m = major << 5;
+        match n {
+            0..=23 => out.push(m | n as u8),
+            24..=0xff => out.extend_from_slice(&[m | 24, n as u8]),
+            0x100..=0xffff => {
+                out.push(m | 25);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            0x1_0000..=0xffff_ffff => {
+                out.push(m | 26);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            _ => {
+                out.push(m | 27);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+    }
+
+    /// CBOR encoder that writes maps and arrays itself (in the given order, no sorting) and
+    /// leaves to ciborium, and expands `raw_entry` placeholders verbatim.
+    pub fn enc_raw(v: &Value) -> Vec<u8> {
+        let mut out = vec![];
+        enc_into(v, &mut out);
+        out
+    }
+    fn enc_into(v: &Value, out: &mut Vec<u8>) {
+        match v {
+            Value::Array(a) => {
+                head(4, a.len() as u64, out);
+                for x in a {
+                    enc_into(x, out);
+                }
+            }
+            Value::Map(e) => {
+                let raw_pairs = |k: &Value| {
+                    k.as_text()
+                        .and_then(|t| t.strip_prefix(RAW_KEY_PREFIX))
+                        .and_then(|n| n.parse::<usize>().ok())
+                };
+                let n: usize = e.iter().map(|(k, _)| raw_pairs(k).unwrap_or(1)).sum();
+                head(5, n as u64, out);
+                for (k, val) in e {
+                    if raw_pairs(k).is_some() {
+                        out.extend_from_slice(&bytes_of(val));
+                    } else {
+                        enc_into(k, out);
+                        enc_into(val, out);
+                    }
+                }
+            }
+            Value::Tag(t, inner) => {
+                head(6, *t, out);
+                enc_into(inner, out);
+            }
+            leaf => out.extend_from_slice(&enc(leaf)),
+        }
+    }
+
+    /// 01 §1 file from raw header bytes and raw body record bytes.
+    pub fn join_raw(version: u16, header: &[u8], records: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"RVLT".to_vec();
+        out.extend_from_slice(&version.to_be_bytes());
+        out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+        out.extend_from_slice(header);
+        head(4, records.len() as u64, &mut out);
+        for r in records {
+            out.extend_from_slice(r);
+        }
+        out
+    }
+
+    /// Like `build_file`, but each item's plaintext is given as raw bytes (sealed verbatim) and
+    /// the header as a Value (its version-dependent digest from the canonical form).
+    pub fn seal_raw_items(
+        version: u16,
+        header: &Value,
+        vault_key: &[u8],
+        items: &[([u8; 16], u64, Vec<u8>)],
+    ) -> Vec<u8> {
+        use rand::RngCore;
+        let header = canon(header.clone());
+        let vault_id = bytes_of(get(&header, "vault_id").unwrap());
+        let item_key = indep::hkdf(vault_key, &vault_id, "vault/item/v1");
+        let manifest_key = indep::hkdf(vault_key, &vault_id, "vault/manifest/v1");
+        let mut body = vec![];
+        let mut pairs: Vec<([u8; 16], u64)> = vec![];
+        for (id, ma, pt) in items {
+            let mut nonce = [0u8; 24];
+            rand::rngs::OsRng.fill_bytes(&mut nonce);
+            let ct = indep::seal(
+                &item_key,
+                &nonce,
+                pt,
+                &indep::item_aad(&vault_id, id, *ma, version),
+            );
+            body.push(canon(map(vec![
+                ("t", t("item")),
+                ("id", Value::Bytes(id.to_vec())),
+                ("modified_at", i(*ma)),
+                ("nonce", Value::Bytes(nonce.to_vec())),
+                ("ct", Value::Bytes(ct)),
+            ])));
+            pairs.push((*id, *ma));
+        }
+        pairs.sort();
+        let man = Value::Array(
+            pairs
+                .iter()
+                .map(|(id, ma)| Value::Array(vec![Value::Bytes(id.to_vec()), i(*ma)]))
+                .collect(),
+        );
+        let digest = indep::header_digest(version, &header);
+        let rd = (version >= indep::BINDING_VERSION).then(|| indep::extras_digest(&[]));
+        let mut nonce = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let ct = indep::seal(
+            &manifest_key,
+            &nonce,
+            &enc(&man),
+            &indep::manifest_aad(
+                &vault_id,
+                items.len() as u32,
+                version,
+                digest.as_deref(),
+                rd.as_deref(),
+            ),
+        );
+        body.push(canon(map(vec![
+            ("t", t("manifest")),
+            ("nonce", Value::Bytes(nonce.to_vec())),
+            ("ct", Value::Bytes(ct)),
+        ])));
+        join(version, &header, &body)
     }
 }

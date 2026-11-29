@@ -32,7 +32,10 @@ impl AppState {
                 self.backup_windows.retain(|h| live.contains(h));
                 self.backup_windows.push(handle);
             }
-            Err(e) => self.show_toast(format!("Could not open the backup: {e}"), cx),
+            Err(e) => self.show_toast(
+                format!("Could not open the backup: {}", super::error_text(&e)),
+                cx,
+            ),
         }
     }
 
@@ -103,7 +106,10 @@ impl AppState {
                 Some(id)
             }
             Err(e) => {
-                self.show_toast(format!("Could not copy the item: {e}"), cx);
+                self.show_toast(
+                    format!("Could not copy the item: {}", super::error_text(&e)),
+                    cx,
+                );
                 None
             }
         }

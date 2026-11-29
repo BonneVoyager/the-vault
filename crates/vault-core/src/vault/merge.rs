@@ -229,6 +229,12 @@ impl UnlockedVault {
     /// header adoption here) drop the others in the same call. Both versions are read
     /// before the header merge, which can raise ours; `other` is never written.
     ///
+    /// Since 2026-11-28 (security review L-26, L-27) the gate is the second line: every
+    /// unlock path drops the plaintext unknown keys of a file below version 3, so a vault
+    /// that came from such a file holds no record-level, manifest-record or header key for
+    /// this function to ignore or drop, and the "below 3 / below 3" case passes none on.
+    /// The gate stays for a vault that reached this state some other way.
+    ///
     /// **Caller contract.** The peer's version is `other`'s header version as passed in.
     /// Callers pass a vault fresh from `unlock` (the on-disk copy, a conflict copy) or
     /// their own live vault, never one they upgraded or merged into first: the version a

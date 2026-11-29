@@ -430,7 +430,7 @@ impl AppState {
                     let mut file = match std::fs::File::open(&path) {
                         Ok(f) => f,
                         Err(e) => {
-                            failed.push((name, e.to_string()));
+                            failed.push((name, super::error_text(&e)));
                             continue;
                         }
                     };
@@ -517,7 +517,7 @@ impl AppState {
         let saved = vault.is_dirty().then(|| vault.save());
         let save_error = match outcome {
             Outcome::Locked => saved.and_then(|r| self.record_save(r)),
-            _ => saved.and_then(Result::err).map(|e| e.to_string()),
+            _ => saved.and_then(Result::err).map(super::error_text),
         };
         // Dropping after a vault switch zeroizes the keys.
         let lock = vault.lock();
@@ -585,7 +585,10 @@ impl AppState {
                 self.schedule_autosave(cx);
             }
             Err(SyncError::AttachmentNotFound { .. }) => self.show_toast(NOT_FOUND, cx),
-            Err(e) => self.show_toast(format!("Could not remove the attachment: {e}"), cx),
+            Err(e) => self.show_toast(
+                format!("Could not remove the attachment: {}", super::error_text(&e)),
+                cx,
+            ),
         }
         cx.notify();
     }
@@ -946,7 +949,10 @@ fn read_error(e: &SyncError) -> String {
         SyncError::AttachmentTampered(_) => {
             "This attachment failed its integrity check and may have been tampered with.".into()
         }
-        other => format!("Could not read the attachment: {other}"),
+        other => format!(
+            "Could not read the attachment: {}",
+            super::error_text(other)
+        ),
     }
 }
 
@@ -957,7 +963,7 @@ fn stream_error(e: &io::Error) -> String {
         .and_then(|inner| inner.downcast_ref::<SyncError>())
     {
         Some(inner) => read_error(inner),
-        None => format!("Could not read the attachment: {e}"),
+        None => format!("Could not read the attachment: {}", super::error_text(e)),
     }
 }
 

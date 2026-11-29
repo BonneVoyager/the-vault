@@ -515,7 +515,7 @@ impl AppState {
                             now,
                         )
                         .map(|id| (id, image))
-                        .map_err(|e| format!("Could not add the image: {e}"))
+                        .map_err(|e| format!("Could not add the image: {}", super::error_text(&e)))
                 });
                 (vault, store, result)
             },

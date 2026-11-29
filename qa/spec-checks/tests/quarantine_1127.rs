@@ -54,6 +54,9 @@ fn quarantine(pkg: &Path, att: uuid::Uuid, suffix: &str) -> Vec<u8> {
 /// 03 §1.1 Restore: "a quarantined blob whose id the unlocked vault references ... is moved back
 /// ... after every unlock ..., and by `attachment_state` / `open_attachment` before they would
 /// report the blob missing."
+/// Re-expected 2026-11-28 (03 §1.1 "`attachment_state` only reports and never rescues", owner
+/// decision with security review 2026-11-28 L-31): `attachment_state` reads Missing and moves
+/// nothing; `open_attachment` still moves the blob back.
 #[test]
 fn qa01_restore_on_unlock_state_and_open() {
     let data = b"attachment payload 1127".repeat(1000);
@@ -75,13 +78,23 @@ fn qa01_restore_on_unlock_state_and_open() {
             bad.push("content after unlock restore".into());
         }
     }
-    // by attachment_state, without a lock cycle
+    // attachment_state, without a lock cycle: reports only
     {
-        let (_d, pkg, a, _item, att) = with_attachment("q2", &data);
+        let (_d, pkg, a, item, att) = with_attachment("q2", &data);
         quarantine(&pkg, att, "");
         let s = a.s.attachment_state(att);
-        if format!("{s:?}") != "Present" || !blob(&pkg, att).exists() {
-            bad.push(format!("attachment_state did not restore: {s:?}"));
+        if format!("{s:?}") != "Missing" || blob(&pkg, att).exists() {
+            bad.push(format!(
+                "attachment_state must only report: {s:?}, in attachments/ {}",
+                blob(&pkg, att).exists()
+            ));
+        }
+        if read_att(&a, item, att).as_deref() != Some(&data[..]) || !blob(&pkg, att).exists() {
+            bad.push("open_attachment after attachment_state did not restore".into());
+        }
+        let s = a.s.attachment_state(att);
+        if format!("{s:?}") != "Present" {
+            bad.push(format!("after the open_attachment restore: {s:?}"));
         }
     }
     // by open_attachment
@@ -98,6 +111,9 @@ fn qa01_restore_on_unlock_state_and_open() {
 /// 03 §1.1: "Per id the lowest copy number whose size equals the sealed length implied by the
 /// reference is taken; a wrong-sized copy is never restored"; "a blob already in `attachments/`
 /// wins and the quarantined copy expires".
+/// Re-expected 2026-11-28 (03 §1.1, security review 2026-11-28 L-31): copies of the right size
+/// are tried in copy-number order and the first that authenticates is moved back (here still the
+/// `.2` copy); the restore is driven by `open_attachment`, since `attachment_state` only reports.
 #[test]
 fn qa02_copy_selection_and_existing_blob_wins() {
     let data = b"second payload".repeat(5000);
@@ -114,6 +130,7 @@ fn qa02_copy_selection_and_existing_blob_wins() {
         let mut forged = sealed.clone();
         forged[100] ^= 1;
         std::fs::write(q.join(format!("{h}.bin.3")), &forged).unwrap();
+        let opened = read_att(&a, item, att);
         let s = a.s.attachment_state(att);
         let restored = std::fs::read(blob(&pkg, att)).ok();
         if restored.as_deref() != Some(&sealed[..]) {
@@ -127,7 +144,7 @@ fn qa02_copy_selection_and_existing_blob_wins() {
                 ls(&q)
             ));
         }
-        if read_att(&a, item, att).as_deref() != Some(&data[..]) {
+        if opened.as_deref() != Some(&data[..]) {
             bad.push("content after selection".into());
         }
     }
@@ -192,4 +209,69 @@ fn qa04_fresh_orphan_stays() {
         "fresh orphan moved or deleted; attachments {:?}",
         ls(&pkg.join("attachments"))
     );
+}
+
+/// 03 §1.1 (security review 2026-11-28 L-31): "Per id the copies whose size equals the sealed
+/// length implied by the reference are tried in copy-number order and the first that
+/// authenticates against the reference ... is moved back; one that fails stays in quarantine";
+/// "`attachment_state` only reports and never rescues". A right-sized forged copy at the lowest
+/// copy number and the authentic one at `.1`: `attachment_state` moves nothing; an unlock restores
+/// `.1`; the forged copy stays in quarantine. With only a forged copy, nothing is ever restored.
+#[test]
+fn qa05_quarantine_restore_authenticates() {
+    let data = b"authenticated restore 1128".repeat(2000);
+    let mut bad = vec![];
+    {
+        let (_d, pkg, mut a, item, att) = with_attachment("q8", &data);
+        let sealed = quarantine(&pkg, att, ".1");
+        let q = qdir(&pkg);
+        let h = att.simple().to_string();
+        let mut forged = sealed.clone();
+        let mid = forged.len() / 2;
+        forged[mid] ^= 0x40;
+        std::fs::write(q.join(format!("{h}.bin")), &forged).unwrap();
+        let s = a.s.attachment_state(att);
+        if format!("{s:?}") != "Missing" || blob(&pkg, att).exists() {
+            bad.push(format!("attachment_state rescued: {s:?}"));
+        }
+        let _ = a.s.lock();
+        a.s.unlock(&pw(PW)).unwrap();
+        match std::fs::read(blob(&pkg, att)).ok() {
+            Some(r) if r == sealed => {}
+            Some(r) if r == forged => bad.push("the forged right-sized copy was restored".into()),
+            other => bad.push(format!(
+                "authentic .1 copy not restored at unlock: {:?}; orphaned {:?}",
+                other.map(|r| r.len()),
+                ls(&q)
+            )),
+        }
+        if !q.join(format!("{h}.bin")).exists() {
+            bad.push(format!("the forged copy left quarantine: {:?}", ls(&q)));
+        }
+        if read_att(&a, item, att).as_deref() != Some(&data[..]) {
+            bad.push("content after the authenticated restore".into());
+        }
+    }
+    {
+        let (_d, pkg, mut a, item, att) = with_attachment("q9", &data);
+        let sealed = quarantine(&pkg, att, "");
+        let q = qdir(&pkg);
+        let mut forged = sealed.clone();
+        forged[40] ^= 1;
+        std::fs::write(q.join(format!("{}.bin", att.simple())), &forged).unwrap();
+        let _ = a.s.lock();
+        a.s.unlock(&pw(PW)).unwrap();
+        let _ = read_att(&a, item, att);
+        let s = a.s.attachment_state(att);
+        if blob(&pkg, att).exists() || format!("{s:?}") != "Missing" {
+            bad.push(format!(
+                "only a forged copy: restored {} state {s:?}",
+                blob(&pkg, att).exists()
+            ));
+        }
+        if !q.join(format!("{}.bin", att.simple())).exists() {
+            bad.push("only a forged copy: it left quarantine".into());
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

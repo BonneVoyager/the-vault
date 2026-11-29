@@ -5,8 +5,9 @@
 //! Two or three devices start from files that hold the same items with different
 //! record-level keys, different `created_at`, one item possibly missing, and a mix of
 //! format versions. A version 1 start carries keys named `evil`, planted in the plaintext
-//! (nothing binds them); a version 3 start carries keys named `x`, written by a holder of
-//! the vault key (the manifest binds them). A random script of edits, content-free
+//! (nothing binds them; since 2026-11-28 the unlock drops them, so a device that starts
+//! from such a file holds none); a version 3 start carries keys named `x`, written by a
+//! holder of the vault key (the manifest binds them). A random script of edits, content-free
 //! restamps, deletes, strips, recoveries, upgrades and merges runs on skewed clocks, then
 //! full rounds of pairwise merges. Every merge reads the peer from its file and is checked
 //! for:
@@ -16,18 +17,21 @@
 //! - no item stamp decreases;
 //! - the gate: a peer below version 3 never changes our record-level keys, and an item
 //!   only it holds arrives without keys in a version 3 vault;
-//! - **no unbound key is ever bound**: no version 3 file, however it came about (upgrade,
-//!   a merge that adopted a version 3 header, any later merge or save), carries an `evil`
-//!   key on a record, in the header's top level, in the kdf map, in a slot map or in the
-//!   manifest record (a version 1 start has one at each), and its manifest has a digest
-//!   for exactly the records that carry keys;
+//! - **no unbound key is ever bound, or even written**: no version 3 file, however it came
+//!   about (upgrade, a merge that adopted a version 3 header, any later merge or save),
+//!   carries an `evil` key on a record, in the header's top level, in the kdf map, in a
+//!   slot map or in the manifest record (a version 1 start has one at each), and its
+//!   manifest has a digest for exactly the records that carry keys; and a file saved below
+//!   version 3 carries no unknown plaintext key at any of those sites (before 2026-11-28
+//!   it kept every one it had read);
 //! - guarantee 6 against both inputs: with either input's record spliced over the saved
 //!   one the file is `Tampered`, unless that record *is* the saved one (in a file below 3
 //!   the unbound keys do not count). The one exception is the documented shared pair: a
 //!   result equal to ours keeps our pair even if the peer used it for other content.
 //!
 //! After N rounds the N devices are at a fixpoint (a further round changes nothing) with
-//! equal items, and equal record-level keys whenever the fleet ended on version 3.
+//! equal items and equal record-level keys, whatever version the fleet ended on (below
+//! version 3 that is "none"; before 2026-11-28 each such device kept its own).
 //!
 //! The starting files are built once per shape and cached (the build runs Argon2; the test
 //! itself only does for the occasional `upgrade_format` step). `VAULT_PROPTEST_CASES`
@@ -118,32 +122,44 @@ fn start_file(mut start: Start) -> Vec<u8> {
             if start.has_second {
                 v.insert(base_item(1), 1_000);
             }
+            let keys_of = |i: u8, sets: [&'static [(&'static str, u64)]; 3]| {
+                sets[usize::from(start.keys[usize::from(i)])]
+            };
             if start.v3 {
                 v.upgrade_format(&pw(), 5_000).unwrap();
+                for i in 0..=u8::from(start.has_second) {
+                    v = with_record_keys(&v, item_id(i), keys_of(i, BOUND), dev_id(0));
+                }
+                return v.serialize();
             }
-            let keysets = if start.v3 { BOUND } else { UNBOUND };
-            for i in 0..=u8::from(start.has_second) {
-                let keys = keysets[usize::from(start.keys[usize::from(i)])];
-                v = with_record_keys(&v, item_id(i), keys, dev_id(0));
-            }
-            let bytes = v.serialize();
-            if start.v3 {
-                return bytes;
-            }
-            // Planted keys at the other plaintext sites too. Version 1 binds neither the
-            // header's top-level unknown keys nor the manifest record's. The kdf and slot
-            // maps of this (already saved, hence stamped) file are under the v1.1 digest,
-            // so they are written the way a blind first save binds planted keys: by a
-            // key holder.
+            // Version 1: planted keys at every plaintext site of the saved file (an open
+            // vault holds none, so each is an edit of the bytes). Version 1 binds neither
+            // the record-level keys, nor the header's top-level ones, nor the manifest
+            // record's. The kdf and slot maps of this (already saved, hence stamped) file
+            // are under the v1.1 digest, so they are written the way a build before
+            // 2026-11-28 bound planted keys with its blind first save: by a key holder.
             let evil = || (Value::Text("evil".into()), Value::Integer(1.into()));
-            rewrite_with_key(&bytes, |f| {
+            let bytes = rewrite_with_key(&v.serialize(), |f| {
+                for i in 0..=u8::from(start.has_second) {
+                    let rec = f.items.iter_mut().find(|r| r.id == item_id(i)).unwrap();
+                    let keys = keys_of(i, UNBOUND).iter();
+                    rec.extras = keys
+                        .map(|(k, n)| (Value::Text((*k).to_owned()), Value::Integer((*n).into())))
+                        .collect();
+                }
                 f.header.extras.push(evil());
                 f.manifest.extras.push(evil());
                 f.header.kdf_extras.push(evil());
                 for slot in f.header.slots.iter_mut().filter_map(|s| s.as_key_mut()) {
                     slot.extras.push(evil());
                 }
-            })
+            });
+            let planted = VaultFile::parse(&bytes).unwrap();
+            for i in 0..=u8::from(start.has_second) {
+                let rec = planted.items.iter().find(|r| r.id == item_id(i)).unwrap();
+                assert_eq!(rec.extras.len(), keys_of(i, UNBOUND).len(), "start file");
+            }
+            bytes
         })
         .clone()
 }
@@ -246,10 +262,23 @@ fn no_stamp_decreased(
 
 /// Invariant C: a version 3 file vouches for no key that a pre-3 file carried. The planted
 /// keys are the ones named `evil`; the manifest must hold a digest for exactly the records
-/// that carry keys, so nothing is bound out of sight either.
+/// that carry keys, so nothing is bound out of sight either. And a file saved below
+/// version 3 carries no unknown plaintext key at all: its device dropped them at unlock
+/// and no merge hands it any while it stays below 3.
 fn no_unbound_key_is_bound(bytes: &[u8]) -> Result<(), TestCaseError> {
     let file = VaultFile::parse(bytes).unwrap();
     if file.header.format_version < vault_core::format::PLAINTEXT_BINDING_VERSION {
+        let slots = file.header.slots.iter().filter_map(|s| s.as_key());
+        let held = file.header.extras.len()
+            + file.header.kdf_extras.len()
+            + file.manifest.extras.len()
+            + slots.map(|s| s.extras.len()).sum::<usize>()
+            + file.items.iter().map(|r| r.extras.len()).sum::<usize>();
+        prop_assert_eq!(
+            held,
+            0,
+            "unknown plaintext key in a file saved below version 3"
+        );
         return Ok(());
     }
     let evil = |keys: &[(Value, Value)]| keys.iter().any(|(k, _)| k.as_text() == Some("evil"));
@@ -412,8 +441,9 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// N devices reach a fixpoint within N rounds of pairwise merges in any order,
-    /// whatever the mix of format versions: a device below 3 contributes no record-level
-    /// key, before or after it moves to version 3, so nothing waits for its upgrade.
+    /// whatever the mix of format versions: a device below 3 holds no record-level key
+    /// (dropped at unlock) and so contributes none, before or after it moves to version
+    /// 3, and nothing waits for its upgrade.
     #[test]
     fn devices_with_record_level_keys_reach_a_fixpoint(
         (n, starts, skews, steps, orders) in scenario(),
@@ -421,6 +451,10 @@ proptest! {
         let mut devs = Vec::with_capacity(n);
         for (d, start) in starts.iter().take(n).enumerate() {
             devs.push(open(&start_file(*start), d).unwrap());
+        }
+        // The first save of every device, before anything else happens to it.
+        for dev in &devs {
+            no_unbound_key_is_bound(&dev.serialize())?;
         }
         run_script(&mut devs, &skews, &steps)?;
 
@@ -443,9 +477,7 @@ proptest! {
             for (x, y) in xs.iter().zip(&ys) {
                 prop_assert!(same_item(x, y), "item {} differs at the fixpoint", x.id);
             }
-            if all_bound {
-                prop_assert_eq!(file_keys(&a.serialize()), file_keys(&b.serialize()));
-            }
+            prop_assert_eq!(file_keys(&a.serialize()), file_keys(&b.serialize()));
         }
     }
 }

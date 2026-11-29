@@ -24,7 +24,7 @@ Pre-release and not yet signed or notarized. It is built and reviewed by an agen
 - Sync through any folder (iCloud Drive, Dropbox, NAS) with field-level merge and conflict-copy absorption
 - Rotating encrypted backups of the vault file (attachments are not backed up; a backup takes a retention slot only after its header is checked, and nothing is deleted until the replacing backup authenticates under the vault key)
 - Recently Deleted: deleted items can be recovered for 30 days, then they are permanently removed
-- Import from CSV, 1Password (1PUX), and KeePass (KDBX 3/4, with optional key file)
+- Import from CSV and 1Password (1PUX)
 - Forward-compatible file format: unknown slot, item, and field kinds are preserved
 - Command-line tool for scripting and debugging
 
@@ -33,7 +33,7 @@ Pre-release and not yet signed or notarized. It is built and reviewed by an agen
 - Master password goes through Argon2id, calibrated to at least 500 ms on your machine (memory is capped at 1 GiB; a vault below the 64 MiB / 3-pass floor, which only the hidden developer flag can produce, is flagged at open)
 - Each item is encrypted with XChaCha20-Poly1305 and authenticated metadata, so swapped or rolled-back items are detected, across merges too (replacing the whole file with an older complete copy is not; see the threat model)
 - The manifest is encrypted, and subkeys are derived with HKDF
-- Vault encryption uses RustCrypto crates, with no custom primitives; KeePass import uses the `keepass` parser
+- Vault encryption uses RustCrypto crates, with no custom primitives
 - The file reveals, without the password: the item count, item UUIDs, last-modified and creation times, each item's ciphertext length (which tracks content size), the key slot kinds (so whether Touch ID is enrolled) and when each was created, the time and device id of the last credential change, and the KDF parameters; the package folder also shows the number and sizes of attachments and the names and times of backups
 
 Not protected: malware or physical access on an unlocked session, and a weak master password. Unlock factors protect the file at rest only.
@@ -95,10 +95,10 @@ Output goes to `target/package/` as `Vault.app`, a `.dmg`, and `Vault.app.dSYM` 
 - Attachments are not backed up. A restored backup may reference blobs that no longer exist, and the app shows them as missing.
 - Vault format 3 (since 2026-11-27: every plaintext header key and every record's unknown keys are bound into the manifest, on top of format 2's fields identified by id with duplicate and empty field names allowed) is written for new vaults. A format 1 or 2 vault keeps its version until it is upgraded, which the app does automatically on the next password unlock (Touch ID must then be enabled again) and the CLI does with `vault upgrade`. After the upgrade a device still running an older build cannot open the file until it is updated. Until the upgrade, an older build opening the same format 1 file still merges fields by name and can drop a second field with the same name.
 - HEIC images have no in-app preview.
-- A vault file is limited to 64 MiB and each field value to 1 MiB; the app refuses to save past the limit and shows a banner until large notes are removed (also from Recently Deleted). 1Password exports are read up to 1 GiB; CSV files up to 64 MiB; KeePass databases up to 100 MiB.
+- A vault file is limited to 64 MiB and each field value to 1 MiB; the app refuses to save past the limit and shows a banner until large notes are removed (also from Recently Deleted). 1Password exports are read up to 1 GiB; CSV files up to 64 MiB.
 - No leaked-password checks, because the app never uses the network.
 - No YubiKey, hardware key, or key file support for unlocking a Vault file.
-- KeePass import transfers entries and password history, but not attachments, custom icons, or auto-type settings.
+- No KeePass (KDBX) import: export from KeePass to CSV and import that.
 - Passkey unlock needs macOS 15 and is planned but not implemented yet.
 
 ## Project layout

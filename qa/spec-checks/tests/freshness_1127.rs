@@ -73,6 +73,9 @@ fn fr01_freshness_of_matches_plaintext() {
 /// 03 §8 "`SyncedVault::on_disk_freshness()` = the file as last read or written (None only while
 /// vault.bin is known missing)": after create, after save, on a freshly opened locked handle, after
 /// the primary vanishes (`PrimaryMissing`) and after the save that recreates it.
+/// Re-expected 2026-11-28 (03 §8, security review 2026-11-28 L-38): the value is reported only
+/// once the file has opened with the vault key, so the fresh locked handle reads `None` and
+/// reports the disk file after its unlock.
 #[test]
 fn fr02_on_disk_freshness_tracks_the_file() {
     let d = tempdir();
@@ -93,9 +96,15 @@ fn fr02_on_disk_freshness_tracks_the_file() {
     a.add_login("x", now_ms());
     a.s.save().unwrap();
     chk("after save", a.s.on_disk_freshness(), &pkg, &mut bad);
-    let locked = SyncedVault::open(&pkg, uuid::Uuid::new_v4(), hooks()).unwrap();
+    let mut locked = SyncedVault::open(&pkg, uuid::Uuid::new_v4(), hooks()).unwrap();
+    if let Some(f) = locked.on_disk_freshness() {
+        bad.push(format!(
+            "fresh locked handle, not yet unlocked: {f:?}, want None"
+        ));
+    }
+    locked.unlock(&pw(PW)).unwrap();
     chk(
-        "fresh locked handle",
+        "fresh handle after unlock",
         locked.on_disk_freshness(),
         &pkg,
         &mut bad,
@@ -195,6 +204,74 @@ fn fr03_merged_event_peer_freshness() {
     match a.s.on_disk_freshness() {
         Some(f) if same(&f, &disk) => {}
         other => bad.push(format!("on_disk_freshness after write-back {other:?}")),
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 03 §8 `on_disk_freshness()`: "only once that file has opened with the vault key: None while
+/// vault.bin is missing, on a fresh handle not yet unlocked, for a file that changed while locked
+/// and has not been unlocked since, and during a key mismatch" (security review 2026-11-28 L-38).
+/// A peer saves while A is locked: A reads `None` until its unlock, then the new file. Then a peer
+/// rotates the vault key while A watches unlocked: `None` during the mismatch.
+#[test]
+fn fr04_on_disk_freshness_none_for_unverified_file() {
+    let d = tempdir();
+    let pkg = d.path().join("u.vault");
+    let mut a = Dev::create(&pkg);
+    a.add_login("a", now_ms());
+    a.s.save().unwrap();
+    let mut bad = vec![];
+    let before = std::fs::read(primary(&pkg)).unwrap();
+    a.s.start_watching().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let _ = a.s.lock();
+    a.drain();
+    a.seen.clear();
+    let mut b = Dev::open(&pkg);
+    b.add_login("from B while A is locked", now_ms());
+    b.s.save().unwrap();
+    let disk = std::fs::read(primary(&pkg)).unwrap();
+    // give the locked handle time to notice the change (it re-reads the plaintext only)
+    a.wait_for(3, |_| false);
+    eprintln!("INFO events while locked: {:?}", a.seen);
+    match a.s.on_disk_freshness() {
+        None => {}
+        Some(f) if same(&f, &disk) => bad.push(format!(
+            "changed while locked, not unlocked since: reports the unverified new file {f:?}"
+        )),
+        Some(f) if same(&f, &before) => bad.push(format!(
+            "changed while locked: still the old verified file {f:?} after 3 s of polling (want None)"
+        )),
+        Some(f) => bad.push(format!("changed while locked: {f:?}, want None")),
+    }
+    a.s.unlock(&pw(PW)).unwrap();
+    match a.s.on_disk_freshness() {
+        Some(f) if same(&f, &disk) => {}
+        other => bad.push(format!(
+            "after unlock: {other:?} vs disk {:?}",
+            indep_fresh(&disk)
+        )),
+    }
+    // key mismatch: B rotates the vault key and saves while A watches unlocked
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    a.drain();
+    a.seen.clear();
+    b.drain();
+    b.s.edit(|v| v.rotate_vault_key(&pw(PW), now_ms()))
+        .unwrap()
+        .unwrap();
+    b.s.save().unwrap();
+    let seen = a.wait_for(8, |e| {
+        e.iter()
+            .any(|x| x.starts_with("KeyMismatch") || x.starts_with("KeyRotatedOnDisk"))
+    });
+    if !seen {
+        bad.push(format!(
+            "no KeyMismatch/KeyRotatedOnDisk after a peer rotation: {:?}",
+            a.seen
+        ));
+    } else if let Some(f) = a.s.on_disk_freshness() {
+        bad.push(format!("during a key mismatch: {f:?}, want None"));
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

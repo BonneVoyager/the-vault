@@ -78,7 +78,7 @@ pub fn render(
         ui::v_flex()
             // Clear of the title band, or just below the save-blocked strip, which
             // already pushed the detail column below the band.
-            .pt(px(if s.save_blocked().is_some() {
+            .pt(px(if super::save_blocked::any(s) {
                 12.
             } else {
                 ui::TITLEBAR_HEIGHT

@@ -26,7 +26,7 @@ fn bad_magic() {
     let mut b = good();
     b[0] = b'X';
     assert_eq!(parse(&b).unwrap_err(), VaultError::BadMagic);
-    assert_eq!(parse(b"KDBX").unwrap_err(), VaultError::BadMagic);
+    assert_eq!(parse(b"XXXX").unwrap_err(), VaultError::BadMagic);
     assert_eq!(parse(b"").unwrap_err(), VaultError::Truncated);
     assert_eq!(parse(b"RV").unwrap_err(), VaultError::Truncated);
 }
@@ -384,4 +384,104 @@ fn format_roundtrip_is_lossless() {
         b,
         "parse -> to_bytes is byte-identical (canonical)"
     );
+}
+
+/// Security review 2026-11-28 I-17: a `Malformed` text quotes at most 64 characters of a
+/// value taken from the file, debug-escaped, with `…` when cut. The three sites that quote
+/// one: a duplicate map key (header, kdf map, slot, record), `kdf.alg`, `record.t`.
+#[test]
+fn malformed_text_quotes_at_most_64_characters_of_a_file_value() {
+    let good = good();
+    let message = |bytes: &[u8]| match parse(bytes) {
+        Err(VaultError::Malformed(msg)) => msg,
+        other => panic!("expected Malformed, got {:?}", other.map(|_| ())),
+    };
+    let text = |s: &str| Value::Text(s.to_owned());
+    let big = "k".repeat(100_000);
+    let quoted_big = format!("\"{}\u{2026}", "k".repeat(63));
+    let set = |map: &mut Vec<(Value, Value)>, key: &str, value: Value| {
+        let entry = map.iter_mut().find(|(k, _)| k.as_text() == Some(key));
+        entry.expect("known key").1 = value;
+    };
+
+    // A duplicate key, 30,000 characters long, at every plaintext site (twice that is the
+    // most the unknown entries of one map may hold, `format::MAX_UNKNOWN_BYTES`).
+    let long = "k".repeat(30_000);
+    let twice = [(text(&long), Value::Null), (text(&long), Value::Null)];
+    for (site, ctx) in [
+        (RawSite::Header, "header"),
+        (RawSite::Kdf, "header.kdf"),
+        (RawSite::Slots, "slot"),
+        (RawSite::ItemRecords, "record"),
+        (RawSite::ManifestRecord, "record"),
+    ] {
+        // The 64 characters are of the key as debug-printed: `Text("` and 58 of the `k`s.
+        let msg = message(&plant_raw(&good, site, &twice));
+        let shown = format!("Text(\"{}\u{2026}", "k".repeat(64 - 6));
+        assert_eq!(msg, format!("{ctx}: duplicate map key {shown}"));
+    }
+
+    // `kdf.alg` and `record.t`.
+    let alg = rewrite_raw(&good, |header, _| {
+        let kdf = header.iter_mut().find(|(k, _)| k.as_text() == Some("kdf"));
+        let Value::Map(kdf) = &mut kdf.unwrap().1 else {
+            panic!("kdf map");
+        };
+        set(kdf, "alg", text(&big));
+    });
+    assert_eq!(
+        message(&alg),
+        format!("kdf.alg: unsupported algorithm {quoted_big}")
+    );
+    let record_type = |value: &str| {
+        rewrite_raw(&good, |_, body| {
+            let Value::Map(record) = &mut body[0] else {
+                panic!("record map");
+            };
+            set(record, "t", text(value));
+        })
+    };
+    assert_eq!(
+        message(&record_type(&big)),
+        format!("record.t: unknown record type {quoted_big}")
+    );
+
+    // A short value is quoted whole, without the ellipsis; escapes stay escapes.
+    assert_eq!(
+        message(&record_type("blob")),
+        "record.t: unknown record type \"blob\""
+    );
+    let hostile = message(&record_type("a\n\u{1b}[2J\u{202e}z"));
+    assert_eq!(
+        hostile,
+        r#"record.t: unknown record type "a\n\u{1b}[2J\u{202e}z""#
+    );
+    assert!(!hostile.chars().any(char::is_control));
+
+    // A CBOR value as the key: tens of kilobytes in, one short line out.
+    let entry = |i: i64| (Value::Integer(i.into()), Value::Bytes(vec![0xEE; 16]));
+    let map_key = |entries: i64| Value::Map((0..entries).map(entry).collect());
+    let twice = [(map_key(900), Value::Null), (map_key(900), Value::Null)];
+    let file = plant_raw(&good, RawSite::Header, &twice);
+    assert!(file.len() > good.len() + 30_000, "{}", file.len());
+    let msg = message(&file);
+    assert!(msg.starts_with("header: duplicate map key Map([(Integer("));
+    assert!(msg.ends_with('\u{2026}'));
+    assert_eq!(
+        msg.chars().count(),
+        "header: duplicate map key ".len() + 64 + 1
+    );
+
+    // The measured case (a 2.1 MB file gave a 5.2 MB error string): megabytes of key are
+    // now refused by the bounds of the pre-scan before any of it is decoded, in one line
+    // with no file content at all.
+    let twice = [
+        (map_key(30_000), Value::Null),
+        (map_key(30_000), Value::Null),
+    ];
+    let file = plant_raw(&good, RawSite::Header, &twice);
+    assert!(file.len() > 1_200_000, "{}", file.len());
+    let msg = message(&file);
+    assert!(msg.starts_with("header: ") && msg.ends_with("this build reads"));
+    assert!(VaultError::Malformed(msg).to_string().len() < 200);
 }

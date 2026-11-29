@@ -76,3 +76,7 @@ placeholder file first.
 **How to apply:** never turn an unknown enum string back into `Malformed`; any new enum in
 the format needs an `Other(String)` arm and a `from_raw`; new slot operations must go through
 `Slot::as_key*` and decide explicitly what happens to opaque slots.
+
+**2026-11-28 update:** plaintext unknown keys (header, kdf map, known slot, item record, manifest record) are preserved by an open vault only from format version 3 on; below it every unlock path drops them. Opaque slots and unknown enum strings are unaffected. `v1-forward` still parses with all of them; its save no longer writes the five plaintext ones. See [[pre-v3-unlock-drop-decisions]].
+
+**2026-11-29 update:** an opaque slot is preserved by an open vault only when a manifest vouches for the slot set (stamped header below 3, or version 3); spliced into a never-stamped pre-3 header it is dropped at unlock. Tests that need a surviving opaque slot use `rewrite_with_key` on `stamped_v1_bytes()` or a fresh v3 file. See [[pre-v3-unlock-drop-decisions]].

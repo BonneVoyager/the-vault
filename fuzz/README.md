@@ -20,7 +20,6 @@ cargo +nightly install cargo-fuzz --locked
 |-----------------|-------------------------------------------------------------------------|
 | `vault_parse`   | `LockedVault::parse`, header accessors, `unlock_with_kek` (all-zero KEK), `unlock_with_key` with the real key of `v2-basic.vault` |
 | `inner_payload` | `format::decode_item_plain` (byte 0: odd = format v1, even = v2) and `format::decode_manifest` |
-| `import_kdbx`   | `import_kdbx(bytes, "kdbx-password", no keyfile)`                       |
 | `import_1pux`   | `import_1pux(bytes)` on the raw zip                                     |
 | `import_csv`    | `import_csv(bytes, CsvMapping::default())`, as the app and CLI call it  |
 | `totp_uri`      | `Totp::parse_uri` on UTF-8 input, then `code(1_700_000_000)` when it parses |
@@ -33,7 +32,7 @@ session, which a libFuzzer process does not have.
 ## Seed, then run
 
 The corpus is gitignored and rebuilt by `seed.sh` from the committed fixtures
-(`crates/vault-core/tests/fixtures`) and the committed `seeds/` folder: vault and kdbx fixtures are
+(`crates/vault-core/tests/fixtures`) and the committed `seeds/` folder: vault fixtures are
 copied, and `src/bin/seed.rs` decrypts the vaults into `inner_payload` seeds and builds sample
 archives for `import_1pux`.
 
@@ -54,7 +53,6 @@ Then run, from inside `fuzz/` or with `--fuzz-dir fuzz`:
 cd fuzz
 RUST_BACKTRACE=1 cargo +nightly fuzz run vault_parse   -- -max_len=65536 -max_total_time=90
 RUST_BACKTRACE=1 cargo +nightly fuzz run inner_payload -- -max_len=65536 -max_total_time=90
-RUST_BACKTRACE=1 cargo +nightly fuzz run import_kdbx   -- -max_total_time=120
 RUST_BACKTRACE=1 cargo +nightly fuzz run import_1pux   -- -max_total_time=120
 RUST_BACKTRACE=1 cargo +nightly fuzz run import_csv            -- -max_total_time=120
 RUST_BACKTRACE=1 cargo +nightly fuzz run totp_uri              -- -max_total_time=120
@@ -71,8 +69,7 @@ cargo +nightly fuzz cmin <target>
 ```
 
 then copy the named seeds back (`cmin` renames everything to content hashes):
-`crates/vault-core/tests/fixtures/*.vault` into `corpus/vault_parse/`, `*.kdbx` into
-`corpus/import_kdbx/`, and `seeds/<target>/*` into `corpus/<target>/` (or rerun `seed.sh`). The `inner_payload` and `import_1pux` seeds were generated once from the
+`crates/vault-core/tests/fixtures/*.vault` into `corpus/vault_parse/`, and `seeds/<target>/*` into `corpus/<target>/` (or rerun `seed.sh`). The `inner_payload` and `import_1pux` seeds were generated once from the
 fixtures (decrypted item / manifest plaintexts with a version byte prefixed) and from
 `tests/onepux.rs::sample()`.
 

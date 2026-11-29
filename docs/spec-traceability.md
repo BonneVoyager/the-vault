@@ -69,10 +69,8 @@ Coverage: `direct` asserts exactly this rule. `indirect` is exercised by a broad
 | 02§search-1 | Ranking order: title prefix, substring, host, username, tag, notes | core::search::ranking_order; qa::totp_gen::q01_search_ranking | direct |
 | 02§search-2 | Case- and Unicode-insensitive, username field name ASCII case-insensitive | core::search::unicode_and_case_insensitive; core::src/search::username_field_name_is_case_insensitive | direct |
 | 02§imp-1 | Imported items get fresh ids, caller now, importer device | core::csv::imported_rows_are_created_now_and_section_headings_are_not_exported; qa::import::i01_csv_round_trip | indirect |
-| 02§imp-2 | created_at from source, unusable values fall back to now | core::onepux::created_at_ignores_unusable_values; core::kdbx::created_at_comes_from_the_entry_creation_time_or_now | direct |
-| 02§imp-3 | KDBX limits: 100 MiB database, 1 MiB key file | core::kdbx::enforces_the_key_file_size_limit; qa::import::i04_kdbx_basic_and_limits | direct |
-| 02§imp-4 | Import errors never leak values or parser text | core::onepux::malformed_error_does_not_leak_values; core::kdbx::imports_kdbx3_fixture_and_rejects_bad_inputs_without_leaking_values | direct |
-| 02§imp-5 | Recycle bin skipped, history capped at 10, name collisions suffixed | core::kdbx::maps_fields_groups_history_and_skips_recycle_bin | indirect |
+| 02§imp-2 | created_at from source, unusable values fall back to now | core::onepux::created_at_ignores_unusable_values | direct |
+| 02§imp-4 | Import errors never leak values or parser text | core::onepux::malformed_error_does_not_leak_values | direct |
 | 02§imp-6 | CSV export neutralises formula cells, field names case-insensitive | core::csv::formula_cells_are_neutralised_on_export_and_restored_on_import; core::csv::export_matches_field_names_case_insensitively | direct |
 
 ## 03 Sync

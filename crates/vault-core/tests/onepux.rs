@@ -588,3 +588,577 @@ fn active_item_count_is_capped() {
         "{err:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Security review 2026-11-28 M-08 (section titles are budgeted) and L-42 (secret kinds)
+// ---------------------------------------------------------------------------------------------
+
+fn section_item(title: &str, fields: usize) -> Value {
+    let fields: Vec<Value> = (0..fields)
+        .map(|i| json!({"title": format!("f{i}"), "id": format!("i{i}"), "value": {"string": "v"}}))
+        .collect();
+    json!({"state": "active", "categoryUuid": "001",
+           "details": {"sections": [{"title": title, "fields": fields}]},
+           "overview": {"title": "Wide"}})
+}
+
+#[test]
+fn section_title_is_charged_once_per_field() {
+    // 1 MiB title x 2 000 fields: 2 GiB if accepted; refused after the 64th field.
+    let bytes = archive(&export(vec![section_item(&"S".repeat(1024 * 1024), 2_000)]));
+    let start = std::time::Instant::now();
+    let err = import_1pux(&bytes, Uuid::nil(), NOW).unwrap_err();
+    assert!(
+        matches!(&err, ImportError::TooLarge(m) if m.starts_with("the import is over its size budget of 64 MiB")),
+        "{err:?}"
+    );
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn section_title_budget_boundary() {
+    // 2 000 fields x (20 000-byte title + "fNNNN" + 1) stays under 64 MiB (about 40 MB) ...
+    let ok = archive(&export(vec![section_item(&"S".repeat(20_000), 2_000)]));
+    let items = import_1pux(&ok, Uuid::nil(), NOW).unwrap();
+    assert_eq!(items[0].fields.len(), 2_000);
+    assert!(
+        items[0]
+            .fields
+            .iter()
+            .all(|f| f.section.as_ref().is_some_and(|s| s.len() == 20_000))
+    );
+    // ... and 34 000 bytes each (68 MB) does not.
+    let over = archive(&export(vec![section_item(&"S".repeat(34_000), 2_000)]));
+    assert!(matches!(
+        import_1pux(&over, Uuid::nil(), NOW),
+        Err(ImportError::TooLarge(_))
+    ));
+}
+
+#[test]
+fn ssh_key_and_details_password_are_masked_fields() {
+    let items = import_1pux(
+        &archive(&export(vec![
+            json!({"state": "active", "categoryUuid": "001",
+               "details": {"sections": [{"title": "", "fields": [
+                   {"title": "private key", "id": "k", "value": {"sshKey": {"privateKey": "-----BEGIN-----"}}}
+               ]}]},
+               "overview": {"title": "Server"}}),
+            json!({"state": "active", "categoryUuid": "005",
+               "details": {"password": "pw-from-details"},
+               "overview": {"title": "Wifi"}}),
+            json!({"state": "active", "categoryUuid": "001",
+               "details": {"password": "ignored",
+                   "loginFields": [{"value": "real", "designation": "password"}]},
+               "overview": {"title": "Login"}}),
+        ])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    let key = items[0].field("private key").unwrap();
+    assert_eq!(key.kind, FieldKind::Password);
+    assert!(key.value.expose_secret().contains("-----BEGIN-----"));
+    let wifi = items[1].field("password").unwrap();
+    assert_eq!(wifi.kind, FieldKind::Password);
+    assert_eq!(wifi.value.expose_secret(), "pw-from-details");
+    assert_eq!(val(&items[2], "password"), "real");
+    assert_eq!(items[2].fields.len(), 1);
+}
+
+fn minimal_fields_item(fields: usize) -> Value {
+    let list: Vec<Value> = (0..fields)
+        .map(|_| json!({"title": "a", "value": {"string": "b"}}))
+        .collect();
+    json!({"state": "active", "categoryUuid": "001",
+           "details": {"sections": [{"title": "", "fields": list}]},
+           "overview": {"title": "Wide"}})
+}
+
+#[test]
+fn per_item_field_cap_boundary() {
+    let ok = import_1pux(
+        &archive(&export(vec![minimal_fields_item(10_000)])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(ok[0].fields.len(), 10_000);
+    let err = import_1pux(
+        &archive(&export(vec![minimal_fields_item(10_001)])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&err, ImportError::TooLarge(m) if m == "an item holds more than 10000 fields"),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn per_item_tag_cap_boundary() {
+    let item = |n: usize| {
+        let tags: Vec<String> = (0..n).map(|i| format!("t{i}")).collect();
+        json!({"state": "active", "categoryUuid": "001", "details": {},
+               "overview": {"title": "Tagged", "tags": tags}})
+    };
+    // 999 source tags + the template tag = 1 000.
+    let ok = import_1pux(&archive(&export(vec![item(999)])), Uuid::nil(), NOW).unwrap();
+    assert_eq!(ok[0].tags.len(), 1_000);
+    let err = import_1pux(&archive(&export(vec![item(1_000)])), Uuid::nil(), NOW).unwrap_err();
+    assert!(matches!(&err, ImportError::TooLarge(m) if m == "an item holds more than 1000 tags"));
+}
+
+/// Many minimal fields are charged for their element cost, not only their text: 27 items of
+/// 10 000 one-letter fields fit the 64 MiB budget, 40 do not (the bytes of text alone would
+/// be about 5 MiB).
+#[test]
+fn field_overhead_counts_toward_the_budget() {
+    let items = |n: usize| {
+        (0..n)
+            .map(|_| minimal_fields_item(10_000))
+            .collect::<Vec<_>>()
+    };
+    let ok = import_1pux(&archive(&export(items(20))), Uuid::nil(), NOW).unwrap();
+    assert_eq!(ok.len(), 20);
+    let err = import_1pux(&archive(&export(items(40))), Uuid::nil(), NOW).unwrap_err();
+    assert!(
+        matches!(&err, ImportError::TooLarge(m) if m.starts_with("the import is over its size budget of 64 MiB")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn otpauth_value_in_a_text_field_is_masked() {
+    let items = import_1pux(
+        &archive(&export(vec![json!({"state": "active", "categoryUuid": "001",
+            "details": {
+                "loginFields": [{"value": "otpauth://totp/x?secret=ABC", "designation": "username"}],
+                "sections": [{"title": "", "fields": [
+                    {"title": "seed", "id": "s", "value": {"string": "OTPAUTH://totp/y?secret=DEF"}},
+                    {"title": "2FA code", "id": "m", "value": {"string": "123456"}},
+                    {"title": "Authenticator", "id": "a", "value": {"string": "x"}},
+                    {"title": "Keyboard", "id": "k", "value": {"string": "x"}},
+                    {"title": "plain", "id": "p", "value": {"string": "hello"}}
+                ]}]},
+            "overview": {"title": "Otp"}})])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        items[0].field("username").unwrap().kind,
+        FieldKind::Password
+    );
+    assert_eq!(items[0].field("seed").unwrap().kind, FieldKind::Password);
+    assert_eq!(
+        items[0].field("2FA code").unwrap().kind,
+        FieldKind::Password
+    );
+    assert_eq!(
+        items[0].field("Authenticator").unwrap().kind,
+        FieldKind::Password
+    );
+    assert_eq!(items[0].field("Keyboard").unwrap().kind, FieldKind::Text);
+    assert_eq!(items[0].field("plain").unwrap().kind, FieldKind::Text);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Re-review: unmapped JSON costs nothing, history streams, masking gaps
+// ---------------------------------------------------------------------------------------------
+
+fn raw_export(items: &str, extra: &str) -> Vec<u8> {
+    let data = format!(
+        r#"{{"accounts":[{{"vaults":[{{"attrs":{{}},"items":[{items}]}}]}}],"junk":{extra}}}"#
+    );
+    zip_with(&[("export.data", data.as_bytes())])
+}
+
+#[test]
+fn unmapped_json_is_skipped_not_built() {
+    // 300 000 `{"":0}` objects under an ignored key, in the root and inside an item and a field.
+    let junk = format!("[{}]", vec![r#"{"":0}"#; 300_000].join(","));
+    let item = format!(
+        r#"{{"state":"active","junk":{junk},"overview":{{"title":"T","x":{junk}}},"details":{{"sections":[{{"title":"s","x":{junk},"fields":[{{"title":"a","value":{{"string":"b"}},"x":{junk}}}]}}]}}}}"#
+    );
+    let items = import_1pux(&raw_export(&item, &junk), Uuid::nil(), NOW).unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(val(&items[0], "a"), "b");
+}
+
+#[test]
+fn a_million_history_values_keep_the_ten_newest() {
+    // 200 000 values; times 1..=200 000 shuffled by a stride so the newest are not last.
+    let hist: Vec<String> = (0..200_000u64)
+        .map(|i| {
+            let t = (i * 7919) % 200_000 + 1;
+            format!(r#"{{"value":"v{t}","time":{t}}}"#)
+        })
+        .collect();
+    let item = format!(
+        r#"{{"state":"active","overview":{{"title":"H"}},"details":{{"passwordHistory":[{}]}}}}"#,
+        hist.join(",")
+    );
+    let items = import_1pux(&raw_export(&item, "0"), Uuid::nil(), NOW).unwrap();
+    let h: Vec<String> = items[0]
+        .history
+        .iter()
+        .map(|e| e.value.expose_secret().clone())
+        .collect();
+    let want: Vec<String> = (0..10).map(|i| format!("v{}", 200_000 - i)).collect();
+    assert_eq!(h, want);
+}
+
+#[test]
+fn wrong_typed_values_read_as_absent() {
+    let item = r#"{"state":"active","categoryUuid":5,"createdAt":"x","favIndex":-1,
+        "overview":{"title":7,"url":[1],"tags":["a",1,null,{"x":1},"b"]},
+        "details":{"loginFields":[1,"s",{"value":3,"designation":"username"}],
+          "sections":"no","passwordHistory":{"a":1},"notesPlain":null,"password":true}}"#;
+    let items = import_1pux(&raw_export(item, "0"), Uuid::nil(), NOW).unwrap();
+    assert_eq!(items[0].title, "Untitled");
+    assert_eq!(items[0].tags, ["login", "a", "b"]);
+    assert!(items[0].fields.is_empty());
+    assert!(!items[0].favorite);
+}
+
+#[test]
+fn a_field_value_with_too_many_nodes_is_too_large() {
+    let nodes = vec!["1"; 20_000].join(",");
+    let item = format!(
+        r#"{{"state":"active","details":{{"sections":[{{"fields":[{{"title":"a","value":{{"sshKey":[{nodes}]}}}}]}}]}}}}"#
+    );
+    assert!(matches!(
+        import_1pux(&raw_export(&item, "0"), Uuid::nil(), NOW),
+        Err(ImportError::TooLarge(m)) if m == "a field value holds too many elements"
+    ));
+}
+
+#[test]
+fn more_masking_names_and_url_typed_otpauth() {
+    let masked = [
+        "OTP",
+        "tfa secret",
+        "Two-Factor code",
+        "2-factor seed",
+        "two factor key",
+        "Recovery codes",
+        "backup code",
+        "Backup Codes",
+    ];
+    let plain = [
+        "hotpot",
+        "Hotpot",
+        "desktop key",
+        "Keyboard",
+        "Hotel",
+        "TimeOtp-Period",
+        "factor",
+        "TFA",
+        "two cars",
+        "recovery email",
+        "code",
+    ];
+    let field =
+        |n: &str, id: usize| json!({"title": n, "id": format!("i{id}"), "value": {"string": "x"}});
+    let mut fields: Vec<Value> = masked
+        .iter()
+        .chain(&plain)
+        .enumerate()
+        .map(|(i, n)| field(n, i))
+        .collect();
+    fields
+        .push(json!({"title": "link", "id": "l", "value": {"url": "OtpAuth://totp/z?secret=ABC"}}));
+    fields.push(json!({"title": "memo", "id": "m", "value": {"string": "otpauth://x"}}));
+    let items = import_1pux(
+        &archive(&export(vec![json!({"state": "active", "categoryUuid": "001",
+            "details": {"sections": [{"title": "", "fields": fields}], "notesPlain": "otpauth://note"},
+            "overview": {"title": "Names", "url": "otpauth://totp/u?secret=Z"}})])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    let item = &items[0];
+    for n in masked {
+        assert_eq!(item.field(n).unwrap().kind, FieldKind::Password, "{n}");
+    }
+    for n in plain {
+        assert_eq!(item.field(n).unwrap().kind, FieldKind::Text, "{n}");
+    }
+    assert_eq!(item.field("link").unwrap().kind, FieldKind::Password);
+    assert_eq!(item.field("memo").unwrap().kind, FieldKind::Password);
+    assert_eq!(item.field("url").unwrap().kind, FieldKind::Password);
+    assert_eq!(item.field("notes").unwrap().kind, FieldKind::Notes);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Security review 2026-11-28 follow-up: one item's typed tree is bounded while it is read;
+// repeated keys keep their last value
+// ---------------------------------------------------------------------------------------------
+
+fn too_large(r: Result<Vec<Item>, ImportError>) -> String {
+    match r {
+        Err(ImportError::TooLarge(m)) => m,
+        other => panic!("expected TooLarge, got {:?}", other.map(|v| v.len())),
+    }
+}
+
+/// `items` is the raw JSON text of the vault's items array content.
+fn raw_items(items: &str) -> Vec<u8> {
+    raw_export(items, "0")
+}
+
+/// The reviewer's shapes (830 sections x 10 000 fields spelled `0` or `{}`) scaled down: the
+/// field elements of all sections count toward one cap per item, whatever their type.
+#[test]
+fn field_elements_are_counted_across_sections_whatever_their_type() {
+    for element in ["0", "{}", "null", r#""s""#, r#"{"title":"a"}"#] {
+        let fields = vec![element; 4_000].join(",");
+        let sections = vec![format!(r#"{{"fields":[{fields}]}}"#); 3].join(",");
+        let item = format!(
+            r#"{{"state":"active","details":{{"sections":[{sections}]}},"overview":{{}}}}"#
+        );
+        assert_eq!(
+            too_large(import_1pux(&raw_items(&item), Uuid::nil(), NOW)),
+            "an item holds more than 10000 fields",
+            "{element}"
+        );
+    }
+    // Login fields share the cap with section fields.
+    let item = format!(
+        r#"{{"state":"active","details":{{"loginFields":[{}],"sections":[{{"fields":[{}]}}]}}}}"#,
+        vec!["0"; 5_001].join(","),
+        vec!["0"; 5_000].join(",")
+    );
+    assert_eq!(
+        too_large(import_1pux(&raw_items(&item), Uuid::nil(), NOW)),
+        "an item holds more than 10000 fields"
+    );
+    // 10 000 sections spelled `0` are fine (nothing is built for them), 10 001 are not.
+    let sections = |n: usize| {
+        format!(
+            r#"{{"state":"active","overview":{{"title":"S"}},"details":{{"sections":[{}]}}}}"#,
+            vec!["0"; n].join(",")
+        )
+    };
+    let items = import_1pux(&raw_items(&sections(10_000)), Uuid::nil(), NOW).unwrap();
+    assert!(items[0].fields.is_empty());
+    assert_eq!(
+        too_large(import_1pux(&raw_items(&sections(10_001)), Uuid::nil(), NOW)),
+        "an item holds more than 10000 sections"
+    );
+}
+
+/// A limit fails the import at the element that passes it: the JSON behind it is never read,
+/// so a document cut off right after is `TooLarge`, not `Malformed`.
+#[test]
+fn an_item_fails_as_soon_as_a_limit_is_passed() {
+    let cut = |inner: String| {
+        zip_with(&[(
+            "export.data",
+            format!(r#"{{"accounts":[{{"vaults":[{{"items":[{{"state":"active",{inner}"#)
+                .as_bytes(),
+        )])
+    };
+    let zeros = |n: usize| vec!["0"; n].join(",");
+    for (inner, text) in [
+        (
+            format!(r#""details":{{"sections":[{{"fields":[{},"#, zeros(10_001)),
+            "an item holds more than 10000 fields",
+        ),
+        (
+            format!(
+                r#""details":{{"sections":[{{"fields":[{}]}},{{"fields":[{},"#,
+                zeros(6_000),
+                zeros(4_001)
+            ),
+            "an item holds more than 10000 fields",
+        ),
+        (
+            format!(r#""details":{{"sections":[{},"#, zeros(10_001)),
+            "an item holds more than 10000 sections",
+        ),
+        (
+            format!(r#""overview":{{"tags":[{},"#, zeros(1_001)),
+            "an item holds more than 1000 tags",
+        ),
+    ] {
+        assert_eq!(too_large(import_1pux(&cut(inner), Uuid::nil(), NOW)), text);
+    }
+}
+
+/// The strings an item keeps while it is read are charged against what the budget has left:
+/// after a first item takes about 60 MiB (a 30 000-byte section title copied into 2 000
+/// fields), a second item's 8 MiB of notes is refused while it is read, before the rest of
+/// the document (here cut off) is reached. The next import on the same thread starts clean.
+#[test]
+fn strings_kept_while_reading_are_charged_against_the_budget_room() {
+    let big = section_item(&"S".repeat(30_000), 2_000).to_string();
+    let data = format!(
+        r#"{{"accounts":[{{"vaults":[{{"items":[{big},{{"state":"active","details":{{"notesPlain":"{}","#,
+        "n".repeat(8 << 20)
+    );
+    let m = too_large(import_1pux(
+        &zip_with(&[("export.data", data.as_bytes())]),
+        Uuid::nil(),
+        NOW,
+    ));
+    assert_eq!(
+        m,
+        "the import is over its size budget of 64 MiB for the imported vault content (reached after 1 items)"
+    );
+    let items = import_1pux(
+        &archive(&export(vec![
+            json!({"state": "active", "details": {"notesPlain": "n".repeat(8 << 20)}}),
+        ])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(val(&items[0], "notes").len(), 8 << 20);
+}
+
+/// A field `value` keeps only the entry the importer uses, as text, not a tree (the reviewer's
+/// 760 fields x 9 990 numbers held 411 MiB of `Value` nodes): the import is accepted with each
+/// field's JSON text, exactly what the value-tree importer produced.
+#[test]
+fn wide_field_values_are_kept_as_their_text() {
+    let numbers = format!("[{}]", vec!["0"; 9_990].join(","));
+    let fields = vec![format!(r#"{{"title":"a","value":{{"string":{numbers}}}}}"#); 50].join(",");
+    let item = format!(
+        r#"{{"state":"active","overview":{{"title":"W"}},"details":{{"sections":[{{"fields":[{fields},
+            {{"title":"o","value":{{"z":null,"string":{{"b":[1,2.5,"x"],"a":{{"k":true}},"b":null}}}}}}]}}]}}}}"#
+    );
+    let items = import_1pux(&raw_items(&item), Uuid::nil(), NOW).unwrap();
+    let f = &items[0].fields;
+    assert_eq!(f.len(), 51);
+    assert!(f[..50].iter().all(|f| f.value.expose_secret() == &numbers));
+    // Document order; the repeated `b` keeps its first position and its last value.
+    assert_eq!(f[50].value.expose_secret(), r#"{"b":null,"a":{"k":true}}"#);
+}
+
+/// A key given twice keeps its last value, as the value-tree importer did (serde derive used
+/// to reject the whole document); everything the earlier value charged is released first.
+#[test]
+fn repeated_keys_keep_the_last_value() {
+    let one = |details: &str, overview: &str| {
+        let item =
+            format!(r#"{{"state":"active","overview":{{{overview}}},"details":{{{details}}}}}"#);
+        import_1pux(&raw_items(&item), Uuid::nil(), NOW)
+            .unwrap()
+            .remove(0)
+    };
+    let it = one(
+        r#""notesPlain":"first","notesPlain":"second""#,
+        r#""title":"a","title":"b""#,
+    );
+    assert_eq!(
+        (it.title.as_str(), val(&it, "notes").as_str()),
+        ("b", "second")
+    );
+    let it = one(
+        r#""sections":[{"fields":[{"title":"x","value":{"string":"1"}}]}],
+           "sections":[{"fields":[{"title":"y","value":{"string":"2","string":"3"}}]}]"#,
+        "",
+    );
+    assert_eq!(it.fields.len(), 1);
+    assert_eq!(val(&it, "y"), "3");
+    // A later null hides the earlier value; the next non-null key is used.
+    let it = one(
+        r#""sections":[{"fields":[{"title":"y","value":{"a":"1","b":"2","a":null}}]}]"#,
+        "",
+    );
+    assert_eq!(val(&it, "y"), "2");
+
+    // A repeated list does not double the caps: 6 000 fields twice is one list of 6 000 ...
+    let list = vec![r#"{"title":"f","value":{"string":"v"}}"#; 6_000].join(",");
+    let it = one(
+        &format!(r#""sections":[{{"fields":[{list}]}}],"sections":[{{"fields":[{list}]}}]"#),
+        "",
+    );
+    assert_eq!(it.fields.len(), 6_000);
+    // ... and 999 tags twice is 999 tags.
+    let tags = (0..999)
+        .map(|i| format!(r#""t{i}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let it = one("", &format!(r#""tags":[{tags}],"tags":[{tags}]"#));
+    assert_eq!(it.tags.len(), 1_000);
+
+    // `items`, `vaults` and `accounts` twice: the items of the earlier list are dropped, and
+    // so is their budget charge (two lists of ~40 MiB would not fit together).
+    let big = section_item(&"S".repeat(20_000), 2_000).to_string();
+    let small = r#"{"state":"active","overview":{"title":"last"}}"#;
+    for data in [
+        format!(r#"{{"accounts":[{{"vaults":[{{"items":[{big}],"items":[{big},{small}]}}]}}]}}"#),
+        format!(
+            r#"{{"accounts":[{{"vaults":[{{"items":[{big}]}}],"vaults":[{{"items":[{big},{small}]}}]}}]}}"#
+        ),
+        format!(
+            r#"{{"accounts":[{{"vaults":[{{"items":[{big}]}}]}}],"accounts":[{{"vaults":[{{"items":[{big},{small}]}}]}}]}}"#
+        ),
+    ] {
+        let items = import_1pux(
+            &zip_with(&[("export.data", data.as_bytes())]),
+            Uuid::nil(),
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].title, "last");
+    }
+    let data = r#"{"accounts":[{"vaults":[{"items":[{"state":"active","overview":{"title":"a"}}]}]}],"accounts":[]}"#;
+    assert!(
+        import_1pux(
+            &zip_with(&[("export.data", data.as_bytes())]),
+            Uuid::nil(),
+            NOW
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+/// Security re-review 2026-11-29: a field `value` is read in document order whatever
+/// serde_json's `preserve_order` feature says (the app's build has it on, the crate's own
+/// tests off): the first non-null entry decides, a composite keeps its keys in document order,
+/// and a repeated key keeps its first position with its last value.
+#[test]
+fn field_value_entries_follow_document_order() {
+    let field = |value: &str| {
+        let item = format!(
+            r#"{{"state":"active","overview":{{"title":"O"}},"details":{{"sections":[{{"fields":[{{"title":"f","value":{value}}}]}}]}}}}"#
+        );
+        let mut items = import_1pux(&raw_items(&item), Uuid::nil(), NOW).unwrap();
+        let f = items.remove(0).fields.remove(0);
+        (f.value.expose_secret().clone(), f.kind)
+    };
+    assert_eq!(
+        field(r#"{"string":"visible","concealed":"secret"}"#),
+        ("visible".to_owned(), FieldKind::Text)
+    );
+    assert_eq!(
+        field(r#"{"concealed":"secret","string":"visible"}"#),
+        ("secret".to_owned(), FieldKind::Password)
+    );
+    assert_eq!(
+        field(r#"{"address":{"street":"1 Main","city":"X","country":"Y"}}"#).0,
+        r#"{"street":"1 Main","city":"X","country":"Y"}"#
+    );
+    // Repeated key: first position, last value. `string` stays ahead of `concealed` ...
+    assert_eq!(
+        field(r#"{"string":"a","concealed":"s","string":"b"}"#),
+        ("b".to_owned(), FieldKind::Text)
+    );
+    // ... and a later null there lets the next entry decide.
+    assert_eq!(
+        field(r#"{"string":"a","concealed":"s","string":null}"#),
+        ("s".to_owned(), FieldKind::Password)
+    );
+    // Inside a composite too.
+    assert_eq!(
+        field(r#"{"address":{"zip":"1","city":"X","zip":"2"}}"#).0,
+        r#"{"zip":"2","city":"X"}"#
+    );
+}

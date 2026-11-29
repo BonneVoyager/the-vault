@@ -483,14 +483,20 @@ fn equal_stamps_are_broken_by_device_id_and_converge_both_ways() {
     );
 }
 
+/// The whole header travels: opaque slots (in position) and the unknown keys of the `kdf`
+/// map come with the slots. B is a newer build whose file carries both.
+///
+/// In both cases the newer writer holds the vault key (`rewrite_with_key`), so the
+/// manifest vouches for the slot set it wrote.
+///
+/// - Version 3: both are bound by the manifest, both arrive.
+/// - Version 1, stamped: the opaque slot is under the v1.1 digest and arrives; the `kdf`
+///   key does not, because an unlock of a file below version 3 drops its plaintext unknown
+///   keys (2026-11-28; until then it arrived too). (Spliced by hand into the never-stamped
+///   fixture, as this test did before 2026-11-29, the opaque slot would not arrive either:
+///   that unlock drops it.)
 #[test]
 fn opaque_slots_and_kdf_extras_travel_with_the_header() {
-    // Both devices start from the unstamped (v1.0) fixture so the opaque slot and kdf extra
-    // can be spliced into B's file by hand; every saved header is digest-bound (01 §4).
-    let mut a = unstamped_vault();
-    populate(&mut a, 3);
-    // B is a newer build: its file carries an opaque slot and an unknown key in `kdf`, and it
-    // then adds an enclave slot (which stamps the header).
     let opaque = OpaqueSlot::new(
         Uuid::from_bytes([7; 16]),
         "future-kind",
@@ -498,30 +504,49 @@ fn opaque_slots_and_kdf_extras_travel_with_the_header() {
     )
     .unwrap();
     let kdf_extra = (t("x_kdf"), Value::Integer(1.into()));
-    let bytes = rewrite(unstamped_bytes(), |f| {
+    let newer_build = |f: &mut VaultFile| {
         f.header.slots.insert(0, Slot::Opaque(opaque.clone()));
         f.header.kdf_extras.push(kdf_extra.clone());
+    };
+    let cases = [new_vault().serialize(), stamped_v1_bytes()].map(|saved| {
+        let version = u16::from_be_bytes([saved[4], saved[5]]);
+        let ours = unlock(&saved).unwrap();
+        (version, ours, rewrite_with_key(&saved, newer_build))
     });
-    let mut b = unlock(&bytes).unwrap();
-    let kek = random_kek();
-    let enclave = b.add_enclave_slot(&kek, T1);
+    assert_eq!(cases.each_ref().map(|c| c.0), [3, 1]);
+    for (version, mut a, b_file) in cases {
+        populate(&mut a, 3);
+        assert_eq!(a.header().format_version, version);
+        let on_disk = LockedVault::parse(&b_file).unwrap();
+        assert_eq!(on_disk.header().kdf_extras, vec![kdf_extra.clone()]);
+        // B then adds an enclave slot (which stamps the header).
+        let mut b = on_disk.unlock(&pw()).unwrap();
+        let kek = random_kek();
+        let enclave = b.add_enclave_slot(&kek, T1 + 1);
+        let want_kdf = if version >= 3 {
+            vec![kdf_extra.clone()]
+        } else {
+            Vec::new()
+        };
 
-    let report = a.merge_from(&b).unwrap();
-    assert!(report.header_updated);
-    assert_eq!(a.header().slots[0], Slot::Opaque(opaque.clone()));
-    assert_eq!(a.header().kdf_extras, vec![kdf_extra.clone()]);
-    assert_eq!(
-        a.slots().map(|(_, k)| k).collect::<Vec<_>>(),
-        [
-            SlotKind::Other("future-kind".to_owned()),
-            SlotKind::Password,
-            SlotKind::Enclave
-        ]
-    );
-    let locked = LockedVault::parse(&a.serialize()).unwrap();
-    assert_eq!(locked.header().slots[0], Slot::Opaque(opaque));
-    assert_eq!(locked.header().kdf_extras, vec![kdf_extra]);
-    assert_vaults_eq(&a, &locked.unlock_with_kek(enclave, &kek).unwrap());
+        let report = a.merge_from(&b).unwrap();
+        assert!(report.header_updated, "v{version}");
+        assert_eq!(a.header().slots[0], Slot::Opaque(opaque.clone()));
+        assert_eq!(a.header().kdf_extras, want_kdf, "v{version}");
+        assert_eq!(
+            a.slots().map(|(_, k)| k).collect::<Vec<_>>(),
+            [
+                SlotKind::Other("future-kind".to_owned()),
+                SlotKind::Password,
+                SlotKind::Enclave
+            ]
+        );
+        let locked = LockedVault::parse(&a.serialize()).unwrap();
+        assert_eq!(locked.header().format_version, version);
+        assert_eq!(locked.header().slots[0], Slot::Opaque(opaque.clone()));
+        assert_eq!(locked.header().kdf_extras, want_kdf, "v{version}");
+        assert_vaults_eq(&a, &locked.unlock_with_kek(enclave, &kek).unwrap());
+    }
 }
 
 #[test]

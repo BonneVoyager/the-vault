@@ -106,3 +106,5 @@ saves; a version bump is the clean way to make the stricter digest unconditional
 those; keep `item_record_digest` absence semantics; v1/v2 files must keep opening exactly
 as before (fixtures assert it); when the orchestrator aligns 01 §4, the wording above is
 the source of truth.
+
+**2026-11-28 update:** "a v1/v2 file keeps its unknown keys through plain saves" no longer holds for the plaintext ones: the unlock drops them (opaque slots and encrypted extras stay). See [[pre-v3-unlock-drop-decisions]].

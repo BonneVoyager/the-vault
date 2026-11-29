@@ -1315,8 +1315,8 @@ fn rolled_back_vault_quarantines_blob_and_restore_brings_it_back() {
     assert_eq!(read_all(&v, item, x).unwrap(), b"added after the old copy");
 }
 
-/// A merge that brings the reference back restores the blob too, and `attachment_state`
-/// never reports a referenced quarantined blob as missing.
+/// A merge that brings the reference back restores the blob too; `open_attachment` rescues a
+/// referenced quarantined blob, `attachment_state` only reports it.
 #[test]
 fn reference_coming_back_restores_the_blob_from_quarantine() {
     let (_dir, path, mut v, item, x, old, _newest) = rollback_setup();
@@ -1336,11 +1336,13 @@ fn reference_coming_back_restores_the_blob_from_quarantine() {
     assert!(blob(&v, x).exists());
     assert!(!quarantined(&v, x).exists());
 
-    // Quarantined by hand while referenced: the state query moves it back.
+    // Quarantined by hand while referenced: the state query only reports (L-31 follow-up:
+    // no authentication on a render path); opening moves it back.
     fs::rename(blob(&v, x), quarantined(&v, x)).unwrap();
-    assert_eq!(v.attachment_state(x), AttachmentState::Present);
-    fs::rename(blob(&v, x), quarantined(&v, x)).unwrap();
+    assert_eq!(v.attachment_state(x), AttachmentState::Missing);
+    assert!(quarantined(&v, x).exists());
     assert_eq!(read_all(&v, item, x).unwrap(), b"added after the old copy");
+    assert_eq!(v.attachment_state(x), AttachmentState::Present);
 
     // Locked: nothing is moved (references unknown), the blob reads as Missing.
     fs::rename(blob(&v, x), quarantined(&v, x)).unwrap();

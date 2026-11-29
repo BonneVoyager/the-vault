@@ -41,6 +41,17 @@ pub fn unstamped_vault() -> UnlockedVault {
     v
 }
 
+/// A **stamped** version 1 file: [`unstamped_bytes`] after its first save by this build
+/// (stamp 1, `device()`), so the manifest binds its `kdf` and slot maps (v1.1 digest). The
+/// starting point for anything a key holder writes into a pre-3 header
+/// ([`rewrite_with_key`]), such as an opaque slot that an unlock must keep: one spliced
+/// into the unstamped bytes is dropped at unlock (2026-11-29).
+pub fn stamped_v1_bytes() -> Vec<u8> {
+    let bytes = unstamped_vault().serialize();
+    assert_eq!(&bytes[4..6], &[0, 1]);
+    bytes
+}
+
 pub fn secret(s: impl Into<String>) -> SecretString {
     SecretString::new(s.into())
 }
@@ -186,6 +197,367 @@ pub fn rewrite(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<u8> {
     file.to_bytes()
 }
 
+/// A vault file below the structural layer: the header map's entries and the body array as
+/// decoded CBOR trees, edited and re-encoded **as they are**, with no canonicalisation
+/// (entry order, map-valued keys in any internal order and duplicates all stay as the edit
+/// left them). This is the file a writer without this crate produces, and the only way to
+/// put two keys on disk that are equal only after canonicalisation (security review
+/// 2026-11-28 L-26): [`rewrite`] would sort them into one honest duplicate.
+///
+/// Two markers reach below what a `ciborium::Value` can express (it has no notion of how a
+/// value was spelled): [`wild`] and [`verbatim`]. They are consumed by
+/// [`RawFile::to_bytes_spelled`]; [`RawFile::to_bytes`] must not meet one.
+#[derive(Debug, Clone)]
+pub struct RawFile {
+    /// `magic || format_version`.
+    pub prefix: [u8; 6],
+    pub header: Vec<(ciborium::Value, ciborium::Value)>,
+    pub body: Vec<ciborium::Value>,
+}
+
+/// A plaintext map of a vault file that keeps unknown keys, for [`RawFile::plant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawSite {
+    /// The header map's top level.
+    Header,
+    /// The `kdf` map.
+    Kdf,
+    /// Every slot map (known kinds and opaque ones).
+    Slots,
+    /// Every item record.
+    ItemRecords,
+    /// The manifest record.
+    ManifestRecord,
+}
+
+impl RawSite {
+    pub const ALL: [RawSite; 5] = [
+        RawSite::Header,
+        RawSite::Kdf,
+        RawSite::Slots,
+        RawSite::ItemRecords,
+        RawSite::ManifestRecord,
+    ];
+}
+
+const WILD_TAG: u64 = 0x7661_756c_7400_0001;
+const VERBATIM_TAG: u64 = 0x7661_756c_7400_0002;
+
+/// Marks `value` for [`RawFile::to_bytes_spelled`]: everything inside is written in
+/// spellings chosen by the seed (indefinite-length strings, arrays and maps, non-minimal
+/// heads, integers as bignum tags over definite or indefinite byte strings, with or
+/// without leading zeros). Outside a marker the encoder writes plain minimal CBOR.
+pub fn wild(value: ciborium::Value) -> ciborium::Value {
+    ciborium::Value::Tag(WILD_TAG, Box::new(value))
+}
+
+/// Marks one already encoded CBOR item for [`RawFile::to_bytes_spelled`], which emits
+/// `encoded` byte for byte: the way to name an exact spelling (`c2 5f 41 00 ff`).
+pub fn verbatim(encoded: &[u8]) -> ciborium::Value {
+    ciborium::Value::Tag(
+        VERBATIM_TAG,
+        Box::new(ciborium::Value::Bytes(encoded.to_vec())),
+    )
+}
+
+/// The hand-written CBOR encoder behind [`RawFile::to_bytes_spelled`]. A xorshift stream
+/// seeded by the caller picks the spelling inside [`wild`] subtrees; it is consumed only
+/// there, so the same seed spells the same subtrees the same way whatever else changes.
+struct Speller {
+    state: u64,
+    wild: bool,
+}
+
+impl Speller {
+    fn next(&mut self) -> u64 {
+        self.state ^= self.state << 13;
+        self.state ^= self.state >> 7;
+        self.state ^= self.state << 17;
+        self.state
+    }
+
+    fn chance(&mut self, percent: u64) -> bool {
+        self.wild && self.next() % 100 < percent
+    }
+
+    /// A head of `major` with argument `n`: minimal, or (wild) wider than needed.
+    fn head(&mut self, major: u8, n: u64, out: &mut Vec<u8>) {
+        let minimal = match n {
+            0..24 => 0,
+            24..0x100 => 1,
+            0x100..0x1_0000 => 2,
+            0x1_0000..0x1_0000_0000 => 3,
+            _ => 4,
+        };
+        let width = if self.chance(20) {
+            minimal + self.next() % (5 - minimal)
+        } else {
+            minimal
+        };
+        let m = major << 5;
+        match width {
+            0 => out.push(m | n as u8),
+            1 => out.extend_from_slice(&[m | 24, n as u8]),
+            2 => {
+                out.push(m | 25);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            3 => {
+                out.push(m | 26);
+                out.extend_from_slice(&(n as u32).to_be_bytes());
+            }
+            _ => {
+                out.push(m | 27);
+                out.extend_from_slice(&n.to_be_bytes());
+            }
+        }
+    }
+
+    /// A byte (major 2) or text (major 3) string: definite, or (wild) indefinite-length in
+    /// chunks of at most `chunk` pieces. `pieces` are the units a chunk may not split
+    /// (bytes, or whole characters).
+    fn string(&mut self, major: u8, pieces: &[&[u8]], out: &mut Vec<u8>) {
+        if self.chance(40) {
+            out.push((major << 5) | 31);
+            let mut rest = pieces;
+            while !rest.is_empty() {
+                let take = (1 + self.next() % 3).min(rest.len() as u64) as usize;
+                let chunk = rest[..take].concat();
+                self.head(major, chunk.len() as u64, out);
+                out.extend_from_slice(&chunk);
+                rest = &rest[take..];
+            }
+            out.push(0xff);
+        } else {
+            let whole = pieces.concat();
+            self.head(major, whole.len() as u64, out);
+            out.extend_from_slice(&whole);
+        }
+    }
+
+    fn bytes(&mut self, data: &[u8], out: &mut Vec<u8>) {
+        let pieces: Vec<&[u8]> = data.chunks(1).collect();
+        self.string(2, &pieces, out);
+    }
+
+    fn value(&mut self, value: &ciborium::Value, out: &mut Vec<u8>) {
+        use ciborium::Value;
+        match value {
+            Value::Tag(WILD_TAG, inner) => {
+                let outer = std::mem::replace(&mut self.wild, true);
+                self.value(inner, out);
+                self.wild = outer;
+            }
+            Value::Tag(VERBATIM_TAG, inner) => {
+                out.extend_from_slice(inner.as_bytes().expect("verbatim bytes"));
+            }
+            Value::Integer(i) => {
+                let n = i128::from(*i);
+                let (major, magnitude) = if n >= 0 {
+                    (0u8, u64::try_from(n).unwrap())
+                } else {
+                    (1u8, u64::try_from(-1 - n).unwrap())
+                };
+                if self.chance(20) {
+                    // RFC 8949 §3.4.3: tag 2 is the integer n, tag 3 is -1 - n.
+                    out.push(0xc2 + major);
+                    let significant = magnitude.to_be_bytes();
+                    let skip = (magnitude.leading_zeros() / 8) as usize;
+                    let mut data = vec![0u8; (self.next() % 3) as usize];
+                    data.extend_from_slice(&significant[skip..]);
+                    self.bytes(&data, out);
+                } else {
+                    self.head(major, magnitude, out);
+                }
+            }
+            Value::Bytes(data) => self.bytes(data, out),
+            Value::Text(text) => {
+                let chars: Vec<&[u8]> = text
+                    .char_indices()
+                    .map(|(i, c)| &text.as_bytes()[i..i + c.len_utf8()])
+                    .collect();
+                self.string(3, &chars, out);
+            }
+            Value::Array(items) => {
+                let indefinite = self.chance(20);
+                if indefinite {
+                    out.push(0x9f);
+                } else {
+                    self.head(4, items.len() as u64, out);
+                }
+                for item in items {
+                    self.value(item, out);
+                }
+                if indefinite {
+                    out.push(0xff);
+                }
+            }
+            Value::Map(entries) => {
+                let indefinite = self.chance(20);
+                if indefinite {
+                    out.push(0xbf);
+                } else {
+                    self.head(5, entries.len() as u64, out);
+                }
+                for (k, v) in entries {
+                    self.value(k, out);
+                    self.value(v, out);
+                }
+                if indefinite {
+                    out.push(0xff);
+                }
+            }
+            Value::Tag(tag, inner) => {
+                self.head(6, *tag, out);
+                self.value(inner, out);
+            }
+            Value::Float(f) => {
+                out.push(0xfb);
+                out.extend_from_slice(&f.to_be_bytes());
+            }
+            Value::Bool(b) => out.push(if *b { 0xf5 } else { 0xf4 }),
+            Value::Null => out.push(0xf6),
+            other => panic!("no spelling for {other:?}"),
+        }
+    }
+}
+
+impl RawFile {
+    pub fn read(bytes: &[u8]) -> Self {
+        use ciborium::Value;
+        let header_len = u32::from_be_bytes(bytes[6..10].try_into().unwrap()) as usize;
+        let header: Value = ciborium::from_reader(&bytes[10..10 + header_len]).expect("header");
+        let body: Value = ciborium::from_reader(&bytes[10 + header_len..]).expect("body");
+        let (Value::Map(header), Value::Array(body)) = (header, body) else {
+            panic!("header map and body array");
+        };
+        Self {
+            prefix: bytes[..6].try_into().unwrap(),
+            header,
+            body,
+        }
+    }
+
+    fn assemble(&self, header: &[u8], body: &[u8]) -> Vec<u8> {
+        let mut out = self.prefix.to_vec();
+        out.extend_from_slice(&u32::try_from(header.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(header);
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// The file with both trees encoded by `ciborium` as they are (definite lengths,
+    /// shortest heads, entries in the order held).
+    pub fn to_bytes(&self) -> Vec<u8> {
+        use ciborium::Value;
+        let (mut header, mut body) = (Vec::new(), Vec::new());
+        ciborium::into_writer(&Value::Map(self.header.clone()), &mut header).unwrap();
+        ciborium::into_writer(&Value::Array(self.body.clone()), &mut body).unwrap();
+        self.assemble(&header, &body)
+    }
+
+    /// The file with [`wild`] subtrees spelled as `seed` decides and [`verbatim`] items
+    /// emitted byte for byte; everything else plain and minimal.
+    pub fn to_bytes_spelled(&self, seed: u64) -> Vec<u8> {
+        use ciborium::Value;
+        let mut speller = Speller {
+            state: seed | 1,
+            wild: false,
+        };
+        let (mut header, mut body) = (Vec::new(), Vec::new());
+        speller.value(&Value::Map(self.header.clone()), &mut header);
+        speller.value(&Value::Array(self.body.clone()), &mut body);
+        self.assemble(&header, &body)
+    }
+
+    /// Append `entries`, verbatim and in this order, to every map of `site`.
+    pub fn plant(&mut self, site: RawSite, entries: &[(ciborium::Value, ciborium::Value)]) {
+        use ciborium::Value;
+        fn named<'a>(map: &'a mut [(Value, Value)], key: &str) -> &'a mut Value {
+            let entry = map.iter_mut().find(|(k, _)| k.as_text() == Some(key));
+            &mut entry.unwrap_or_else(|| panic!("key {key}")).1
+        }
+        let add = |map: &mut Value| {
+            let Value::Map(map) = map else {
+                panic!("a map");
+            };
+            map.extend(entries.iter().cloned());
+        };
+        match site {
+            RawSite::Header => self.header.extend(entries.iter().cloned()),
+            RawSite::Kdf => add(named(&mut self.header, "kdf")),
+            RawSite::Slots => {
+                let Value::Array(slots) = named(&mut self.header, "slots") else {
+                    panic!("slots array");
+                };
+                slots.iter_mut().for_each(add);
+            }
+            RawSite::ItemRecords => {
+                let (_manifest, items) = self.body.split_last_mut().expect("manifest");
+                items.iter_mut().for_each(add);
+            }
+            RawSite::ManifestRecord => add(self.body.last_mut().expect("manifest")),
+        }
+    }
+
+    /// Seal the manifest again over this file **as spelled by `seed`**, the way a writer
+    /// holding the vault key would have: the digests are the ones this build computes
+    /// from the parsed file (01 §4), and only the manifest record's `nonce` and `ct` are
+    /// replaced, so every spelling stays on disk. `None` when the spelled file does not
+    /// parse (nothing to seal). `key` is [`manifest_key`] of any file of the same vault.
+    pub fn sealed_spelled(&self, key: &[u8; 32], seed: u64) -> Option<Vec<u8>> {
+        use ciborium::Value;
+        let parsed = VaultFile::parse(&self.to_bytes_spelled(seed)).ok()?;
+        let (nonce, ct) = seal_manifest(key, &parsed);
+        let mut sealed = self.clone();
+        let Some(Value::Map(manifest)) = sealed.body.last_mut() else {
+            panic!("manifest record");
+        };
+        for (k, v) in manifest.iter_mut() {
+            match k.as_text() {
+                Some("nonce") => *v = Value::Bytes(nonce.to_vec()),
+                Some("ct") => *v = Value::Bytes(ct.clone()),
+                _ => {}
+            }
+        }
+        Some(sealed.to_bytes_spelled(seed))
+    }
+}
+
+/// One CBOR item with its [`wild`] subtrees spelled as `seed` decides and its [`verbatim`]
+/// items emitted byte for byte (the encoder of [`RawFile::to_bytes_spelled`]).
+pub fn spell(value: &ciborium::Value, seed: u64) -> Vec<u8> {
+    let mut speller = Speller {
+        state: seed | 1,
+        wild: false,
+    };
+    let mut out = Vec::new();
+    speller.value(value, &mut out);
+    out
+}
+
+/// [`rewrite`] below the structural layer, see [`RawFile`].
+pub fn rewrite_raw(
+    bytes: &[u8],
+    edit: impl FnOnce(&mut Vec<(ciborium::Value, ciborium::Value)>, &mut Vec<ciborium::Value>),
+) -> Vec<u8> {
+    let mut raw = RawFile::read(bytes);
+    edit(&mut raw.header, &mut raw.body);
+    raw.to_bytes()
+}
+
+/// `bytes` with `entries` appended, verbatim and in this order, to every map of `site`
+/// ([`RawFile`]: nothing is canonicalised, sorted or deduplicated).
+pub fn plant_raw(
+    bytes: &[u8],
+    site: RawSite,
+    entries: &[(ciborium::Value, ciborium::Value)],
+) -> Vec<u8> {
+    let mut raw = RawFile::read(bytes);
+    raw.plant(site, entries);
+    raw.to_bytes()
+}
+
 /// `file` with the record for `id` replaced by the record for `id` in `donor`.
 pub fn splice(file: &[u8], donor: &[u8], id: Uuid) -> Vec<u8> {
     let donor = VaultFile::parse(donor).unwrap();
@@ -196,19 +568,11 @@ pub fn splice(file: &[u8], donor: &[u8], id: Uuid) -> Vec<u8> {
     })
 }
 
-/// `v` saved with `keys` as the record-level unknown keys of item `id` (01 §9), reopened as
-/// `device`. Below format version 3 nothing authenticates these keys, so this is the
-/// plaintext edit anyone can make to the file. From version 3 on the manifest vouches for
-/// them (01 §4), so it is what a newer writer *holding the vault key* does
-/// ([`rewrite_with_key`]). There is no API that sets these keys, and `upgrade_format` drops
-/// unbound ones, so this is the only way a version 3 vault with record-level keys comes
-/// about in the tests.
-pub fn with_record_keys(
-    v: &UnlockedVault,
-    id: Uuid,
-    keys: &[(&str, u64)],
-    device: Uuid,
-) -> UnlockedVault {
+/// The file `v` saves, with `keys` as the record-level unknown keys of item `id` (01 §9).
+/// Below format version 3 nothing authenticates these keys, so this is the plaintext edit
+/// anyone can make to the file. From version 3 on the manifest vouches for them (01 §4), so
+/// it is what a newer writer *holding the vault key* does ([`rewrite_with_key`]).
+pub fn file_with_record_keys(v: &UnlockedVault, id: Uuid, keys: &[(&str, u64)]) -> Vec<u8> {
     let plant = |file: &mut VaultFile| {
         let rec = file.items.iter_mut().find(|r| r.id == id).expect("record");
         rec.extras = keys
@@ -222,12 +586,25 @@ pub fn with_record_keys(
             .collect();
     };
     let bytes = v.serialize();
-    let bytes = if v.header().format_version >= vault_core::format::PLAINTEXT_BINDING_VERSION {
+    if v.header().format_version >= vault_core::format::PLAINTEXT_BINDING_VERSION {
         rewrite_with_key(&bytes, plant)
     } else {
         rewrite(&bytes, plant)
-    };
-    let mut v = unlock(&bytes).expect("planted file opens");
+    }
+}
+
+/// [`file_with_record_keys`] reopened as `device`. There is no API that sets these keys, so
+/// this is the only way a version 3 vault with record-level keys comes about in the tests.
+/// **Below version 3 the vault that comes back holds none of them** (an unlock drops the
+/// plaintext unknown keys of such a file, security review 2026-11-28): there the call is a
+/// reopen as `device` of a file someone planted keys in.
+pub fn with_record_keys(
+    v: &UnlockedVault,
+    id: Uuid,
+    keys: &[(&str, u64)],
+    device: Uuid,
+) -> UnlockedVault {
+    let mut v = unlock(&file_with_record_keys(v, id, keys)).expect("planted file opens");
     v.set_device_id(device);
     v
 }
@@ -239,12 +616,28 @@ pub fn with_record_keys(
 /// ciphertexts are untouched. This is how the tests obtain plaintext keys that are *bound*,
 /// as opposed to planted by a plain [`rewrite`].
 pub fn rewrite_with_key(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<u8> {
+    reseal(&manifest_key(bytes), bytes, edit)
+}
+
+/// [`rewrite_with_key`] with the vault's `manifest_key` given ([`manifest_key`] of any file
+/// of the same vault key), for `bytes` that parse but do not open as they are: a file
+/// with plaintext planted by [`plant_raw`], which this turns into what a key holder would
+/// have written.
+pub fn reseal(key: &[u8; 32], bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<u8> {
+    let mut file = VaultFile::parse(bytes).expect("parse for rewrite");
+    edit(&mut file);
+    let (nonce, ct) = seal_manifest(key, &file);
+    file.manifest.nonce = nonce;
+    file.manifest.ct = ct;
+    file.to_bytes()
+}
+
+/// A fresh `(nonce, ct)` for the manifest record of `file`, sealed under `key` over what
+/// the file's version binds (01 §4), computed from `file` as parsed.
+fn seal_manifest(key: &[u8; 32], file: &VaultFile) -> ([u8; 24], Vec<u8>) {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format::{self, ManifestEntry};
 
-    let key = manifest_key(bytes);
-    let mut file = VaultFile::parse(bytes).expect("parse for rewrite");
-    edit(&mut file);
     let version = file.header.format_version;
     let mut entries: Vec<ManifestEntry> = file
         .items
@@ -265,7 +658,7 @@ pub fn rewrite_with_key(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<
     );
     let mut nonce = [0u8; 24];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
-    file.manifest.ct = chacha20poly1305::XChaCha20Poly1305::new_from_slice(&*key)
+    let ct = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
         .unwrap()
         .encrypt(
             chacha20poly1305::XNonce::from_slice(&nonce),
@@ -275,8 +668,7 @@ pub fn rewrite_with_key(bytes: &[u8], edit: impl FnOnce(&mut VaultFile)) -> Vec<
             },
         )
         .expect("manifest seals");
-    file.manifest.nonce = nonce;
-    file.to_bytes()
+    (nonce, ct)
 }
 
 /// The `manifest_key` of the vault in `bytes` (01 §3: HKDF-SHA256 of the vault key, salt

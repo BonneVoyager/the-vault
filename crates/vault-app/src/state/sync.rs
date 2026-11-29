@@ -90,9 +90,10 @@ pub struct StaleFile {
     pub peer: Freshness,
 }
 
-/// Toast when the file just unlocked is older than this Mac's anchor (I-02).
-pub const STALE_ON_UNLOCK: &str = "This vault file is older than the version last seen on \
-    this Mac. A backup may hold the newer state.";
+/// The stale-file strip's text, while the vault's `stale_vaults` flag is set (I-02, L-37).
+pub const STALE_STRIP: &str = "This vault file is older than the version last seen on this Mac.";
+/// Toast when "Keep this version" cannot accept the file now (L-37).
+pub const KEEP_NOT_YET: &str = "Could not accept this version yet. Try again in a moment.";
 /// Toast when a merged file is older than this Mac's anchor (I-02). Ours won the merge and
 /// the write-back restores it on disk.
 pub const STALE_ON_MERGE: &str =
@@ -164,7 +165,7 @@ impl AppState {
         if let Err(e) = vault.start_watching() {
             // Not fatal: the vault still works, it just won't see other devices' changes.
             eprintln!("vault: file watcher failed: {e}");
-            self.sync_status = SyncStatus::Error(e.to_string().into());
+            self.sync_status = SyncStatus::Error(error_text(&e).into());
         }
     }
 
@@ -240,47 +241,127 @@ impl AppState {
         self.autosave_finished(result, cx);
     }
 
-    /// I-02: whether `file` is older than this vault's anchor. Sets `sync.stale_file` if so,
-    /// and returns true unless the same file was already flagged (one toast per file).
-    pub(super) fn check_freshness(&mut self, file: Option<Freshness>) -> bool {
+    /// I-02: whether `file` is older than this vault's anchor.
+    pub(super) fn below_anchor(&self, file: Option<Freshness>) -> bool {
         let (Some(id), Some(peer)) = (self.vault_id, file) else {
             return false;
         };
-        let stale = self
-            .settings
+        let now = text::now_millis();
+        self.settings
             .freshness_seen
             .get(&id)
-            .is_some_and(|seen| seen.is_newer_than(&peer));
-        if !stale {
+            .is_some_and(|seen| seen.within(now).is_newer_than(&peer))
+    }
+
+    /// L-37: sets or clears this vault's persistent stale-file flag in settings.json.
+    pub(super) fn set_stale_flag(&mut self, on: bool) {
+        let Some(id) = self.vault_id else {
+            return;
+        };
+        let changed = if on {
+            self.settings.stale_vaults.insert(id)
+        } else {
+            self.settings.stale_vaults.remove(&id)
+        };
+        if changed && self.persist_recent {
+            persist::save_settings(&self.settings);
+        }
+    }
+
+    /// The stale-file strip is up: the open vault is unlocked and flagged (L-37). It stays
+    /// through saves, merges, lock and relaunch; another vault does not show it.
+    pub fn stale_strip(&self) -> bool {
+        !self.locked
+            && self
+                .vault_id
+                .is_some_and(|id| self.settings.stale_vaults.contains(&id))
+    }
+
+    /// "Keep this version" on the stale-file strip: the file now on disk becomes the
+    /// baseline. The anchor is set to it (lowered: the one case besides a restore) and
+    /// the flag cleared, both saved to settings.json.
+    /// The vault is busy, re-keyed elsewhere, holds edits a save could not write, or
+    /// vault-sync has no verified file: the strip stays and [`KEEP_NOT_YET`] says so. A
+    /// dirty vault is saved first, so the anchor never lands below what is on screen.
+    pub fn keep_this_version(&mut self, cx: &mut Context<Self>) {
+        if !self.stale_strip() {
+            return;
+        }
+        if self.busy.is_some() || self.sync.key_mismatch {
+            return self.show_toast(KEEP_NOT_YET, cx);
+        }
+        if self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
+            self.save_now(cx);
+        }
+        let file = self
+            .vault
+            .as_ref()
+            .filter(|v| !v.is_dirty())
+            .and_then(SyncedVault::on_disk_freshness);
+        if !self.reset_freshness(file) {
+            return self.show_toast(KEEP_NOT_YET, cx);
+        }
+        cx.notify();
+    }
+
+    /// Makes the anchor exactly `file` and clears the stale-file flag (Keep, restore).
+    /// Returns false, changing nothing, without a verified file (`None`).
+    pub(super) fn reset_freshness(&mut self, file: Option<Freshness>) -> bool {
+        if file.is_none() {
             return false;
         }
+        self.anchor_freshness(file, true);
+        self.set_stale_flag(false);
+        true
+    }
+
+    /// "Show backups" on the stale-file strip: Settings ▸ Sync & Backup. The strip stays.
+    pub fn show_backups(&mut self, cx: &mut Context<Self>) {
+        self.settings_tab = SYNC_TAB;
+        self.open_settings(true, cx);
+    }
+
+    /// I-02, merge path: [`Self::below_anchor`], recorded in `sync.stale_file`; returns
+    /// true unless the same file was already flagged (one toast per file).
+    pub(super) fn check_freshness(&mut self, file: Option<Freshness>) -> bool {
+        let Some(peer) = file.filter(|_| self.below_anchor(file)) else {
+            return false;
+        };
         let repeat = self.sync.stale_file.is_some_and(|f| f.peer == peer);
         self.sync.stale_file = Some(StaleFile { peer });
         !repeat
     }
 
-    /// I-02: raises this vault's anchor to the file it last read or wrote, which it has
-    /// authenticated or written (never to unsaved in-memory edits, which no file holds yet).
+    /// I-02: raises this vault's anchor to the file as last read or written. Called only
+    /// right after this app wrote it (a successful save); vault-sync reports `None` for a
+    /// file it has not authenticated, which raises nothing.
     /// Written straight to settings.json: nothing else changes, so nothing to apply.
     pub(super) fn raise_freshness(&mut self) {
         let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
         self.anchor_freshness(file, false);
     }
 
-    /// [`Self::raise_freshness`] to `file` instead of the file as last read.
+    /// [`Self::raise_freshness`] to `file`, an authenticated file (as an unlock opened it,
+    /// or a merge's `peer`), instead of the file as last read.
     pub(super) fn raise_freshness_to(&mut self, file: Option<Freshness>) {
         self.anchor_freshness(file, false);
     }
 
     /// Raises the anchor to `file`, or with `reset` makes it exactly `file` (a restore is a
-    /// deliberate rollback, the one case that lowers it).
+    /// deliberate rollback, the one case that lowers it). Stamps more than a day ahead of
+    /// the clock are ignored, and a stored anchor past that bound is healed (L-38).
     fn anchor_freshness(&mut self, file: Option<Freshness>, reset: bool) {
         let (Some(id), Some(file)) = (self.vault_id, file) else {
             return;
         };
+        let now = text::now_millis();
         let seen = self.settings.freshness_seen.entry(id).or_default();
-        let base = if reset { Default::default() } else { *seen };
-        let raised = base.raised(&file);
+        let base = if reset {
+            Default::default()
+        } else {
+            seen.within(now)
+        };
+        let raised = base.raised_within(&file, now);
         if raised != *seen {
             *seen = raised;
             if self.persist_recent {
@@ -325,7 +406,7 @@ impl AppState {
                     self.sync.save_blocked = None;
                 }
                 self.sync.save_failing = true;
-                Some(e.to_string())
+                Some(error_text(&e))
             }
         }
     }
@@ -398,6 +479,9 @@ impl AppState {
 
     /// One tick of sync work: poll the watcher, then apply every queued event.
     pub(super) fn poll_sync(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        self.poll_log
+            .push((self.locked, self.clipboard_deadline.is_some()));
         // The vault is inside a background task: leave its events queued until it is back,
         // or a Merged would refresh against no vault and empty the listing mid-edit.
         if self.busy.is_some_and(Busy::holds_unlocked_vault) {
@@ -452,9 +536,14 @@ impl AppState {
                 if !report.changed() && self.check_freshness(Some(peer)) {
                     self.show_toast(STALE_ON_MERGE, cx);
                 }
-                self.raise_freshness();
+                // From the authenticated `peer` (L-38).
+                self.raise_freshness_to(Some(peer));
                 // vault-sync saves the merge itself; a clean vault means that save worked.
                 if self.vault.as_ref().is_some_and(|v| !v.is_dirty()) {
+                    // The write-back can carry local edits no app save wrote: anchor the
+                    // file as written. vault-sync reports `None` for a file that has not
+                    // opened with the vault key, which raises nothing.
+                    self.raise_freshness();
                     self.sync.corrupt = false;
                     self.sync.waiting_for_cloud = false;
                     self.sync.save_failing = false;
@@ -573,6 +662,8 @@ impl AppState {
     /// write-backs) and a [`SyncEvent::BackupFailed`] not caused by L-05. While the save-blocked strip is up, the status line keeps its text (the two always
     /// agree); the error still toasts (05 §2.2).
     fn sync_error(&mut self, message: String, cx: &mut Context<Self>) {
+        // Free text that can name attacker-chosen files, shown even on the unlock screen.
+        let message = error_text(&message);
         if self.sync.save_blocked.is_none() {
             self.sync_status = SyncStatus::Error(message.clone().into());
         }
@@ -633,7 +724,7 @@ impl AppState {
             },
             |this, (mut vault, result, saved, on_disk), outcome| match (outcome, result) {
                 (Outcome::Closed, _) => {
-                    let save_error = saved.and_then(Result::err).map(|e| e.to_string());
+                    let save_error = saved.and_then(Result::err).map(error_text);
                     if let Some(e) = &save_error {
                         eprintln!("vault: could not save after re-entering the password: {e}");
                     }
@@ -686,7 +777,7 @@ impl AppState {
             }
             Err(e) => {
                 self.sync.backups.clear();
-                self.sync.backups_error = Some(e.to_string().into());
+                self.sync.backups_error = Some(error_text(&e).into());
             }
         }
     }
@@ -701,7 +792,7 @@ impl AppState {
                 let name = disk_name(&path);
                 self.show_toast(format!("Backed up to {name}"), cx);
             }
-            Err(e) => self.show_toast(format!("Backup failed: {e}"), cx),
+            Err(e) => self.show_toast(format!("Backup failed: {}", error_text(&e)), cx),
         }
         self.refresh_backups();
         cx.notify();
@@ -787,7 +878,10 @@ impl AppState {
                     this.vault = Some(vault);
                     this.sync.restore = None;
                     if let Err(e) = result {
-                        this.set_toast(Toast::window(format!("Restore failed: {e}")));
+                        this.set_toast(Toast::window(format!(
+                            "Restore failed: {}",
+                            error_text(&e)
+                        )));
                     }
                     this.report_lock(None, &lock);
                 }
@@ -849,7 +943,10 @@ impl AppState {
         self.refresh_backups();
         if let Err(e) = result {
             let reason = delete_failure_reason(&e, &backup);
-            self.show_toast(format!("Could not delete backup: {reason}"), cx);
+            self.show_toast(
+                format!("Could not delete backup: {}", error_text(&reason)),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -902,8 +999,10 @@ impl AppState {
             ..SyncUi::default()
         };
         self.sync_status = SyncStatus::Idle;
+        // A restore is a deliberate rollback: the anchor becomes the restored file and the
+        // stale-file strip goes (L-37).
         let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
-        self.anchor_freshness(file, true);
+        self.reset_freshness(file);
         self.vault_changed();
         // A backup may hold trash past its 30 days: swept as after an unlock. That
         // leaves the vault dirty, and the next tick's `needs_save` schedules the write.
@@ -925,6 +1024,128 @@ pub fn disk_name(path: &Path) -> String {
         || "unnamed".into(),
         |n| text::sanitize_line(&n.to_string_lossy(), DISK_NAME_MAX),
     )
+}
+
+/// Longest error text shown in a toast, a strip or the status line, in characters.
+pub const ERROR_TEXT_MAX: usize = 200;
+
+/// Bytes of an error's `Display` output read at most before it is cleaned and cut: a
+/// `Malformed` error can be megabytes long (security review 2026-11-28 I-17).
+const ERROR_READ_MAX: usize = 4096;
+
+/// Error text from vault-core, vault-sync or the system made safe for a toast, a strip,
+/// the status line or an inline error (security review 2026-11-28 L-36): such text can
+/// carry file names an attacker chose (any `vault*.bin` in the package) and data from a
+/// malformed file. Control, bidi and invisible format characters are replaced as
+/// [`disk_name`] does, every absolute path is cut to its final component, and the whole
+/// is cut to [`ERROR_TEXT_MAX`] characters with an ellipsis. Every error-derived text in
+/// UI goes through this; text built from a known path uses [`disk_name`].
+pub fn error_text(error: impl std::fmt::Display) -> String {
+    use std::fmt::Write as _;
+    let mut raw = BoundedText(String::new());
+    // Err only when the cap is reached: the text read so far is kept.
+    let _ = write!(raw, "{error}");
+    let clean = text::sanitize_line(&raw.0, usize::MAX);
+    text::truncate(&final_components(&clean), ERROR_TEXT_MAX)
+}
+
+/// A `fmt::Write` sink that keeps the first [`ERROR_READ_MAX`] bytes (whole characters)
+/// and then refuses more, which stops the formatting.
+struct BoundedText(String);
+
+impl std::fmt::Write for BoundedText {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let room = ERROR_READ_MAX - self.0.len();
+        if s.len() <= room {
+            self.0.push_str(s);
+            return Ok(());
+        }
+        let mut end = room;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.0.push_str(&s[..end]);
+        Err(std::fmt::Error)
+    }
+}
+
+/// `s` with every absolute path cut to its final component. A path is a `/`, a `~/` or a
+/// `file:///` URL at the start of the text or after a space, quote, bracket, `=` or
+/// replaced character. It ends at [`path_end`]; within that span the prefix and every
+/// folder go, and the text after it is kept as it is, so an error's cause stays readable
+/// (`Input/output error`, `read/write`, dates). A folder name holding `": "` or a dotted
+/// word followed by a space ends the span early, so its tail can show: never more than
+/// the final component of the recognised path, and the overall cap bounds it.
+fn final_components(s: &str) -> String {
+    let opens = |i: usize| {
+        s[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|p| p.is_whitespace() || "\"'([<=\u{201c}\u{2018}\u{fffd}".contains(p))
+    };
+    // (where the removed prefix starts, the path's root `/`)
+    let starts: Vec<(usize, usize)> = s
+        .char_indices()
+        .filter_map(|(i, c)| {
+            let rest = &s[i..];
+            let root = match c {
+                '/' => i,
+                '~' if rest.starts_with("~/") => i + 1,
+                'f' | 'F'
+                    if rest
+                        .get(..8)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("file:///")) =>
+                {
+                    i + 7
+                }
+                _ => return None,
+            };
+            opens(i).then_some((i, root))
+        })
+        .collect();
+    let mut out = String::with_capacity(s.len());
+    let mut copied = 0;
+    for (k, &(from, root)) in starts.iter().enumerate() {
+        let limit = starts.get(k + 1).map_or(s.len(), |&(next, _)| next);
+        let path = &s[root..path_end(s, root, limit)];
+        let Some(mut cut) = path.rfind('/') else {
+            continue;
+        };
+        // A trailing slash names the folder before it.
+        if path[cut + 1..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || ":\"')]>\u{201d}\u{2019}".contains(c))
+        {
+            match path[..cut].rfind('/') {
+                Some(prev) => cut = prev,
+                None if root > from => {}
+                None => continue,
+            }
+        }
+        out.push_str(&s[copied..from]);
+        copied = root + cut + 1;
+    }
+    out.push_str(&s[copied..]);
+    out
+}
+
+/// Where the path starting at `root` ends, at most `limit`: the first `": "` (the usual
+/// separator before an error's cause), or the first whitespace after a component that
+/// holds a `.` (a file name: `vault 2.bin is too large`), whichever comes first.
+fn path_end(s: &str, root: usize, limit: usize) -> usize {
+    let span = &s[root..limit];
+    let mut dotted = false;
+    for (i, c) in span.char_indices() {
+        match c {
+            ':' if span[i + 1..].starts_with(' ') => return root + i,
+            '/' => dotted = false,
+            '.' => dotted = true,
+            c if c.is_whitespace() && dotted => return root + i,
+            _ => {}
+        }
+    }
+    limit
 }
 
 /// Toast for [`SyncEvent::UnreadableConflict`], by [`disk_name`].

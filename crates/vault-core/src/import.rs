@@ -1,10 +1,8 @@
-//! CSV, 1PUX and optional KeePass import (`02-core-api.md` "import / export").
+//! CSV and 1PUX import (`02-core-api.md` "import / export").
 
-#[cfg(feature = "kdbx")]
-mod kdbx;
-#[cfg(feature = "kdbx")]
-pub use kdbx::import_kdbx;
+mod model;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use secrecy::SecretString;
@@ -28,16 +26,6 @@ pub enum ImportError {
     /// M2). The payload names the bound, never any content.
     #[error("import too large: {0}")]
     TooLarge(String),
-    #[error(
-        "Could not open the KeePass database. Check its password and key file. The file may be damaged or use unsupported encryption."
-    )]
-    KdbxCredentials,
-    /// The KeePass parser panicked on a malformed authenticated structure (e.g. a KDBX4
-    /// inner header whose `random-stream-id` field is shorter than the fixed-width read the
-    /// dependency performs). Carries no payload data: the message is a fixed string so no
-    /// key material or file content can leak through it.
-    #[error("The KeePass database is malformed and could not be read.")]
-    KdbxMalformed,
 }
 
 /// Column names (matched case-insensitively against the header) for each item part.
@@ -112,8 +100,217 @@ const MAX_IMPORT_ITEMS: usize = 100_000;
 /// under anyway (L-16).
 const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
-/// Running item count and size of an import, checked per item so an oversized input fails
-/// while it is converted instead of after every item is in memory (L-16).
+/// Most fields one imported item may hold. A real item has a dozen; the reviewer's hostile
+/// shapes held hundreds of thousands. Second line behind the byte budget (M-07).
+pub(crate) const MAX_FIELDS_PER_ITEM: usize = 10_000;
+/// Most tags one imported item may hold; a real item has a handful.
+pub(crate) const MAX_TAGS_PER_ITEM: usize = 1_000;
+// Fixed in-memory cost charged per element on top of its text, so that many tiny elements
+// cannot be free: the element's struct plus a rounded allocator header for each of its heap
+// strings.
+/// Per item: the `Item` struct and its two vectors' first allocations.
+const ITEM_OVERHEAD: usize = std::mem::size_of::<Item>() + 64;
+/// Per field: the `Field` struct, two string allocations and the de-duplication set entry.
+const FIELD_OVERHEAD: usize = std::mem::size_of::<Field>() + 64;
+/// Per tag: the `String` and its allocation.
+const TAG_OVERHEAD: usize = std::mem::size_of::<String>() + 16;
+/// Per history entry.
+const HISTORY_OVERHEAD: usize = std::mem::size_of::<HistoryEntry>() + 16;
+
+/// Most columns one CSV record may have. The mapping uses a handful; a record is built in full
+/// by the reader before any cell is charged, so the width is bounded on the raw bytes first.
+const MAX_CSV_COLUMNS: usize = 1_000;
+
+/// The UTF-8 byte order mark the csv reader drops from the start of its input.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// The one csv reader configuration the importer uses. [`scan_csv_records`] mirrors exactly
+/// these settings; change both together (the differential test in `csv_scan_tests` checks
+/// them against each other).
+fn csv_reader(bytes: &[u8], has_headers: bool) -> csv::Reader<&[u8]> {
+    csv::ReaderBuilder::new()
+        .has_headers(has_headers)
+        .flexible(true)
+        .from_reader(bytes)
+}
+
+/// Where [`scan_csv_records`] stands, named after the csv-core NFA states it mirrors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scan {
+    /// Between records: `\r` and `\n` are skipped (blank lines, the `\n` of `\r\n`).
+    StartRecord,
+    StartField,
+    /// In an unquoted field, or in a quoted field after its closing quote; quotes are literal.
+    InField,
+    InQuoted,
+    /// A quote inside a quoted field: `""` is a literal quote, anything else closes the field.
+    QuoteInQuoted,
+}
+
+/// Split `bytes` into records with the rules of [`csv_reader`] and report each record's width
+/// to `record`, without allocating. Fails with the column-cap `TooLarge` as soon as a record
+/// passes `max_columns`, so a hostile record is refused before the reader builds it.
+///
+/// Mirrors csv 1.4 / csv-core 0.1 as configured in [`csv_reader`]: a UTF-8 BOM at offset 0 is
+/// skipped (csv-core `strip_utf8_bom`); delimiter `,`; quote `"` with quoting on; a quote opens
+/// a quoted field only at the start of a field; `""` inside quotes is a literal quote
+/// (`double_quote`); no escape byte; no comment byte; terminator CRLF, meaning `\r`, `\n` and
+/// `\r\n` each end a record and empty lines produce none; quoted fields may hold either; a
+/// final record without a terminator, or cut off inside quotes, is still a record.
+/// `flexible` and `has_headers` do not change how records split.
+fn scan_csv_records(
+    bytes: &[u8],
+    max_columns: usize,
+    mut record: impl FnMut(usize),
+) -> Result<(), ImportError> {
+    let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+    let (mut state, mut width) = (Scan::StartRecord, 0usize);
+    for &b in bytes {
+        let term = b == b'\r' || b == b'\n';
+        if state == Scan::StartRecord {
+            if term {
+                continue;
+            }
+            (state, width) = (Scan::StartField, 1);
+        }
+        state = match (state, b) {
+            (Scan::InQuoted, b'"') => Scan::QuoteInQuoted,
+            (Scan::InQuoted, _) => Scan::InQuoted,
+            (Scan::StartField, b'"') | (Scan::QuoteInQuoted, b'"') => Scan::InQuoted,
+            (_, b',') => {
+                width += 1;
+                if width > max_columns {
+                    return Err(too_large(&format!(
+                        "a CSV row has more than {MAX_CSV_COLUMNS} columns"
+                    )));
+                }
+                Scan::StartField
+            }
+            _ if term => {
+                record(width);
+                Scan::StartRecord
+            }
+            _ => Scan::InField,
+        };
+    }
+    if state != Scan::StartRecord {
+        record(width);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod csv_scan_tests {
+    use super::*;
+
+    /// Record widths as the scan reports them.
+    fn scanned(bytes: &[u8]) -> Vec<usize> {
+        let mut widths = Vec::new();
+        scan_csv_records(bytes, usize::MAX, |w| widths.push(w)).unwrap();
+        widths
+    }
+
+    /// Record widths as the importer's reader builds them, header row first.
+    fn read(bytes: &[u8], has_headers: bool) -> Vec<usize> {
+        let mut rdr = csv_reader(bytes, has_headers);
+        let mut widths = Vec::new();
+        if has_headers {
+            let h = rdr.byte_headers().unwrap().len();
+            // The reader reports an empty header record (no field at all) for an input with no
+            // record; a real record has at least one field.
+            if h > 0 {
+                widths.push(h);
+            }
+        }
+        widths.extend(rdr.byte_records().map(|r| r.unwrap().len()));
+        widths
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// Security review 2026-11-28 follow-up: the scan and the reader split every input into
+    /// the same records of the same widths, so the scan never under-counts. Random inputs over
+    /// comma, quote, CR, LF, BOM, a letter and a space, with and without a leading BOM, in
+    /// both header modes.
+    #[test]
+    fn scan_agrees_with_the_reader_on_random_inputs() {
+        let alphabet: [&[u8]; 7] = [b",", b"\"", b"\r", b"\n", UTF8_BOM, b"a", b" "];
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut data = Vec::new();
+        for case in 0..300_000u32 {
+            data.clear();
+            if rng.below(4) == 0 {
+                data.extend_from_slice(UTF8_BOM);
+            }
+            for _ in 0..rng.below(25) {
+                data.extend_from_slice(alphabet[rng.below(7) as usize]);
+            }
+            let scan = scanned(&data);
+            let has_headers = case % 2 == 0;
+            assert_eq!(
+                scan,
+                read(&data, has_headers),
+                "{:?}",
+                String::from_utf8_lossy(&data)
+            );
+        }
+    }
+
+    #[test]
+    fn a_leading_bom_is_skipped_like_the_reader_does() {
+        for (input, widths) in [
+            // The reviewer's shape: the quote right after the BOM opens a quoted field.
+            (&b"\xEF\xBB\xBF\",\",a,b"[..], vec![3]),
+            (b"\xEF\xBB\xBF\"x,y\"\n1,2\n", vec![1, 2]),
+            (b"\xEF\xBB\xBFa,b", vec![2]),
+            (b"\xEF\xBB\xBF", vec![]),
+            // A BOM anywhere else, or a partial one, is field content.
+            (b"a,\xEF\xBB\xBF\",\",b", vec![3]),
+            (b"\xEF\xBB\xBF\xEF\xBB\xBF\",\"", vec![2]),
+            (b"\xEF\xBB\",\"", vec![2]),
+        ] {
+            assert_eq!(
+                scanned(input),
+                widths,
+                "{:?}",
+                String::from_utf8_lossy(input)
+            );
+            assert_eq!(read(input, false), widths);
+        }
+    }
+
+    #[test]
+    fn bom_then_quote_cannot_hide_a_wide_record() {
+        for has_header in [true, false] {
+            let csv = format!("\u{feff}\",\"{}\ntitle\n", ",".repeat(5_000));
+            let mapping = CsvMapping {
+                has_header,
+                title: if has_header {
+                    "title".into()
+                } else {
+                    "0".into()
+                },
+                ..CsvMapping::default()
+            };
+            assert!(matches!(
+                import_csv(csv.as_bytes(), &mapping, Uuid::nil(), 1),
+                Err(ImportError::TooLarge(m)) if m == "a CSV row has more than 1000 columns"
+            ));
+        }
+    }
+}
+
+/// Running item count and size of an import, charged string by string as items are built so
+/// an oversized input fails while it is converted instead of after every item is in memory
+/// (L-16, M-07, M-08). Shared by CSV and 1PUX.
 struct ImportBudget {
     items: usize,
     bytes: usize,
@@ -131,7 +328,8 @@ impl ImportBudget {
         }
     }
 
-    /// Refuse one more item when the count is already at the cap.
+    /// Refuse one more item when the count is already at the cap, and charge the fixed cost
+    /// of the item itself.
     fn reserve_item(&mut self) -> Result<(), ImportError> {
         if self.items >= self.max_items {
             return Err(too_large(&format!(
@@ -140,27 +338,138 @@ impl ImportBudget {
             )));
         }
         self.items += 1;
+        self.charge_bytes(ITEM_OVERHEAD)
+    }
+
+    /// Add `n` bytes of text to the running size. Callers charge *before* they copy or build
+    /// the text, so an oversized input fails at the first string past the budget instead of
+    /// after the item (or the whole import) is in memory (L-16, M-07, M-08).
+    fn charge_bytes(&mut self, n: usize) -> Result<(), ImportError> {
+        self.bytes = self.bytes.saturating_add(n);
+        if self.bytes > self.max_bytes {
+            return Err(too_large(&over_budget_text(self.max_bytes, self.items)));
+        }
         Ok(())
     }
 
-    /// Add `item`'s text to the running size.
-    fn charge(&mut self, item: &Item) -> Result<(), ImportError> {
-        use secrecy::ExposeSecret;
-        let fields = item
-            .fields
-            .iter()
-            .map(|f| f.name.len() + f.value.expose_secret().len());
-        let history = item.history.iter().map(|h| h.value.expose_secret().len());
-        let tags = item.tags.iter().map(String::len);
-        let size = item.title.len() + fields.chain(history).chain(tags).sum::<usize>();
-        self.bytes = self.bytes.saturating_add(size);
-        if self.bytes > self.max_bytes {
+    /// Bytes left before the budget is passed.
+    fn room(&self) -> usize {
+        self.max_bytes.saturating_sub(self.bytes)
+    }
+
+    /// Item text that is not a tag or field (title).
+    fn charge(&mut self, text: &str) -> Result<(), ImportError> {
+        self.charge_bytes(text.len())
+    }
+
+    /// One tag about to be added to an item that holds `have` tags: its text and the fixed
+    /// cost of the element, after the per-item cap.
+    fn charge_tag(&mut self, tag: &str, have: usize) -> Result<(), ImportError> {
+        if have >= MAX_TAGS_PER_ITEM {
             return Err(too_large(&format!(
-                "imported data exceeds {} MiB",
-                self.max_bytes / (1024 * 1024)
+                "an item holds more than {MAX_TAGS_PER_ITEM} tags"
             )));
         }
-        Ok(())
+        self.charge_bytes(tag.len().saturating_add(TAG_OVERHEAD))
+    }
+
+    /// One field about to be added to an item that holds `have` fields: name, value, section
+    /// title and the fixed cost of the element, after the per-item cap.
+    fn charge_field(
+        &mut self,
+        name: &str,
+        value: &str,
+        section: Option<&str>,
+        have: usize,
+    ) -> Result<(), ImportError> {
+        if have >= MAX_FIELDS_PER_ITEM {
+            return Err(too_large(&format!(
+                "an item holds more than {MAX_FIELDS_PER_ITEM} fields"
+            )));
+        }
+        self.charge_bytes(FIELD_OVERHEAD.saturating_add(name.len()))?;
+        self.charge_bytes(value.len())?;
+        self.charge_bytes(section.map_or(0, str::len))
+    }
+
+    /// One history value about to be kept.
+    fn charge_history(&mut self, value: &str) -> Result<(), ImportError> {
+        self.charge_bytes(HISTORY_OVERHEAD.saturating_add(value.len()))
+    }
+}
+
+/// The `TooLarge` text for a passed byte budget (shared with the 1PUX reader's own charges).
+fn over_budget_text(max_bytes: usize, items: usize) -> String {
+    format!(
+        "the import is over its size budget of {} MiB for the imported vault content \
+         (reached after {items} items)",
+        max_bytes / (1024 * 1024)
+    )
+}
+
+/// Whether a field name marks an OTP or recovery secret: such a value is a secret whatever
+/// type the source gave it (L-42). The name is lowercased and split into words at every
+/// non-alphanumeric character; it matches when
+///
+/// 1. it contains `otp` together with `secret` or `seed` (`TimeOtp-Secret-Hex`,
+///    `HmacOtp-Secret-Base32`, `TOTP Seed`, `OtpSecret`), or
+/// 2. it is exactly `otp`, or one word ends in `otp` (`totp`, `hotp`, `timeotp`, `hmacotp`)
+///    and another word is `key` (`otp key`), or
+/// 3. one word is `totp`, `hotp`, `2fa`, `mfa` or `authenticator` (`TOTP`, `2FA code`, `MFA`,
+///    `Authenticator`), or
+/// 4. the words `tfa`, `two factor` or `2 factor` (`two-factor`, `2-factor`) occur with a word
+///    `secret`, `seed`, `key`, `code` or `codes`, or
+/// 5. the words `recovery` or `backup` are followed by `code` or `codes`.
+///
+/// Everything else keeps its kind; in particular `hotpot`, `desktop key`, `Keyboard`, `Hotel`,
+/// `TimeOtp-Period`, `TimeOtp-Length`, `TimeOtp-Algorithm` and `HmacOtp-Counter` stay plain.
+pub(crate) fn is_otp_secret_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if lower.contains("otp") && (lower.contains("secret") || lower.contains("seed")) {
+        return true;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let has = |w: &str| words.contains(&w);
+    let pair = |a: &[&str], b: &[&str]| {
+        words
+            .windows(2)
+            .any(|p| a.contains(&p[0]) && b.contains(&p[1]))
+    };
+    let two_factor = has("tfa") || pair(&["two", "2"], &["factor"]);
+    words == ["otp"]
+        || (words.iter().any(|w| w.ends_with("otp")) && has("key"))
+        || words
+            .iter()
+            .any(|w| matches!(*w, "totp" | "hotp" | "2fa" | "mfa" | "authenticator"))
+        || (two_factor
+            && ["secret", "seed", "key", "code", "codes"]
+                .iter()
+                .any(|w| has(w)))
+        || pair(&["recovery", "backup"], &["code", "codes"])
+}
+
+/// A field of any kind but `Notes` (plain by design), `Totp` and `Password` becomes `Password`
+/// when its value is an `otpauth://` URI (any casing, leading blanks allowed) or its name marks
+/// an OTP secret ([`is_otp_secret_name`]). A TOTP secret that no importer folded into a TOTP
+/// field stays masked (L-42).
+pub(crate) fn mask_secret(kind: FieldKind, name: &str, value: &str) -> FieldKind {
+    if matches!(
+        kind,
+        FieldKind::Notes | FieldKind::Totp | FieldKind::Password
+    ) {
+        return kind;
+    }
+    let is_uri = value
+        .trim_start()
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("otpauth://"));
+    if is_uri || is_otp_secret_name(name) {
+        FieldKind::Password
+    } else {
+        kind
     }
 }
 
@@ -209,10 +518,8 @@ fn import_csv_within(
     now: Millis,
     mut budget: ImportBudget,
 ) -> Result<Vec<Item>, ImportError> {
-    let mut rdr = csv::ReaderBuilder::new()
-        .has_headers(mapping.has_header)
-        .flexible(true)
-        .from_reader(bytes);
+    scan_csv_records(bytes, MAX_CSV_COLUMNS, |_| ())?;
+    let mut rdr = csv_reader(bytes, mapping.has_header);
     let headers = if mapping.has_header {
         Some(
             rdr.headers()
@@ -245,10 +552,23 @@ fn import_csv_within(
     ];
 
     let mut items = Vec::new();
-    for rec in rdr.records() {
-        let rec = rec.map_err(|e| ImportError::Csv(e.to_string()))?;
+    // One record buffer, reused: `records()` would clone the record for every row, holding a
+    // second copy of a large row while it is converted.
+    let mut rec = csv::StringRecord::new();
+    while rdr
+        .read_record(&mut rec)
+        .map_err(|e| ImportError::Csv(e.to_string()))?
+    {
+        // Second line behind `scan_csv_records` should the two ever disagree.
+        if rec.len() > MAX_CSV_COLUMNS {
+            return Err(too_large(&format!(
+                "a CSV row has more than {MAX_CSV_COLUMNS} columns"
+            )));
+        }
         budget.reserve_item()?;
         let title = strip_formula_guard(rec.get(title_col).unwrap_or(""));
+        budget.charge(title)?;
+        budget.charge_tag(TAG_LOGIN, 0)?;
         let mut item = Item::new(title, device_id, now);
         add_template_tag(&mut item, TAG_LOGIN);
         for (name, kind, col) in &parts {
@@ -259,15 +579,16 @@ fn import_csv_within(
                 strip_formula_guard(cell)
             };
             if !value.is_empty() {
+                let kind = mask_secret(*kind, name, value);
+                budget.charge_field(name, value, None, item.fields.len())?;
                 item.fields.push(Field::new(
                     *name,
-                    *kind,
+                    kind,
                     SecretString::new(value.to_owned()),
                     now,
                 ));
             }
         }
-        budget.charge(&item)?;
         items.push(item);
     }
     Ok(items)
@@ -404,11 +725,13 @@ mod entry_count_tests {
                 ImportBudget::new(10, max_bytes),
             )
         };
-        // Per row: title 1 + "password" 8 + value 10 + "login" tag 5 = 24 bytes.
-        assert_eq!(run(72).unwrap().len(), 3);
+        // Per row: item overhead + title 1 + "login" tag 5 + tag overhead + "password" 8 +
+        // value 10 + field overhead.
+        let row = ITEM_OVERHEAD + 1 + 5 + TAG_OVERHEAD + 8 + 10 + FIELD_OVERHEAD;
+        assert_eq!(run(row * 3).unwrap().len(), 3);
         assert!(matches!(
-            run(71),
-            Err(ImportError::TooLarge(m)) if m == "imported data exceeds 0 MiB"
+            run(row * 3 - 1),
+            Err(ImportError::TooLarge(m)) if m.starts_with("the import is over its size budget of 0 MiB")
         ));
     }
 
@@ -425,16 +748,6 @@ mod entry_count_tests {
             Err(ImportError::TooLarge(_))
         ));
     }
-}
-
-fn str_of<'a>(v: &'a serde_json::Value, key: &str) -> &'a str {
-    v.get(key).and_then(|x| x.as_str()).unwrap_or("")
-}
-
-fn arr_of<'a>(v: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
-    v.get(key)
-        .and_then(|x| x.as_array())
-        .map_or(&[][..], Vec::as_slice)
 }
 
 /// Field names already used on one item, plus the next suffix to try per base name, so that
@@ -462,19 +775,27 @@ impl UsedNames {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_field(
     item: &mut Item,
     names: &mut UsedNames,
+    budget: &mut ImportBudget,
     name: &str,
     kind: FieldKind,
     value: &str,
     section: Option<&str>,
     now: Millis,
-) {
+) -> Result<(), ImportError> {
+    let section = section.filter(|s| !s.is_empty());
+    // Charged before `claim` and the copies below allocate anything (M-08): the section title
+    // is copied into every field of its section, so it counts once per field.
+    budget.charge_field(name, value, section, item.fields.len())?;
+    let kind = mask_secret(kind, name, value);
     let name = names.claim(name);
     let mut f = Field::new(name, kind, SecretString::new(value.to_owned()), now);
-    f.section = section.filter(|s| !s.is_empty()).map(str::to_owned);
+    f.section = section.map(str::to_owned);
     item.fields.push(f);
+    Ok(())
 }
 
 /// `202912` -> `12/2029`. Anything unparseable is kept as given.
@@ -509,11 +830,10 @@ fn format_date(secs: i64) -> String {
 
 /// Maps a 1PUX section value object (`{"concealed": "..."}`) to a kind and string.
 fn section_value(
-    value: &serde_json::Value,
+    value: &model::FieldValue,
     name: &str,
 ) -> Option<(String, FieldKind, Zeroizing<String>)> {
-    let obj = value.as_object()?;
-    let (key, v) = obj.iter().find(|(_, v)| !v.is_null())?;
+    let (key, v) = value.0.as_ref()?;
     let text = |v: &serde_json::Value| {
         Zeroizing::new(match v {
             serde_json::Value::String(s) => s.clone(),
@@ -538,6 +858,8 @@ fn section_value(
             )),
         ),
         "creditCardNumber" => ("number".to_owned(), FieldKind::Text, text(v)),
+        // A private key (L-42): masked like every other secret.
+        "sshKey" => (name.to_owned(), FieldKind::Password, text(v)),
         _ => (name.to_owned(), FieldKind::Text, text(v)),
     };
     if val.is_empty() {
@@ -547,121 +869,214 @@ fn section_value(
     }
 }
 
-fn convert_1pux_item(src: &serde_json::Value, device_id: Uuid, now: Millis) -> Item {
-    let overview = src.get("overview").unwrap_or(&serde_json::Value::Null);
-    let details = src.get("details").unwrap_or(&serde_json::Value::Null);
+fn convert_1pux_item(
+    src: &model::PItem,
+    device_id: Uuid,
+    now: Millis,
+    budget: &mut ImportBudget,
+) -> Result<Item, ImportError> {
+    let overview = &src.overview.0;
+    let details = &src.details.0;
     // 1Password category -> template tag (item kinds were removed on 2026-10-30).
-    let template = match str_of(src, "categoryUuid") {
+    let template = match src.category_uuid.as_str() {
         "003" => TAG_NOTE,
         "002" => TAG_CARD,
         "004" => TAG_IDENTITY,
         _ => TAG_LOGIN,
     };
-    let title = match str_of(overview, "title").trim() {
+    let title = match overview.title.as_str().trim() {
         "" => "Untitled",
         t => t,
     };
+    budget.charge(title)?;
     let mut item = Item::new(title, device_id, now);
     // 1PUX `createdAt` is unix seconds; keep it as the creation time when present, else
     // `Item::new`'s `now`. A zero or missing value means "unknown".
-    if let Some(created) = src
-        .get("createdAt")
-        .and_then(|v| v.as_u64())
-        .filter(|s| *s > 0)
-    {
+    if let Some(created) = src.created_at.0.filter(|s| *s > 0) {
         item.created_at = Some(created.saturating_mul(1000));
     }
-    item.favorite = src.get("favIndex").and_then(|v| v.as_u64()).unwrap_or(0) > 0;
-    item.tags = arr_of(overview, "tags")
-        .iter()
-        .filter_map(|t| t.as_str())
-        .filter(|t| !t.is_empty())
-        .map(str::to_owned)
-        .collect();
+    item.favorite = src.fav_index.0.unwrap_or(0) > 0;
+    for tag in overview.tags.0.iter().map(String::as_str) {
+        budget.charge_tag(tag, item.tags.len())?;
+        item.tags.push(tag.to_owned());
+    }
+    budget.charge_tag(template, item.tags.len())?;
     add_template_tag(&mut item, template);
     let mut names = UsedNames::default();
 
-    for lf in arr_of(details, "loginFields") {
-        let value = str_of(lf, "value");
+    for lf in &details.login_fields.0 {
+        let value = lf.value.as_str();
         if value.is_empty() {
             continue;
         }
-        match str_of(lf, "designation") {
-            "username" => push_field(
-                &mut item,
-                &mut names,
-                "username",
-                FieldKind::Text,
-                value,
-                None,
-                now,
-            ),
-            "password" => push_field(
-                &mut item,
-                &mut names,
-                "password",
-                FieldKind::Password,
-                value,
-                None,
-                now,
-            ),
-            _ => {}
-        }
+        let (name, kind) = match lf.designation.as_str() {
+            "username" => ("username", FieldKind::Text),
+            "password" => ("password", FieldKind::Password),
+            _ => continue,
+        };
+        push_field(&mut item, &mut names, budget, name, kind, value, None, now)?;
     }
-    let url = str_of(overview, "url");
-    if !url.is_empty() {
-        push_field(&mut item, &mut names, "url", FieldKind::Url, url, None, now);
-    }
-    let notes = str_of(details, "notesPlain");
-    if !notes.is_empty() {
+    // A Password-category item keeps its secret in `details.password`, not in a login field
+    // (L-42). Read only when no login field already supplied the password.
+    let password = details.password.as_str();
+    if !password.is_empty() && !names.used.contains("password") {
         push_field(
             &mut item,
             &mut names,
-            "notes",
-            FieldKind::Notes,
-            notes,
+            budget,
+            "password",
+            FieldKind::Password,
+            password,
             None,
             now,
-        );
+        )?;
+    }
+    for (name, kind, value) in [
+        ("url", FieldKind::Url, overview.url.as_str()),
+        ("notes", FieldKind::Notes, details.notes_plain.as_str()),
+    ] {
+        if !value.is_empty() {
+            push_field(&mut item, &mut names, budget, name, kind, value, None, now)?;
+        }
     }
 
-    for section in arr_of(details, "sections") {
-        let title = str_of(section, "title");
-        for f in arr_of(section, "fields") {
-            let name = match str_of(f, "title") {
-                "" => str_of(f, "id"),
+    for section in &details.sections.0 {
+        let title = section.title.as_str();
+        for f in &section.fields.0 {
+            let name = match f.title.as_str() {
+                "" => f.id.as_str(),
                 t => t,
             };
             let name = if name.is_empty() { "field" } else { name };
-            if let Some((name, kind, val)) = f.get("value").and_then(|v| section_value(v, name)) {
-                push_field(&mut item, &mut names, &name, kind, &val, Some(title), now);
+            if let Some((name, kind, val)) = section_value(&f.value, name) {
+                push_field(
+                    &mut item,
+                    &mut names,
+                    budget,
+                    &name,
+                    kind,
+                    &val,
+                    Some(title),
+                    now,
+                )?;
             }
         }
     }
 
-    let mut hist: Vec<(u64, Zeroizing<String>)> = arr_of(details, "passwordHistory")
-        .iter()
-        .filter_map(|h| {
-            let v = str_of(h, "value");
-            (!v.is_empty()).then(|| {
-                let t = h.get("time").and_then(|t| t.as_u64()).unwrap_or(0);
-                (t.saturating_mul(1000), Zeroizing::new(v.to_owned()))
-            })
-        })
-        .collect();
-    hist.sort_by_key(|h| std::cmp::Reverse(h.0));
-    hist.truncate(MAX_HISTORY);
-    item.history = hist
-        .into_iter()
-        .map(|(replaced_at, v)| HistoryEntry {
-            value: SecretString::new(v.as_str().to_owned()),
-            replaced_at,
+    // `Hist` already holds only the ten newest values.
+    for (replaced_at, v) in &details.password_history.0 {
+        budget.charge_history(v)?;
+        item.history.push(HistoryEntry {
+            value: SecretString::new(v.clone()),
+            replaced_at: *replaced_at,
             // Imported history is not tied to a field id (lead decision: importers only
             // gain ids through `Field::new`, nothing else changes).
             field_id: None,
-        })
-        .collect();
-    item
+        });
+    }
+    Ok(item)
+}
+
+/// State of one running 1PUX import, reached from [`model::Items`] while the JSON streams
+/// past (serde's visitors cannot carry it any other way).
+struct Sink {
+    budget: ImportBudget,
+    items: Vec<Item>,
+    error: Option<ImportError>,
+    device_id: Uuid,
+    now: Millis,
+}
+
+thread_local! {
+    static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+}
+
+impl Sink {
+    /// Tell the reader how much of the budget the next item's strings may take.
+    fn publish_room(&self) {
+        model::set_room(self.budget.room(), self.budget.max_bytes, self.budget.items);
+    }
+}
+
+/// Map one finished 1PUX item into the running import. `Err` stops the parse; the reason is
+/// kept in the sink.
+fn sink_item(src: model::PItem) -> Result<(), ()> {
+    SINK.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let sink = guard.as_mut().ok_or(())?;
+        if src.state.as_str() != "active" {
+            return Ok(());
+        }
+        // The tree's strings stay alive while they are copied into the item, so they are
+        // charged alongside the copies until the item is built: the converted items, the tree
+        // and the item being built never together pass the budget.
+        let loan = model::tree_text();
+        sink.budget.bytes = sink.budget.bytes.saturating_add(loan);
+        let step = sink
+            .budget
+            .reserve_item()
+            .and_then(|()| convert_1pux_item(&src, sink.device_id, sink.now, &mut sink.budget));
+        sink.budget.bytes = sink.budget.bytes.saturating_sub(loan);
+        match step {
+            Ok(item) => {
+                sink.items.push(item);
+                sink.publish_room();
+                Ok(())
+            }
+            Err(e) => {
+                sink.error = Some(e);
+                Err(())
+            }
+        }
+    })
+}
+
+/// Where the running import stood: items converted and budget spent.
+#[derive(Clone, Copy, Default)]
+struct SinkMark {
+    items: usize,
+    budget_items: usize,
+    budget_bytes: usize,
+}
+
+fn sink_mark() -> SinkMark {
+    SINK.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .map_or_else(SinkMark::default, |s| SinkMark {
+                items: s.items.len(),
+                budget_items: s.budget.items,
+                budget_bytes: s.budget.bytes,
+            })
+    })
+}
+
+/// Undo every item converted since `mark`, and its charges: a repeated `items`, `vaults` or
+/// `accounts` key replaces the earlier list (last wins, as in the value tree this reader
+/// replaced). A no-op when nothing was converted since.
+fn sink_rollback(mark: SinkMark) {
+    SINK.with(|cell| {
+        if let Some(sink) = cell.borrow_mut().as_mut()
+            && sink.items.len() > mark.items
+        {
+            sink.items.truncate(mark.items);
+            // A replaced list of many items must not leave its capacity behind.
+            sink.items.shrink_to_fit();
+            sink.budget.items = mark.budget_items;
+            sink.budget.bytes = mark.budget_bytes;
+            sink.publish_room();
+        }
+    });
+}
+
+/// Clears [`SINK`] when the import ends, whatever the path.
+struct SinkGuard;
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        SINK.with(|cell| cell.borrow_mut().take());
+        model::reset();
+    }
 }
 
 /// Imports a 1Password `.1pux` archive (zip containing `export.data` JSON).
@@ -708,25 +1123,36 @@ pub fn import_1pux(bytes: &[u8], device_id: Uuid, now: Millis) -> Result<Vec<Ite
     if data.len() as u64 > MAX_EXPORT_DATA {
         return Err(too_large("export.data inflates past 16 MiB"));
     }
-    // NOTE: the `serde_json::Value` tree cannot be zeroized on drop (same limitation as the CBOR
-    // tree in format.rs); only the raw buffer and intermediate strings are wiped.
-    let root: serde_json::Value =
-        serde_json::from_slice(&data).map_err(|_| malformed("export.data is not valid JSON"))?;
-
-    let mut budget = ImportBudget::new(MAX_IMPORT_ITEMS, MAX_IMPORT_BYTES);
-    let mut items = Vec::new();
-    for account in arr_of(&root, "accounts") {
-        for vault in arr_of(account, "vaults") {
-            for src in arr_of(vault, "items") {
-                if str_of(src, "state") != "active" {
-                    continue;
-                }
-                budget.reserve_item()?;
-                let item = convert_1pux_item(src, device_id, now);
-                budget.charge(&item)?;
-                items.push(item);
-            }
-        }
+    // The JSON is read into typed structs that name only the keys used (see `model`), item by
+    // item: nothing the importer does not read is built, one item's tree is alive at a time,
+    // and that tree is bounded while it is read by the per-item caps and the budget's room.
+    // (Strings in it cannot be zeroized on drop, as before; the raw buffer is wiped.)
+    SINK.with(|cell| {
+        let sink = Sink {
+            budget: ImportBudget::new(MAX_IMPORT_ITEMS, MAX_IMPORT_BYTES),
+            items: Vec::new(),
+            error: None,
+            device_id,
+            now,
+        };
+        model::reset();
+        sink.publish_room();
+        *cell.borrow_mut() = Some(sink);
+    });
+    let _guard = SinkGuard;
+    let parsed = serde_json::from_slice::<model::LStruct<model::PRoot>>(&data);
+    let mut sink = SINK
+        .with(|cell| cell.borrow_mut().take())
+        .ok_or_else(|| malformed("export.data is not valid JSON"))?;
+    if let Some(e) = sink.error.take() {
+        return Err(e);
     }
-    Ok(items)
+    if let Err(e) = parsed {
+        // A cap hit while reading is a serde error with a marked message.
+        return Err(match e.to_string().strip_prefix(model::LIMIT_PREFIX) {
+            Some(text) => too_large(text.split(" at line ").next().unwrap_or(text)),
+            None => malformed("export.data is not valid JSON"),
+        });
+    }
+    Ok(sink.items)
 }

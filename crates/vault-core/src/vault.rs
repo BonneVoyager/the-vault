@@ -18,9 +18,14 @@
 //! 5. Version 3 only: each entry's digest of the record's unknown plaintext keys must match
 //!    the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first mismatch
 //!    in id order. Below version 3 an entry with a digest is `Malformed` (no writer emits one).
+//! 6. Below version 3 only, after everything verified: the plaintext unknown keys the file
+//!    carries outside an AEAD are dropped from the vault that is returned (never from the
+//!    `LockedVault`), so an open pre-3 vault holds none; opaque slots stay only when the
+//!    header is stamped (a stamped header's slot set is under the v1.1 digest). See
+//!    `UnlockedVault::drop_unbound_plaintext_keys` (security review 2026-11-28 L-26, L-27).
 //!
-//! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-4.
-//! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-4; because no
+//! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-6.
+//! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-6; because no
 //! slot has verified the key, a tag failure *before anything authenticated* is settled by
 //! probing the manifest with the same key (see its docs): `Tampered(Item(id))` if the
 //! manifest opens, `WrongPassword` otherwise.
@@ -216,6 +221,16 @@ impl LockedVault {
     ///
     /// The returned vault has `device_id == Uuid::nil()`; call
     /// [`UnlockedVault::set_device_id`] before mutating.
+    ///
+    /// On this and every other unlock path, a vault opened from a file below format version
+    /// 3 does not hold the plaintext unknown keys of that file (header, `kdf` map, slots of
+    /// a known kind, item records, manifest record): nothing authenticates them there, so
+    /// they are dropped once the file has verified and the next save writes none. Opaque
+    /// slots of such a file are kept only when its header carries `slots_modified_at` (the
+    /// slot set is then under the manifest's `header_digest`); from a never-stamped header
+    /// they are dropped as well. Everything inside the encrypted items is kept, and a
+    /// version 3 file keeps all of its unknown keys and opaque slots. `self` is unchanged
+    /// and still shows the file as it is, so `NoUsableSlot` is decided exactly as before.
     pub fn unlock(&self, password: &SecretString) -> Result<UnlockedVault, VaultError> {
         let (_kek, vault_key) = verify_password_slots(&self.file.header, password)?;
         self.unlock_with_vault_key(vault_key, false)
@@ -302,7 +317,7 @@ impl LockedVault {
         Ok(vault)
     }
 
-    /// Steps 2-4 of the unlock order (module docs). `key_unverified` is set only by
+    /// Steps 2-6 of the unlock order (module docs). `key_unverified` is set only by
     /// `unlock_with_key` (no slot vouched for the key): a tag failure before any record has
     /// authenticated is then settled by the manifest probe described in [`item_tag_failure`];
     /// with no item records at all the failing manifest is the only check and maps to
@@ -401,14 +416,22 @@ impl LockedVault {
             )));
         }
 
-        Ok(UnlockedVault {
+        let mut vault = UnlockedVault {
             header: header.clone(),
             keys,
             device_id: Uuid::nil(),
             items,
             record_extras,
             manifest_extras: manifest.extras.clone(),
-        })
+        };
+        // Everything above verified the file exactly as it is on disk (the v1.1 digest of a
+        // stamped pre-3 header covers the unknown keys of its `kdf` and slot maps, so they
+        // had to be present for the manifest step). Only now, in the copy that leaves this
+        // function, are the keys no version 3 manifest vouched for dropped.
+        if version < format::PLAINTEXT_BINDING_VERSION {
+            vault.drop_unbound_plaintext_keys();
+        }
+        Ok(vault)
     }
 }
 
@@ -441,11 +464,11 @@ pub struct UnlockedVault {
     items: BTreeMap<Uuid, Item>,
     /// Unknown plaintext keys read from each item record, re-emitted on serialize. No entry
     /// means none. In a merge they travel with the item winner ([`UnlockedVault::merge_from`],
-    /// "Extras").
+    /// "Extras"). Empty for a vault unlocked from a file below version 3 (unlock step 6).
     record_extras: BTreeMap<Uuid, Extras>,
     /// Unknown plaintext keys read from the manifest record, re-emitted on serialize. Never
-    /// merged: every vault keeps its own, and loses them when it moves from below version
-    /// 3 to 3 (nothing bound them there).
+    /// merged: every vault keeps its own. Empty for a vault unlocked from a file below
+    /// version 3 (nothing bound them there; unlock step 6).
     manifest_extras: Extras,
 }
 
@@ -1335,18 +1358,69 @@ impl UnlockedVault {
         }
         if self.header.format_version < format::PLAINTEXT_BINDING_VERSION {
             // No unknown key of a pre-3 file is bound by the version 3 manifest (see
-            // above); a stamp does not exempt the kdf and slot maps.
-            self.record_extras.clear();
-            self.manifest_extras.clear();
-            self.header.extras.clear();
-            self.header.kdf_extras.clear();
-            for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
-                slot.extras.clear();
-            }
+            // above); a stamp does not exempt the kdf and slot maps. Since 2026-11-28 the
+            // unlock has already dropped them, so this finds nothing in a vault that came
+            // from a file; it stays as the guard at the door of version 3.
+            self.drop_unbound_plaintext_keys();
         }
         self.header.format_version = FORMAT_VERSION;
         self.bump_slots_stamp(now);
         Ok(())
+    }
+
+    /// Drop every plaintext unknown key that a file below
+    /// [`format::PLAINTEXT_BINDING_VERSION`] carries outside an AEAD: the record-level keys
+    /// of every `ItemRecord` (live or tombstone), the `ManifestRecord`'s own, the header's
+    /// top-level ones, and the ones inside the `kdf` map and inside the slot maps of a
+    /// known kind. Nothing below version 3 proves a key holder chose them (not even a
+    /// header stamp, see [`UnlockedVault::upgrade_format`]).
+    ///
+    /// Called by every unlock path for a pre-3 file (security review 2026-11-28 L-26, L-27;
+    /// extends the owner decision of 2026-11-27 from "never bound by a version 3 manifest"
+    /// to "never held by an open vault"), so such keys are neither rewritten by a plain
+    /// save, where they could grow the header without bound, nor offered to a merge. No
+    /// writer of this project ever emitted one below version 3. The [`LockedVault`] is not
+    /// touched: the file is verified, summarised and compared as it is on disk.
+    ///
+    /// **Opaque slots** (an unknown slot `kind`, 01 §2) go by whether anything vouches for
+    /// the header. Without `slots_modified_at` nothing does: the manifest of such a file
+    /// carries no `header_digest`, so anyone able to write the file can add a slot of a
+    /// made-up kind, with any entries and of any size, and this build would carry it through
+    /// every save. Those are dropped here too. With the stamp, the slot set is inside the
+    /// v1.1 digest and only a key holder can have written it: the opaque slots of a stamped
+    /// header stay verbatim and in position, as do all of a version 3 file. If the header
+    /// would be left without any slot (an unstamped file holding only opaque ones, opened
+    /// with the vault key), nothing is removed, because the parser refuses an empty slot
+    /// list and a save must always parse. A newer build's unlock method enrolled into a
+    /// file that no v1.1 build ever saved is the legitimate loser of this rule; its owner
+    /// re-enrolls, as after `rotate_vault_key` or `upgrade_format`.
+    ///
+    /// Kept, deliberately:
+    ///
+    /// - every known key (`vault_id`, `created_at`, the stamp keys, the known `kdf` and
+    ///   slot keys);
+    /// - unknown keys inside the encrypted `ItemPlain`, which every version authenticates.
+    ///
+    /// A stamped pre-3 header has its `kdf` and slot maps under the v1.1 digest
+    /// ([`format::Header::digest`]), so dropping keys from them changes the digest input
+    /// while `(slots_modified_at, slots_device_id)` stays. That is sound: the writer
+    /// recomputes the digest from the header it writes, so the next save is self-consistent,
+    /// and a peer never sees the difference as a header change, because the header it
+    /// compares in [`UnlockedVault::merge_from`] went through this same drop when the peer
+    /// file was unlocked (equal tuples keep ours, no `header_updated`, no write-back).
+    fn drop_unbound_plaintext_keys(&mut self) {
+        self.record_extras.clear();
+        self.manifest_extras.clear();
+        self.header.extras.clear();
+        self.header.kdf_extras.clear();
+        for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
+            slot.extras.clear();
+        }
+        // The parser requires one slot (01 §2): never write a header without any.
+        let unstamped = self.header.slots_modified_at.is_none();
+        if unstamped && self.header.slots.iter().any(|s| s.as_key().is_some()) {
+            self.header.slots.retain(|s| s.as_key().is_some());
+        }
     }
 
     /// Plaintext `(id, kind)` of every key slot, in header order, opaque slots included (as
@@ -1587,6 +1661,9 @@ impl UnlockedVault {
     }
 
     /// Encrypt every item (id order) and the manifest with fresh nonces and emit the file.
+    /// Unknown keys are written as held: all of them for a version 3 vault; for a vault
+    /// unlocked from an older file only the ones inside the encrypted items, since the
+    /// unlock dropped the plaintext ones (step 6 of the module docs).
     /// Slots are written as stored, opaque ones verbatim in their original position. Items of
     /// an unknown kind and fields of an unknown kind are written back with their original
     /// kind string. A header without `slots_modified_at` is written stamped (see
@@ -1794,6 +1871,82 @@ mod tests {
     use super::*;
     use crate::kdf::KdfParams;
     use secrecy::SecretString;
+
+    /// No unlock path yields a vault below version 3 that holds a plaintext unknown key
+    /// any more (unlock step 6), so the guards behind that rule can only be reached by
+    /// planting the keys on the struct. They must keep holding on their own: the merge gate
+    /// (a pre-3 peer's record-level keys are never read; ours are dropped when a version 3
+    /// header is adopted) and the drop in `upgrade_format`.
+    #[test]
+    fn the_guards_behind_the_unlock_drop_hold_for_a_hand_built_pre_v3_vault() {
+        let pw = SecretString::new("correct horse battery staple".into());
+        let evil = || vec![(ciborium::Value::Text("evil".into()), ciborium::Value::Null)];
+        let open = |bytes: &[u8], device: u128| {
+            let mut v = LockedVault::parse(bytes).unwrap().unlock(&pw).unwrap();
+            v.set_device_id(Uuid::from_u128(device));
+            v
+        };
+        let mut base = open(include_bytes!("../tests/fixtures/v1-empty.vault"), 0xA);
+        let id = base.insert(Item::new("shared", Uuid::nil(), 1_000), 1_000);
+        let v1 = base.serialize();
+        let planted_v1 = |device: u128| {
+            let mut v = open(&v1, device);
+            assert_eq!(v.header.format_version, 1);
+            v.record_extras.insert(id, evil());
+            v.manifest_extras = evil();
+            v.header.extras = evil();
+            v.header.kdf_extras = evil();
+            for slot in v.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
+                slot.extras = evil();
+            }
+            v
+        };
+        let v3_bytes = {
+            let mut v = open(&v1, 0xB);
+            v.upgrade_format(&pw, 5_000).unwrap();
+            v.serialize()
+        };
+        let holds_none = |v: &UnlockedVault| {
+            v.record_extras.is_empty()
+                && v.manifest_extras.is_empty()
+                && v.header.extras.is_empty()
+                && v.header.kdf_extras.is_empty()
+                && v.header.slots.iter().all(|s| match s {
+                    Slot::Key(k) => k.extras.is_empty(),
+                    Slot::Opaque(_) => true,
+                })
+        };
+
+        // The gate, ours at 3: a shared id ties, the planted key neither wins nor restamps;
+        // an id only the peer holds arrives without its key.
+        let mut ours = open(&v3_bytes, 0xB);
+        let mut peer = planted_v1(0xC);
+        let report = ours.merge_from(&peer).unwrap();
+        assert!(!report.changed(), "{report:?}");
+        let extra = peer.insert(Item::new("peer only", Uuid::nil(), 2_000), 2_000);
+        peer.record_extras.insert(extra, evil());
+        assert_eq!(ours.merge_from(&peer).unwrap().added, 1);
+        assert!(holds_none(&ours));
+        assert!(LockedVault::parse(&ours.serialize()).is_ok());
+
+        // The gate, ours below 3 adopting a version 3 header: ours' keys go in the same call.
+        let mut ours = planted_v1(0xC);
+        let report = ours.merge_from(&open(&v3_bytes, 0xB)).unwrap();
+        assert!(report.header_updated);
+        assert_eq!(ours.header.format_version, FORMAT_VERSION);
+        assert!(holds_none(&ours));
+
+        // `upgrade_format` still drops whatever such a vault holds.
+        let mut ours = planted_v1(0xC);
+        ours.upgrade_format(&pw, 6_000).unwrap();
+        assert!(holds_none(&ours));
+        assert!(
+            LockedVault::parse(&ours.serialize())
+                .unwrap()
+                .unlock(&pw)
+                .is_ok()
+        );
+    }
 
     /// A tombstone a foreign file can carry (the parser does not enforce 01 §4's
     /// `modified_at >= deleted_at`): `deleted_at` ahead of `modified_at`. No public mutation

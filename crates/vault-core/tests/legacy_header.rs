@@ -172,43 +172,74 @@ fn unlock_with_result(bytes: &[u8], password: &str) -> Result<UnlockedVault, Vau
 
 /// An unstamped device whose slot set differs from the fixture's: a `future-kind` opaque
 /// slot spliced ahead of the password slot (what a newer build could have written), opened
-/// with the password and given `device`.
+/// with the password and given `device`. Nothing vouches for a never-stamped header, so
+/// the unlock drops that slot (2026-11-29): the vault that comes back has the fixture's
+/// own slot set.
 fn with_opaque_slot(device: Uuid) -> UnlockedVault {
     let opaque = OpaqueSlot::new(Uuid::from_u128(0x77), "future-kind", vec![]).unwrap();
     let bytes = rewrite(BASIC, |f| f.header.slots.insert(0, Slot::Opaque(opaque)));
+    assert_eq!(LockedVault::parse(&bytes).unwrap().slots().count(), 2);
     let mut v = unlock(&bytes).unwrap();
     assert_eq!(v.header().slots_modified_at, None);
     v.set_device_id(device);
     v
 }
 
+/// The fixture with a slot set that differs from the committed one and survives the
+/// unlock: the password slot's `created_at` edited by hand, opened as `device`.
+fn with_other_slots(device: Uuid) -> UnlockedVault {
+    let mut v = with_slot_created_at(OTHER_CREATED_AT);
+    v.set_device_id(device);
+    v
+}
+
+const OTHER_CREATED_AT: u64 = 42;
+
+/// An opaque slot planted in the never-stamped fixture reaches neither the open vault nor,
+/// through a merge or that vault's first save, any other device (before 2026-11-29 the
+/// save stamped it into the digest and the next legacy device adopted it).
+#[test]
+fn an_opaque_slot_planted_in_a_legacy_file_is_not_held_saved_or_adopted() {
+    let mut a = open_basic();
+    let b = with_opaque_slot(Uuid::from_u128(0xB));
+    assert_eq!(a.header().slots, b.header().slots, "dropped at unlock");
+    assert!(!a.merge_from(&b).unwrap().header_updated);
+    let from_file = unlock(&b.serialize()).unwrap();
+    assert_eq!(from_file.header().slots_modified_at, Some(1));
+    assert!(a.merge_from(&from_file).unwrap().header_updated, "L-02");
+    assert_eq!(a.header().slots.len(), 1);
+    assert!(a.header().slots[0].as_key().is_some());
+    assert!(unlock(&a.serialize()).is_ok());
+}
+
 #[test]
 fn legacy_device_adopts_the_other_legacy_devices_saved_header_but_not_its_unsaved_one() {
     let mut a = open_basic();
-    let b = with_opaque_slot(Uuid::from_u128(0xB));
+    let b = with_other_slots(Uuid::from_u128(0xB));
     assert_ne!(a.header().slots, b.header().slots);
     // In memory B is unstamped: nothing vouches for its slots, A keeps its own.
     assert!(!a.merge_from(&b).unwrap().header_updated);
-    assert_eq!(a.header().slots.len(), 1);
+    assert_ne!(slot_created_at(&a), OTHER_CREATED_AT);
     // B saves (stamp 1, device B); A unlocks that file and merges it: 1 > none.
     let saved = b.serialize();
     let from_file = unlock(&saved).unwrap();
     assert_eq!(from_file.header().slots_modified_at, Some(1));
     assert!(a.merge_from(&from_file).unwrap().header_updated);
     assert_eq!(a.header(), from_file.header());
-    assert_eq!(a.header().slots.len(), 2);
+    assert_eq!(slot_created_at(&a), OTHER_CREATED_AT);
     assert!(unlock(&a.serialize()).is_ok());
 }
 
 #[test]
 fn two_first_save_headers_with_different_slots_are_decided_by_device_id_both_ways() {
     let (lo, hi) = (Uuid::from_u128(0x1), Uuid::from_u128(0x2));
-    // The opaque slot sits on the lower device id in one run and the higher in the other,
+    // The edited slot sits on the lower device id in one run and the higher in the other,
     // so the outcome follows the device id, not the slot bytes.
     for (plain_dev, opaque_dev) in [(lo, hi), (hi, lo)] {
         let mut plain = open_basic();
         plain.set_device_id(plain_dev);
-        let opaque = with_opaque_slot(opaque_dev);
+        let opaque = with_other_slots(opaque_dev);
+        assert_ne!(plain.header().slots, opaque.header().slots);
         let (file_p, file_o) = (plain.serialize(), opaque.serialize());
         let mut p = unlock(&file_p).unwrap();
         let mut o = unlock(&file_o).unwrap();

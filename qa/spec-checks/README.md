@@ -14,7 +14,7 @@ cargo fmt --all -- --check                     # formatting is part of the manua
 ```
 
 - `src/lib.rs`: an independent decoder and independent crypto (Argon2id, HKDF, XChaCha20-Poly1305 with the spec AADs), sync helpers, and a child-process runner with time and RSS limits.
-- `src/bin/`: `open_file`, `open_kdbx` and `open_1pux` harnesses, so aborts or OOM in hostile-input cases are observable.
+- `src/bin/`: `open_file` and `open_1pux` harnesses, so aborts or OOM in hostile-input cases are observable.
 - `tests/`: `format`, `corruption`, `keys`, `merge`, `sync`, `sync_edge`, `sync_cloud`, `attachments`, `retention`, `totp_gen`, `import`, `modes`, `cli_bridge`, since 2026-10-31 `field_ids`, `merge_ids`, `upgrade`, and since 2026-11-01 `merge_laws`, `hostile_stamps`, `sync_nfc`.
 - `src/lib.rs` also has an independent file writer (`build_file`) and UUIDv5 (`uuid5`, `derived_field_id`) for hand-made version 1 and version 2 files.
 - 2026-10-31 port to format version 2: by-name `set_field` calls became `set_field_named`; rebuilt files keep the source file's version; "newer version" simulations use version 3; `snap_item` includes field ids, `removed_fields`, `created_at` and icons.
@@ -30,15 +30,13 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   `review_fixes` (03 §2 D-1 symlinks and FIFOs for `.lock`/`vault.bin`/conflict sources/blobs/dirs,
   64 MiB caps vs the write path, 70 MB attachments end to end, D-6 blob publication, D-11 watcher
   bounds and `vault sync` drain with 300 copies and 10 waiting packages, D-9 header tie-break,
-  D-2 same-bytes inode renumbering and a tight two-handle save loop), `kdbx_hostile` (deep group
-  nesting via the `open_kdbx_stack` harness, a 70 MiB KDBX within the 100 MiB limit, a 70 MiB 1PUX
-  in core, KdbxCredentials vs malformed content), and a `run_all.sh` section for `sanitize_line`,
+  D-2 same-bytes inode renumbering and a tight two-handle save loop), and a `run_all.sh` section for `sanitize_line`,
   the sync drain, a 70 MB attachment, a symlinked `.lock` and `rm`. `run_child` picks
   `target/release` when built with `--release`.
 - 2026-11-08 additions: `field_icon` (01 §4/§9 `Field.icon`: fixture shape, writer omits none,
   `""`/`Some("")` = none, hostile types Malformed, unknown names kept through edits, merge, key
   operations and trash, icon-only restamp, whole-field merge with 2 and 3 devices, cloned-device
-  tie, `Some("")` settling, version 1 + `upgrade_format`, no carry through CSV/1PUX/KDBX, cut and
+  tie, `Some("")` settling, version 1 + `upgrade_format`, no carry through CSV/1PUX, cut and
   bit-flip sweeps, both conflict-copy shapes, CLI get/edit/export/rm/upgrade/sync, field reorder
   propagation), `before_write` (03 §2 hook: dirty vs clean saves, lock before the Unsaved backup,
   never while locked or on `restore_from`, after the pre-write merge, merge write-backs and
@@ -78,7 +76,7 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   dropped per struct (01 §9), Argon2 once per unlock with 8 password slots, mutation stamps past
   `previous` and `deleted_at`, generator clamp and lowercase fallback, pool sizes 83/88 vs the
   observed alphabet, the 05 §2.1 bucket sentence, zxcvbn claims, CSV injection guard round trip,
-  import `created_at`, exact KDBX KDF bounds, `unlock_with_key` error mapping per record and its
+  import `created_at`, `unlock_with_key` error mapping per record and its
   vault-sync event, `open`'s shared lock, `ForeignVault` once per sibling, per-file conflict names
   incl. a forced same-second clash, every backup openable, named fixtures), `exports_1119` (02 "Also
   exported" names and constants, isolated so a missing name fails only that file), and a
@@ -132,13 +130,30 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   at unlock, `attachment_state` and `open_attachment`; copy selection by size; existing blob wins;
   symlinked `orphaned/`; fresh orphans stay), `caps_1127` (CSV/1PUX 100 000-item and 64 MiB text
   caps, 10 000 zip entries, a hand-made ZIP64 directory, a 17 MiB and a lying `export.data`, a
-  KDBX gzip bomb, `below_recommended` edges, TOTP period spellings), `sync_v3_1127` (record
+  `below_recommended` edges, TOTP period spellings), `sync_v3_1127` (record
   unknown keys through a merge, a v2 per-file copy, a header-tampered v3 sibling, a v2 rollback and
   a relabelled primary under an unlocked device), `src/lib.rs` `w1127` (writer, slot re-wrap, fast
   record decryptor), and a `run_all.sh` 2026-11-27 section (reveal escaping against `vault get
   --help` incl. every Cf code point, C1/bidi titles, the `VAULT_DEV_KDF` gate and one-line
   warning, the TOTP period cap through `add`, `vault list`/`upgrade` on a v2 file, a planted
   `backups` file).
+- 2026-11-29 (security review 2026-11-28 wave): re-expected by design with dated comments:
+  `f14` (pre-v3 plaintext unknown keys and an unstamped header's opaque slot dropped at unlock; the
+  old assertions now run on `v3-meta.vault`), `f15` and `u01` (opaque slot kept under a stamped
+  pre-v3 header and in v3, dropped from an unstamped one), `fr02` (`on_disk_freshness` is `None`
+  until the file opened with the key), `qa01`/`qa02` (`attachment_state` only reports; restore
+  authenticates), `ic01` (per-element import budget: title-only rows for the item cap); rebuilt on
+  vaults "created in the past" (`dev::Past`) so planted snapshots are plausible under the L-30
+  holder rule: `bk01`–`bk04`, `bk11`, `ba02`–`ba05`, `r01`. Restored `kh03` (1PUX, from the deleted
+  `kdbx_hostile.rs`) into `import`. New: `review_1128` `pv01`–`pv05` (canonical duplicate keys,
+  write-and-reread rule with a bignum over an indefinite string, pre-v3 unknown keys on the
+  password/key/kek paths, opaque slots stamped vs unstamped, 64-character `Malformed` quotes),
+  `retention` `rt02` (authentic stale and current copies under past names evict nothing) and `rt03`
+  (own snapshot with a header past 16 KiB satisfies the hourly rule), `quarantine_1127` `qa05`,
+  `freshness_1127` `fr04`, `caps_1127` `ib01`–`ib04` (per-element charge, section titles per field,
+  per-item caps, `otpauth://`/name/`sshKey`/`details.password` masking), `src/lib.rs` `w1129`
+  (re-seal after a header edit, raw CBOR writer, raw-plaintext sealer) and `dev::Past`, and a
+  `run_all.sh` section for the exit code with stderr a closed pipe (L-43).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

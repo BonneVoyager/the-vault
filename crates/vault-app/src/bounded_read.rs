@@ -1,4 +1,4 @@
-//! Size-capped reads of files that a user picks: CSV / 1PUX / KDBX imports. A thin wrapper
+//! Size-capped reads of files that a user picks: CSV / 1PUX imports. A thin wrapper
 //! over `vault_sync::read_capped` (the same reader vault files go through, 03 §2): it wipes
 //! the bytes on drop and words the too-large error for the user.
 //!
@@ -12,8 +12,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-/// Largest CSV file an import reads: 64 MiB, the same as a vault file. (KDBX has its own
-/// limits in `state/kdbx.rs`: database 100 MiB, key file 1 MiB, per 02.)
+/// Largest CSV file an import reads: 64 MiB, the same as a vault file.
 pub const MAX_IMPORT_FILE_SIZE: u64 = 64 * 1024 * 1024;
 
 /// Largest 1PUX archive an import reads: 1 GiB. A 1Password export carries document

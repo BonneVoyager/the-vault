@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-vault-core = { path = "../../crates/vault-core", features = ["sync", "kdbx"] }
+vault-core = { path = "../../crates/vault-core", features = ["sync"] }
 vault-sync = { path = "../../crates/vault-sync", features = ["test-support"] }
 secrecy = "0.8"
 uuid = { version = "1", features = ["v4"] }
@@ -24,7 +24,6 @@ rand = "0.8"
 tempfile = "3"
 argon2_rs = { package = "rust-argon2", version = "3" }
 crossbeam-channel = "0.5"
-keepass = { version = "0.17", default-features = false, features = ["save_kdbx4"] }
 zip = { version = "9.6", default-features = false, features = ["deflate"] }
 
 # 2026-11-15: vault-macos host facts (04 §1b) and login-launch detection (04 §5d) are plain library
@@ -35,7 +34,3 @@ vault-macos = { path = "../../crates/vault-macos" }
 # Deps at opt-level 1 so Argon2 and friends are usable in tests.
 [profile.dev.package."*"]
 opt-level = 1
-
-# Same patched keepass as the root workspace (vendor/keepass/VAULT-PATCH.md).
-[patch.crates-io]
-keepass = { path = "../../vendor/keepass" }

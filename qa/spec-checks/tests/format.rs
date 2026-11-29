@@ -529,43 +529,107 @@ fn f13_spec_fixtures_open() {
     }
 }
 
-/// 01 §9 forward compatibility on v1-forward.vault: unknown keys at every level, opaque slot,
-/// unknown item and field kinds survive a read-write cycle (compared on decrypted CBOR).
+/// 01 §9 forward compatibility: unknown keys at every level, opaque slot, unknown item and field
+/// kinds survive a read-write cycle (compared on decrypted CBOR).
+/// Re-expected 2026-11-28 (01 §9 and §2, security review 2026-11-28 L-26/L-27 and the opaque-slot
+/// follow-up): plaintext unknown keys are preserved from version 3 on only. `v3-meta.vault` keeps
+/// the original assertions verbatim; on `v1-forward.vault` (version 1, unstamped) the plaintext
+/// unknown keys and the opaque slot are gone after unlock, while the encrypted ItemPlain keys stay.
 #[test]
 fn f14_forward_fixture_preserved() {
+    forward_round_trip("v3-meta.vault", true);
+    forward_round_trip("v1-forward.vault", false);
+}
+
+fn strip_x(v: &Value) -> Value {
+    match v {
+        Value::Map(e) => Value::Map(
+            e.iter()
+                .filter(|(k, _)| !k.as_text().is_some_and(|k| k.starts_with("x_")))
+                .cloned()
+                .collect(),
+        ),
+        o => o.clone(),
+    }
+}
+
+fn forward_round_trip(name: &str, plaintext_kept: bool) {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/vault-core/tests/fixtures");
-    let b = std::fs::read(dir.join("v1-forward.vault")).unwrap();
+    let b = std::fs::read(dir.join(name)).unwrap();
     let before = indep::open_file(&b, PW);
     let rb = split(&b);
     let u = unlock(&b).unwrap();
     let out = u.serialize();
     let after = indep::open_file(&out, PW);
     let ra = split(&out);
-    // header: every key except volatile ones preserved; slots incl. opaque preserved verbatim
     let hb = &rb.header;
     let ha = &ra.header;
-    if let Value::Map(e) = hb {
-        for (k, val) in e {
-            let k = k.as_text().unwrap_or("?");
-            assert_eq!(get(ha, k), Some(val), "header key {k} preserved");
+    assert!(
+        w1129::has_x_key(hb),
+        "{name}: fixture has unknown header keys"
+    );
+    if plaintext_kept {
+        // header: every key preserved; slots incl. opaque preserved verbatim
+        if let Value::Map(e) = hb {
+            for (k, val) in e {
+                let k = k.as_text().unwrap_or("?");
+                assert_eq!(get(ha, k), Some(val), "{name}: header key {k} preserved");
+            }
+        }
+    } else {
+        let kinds: Vec<_> = get(hb, "slots")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| get(s, "kind").unwrap().as_text().unwrap().to_string())
+            .collect();
+        assert!(
+            kinds
+                .iter()
+                .any(|k| !["password", "enclave", "passkey", "recovery"].contains(&k.as_str())),
+            "{name}: fixture has an opaque slot"
+        );
+        assert!(
+            get(hb, "slots_modified_at").is_none(),
+            "{name}: fixture header is unstamped"
+        );
+        if let Value::Map(e) = hb {
+            for (k, val) in e {
+                let k = k.as_text().unwrap_or("?");
+                match k {
+                    _ if k.starts_with("x_") => {
+                        assert_eq!(get(ha, k), None, "{name}: pre-v3 header key {k} dropped")
+                    }
+                    "kdf" => assert_eq!(
+                        get(ha, k),
+                        Some(&strip_x(val)),
+                        "{name}: kdf known keys kept, unknown dropped"
+                    ),
+                    "slots" => {
+                        let want: Vec<Value> = val
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .filter(|s| get(s, "kind").unwrap().as_text() == Some("password"))
+                            .map(strip_x)
+                            .collect();
+                        assert_eq!(
+                            get(ha, k),
+                            Some(&Value::Array(want)),
+                            "{name}: opaque slot of an unstamped pre-v3 header dropped, \
+                             unknown keys of the password slot dropped"
+                        );
+                    }
+                    _ => assert_eq!(get(ha, k), Some(val), "{name}: header key {k} kept"),
+                }
+            }
         }
     }
-    let kinds: Vec<_> = get(hb, "slots")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| get(s, "kind").unwrap().clone())
-        .collect();
-    assert!(
-        kinds.iter().any(
-            |k| !["password", "enclave", "passkey", "recovery"].contains(&k.as_text().unwrap())
-        ),
-        "fixture has an opaque slot"
-    );
     // items: plaintext maps identical, except (rewritten 2026-10-31 for 01 §9) that a version 1
-    // file "merely gains explicit ids" on save: every field gains exactly an `id` key.
+    // file "merely gains explicit ids" on save: every field gains exactly an `id` key. The
+    // encrypted ItemPlain keeps its unknown keys in every version (01 §9).
     assert_eq!(
         rb.version, ra.version,
         "01 §9: a save never changes a file's version"
@@ -586,8 +650,9 @@ fn f14_forward_fixture_preserved() {
         }
         assert_eq!(
             got, want,
-            "ItemPlain preserved verbatim on re-serialize (apart from field ids)"
+            "{name}: ItemPlain preserved verbatim on re-serialize (apart from field ids)"
         );
+        assert!(w1129::has_x_key(&a.2), "{name}: ItemPlain unknown key kept");
         for f in get(&a.2, "fields").unwrap().as_array().unwrap() {
             assert_eq!(
                 bytes_of(get(f, "id").expect("v1 file gains explicit field ids on save")).len(),
@@ -604,7 +669,14 @@ fn f14_forward_fixture_preserved() {
                     continue;
                 }
                 let same = ra.body.iter().any(|r| get(r, k) == Some(val));
-                assert!(same, "record {i} key {k} preserved");
+                if plaintext_kept || !k.starts_with("x_") {
+                    assert!(same, "{name}: record {i} key {k} preserved");
+                } else {
+                    assert!(
+                        ra.body.iter().all(|r| get(r, k).is_none()),
+                        "{name}: pre-v3 record {i} unknown key {k} dropped"
+                    );
+                }
             }
         }
     }
@@ -648,8 +720,10 @@ fn f15_slot_kinds() {
         "NoUsableSlot decided before Argon2"
     );
     // opaque slot alongside password slot: unlocks, and is re-emitted verbatim in position.
-    // Built on an unstamped file (v1-empty.vault): on a stamped header a spliced slot is
-    // Tampered(Manifest) by design (01 §4 header_digest), checked in f18.
+    // Re-expected 2026-11-28 (01 §2 exception, security review 2026-11-28 follow-up to
+    // L-26/L-27): on an unstamped pre-v3 header (v1-empty.vault) the opaque slot is dropped at
+    // unlock; the original assertion now holds under a stamped pre-v3 header (v1-stamped.vault,
+    // re-sealed so the v1.1 header digest covers the splice) and in a version 3 file.
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../crates/vault-core/tests/fixtures");
     let unstamped = std::fs::read(dir.join("v1-empty.vault")).unwrap();
@@ -658,26 +732,38 @@ fn f15_slot_kinds() {
         get(&ru.header, "slots_modified_at").is_none(),
         "v1-empty.vault is unstamped"
     );
+    let opaque = w1129::opaque_slot(9);
     let mut h = ru.header.clone();
-    let opaque = Value::Map(vec![
-        (Value::Text("id".into()), Value::Bytes(vec![9; 16])),
-        (Value::Text("kind".into()), Value::Text("hwkey".into())),
-        (
-            Value::Text("zz_extra".into()),
-            Value::Array(vec![Value::Integer(1.into())]),
-        ),
-    ]);
-    if let Some(Value::Array(slots)) = get_mut(&mut h, "slots") {
-        slots.insert(0, opaque.clone());
-    }
+    w1129::insert_slot(&mut h, 0, opaque.clone());
     let f = join(ru.version, &h, &ru.body);
     let u = unlock(&f).expect("opaque slot is skipped at unlock");
     let out = split(&u.serialize());
+    let kinds: Vec<_> = get(&out.header, "slots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| get(s, "kind").unwrap().clone())
+        .collect();
     assert_eq!(
-        get(&out.header, "slots").unwrap().as_array().unwrap()[0],
-        opaque,
-        "opaque slot re-emitted in original position"
+        kinds,
+        vec![Value::Text("password".into())],
+        "unstamped pre-v3 header: opaque slot dropped at unlock"
     );
+    let stamped = std::fs::read(dir.join("v1-stamped.vault")).unwrap();
+    assert!(get(&split(&stamped).header, "slots_modified_at").is_some());
+    let v3 = v.serialize();
+    assert_eq!(version_of(&v3), 3);
+    for (label, base) in [("stamped v1", stamped), ("v3", v3)] {
+        let f = w1129::reseal(&base, PW, |h| w1129::insert_slot(h, 0, opaque.clone()));
+        let u = unlock(&f).unwrap_or_else(|e| panic!("{label}: opaque slot skipped: {e:?}"));
+        let out = split(&u.serialize());
+        assert_eq!(
+            get(&out.header, "slots").unwrap().as_array().unwrap()[0],
+            opaque,
+            "{label}: opaque slot re-emitted in original position"
+        );
+    }
     // duplicate slot ids -> Malformed
     let mut h = raw.header.clone();
     if let Some(Value::Array(slots)) = get_mut(&mut h, "slots") {

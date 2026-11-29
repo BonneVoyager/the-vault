@@ -54,6 +54,39 @@ fn setup(name: &str) -> (tempfile::TempDir, PathBuf, Dev) {
     a.s.save().unwrap();
     (d, pkg, a)
 }
+/// 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): a package whose vault was
+/// created `created_days` ago and authentic snapshots of it as it was at each age in `ages`
+/// (seconds before now; their file names, as by `snap_name`). Returns the handle, the package and
+/// (name, bytes) of each snapshot, not yet written.
+fn past_setup(
+    name: &str,
+    created_days: u64,
+    ages: &[u64],
+) -> (tempfile::TempDir, PathBuf, Dev, Vec<(String, Vec<u8>)>) {
+    let d = tempdir();
+    let pkg = d.path().join(format!("{name}.vault"));
+    let now_s = now_secs();
+    let mut past = Past::new(now_s - created_days * DAY);
+    let mut sorted = ages.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let snaps: Vec<(String, Vec<u8>)> = sorted
+        .iter()
+        .map(|&age| {
+            let t = UNIX_EPOCH + Duration::from_secs(now_s - age);
+            let s = t.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+            let (y, m, d, hh, mm, ss) = civil(s);
+            (
+                format!("{name}-{y:04}-{m:02}-{d:02}T{hh:02}-{mm:02}-{ss:02}Z.vault.bin"),
+                past.at(now_s - age),
+            )
+        })
+        .collect();
+    past.at(now_s);
+    let mut a = past.install(&pkg);
+    a.add_login("first", now_ms());
+    a.s.save().unwrap();
+    (d, pkg, a, snaps)
+}
 fn plant_backups_file(pkg: &Path) {
     let b = pkg.join("backups");
     if b.is_dir() {
@@ -483,7 +516,11 @@ fn ba01_unvalidated_entries_never_count_or_get_deleted() {
 /// authentic header with a garbage body) 10 minutes newer and older; returns the authentic names
 /// kept after `backup_now`.
 fn retention_with_forgeries(forge: bool) -> (BTreeSet<String>, usize, Vec<String>) {
-    let (_d, pkg, mut a) = setup("fg");
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): the authentic
+    // snapshots are the vault as it was at their names (`past_setup`), not copies of the
+    // current file, which would be newer than their names and displace nothing.
+    let ages: Vec<u64> = (0..12u64).map(|k| 35 * DAY + k * DAY).collect();
+    let (_d, pkg, mut a, snaps) = past_setup("fg", 60, &ages);
     let bd = pkg.join("backups");
     let auth = std::fs::read(primary(&pkg)).unwrap();
     let hlen = u32::from_be_bytes([auth[6], auth[7], auth[8], auth[9]]) as usize;
@@ -492,11 +529,9 @@ fn retention_with_forgeries(forge: bool) -> (BTreeSet<String>, usize, Vec<String
     clear_dir(&bd);
     let mut names = BTreeSet::new();
     let mut forged_names = vec![];
-    for k in 0..12u64 {
-        let age = 35 * DAY + k * DAY;
-        let n = snap_name("fg", age);
-        std::fs::write(bd.join(&n), &auth).unwrap();
-        names.insert(n);
+    for (age, (n, file)) in ages.iter().rev().zip(&snaps) {
+        std::fs::write(bd.join(n), file).unwrap();
+        names.insert(n.clone());
         if forge {
             for delta in [age - 600, age + 600] {
                 let n = snap_name("fg", delta);
@@ -542,16 +577,17 @@ fn ba02_forged_body_snapshots_never_displace_authentic_ones() {
 /// the password but are never pruned".
 #[test]
 fn ba03_rotated_key_snapshots_never_pruned() {
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): the old-key
+    // snapshots are the vault as it was at their names (`past_setup`), so the control prunes.
     let run = |rotate: bool| {
-        let (_d, pkg, mut a) = setup("rk");
+        let ages: Vec<u64> = (0..20u64).map(|k| 35 * DAY + k * DAY).collect();
+        let (_d, pkg, mut a, snaps) = past_setup("rk", 60, &ages);
         let bd = pkg.join("backups");
-        let old = std::fs::read(primary(&pkg)).unwrap();
         clear_dir(&bd);
         let mut names = BTreeSet::new();
-        for k in 0..20u64 {
-            let n = snap_name("rk", 35 * DAY + k * DAY);
-            std::fs::write(bd.join(&n), &old).unwrap();
-            names.insert(n);
+        for (n, file) in &snaps {
+            std::fs::write(bd.join(n), file).unwrap();
+            names.insert(n.clone());
         }
         if rotate {
             a.s.edit(|v| v.rotate_vault_key(&pw(PW), now_ms()))
@@ -581,15 +617,16 @@ fn ba03_rotated_key_snapshots_never_pruned() {
 /// the save itself still works in bounded time.
 #[test]
 fn ba04_more_than_10000_entries_skip_retention() {
-    let (_d, pkg, mut a) = setup("tk");
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): authentic
+    // snapshots as the vault was at their names, so only the 10,000-entry skip keeps them.
+    let ages: Vec<u64> = (0..20u64).map(|k| 35 * DAY + k * DAY).collect();
+    let (_d, pkg, mut a, snaps) = past_setup("tk", 60, &ages);
     let bd = pkg.join("backups");
-    let auth = std::fs::read(primary(&pkg)).unwrap();
     clear_dir(&bd);
     let mut names = vec![];
-    for k in 0..20u64 {
-        let n = snap_name("tk", 35 * DAY + k * DAY);
-        std::fs::write(bd.join(&n), &auth).unwrap();
-        names.push(n);
+    for (n, file) in &snaps {
+        std::fs::write(bd.join(n), file).unwrap();
+        names.push(n.clone());
     }
     for k in 0..10_001 {
         std::fs::write(bd.join(format!("junk-{k:05}")), b"").unwrap();
@@ -614,7 +651,10 @@ fn ba04_more_than_10000_entries_skip_retention() {
 /// "a holder that fails ... means nothing is deleted this pass".
 #[test]
 fn ba05_one_forged_file_and_pruning() {
-    let (_d, pkg, mut a) = setup("of");
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): authentic
+    // snapshots as the vault was at their names (`past_setup`).
+    let ages: Vec<u64> = (0..12u64).map(|k| 35 * DAY + k * DAY).collect();
+    let (_d, pkg, mut a, snaps) = past_setup("of", 400, &ages);
     let bd = pkg.join("backups");
     let auth = std::fs::read(primary(&pkg)).unwrap();
     let hlen = u32::from_be_bytes([auth[6], auth[7], auth[8], auth[9]]) as usize;
@@ -622,10 +662,9 @@ fn ba05_one_forged_file_and_pruning() {
     forged.extend_from_slice(&[0x81, 0x40]);
     clear_dir(&bd);
     let mut names = BTreeSet::new();
-    for k in 0..12u64 {
-        let n = snap_name("of", 35 * DAY + k * DAY);
-        std::fs::write(bd.join(&n), &auth).unwrap();
-        names.insert(n);
+    for (n, file) in &snaps {
+        std::fs::write(bd.join(n), file).unwrap();
+        names.insert(n.clone());
     }
     let fname = snap_name("of", 300 * DAY);
     std::fs::write(bd.join(&fname), &forged).unwrap();

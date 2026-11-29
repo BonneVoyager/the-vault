@@ -20,13 +20,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use vault_core::Uuid;
 use vault_core::format::{FORMAT_VERSION, Header, MAGIC, MIN_FORMAT_VERSION, PREFIX_LEN};
+use vault_core::{LockedVault, Uuid};
 
 use crate::atomic::{Mode, rename_no_replace, write_atomic_stat};
 use crate::attachments::MAX_DIR_ENTRIES;
 use crate::cloud::CloudHooks;
 use crate::error::SyncError;
+use crate::event::Freshness;
 use crate::package::{self, backups_dir, ensure_dir, file_name, vault_name};
 
 const HOUR: u64 = 3600;
@@ -373,16 +374,18 @@ fn decide(snapshots: &[&BackupInfo], now: SystemTime, multiplier: f32) -> Vec<Fa
 
 /// Identity of a checked file: any change of length, mtime, ctime or inode re-checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
+pub(crate) struct FileStamp {
+    pub(crate) len: u64,
     mtime: (i64, i64),
     ctime: (i64, i64),
-    dev: u64,
-    ino: u64,
+    pub(crate) dev: u64,
+    pub(crate) ino: u64,
 }
 
 impl FileStamp {
-    fn of(path: &Path) -> Option<Self> {
+    /// The stamp of the regular file at `path` (an `lstat`: `None` for a symlink, anything
+    /// that is not a regular file, or no file).
+    pub(crate) fn of(path: &Path) -> Option<Self> {
         let m = fs::symlink_metadata(path).ok()?;
         m.is_file().then(|| Self {
             len: m.len(),
@@ -408,19 +411,93 @@ enum Verdict {
     NotAuthentic,
 }
 
+/// The [`Freshness`] read from a checked file's plaintext (L-30), for the stamp it is cached
+/// under. Authenticated when the verdict is [`Verdict::Authentic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fresh {
+    Unread,
+    Read(Freshness),
+    /// The file did not parse as a vault file.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    stamp: FileStamp,
+    verdict: Verdict,
+    fresh: Fresh,
+}
+
 /// Per-session memo of backup checks (L-04/L-06), keyed by the checked file's path and
 /// [`FileStamp`]: a listing or retention pass re-reads only new or changed files. Pruned to
 /// the entries of the latest full listing, so bounded by the directory cap.
 #[derive(Debug, Default)]
 pub(crate) struct Checks {
-    seen: HashMap<PathBuf, (FileStamp, Verdict)>,
-    /// Header reads and full authentications done so far (test observability).
+    seen: HashMap<PathBuf, Seen>,
+    /// The newest snapshot this session wrote: path, stamp right after the write, `taken_at`
+    /// (L-27). Counts for the hourly rule while the file keeps that stamp.
+    own_newest: Option<(PathBuf, FileStamp, SystemTime)>,
+    /// Header reads, full authentications and plaintext freshness reads done so far (test
+    /// observability).
     pub(crate) header_reads: usize,
     pub(crate) authentications: usize,
+    pub(crate) freshness_reads: usize,
 }
 
-/// Full authentication of a backup's bytes under the unlocked vault key.
-pub(crate) type Authenticate<'a> = &'a dyn Fn(&[u8]) -> bool;
+impl Checks {
+    /// Record a backup file this session has just written (L-27): it counts as validated
+    /// (header check passed) for as long as it keeps its current stamp, even if its header is
+    /// longer than [`MAX_HEADER_LEN`]; a [`BackupKind::Snapshot`] also becomes the newest own
+    /// snapshot for the hourly rule. A file that cannot be stat'ed is not recorded.
+    pub(crate) fn wrote(&mut self, path: &Path, taken_at: SystemTime, kind: BackupKind) {
+        let Some(stamp) = FileStamp::of(path) else {
+            return;
+        };
+        let seen = Seen {
+            stamp,
+            verdict: Verdict::Header,
+            fresh: Fresh::Unread,
+        };
+        self.seen.insert(path.to_owned(), seen);
+        if kind == BackupKind::Snapshot
+            && self
+                .own_newest
+                .as_ref()
+                .is_none_or(|(_, _, t)| taken_at >= *t)
+        {
+            self.own_newest = Some((path.to_owned(), stamp, taken_at));
+        }
+    }
+}
+
+/// Full authentication of a backup's bytes under the unlocked vault key: the file's
+/// [`Freshness`] if every record authenticates, `None` otherwise.
+pub(crate) type Authenticate<'a> = &'a dyn Fn(&[u8]) -> Option<Freshness>;
+
+/// Clock skew a holder's stamps may show past the time in its own name (L-30).
+pub(crate) const NAME_SKEW: Duration = Duration::from_secs(DAY);
+
+/// Whether a holder's authenticated stamps are no later than its file name's `taken_at` plus
+/// [`NAME_SKEW`] (L-30): a copy of a newer file under an earlier name would otherwise hold
+/// buckets it was never taken in. An absent stamp passes.
+pub(crate) fn within_name(holder: &Freshness, taken_at: SystemTime) -> bool {
+    let limit = u64::try_from(unix_secs(taken_at + NAME_SKEW))
+        .unwrap_or(0)
+        .saturating_mul(1000)
+        .saturating_add(999);
+    [holder.max_item_modified_at, holder.slots_modified_at]
+        .iter()
+        .all(|s| s.is_none_or(|ms| ms <= limit))
+}
+
+/// Whether `holder`'s content is not older than `loser`'s (L-30): at least as new on every
+/// [`Freshness`] field, with an absent stamp older than any present one. Anything else
+/// (older on one field, newer on another) counts as older, so the loser is kept.
+pub(crate) fn not_older(holder: &Freshness, loser: &Freshness) -> bool {
+    holder.max_item_modified_at >= loser.max_item_modified_at
+        && holder.slots_modified_at >= loser.slots_modified_at
+        && holder.item_count >= loser.item_count
+}
 
 /// What a backup must be to count as one of ours (L-04): a vault with this id, read only if
 /// it is local.
@@ -448,22 +525,34 @@ impl Expect<'_> {
 
     /// The cached verdict for `path` if its stamp is unchanged, and the current stamp.
     /// `None` stamp: not a local regular file.
-    fn cached(&self, path: &Path) -> (Option<FileStamp>, Option<Verdict>) {
+    fn cached(&self, path: &Path) -> (Option<FileStamp>, Option<Seen>) {
         if self.hooks.is_evicted(path) {
             return (None, None);
         }
         let stamp = FileStamp::of(path);
-        let verdict = stamp.and_then(|st| {
+        let seen = stamp.and_then(|st| {
             self.checks()
                 .seen
                 .get(path)
-                .and_then(|(s, v)| (*s == st).then_some(*v))
+                .and_then(|s| (s.stamp == st).then_some(*s))
         });
-        (stamp, verdict)
+        (stamp, seen)
     }
 
-    fn record(&self, path: PathBuf, stamp: FileStamp, verdict: Verdict) {
-        self.checks().seen.insert(path, (stamp, verdict));
+    fn record(&self, path: PathBuf, stamp: FileStamp, verdict: Verdict, fresh: Fresh) {
+        let seen = Seen {
+            stamp,
+            verdict,
+            fresh,
+        };
+        self.checks().seen.insert(path, seen);
+    }
+
+    /// The newest snapshot this session wrote, if it still has the stamp it was written with
+    /// and is not dated after `now` (L-27).
+    fn own_newest(&self, now: SystemTime) -> Option<SystemTime> {
+        let (path, stamp, taken_at) = self.checks().own_newest.clone()?;
+        (taken_at <= now && FileStamp::of(&path) == Some(stamp)).then_some(taken_at)
     }
 
     /// Whether `info` passes the header check (cached): its 10-byte prefix and plaintext
@@ -473,47 +562,78 @@ impl Expect<'_> {
         let (Some(stamp), cached) = self.cached(&path) else {
             return false;
         };
-        if let Some(v) = cached {
-            return v != Verdict::Unknown;
+        if let Some(seen) = cached {
+            return seen.verdict != Verdict::Unknown;
         }
         self.checks().header_reads += 1;
         let ok = header_matches(&path, self.vault_id);
-        self.record(
-            path,
-            stamp,
-            if ok {
-                Verdict::Header
-            } else {
-                Verdict::Unknown
-            },
-        );
+        let verdict = if ok {
+            Verdict::Header
+        } else {
+            Verdict::Unknown
+        };
+        self.record(path, stamp, verdict, Fresh::Unread);
         ok
     }
 
-    /// Fully authenticate `info` (cached). `None` when it cannot be done now: locked, or the
-    /// pass's byte `budget` would be exceeded.
-    fn authentic(&self, info: &BackupInfo, budget: &mut u64) -> Option<bool> {
+    /// Fully authenticate `info` (cached): its authenticated [`Freshness`], or `None` when it
+    /// does not authenticate or cannot be checked now (locked, or the pass's byte `budget`
+    /// would be exceeded).
+    fn authentic(&self, info: &BackupInfo, budget: &mut u64) -> Option<Freshness> {
         let path = checked_path(info);
         let (Some(stamp), cached) = self.cached(&path) else {
-            return Some(false);
+            return None;
         };
-        match cached {
-            Some(Verdict::Authentic) => return Some(true),
-            Some(Verdict::Unknown | Verdict::NotAuthentic) => return Some(false),
+        match cached.map(|s| (s.verdict, s.fresh)) {
+            Some((Verdict::Authentic, Fresh::Read(f))) => return Some(f),
+            Some((Verdict::Unknown | Verdict::NotAuthentic, _)) => return None,
             _ => {}
         }
         let auth = self.authenticate?;
         *budget = budget.checked_sub(stamp.len)?;
         self.checks().authentications += 1;
-        let ok = crate::synced::read_package_entry_capped(&path).is_ok_and(|b| auth(&b))
-            && FileStamp::of(&path) == Some(stamp);
-        let verdict = if ok {
-            Verdict::Authentic
-        } else {
-            Verdict::NotAuthentic
+        let fresh = crate::synced::read_package_entry_capped(&path)
+            .ok()
+            .and_then(|b| auth(&b))
+            .filter(|_| FileStamp::of(&path) == Some(stamp));
+        match fresh {
+            Some(f) => self.record(path, stamp, Verdict::Authentic, Fresh::Read(f)),
+            None => self.record(path, stamp, Verdict::NotAuthentic, Fresh::Unread),
+        }
+        fresh
+    }
+
+    /// The [`Freshness`] in `info`'s plaintext (cached; not authenticated unless `info` is),
+    /// or `None` when it does not parse or cannot be read now (the pass's byte `budget`
+    /// would be exceeded). Used only for a snapshot about to be deleted (L-30): a forged
+    /// value can only make it look newer, and so kept.
+    fn plain_freshness(&self, info: &BackupInfo, budget: &mut u64) -> Option<Freshness> {
+        let path = checked_path(info);
+        let (Some(stamp), cached) = self.cached(&path) else {
+            return None;
         };
-        self.record(path, stamp, verdict);
-        Some(ok)
+        let verdict = match cached {
+            Some(Seen {
+                fresh: Fresh::Read(f),
+                ..
+            }) => return Some(f),
+            Some(Seen {
+                fresh: Fresh::Unreadable,
+                ..
+            }) => return None,
+            Some(s) => s.verdict,
+            None => Verdict::Header,
+        };
+        *budget = budget.checked_sub(stamp.len)?;
+        self.checks().freshness_reads += 1;
+        let fresh = crate::synced::read_package_entry_capped(&path)
+            .ok()
+            .and_then(|b| LockedVault::parse(&b).ok())
+            .filter(|l| l.vault_id() == self.vault_id && FileStamp::of(&path) == Some(stamp))
+            .map(|l| Freshness::of(&l));
+        let state = fresh.map_or(Fresh::Unreadable, Fresh::Read);
+        self.record(path, stamp, verdict, state);
+        fresh
     }
 }
 
@@ -572,14 +692,15 @@ fn list_checked(
 }
 
 /// `taken_at` of the newest validated snapshot not dated after `now` (03 §4 hourly rule).
-/// Checks at most [`NEWEST_PROBES`] candidates, newest by name first; `None` past that, so
-/// planted names cost a bounded number of reads and at worst cause one extra snapshot.
+/// Checks at most [`NEWEST_PROBES`] candidates, newest by name first; past that only the
+/// newest snapshot this session wrote counts (L-27: it counts whenever it still has the stamp
+/// it was written with, whatever its header and wherever it falls in the listing).
 pub(crate) fn newest_snapshot(
     package: &Path,
     expect: &Expect,
     now: SystemTime,
 ) -> Result<Option<SystemTime>, SyncError> {
-    Ok(scan(package)?
+    let listed = scan(package)?
         .0
         .iter()
         // Only past snapshots: a future-dated name from a skewed clock must not shadow the real
@@ -587,7 +708,8 @@ pub(crate) fn newest_snapshot(
         .filter(|b| b.kind == BackupKind::Snapshot && b.taken_at <= now)
         .take(NEWEST_PROBES)
         .find(|b| expect.admits(b))
-        .map(|b| b.taken_at))
+        .map(|b| b.taken_at);
+    Ok(listed.max(expect.own_newest(now)))
 }
 
 /// The managed names in `backups/`, all unvalidated, newest first, and whether the directory
@@ -759,9 +881,16 @@ pub(crate) fn list_fallback(dir: &Path, expect: &Expect) -> Result<Vec<BackupInf
 /// Buckets are chosen on the header check ([`BackupInfo::validated`]), but a snapshot is
 /// deleted only once every snapshot that displaces it (its bucket's holder, or for the monthly
 /// cap every monthly keeper) is fully authenticated under the current vault key (L-04: a
-/// header copied onto garbage passes the header check). Otherwise it is kept: when a holder
-/// fails (a forged body, or a snapshot sealed under a since-rotated key), when the pass has
-/// read [`AUTH_BUDGET`] bytes, or while locked. Nothing about the listing changes.
+/// header copied onto garbage passes the header check), and only if every such holder's
+/// authenticated content is not older than the snapshot's own ([`not_older`] over their
+/// [`Freshness`]; L-30: any authentic old copy of this vault, planted under a later name,
+/// would otherwise evict the snapshots of every bucket it lands in). The snapshot's freshness
+/// comes from its plaintext; a forged value can only make it look newer, so kept. Otherwise it
+/// is kept: when a holder fails (a forged body, or a snapshot sealed under a since-rotated
+/// key), is older, or carries a stamp later than its own name plus [`NAME_SKEW`]
+/// ([`within_name`]: a copy of the current file under past names), when the snapshot does not parse, when the pass has read
+/// [`AUTH_BUDGET`] bytes (authentications and freshness reads together), or while locked.
+/// Nothing about the listing changes.
 pub(crate) fn apply_retention(
     package: &Path,
     expect: &Expect,
@@ -790,11 +919,31 @@ pub(crate) fn apply_retention(
             continue;
         };
         let path = &snaps[i].path;
-        if path == protect
-            || !holders
-                .iter()
-                .all(|&w| expect.authentic(snaps[w], &mut budget) == Some(true))
-        {
+        if path == protect {
+            continue;
+        }
+        let Some(held) = holders
+            .iter()
+            .map(|&w| {
+                expect
+                    .authentic(snaps[w], &mut budget)
+                    .map(|f| (f, snaps[w].taken_at))
+            })
+            .collect::<Option<Vec<(Freshness, SystemTime)>>>()
+        else {
+            continue;
+        };
+        // L-30: an authentic copy under a name that does not match its content (older content
+        // under a later name, or newer content under an earlier one) protects nothing.
+        if !held.iter().all(|(h, at)| within_name(h, *at)) {
+            tracing::debug!(path = %path.display(), "kept a snapshot whose bucket holder is newer than its name");
+            continue;
+        }
+        let Some(loser) = expect.plain_freshness(snaps[i], &mut budget) else {
+            continue;
+        };
+        if !held.iter().all(|(h, _)| not_older(h, &loser)) {
+            tracing::debug!(path = %path.display(), "kept a snapshot whose bucket holder is older");
             continue;
         }
         match fs::remove_file(path) {
@@ -891,6 +1040,46 @@ pub(crate) fn should_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fr(max: Option<u64>, slots: Option<u64>, count: usize) -> Freshness {
+        Freshness {
+            max_item_modified_at: max,
+            slots_modified_at: slots,
+            item_count: count,
+        }
+    }
+
+    /// L-30: "not older" is `>=` on every field, an absent stamp older than any present one.
+    #[test]
+    fn not_older_is_a_per_field_partial_order() {
+        let s = fr(Some(100), Some(50), 3);
+        assert!(not_older(&s, &s), "ties are not older");
+        assert!(not_older(&fr(Some(101), Some(50), 3), &s));
+        assert!(not_older(&fr(Some(100), Some(51), 4), &s));
+        assert!(!not_older(&fr(Some(99), Some(50), 3), &s));
+        assert!(!not_older(&fr(Some(100), Some(49), 3), &s));
+        assert!(!not_older(&fr(Some(100), Some(50), 2), &s));
+        // Newer on one field, older on another: older.
+        assert!(!not_older(&fr(Some(200), Some(50), 2), &s));
+        // Missing stamps.
+        assert!(!not_older(&fr(None, Some(50), 3), &s));
+        assert!(!not_older(&fr(Some(100), None, 3), &s));
+        assert!(not_older(&s, &fr(None, None, 0)));
+        assert!(not_older(&fr(None, None, 0), &fr(None, None, 0)));
+    }
+
+    /// L-30: a holder's stamps may be at most one day past the time in its own name.
+    #[test]
+    fn holder_stamps_may_not_pass_its_name() {
+        let name = at(1_793_275_200);
+        let ms = 1_793_275_200_000u64;
+        let day = DAY * 1000;
+        assert!(within_name(&fr(None, None, 0), name));
+        assert!(within_name(&fr(Some(ms), Some(ms - 5), 1), name));
+        assert!(within_name(&fr(Some(ms + day + 999), None, 1), name));
+        assert!(!within_name(&fr(Some(ms + day + 1000), None, 1), name));
+        assert!(!within_name(&fr(Some(ms), Some(ms + 2 * day), 1), name));
+    }
 
     fn at(secs: i64) -> SystemTime {
         from_unix_secs(secs)

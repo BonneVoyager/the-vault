@@ -5,12 +5,16 @@
 //! vaults (the manifest vouches for them) they travel whole with the item winner, like the
 //! unknown keys inside the item, and are part of the "equal to ours / equal to theirs"
 //! comparison that decides the restamp (02 guarantee 6). Below version 3 nothing
-//! authenticates them: a peer's are never merge input, and a vault's own are dropped when
-//! it moves to version 3 (`upgrade_format`, or a merge that adopts a version 3 header), so
-//! no version 3 manifest ever vouches for a key a pre-3 file carried.
+//! authenticates them, so no version 3 manifest may ever vouch for a key a pre-3 file
+//! carried. Since 2026-11-28 (security review L-26/L-27) that holds at the earliest point:
+//! an unlock of a file below version 3 drops them, so an open pre-3 vault holds none, a
+//! plain save writes none and a merge is never offered any. The merge gate ("a peer below
+//! 3: its keys are not read") and the drop in `upgrade_format` remain behind it; the tests
+//! of the gate below now show the same outcomes with the key gone one step earlier, and
+//! the gate itself is exercised on a hand-built peer in `vault.rs`'s unit tests.
 //!
-//! `with_record_keys` plants keys: a plain edit below version 3, the work of a newer
-//! writer holding the vault key from 3 on.
+//! `file_with_record_keys` plants keys: a plain edit below version 3, the work of a newer
+//! writer holding the vault key from 3 on. `with_record_keys` reopens that file.
 
 mod common;
 
@@ -47,19 +51,36 @@ fn v3(base: &UnlockedVault, id: Uuid, keys: &[(&str, u64)], device: Uuid) -> Unl
     with_record_keys(&v, id, keys, device)
 }
 
-/// `snapshot` (a file below version 3) opened as device O, with one more item only this
-/// device holds and `evil` planted on every record. Returns the vault and the extra id.
-fn planted_pre_v3(snapshot: &[u8]) -> (UnlockedVault, Uuid) {
+/// `snapshot` (a file below version 3) with one more item only device O holds and `evil`
+/// planted on every record. Returns that file, the file opened as device O, and the extra
+/// id. The file carries the keys; the open vault, like every pre-3 vault, does not.
+fn planted_pre_v3(snapshot: &[u8]) -> (Vec<u8>, UnlockedVault, Uuid) {
     let mut v = unlock(snapshot).unwrap();
     v.set_device_id(dev_o());
-    let mut ids: Vec<Uuid> = v.items_including_deleted().map(|i| i.id).collect();
     let extra = v.insert(sample_item(9, 1_500), 1_500);
-    ids.push(extra);
-    for id in ids {
-        v = with_record_keys(&v, id, &[("evil", 9)], dev_o());
-    }
+    let file = evil_on_every_record(&v.serialize());
+    let mut v = unlock(&file).unwrap();
+    v.set_device_id(dev_o());
     assert!(version(&v) < 3);
-    (v, extra)
+    assert!(key_names(&v.serialize()).is_empty(), "dropped at unlock");
+    (file, v, extra)
+}
+
+/// `bytes` (below version 3) with the key `evil` on every item record: the edit anyone who
+/// can write the file can make.
+fn evil_on_every_record(bytes: &[u8]) -> Vec<u8> {
+    let planted = rewrite(bytes, |f| {
+        for rec in &mut f.items {
+            rec.extras = vec![(
+                ciborium::Value::Text("evil".to_owned()),
+                ciborium::Value::Integer(9.into()),
+            )];
+        }
+    });
+    let records = VaultFile::parse(&planted).unwrap().items.len();
+    assert!(records > 0);
+    assert_eq!(key_names(&planted), vec!["evil".to_owned(); records]);
+    planted
 }
 
 /// Every record-level key name in a written file.
@@ -348,7 +369,8 @@ fn splicing_a_record_with_other_keys_at_the_same_pair_is_tampered_item() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Peer below version 3: its keys are not merge input (security review 2026-11-27)
+// Peer below version 3: its keys are not merge input (security review 2026-11-27), and
+// since 2026-11-28 they do not even survive the peer's unlock
 // ---------------------------------------------------------------------------------------
 
 /// (a) Laundering. Ours is version 3. An authentic pre-upgrade snapshot (version 1, and
@@ -367,12 +389,13 @@ fn a_planted_key_in_a_pre_v3_copy_is_not_laundered_into_a_v3_vault() {
         assert_eq!(&before[4..6], &[0, 3], "{name}");
         let before = VaultFile::parse(&before).unwrap();
 
-        let mut peer = unlock(snapshot).unwrap();
-        for rec in &before.items {
-            peer = with_record_keys(&peer, rec.id, &[("evil", 1)], dev_t());
-        }
+        let mut peer = unlock(&evil_on_every_record(snapshot)).unwrap();
+        peer.set_device_id(dev_t());
         assert!(version(&peer) < 3, "{name}");
-        assert_eq!(record_keys(&peer, before.items[0].id).len(), 1, "{name}");
+        assert!(
+            key_names(&peer.serialize()).is_empty(),
+            "{name}: the unlock dropped the planted keys"
+        );
 
         let report = o.merge_from(&peer).unwrap();
         assert!(!report.changed(), "{name}: {report:?}");
@@ -387,13 +410,15 @@ fn a_planted_key_in_a_pre_v3_copy_is_not_laundered_into_a_v3_vault() {
     }
 }
 
-/// (b) The stamp pump. Both sides below version 3: a key planted again and again (and a
-/// key of ours removed) never counts as a change, so the authenticated `modified_at` does
-/// not move and a peer's tombstone a few milliseconds later still wins.
+/// (b) The stamp pump. Both sides below version 3: a key planted again and again in the
+/// peer file (and one planted in ours) never counts as a change, so the authenticated
+/// `modified_at` does not move and a peer's tombstone a few milliseconds later still wins.
+/// Neither vault holds any of the keys (before 2026-11-28 ours kept its own `mine`).
 #[test]
 fn planted_keys_below_v3_never_move_a_stamp_and_a_later_tombstone_still_wins() {
     let (base, id, stamp) = base();
     let mut o = with_record_keys(&base, id, &[("mine", 1)], dev_o());
+    assert!(record_keys(&o, id).is_empty(), "ours: dropped at unlock");
     let mut t = with_record_keys(&base, id, &[], dev_t());
     t.delete(id, stamp + 4).unwrap();
     assert_eq!(t.get(id).unwrap().deleted_at, Some(stamp + 4));
@@ -407,16 +432,21 @@ fn planted_keys_below_v3_never_move_a_stamp_and_a_later_tombstone_still_wins() {
         &[],
     ];
     for plant in plants {
-        let planted = with_record_keys(&o, id, plant, dev_o());
-        let report = o.merge_from(&planted).unwrap();
+        let file = file_with_record_keys(&o, id, plant);
+        assert_eq!(
+            key_names(&file).len(),
+            plant.len(),
+            "{plant:?}: in the file"
+        );
+        let report = o.merge_from(&unlock(&file).unwrap()).unwrap();
         assert!(!report.changed(), "{plant:?}: {report:?}");
         assert_eq!(o.get(id).unwrap().modified_at, stamp, "{plant:?}");
-        assert_eq!(record_keys(&o, id), keys(&[("mine", 1)]), "{plant:?}");
+        assert!(record_keys(&o, id).is_empty(), "{plant:?}");
     }
 
     assert_eq!(o.merge_from(&on_disk(&t)).unwrap().deleted, 1);
     assert!(o.get(id).unwrap().is_deleted());
-    assert_eq!(record_keys(&o, id), keys(&[("mine", 1)]), "ours are kept");
+    assert!(record_keys(&o, id).is_empty());
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -441,7 +471,7 @@ fn a_pre_v3_vault_never_carries_its_record_level_keys_into_version_3() {
         for peer_keys in [none, &[("p", 5)]] {
             for stamps in [Stamps::Tie, Stamps::OursGreater, Stamps::TheirsGreater] {
                 let ctx = format!("{name} {peer_keys:?} {stamps:?}");
-                let (mut o, extra) = planted_pre_v3(snapshot);
+                let (_, mut o, extra) = planted_pre_v3(snapshot);
                 let mut t = unlock(snapshot).unwrap();
                 t.set_device_id(dev_t());
                 t.upgrade_format(&pw(), 5_000).unwrap();
@@ -497,10 +527,11 @@ fn a_pre_v3_vault_never_carries_its_record_level_keys_into_version_3() {
     }
 }
 
-/// `upgrade_format` from below version 3 drops every record-level key (live items and
-/// tombstones) instead of letting the first version 3 save bind them; no item is
-/// restamped, every manifest entry has two elements, and the pre-upgrade record cannot be
-/// put back. Checked on a version 1 file and on the version 2 fixture.
+/// No record-level key of a file below version 3 (live items and tombstones) reaches the
+/// version 3 file `upgrade_format` leads to: no item is restamped, every manifest entry
+/// has two elements, and the planted pre-upgrade record cannot be put back. Checked on a
+/// version 1 file and on the version 2 fixture. (The keys are gone at unlock already, so
+/// a plain save before the upgrade writes none either; before 2026-11-28 it kept them.)
 #[test]
 fn upgrade_format_drops_unbound_record_level_keys() {
     let (base, id, _) = base();
@@ -509,10 +540,12 @@ fn upgrade_format_drops_unbound_record_level_keys() {
     with_tombstone.delete(gone, 1_300).unwrap();
     let v1_snapshot = with_tombstone.serialize();
     for (name, snapshot) in [("v1", v1_snapshot.as_slice()), ("v2", V2_BASIC)] {
-        let (mut v, _) = planted_pre_v3(snapshot);
-        let before_bytes = v.serialize();
+        let (before_bytes, mut v, _) = planted_pre_v3(snapshot);
         let before = VaultFile::parse(&before_bytes).unwrap();
         assert!(before.items.iter().all(|r| r.extras.len() == 1), "{name}");
+        let plain = v.serialize();
+        assert_eq!(&plain[4..6], &before_bytes[4..6], "{name}: same version");
+        assert!(key_names(&plain).is_empty(), "{name}: a plain save");
 
         v.upgrade_format(&pw(), 5_000).unwrap();
         let saved = v.serialize();
@@ -554,16 +587,19 @@ fn a_no_op_upgrade_keeps_the_bound_keys_of_a_v3_vault() {
     assert_opens_on_both_paths(&saved, &v);
 }
 
-/// (h) An item only the peer holds. From a file below version 3 it enters a version 3
-/// vault without its record-level keys (our manifest would bind them); a vault that is
-/// below 3 itself takes them as before (unbound either way); from a version 3 peer they
-/// are authenticated and come along.
+/// (h) An item only the peer holds. From a file below version 3 it enters without its
+/// record-level keys, whether ours is at version 3 (our manifest would bind them) or below
+/// it too (before 2026-11-28 such a vault took them, unbound either way; now the peer's
+/// unlock has dropped them); from a version 3 peer they are authenticated and come along.
 #[test]
 fn a_peer_only_item_from_a_pre_v3_file_enters_a_v3_vault_without_record_keys() {
     let (base, id, _) = base();
     let mut peer = with_record_keys(&base, id, &[], dev_t());
     let extra = peer.insert(sample_item(2, 1_500), 1_500);
-    let mut peer = with_record_keys(&peer, extra, &[("evil", 1)], dev_t());
+    let peer_file = file_with_record_keys(&peer, extra, &[("evil", 1)]);
+    assert_eq!(key_names(&peer_file), ["evil"]);
+    let mut peer = unlock(&peer_file).unwrap();
+    peer.set_device_id(dev_t());
     assert!(version(&peer) < 3);
 
     let mut ours_v3 = v3(&base, id, &[], dev_o());
@@ -574,9 +610,10 @@ fn a_peer_only_item_from_a_pre_v3_file_enters_a_v3_vault_without_record_keys() {
 
     let mut ours_v1 = with_record_keys(&base, id, &[], dev_o());
     assert_eq!(ours_v1.merge_from(&peer).unwrap().added, 1);
-    assert_eq!(record_keys(&ours_v1, extra), keys(&[("evil", 1)]));
+    assert!(ours_v1.get(extra).is_some());
+    assert!(record_keys(&ours_v1, extra).is_empty());
 
-    // The peer's own upgrade drops the planted key; a key it holds as a version 3 vault
+    // The upgraded peer has no planted key either; a key it holds as a version 3 vault
     // is bound and comes along.
     peer.upgrade_format(&pw(), 6_000).unwrap();
     assert!(record_keys(&peer, extra).is_empty());
@@ -592,16 +629,24 @@ fn a_peer_only_item_from_a_pre_v3_file_enters_a_v3_vault_without_record_keys() {
 // ---------------------------------------------------------------------------------------
 
 /// Merging a vault with its own copy changes nothing, record-level keys included. The two
-/// fixtures that carry such a key (version 3 and version 1) still open and still write it.
+/// fixtures that carry such a key still open; the version 3 one still writes it, the
+/// version 1 one no longer does (dropped at unlock, 2026-11-28).
 #[test]
 fn self_merge_is_a_no_op_with_record_level_keys() {
     for (name, bytes) in [("v3-meta", V3_META), ("v1-forward", V1_FORWARD)] {
+        let committed = VaultFile::parse(bytes).unwrap();
+        assert!(
+            committed.items.iter().any(|r| !r.extras.is_empty()),
+            "{name}: the fixture carries a record-level key"
+        );
         let mut v = unlock(bytes).unwrap();
         v.set_device_id(device());
         let before = VaultFile::parse(&v.serialize()).unwrap();
-        assert!(
+        let bound = committed.header.format_version >= 3;
+        assert_eq!(
             before.items.iter().any(|r| !r.extras.is_empty()),
-            "{name}: the fixture carries a record-level key"
+            bound,
+            "{name}: a save writes the key iff the file's version binds it"
         );
         let report = v.merge_from(&unlock(bytes).unwrap()).unwrap();
         assert!(!report.changed(), "{name}");

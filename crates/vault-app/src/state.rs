@@ -6,7 +6,7 @@
 //! on: `epoch` changes whenever the open vault changes (switch, close) and `lock_gen`
 //! whenever the vault locks. A stale unlock result is re-locked or dropped, never shown.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -30,7 +30,6 @@ pub mod diagnostics;
 mod edit;
 mod generator;
 mod icon_images;
-mod kdbx;
 mod prefs;
 mod qr;
 mod security;
@@ -49,7 +48,6 @@ pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
 };
 pub use icon_images::IconImages;
-pub use kdbx::KdbxImportUi;
 pub use prefs::{LoginRow, set_dock_icon};
 pub use qr::QrScanner;
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
@@ -57,7 +55,7 @@ use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};
 #[cfg(test)]
 pub use sync::{BACKUPS_NEED_REPAIR, NOTHING_TO_REPAIR, REPAIR_FIRST};
-pub use sync::{RestorePrompt, SYNC_TAB, SaveBlockedNotice, SyncUi, TRANSFER_TAB, disk_name};
+pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
 pub use touch_id::{TouchAuto, TouchDenied, TouchIdPolicy, TouchUi};
 pub use transfer::{export_cloud_hint, write_private};
 pub use trash::{DELETE_RECOVERABLE, NO_DELETED_ITEMS, PURGE_CONFIRM, TRASH_INFO, expiry_text};
@@ -156,7 +154,7 @@ pub enum Busy {
     Attaching,
     /// Decrypting an attachment whose blob first has to download.
     ReadingAttachment,
-    /// Decrypting and importing a KeePass database.
+    /// Reading and parsing a 1PUX export.
     Importing,
 }
 
@@ -288,6 +286,12 @@ pub struct Settings {
     /// entry is dropped alone.
     #[serde(deserialize_with = "lenient_map")]
     pub freshness_seen: BTreeMap<Uuid, FreshnessSeen>,
+    /// Vaults whose file was below `freshness_seen` at an unlock and not yet accepted
+    /// (security review 2026-11-28 L-37): the stale-file strip shows while the vault is
+    /// unlocked. Cleared only by "Keep this version" or a restore on this Mac. No
+    /// secrets. A malformed entry is dropped alone.
+    #[serde(deserialize_with = "lenient_set")]
+    pub stale_vaults: BTreeSet<Uuid>,
 }
 
 /// The freshness anchor of one vault: the largest stamps and record count of a file version
@@ -321,16 +325,36 @@ impl FreshnessSeen {
             || peer.item_count < self.item_count
     }
 
-    /// Each stamp raised to `f`'s where that is newer.
-    pub fn raised(self, f: &Freshness) -> Self {
-        let f = Self::of(f);
+    /// Each stamp raised to `f`'s where that is newer, ignoring any stamp of `f` more than
+    /// [`FRESHNESS_SKEW_MS`] ahead of `now_ms` (security review 2026-11-28 L-38): a forged
+    /// or clock-skewed stamp must not make every authentic file read as stale.
+    pub fn raised_within(self, f: &Freshness, now_ms: u64) -> Self {
+        let f = Self::of(f).within(now_ms);
         Self {
             max_item_modified_at: self.max_item_modified_at.max(f.max_item_modified_at),
             slots_modified_at: self.slots_modified_at.max(f.slots_modified_at),
             item_count: self.item_count.max(f.item_count),
         }
     }
+
+    /// This anchor with every stamp more than [`FRESHNESS_SKEW_MS`] ahead of `now_ms`
+    /// forgotten (read as 0). Applied on read, so an anchor stored above the bound (an
+    /// older build, an edited settings.json) heals: clamping it to the bound instead
+    /// would stay ahead of every authentic file, since the bound moves with the clock.
+    pub fn within(self, now_ms: u64) -> Self {
+        let bound = now_ms.saturating_add(FRESHNESS_SKEW_MS);
+        let keep = |stamp: u64| if stamp > bound { 0 } else { stamp };
+        Self {
+            max_item_modified_at: keep(self.max_item_modified_at),
+            slots_modified_at: keep(self.slots_modified_at),
+            item_count: self.item_count,
+        }
+    }
 }
+
+/// How far ahead of this Mac's clock a file's stamp may lie and still raise the freshness
+/// anchor: one day, in milliseconds (L-38).
+pub const FRESHNESS_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// The Argon2 costs of a vault header as last seen on this Mac (no salt: a password change
 /// draws a new one, and only the costs make a correct password slow or fail).
@@ -364,6 +388,17 @@ where
     Ok(map
         .into_iter()
         .filter_map(|(k, v)| Some((k.parse().ok()?, serde_json::from_value(v).ok()?)))
+        .collect())
+}
+
+/// [`lenient_map`] for a list of vault ids.
+fn lenient_set<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Uuid>, D::Error> {
+    let serde_json::Value::Array(ids) = serde_json::Value::deserialize(d)? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(ids
+        .iter()
+        .filter_map(|v| v.as_str()?.parse().ok())
         .collect())
 }
 
@@ -479,6 +514,7 @@ impl Default for Settings {
             show_in_dock: true,
             kdf_seen: BTreeMap::new(),
             freshness_seen: BTreeMap::new(),
+            stale_vaults: BTreeSet::new(),
         }
     }
 }
@@ -560,7 +596,6 @@ pub struct AppState {
     pub sync: SyncUi,
     /// Settings ▸ Security forms and the KDF timing.
     pub security: SecurityUi,
-    pub kdbx_import: Option<KdbxImportUi>,
     pub touch: TouchUi,
     /// Header vault id of the open vault (known while locked).
     pub vault_id: Option<Uuid>,
@@ -575,8 +610,22 @@ pub struct AppState {
     /// A vault was created this session: show the tips card until dismissed.
     pub show_onboarding: bool,
     qr: Arc<dyn QrScanner>,
-    /// A screen scan is running.
+    /// A QR image scan is waiting for its result (at most [`qr::SCAN_DEADLINE`]); the
+    /// "Scan QR from image…" button is busy meanwhile.
     pub qr_scanning: bool,
+    /// The current scan's number: a result or deadline of an older scan is discarded.
+    qr_scan_gen: u64,
+    /// Set while a decode runs on the background executor, cleared by that task itself
+    /// when it returns, also after its scan was abandoned (security review 2026-11-28
+    /// L-35): at most one decode is ever in flight.
+    qr_decoding: Arc<std::sync::atomic::AtomicBool>,
+    /// Tests: the next decode waits for this before it runs (a decode still in flight).
+    #[cfg(test)]
+    pub(crate) qr_gate: Option<futures::channel::oneshot::Receiver<()>>,
+    /// Tests: `(locked, clipboard clear pending)` as each sync poll started (the tick
+    /// polls after deciding the lock and the clipboard clear).
+    #[cfg(test)]
+    pub(crate) poll_log: Vec<(bool, bool)>,
     /// Open read-only backup viewer windows; `lock` closes them (they hold decrypted data).
     pub backup_windows: Vec<gpui::AnyWindowHandle>,
     /// Open item windows and the item each is pinned to (specs/05-ui.md §2.3); `lock`, and
@@ -687,7 +736,6 @@ impl AppState {
             settings_tab: 0,
             sync: SyncUi::default(),
             security: SecurityUi::default(),
-            kdbx_import: None,
             touch: TouchUi::default(),
             vault_id: None,
             unlocked_with_password_at: None,
@@ -699,6 +747,12 @@ impl AppState {
             #[cfg(test)]
             qr: qr::fake::FakeScanner::returning(Ok(Vec::new())),
             qr_scanning: false,
+            qr_scan_gen: 0,
+            qr_decoding: Arc::default(),
+            #[cfg(test)]
+            qr_gate: None,
+            #[cfg(test)]
+            poll_log: Vec::new(),
             backup_windows: Vec::new(),
             item_windows: Vec::new(),
             attachments: AttachmentsUi::default(),
@@ -1134,13 +1188,13 @@ impl AppState {
                     let seen = kdf_seen_of(&vault);
                     this.vault = Some(vault);
                     this.remember_kdf(seen, cx);
-                    // The stale-file toast wins: the upgrade and slot-gone toasts are dropped.
-                    let stale = this.unlocked_from(opened, cx);
+                    // A stale file raises the strip, which no later toast can hide (L-37).
+                    this.unlocked_from(opened, cx);
                     this.password_unlocked(true);
                     this.stale_cleaned(cleaned);
-                    this.format_upgraded(upgraded, stale);
+                    this.format_upgraded(upgraded);
                     // The unlock merged the file on disk: our enclave slot may be gone.
-                    if this.recheck_touch_slot() && !stale {
+                    if this.recheck_touch_slot() {
                         this.set_toast(Toast::window(touch_id::SLOT_GONE));
                     }
                 }
@@ -1152,7 +1206,7 @@ impl AppState {
                     this.remember_kdf(seen, cx);
                     this.password_unlocked(false);
                     this.stale_cleaned(cleaned);
-                    this.format_upgraded(upgraded, false);
+                    this.format_upgraded(upgraded);
                 }
                 (_, Err(e)) if let Some(blocked) = unlock_blocked(&e) => {
                     this.vault = Some(vault);
@@ -1300,15 +1354,14 @@ impl AppState {
 
     /// [`Self::unlocked`] from a context that can schedule work: content the unlock sweep
     /// stripped is written by the next autosave, not left on disk until the next edit.
-    /// Returns whether the stale-file toast was shown (I-02).
-    fn unlocked_cx(&mut self, cx: &mut Context<Self>) -> bool {
+    fn unlocked_cx(&mut self, cx: &mut Context<Self>) {
         let on_disk = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
-        self.unlocked_from(on_disk, cx)
+        self.unlocked_from(on_disk, cx);
     }
 
     /// [`Self::unlocked_cx`] judging `opened`, the file as the unlock opened it (a password
     /// unlock may rewrite it before this runs: format upgrade, stale Touch ID cleanup).
-    fn unlocked_from(&mut self, opened: Option<Freshness>, cx: &mut Context<Self>) -> bool {
+    fn unlocked_from(&mut self, opened: Option<Freshness>, cx: &mut Context<Self>) {
         if self.unlocked() > 0 {
             self.schedule_autosave(cx);
         }
@@ -1323,13 +1376,12 @@ impl AppState {
             self.set_toast(Toast::window(WEAK_KDF));
         }
         // I-02: judge the file just opened against this Mac's anchor, then raise the
-        // anchor to it (a rewrite by the unlock itself counts from the next save).
-        let stale = self.check_freshness(opened);
-        if stale {
-            self.set_toast(Toast::window(sync::STALE_ON_UNLOCK));
+        // anchor to it (a rewrite by the unlock itself counts from the next save). Below
+        // the anchor: the persistent stale-file strip (L-37), not a toast.
+        if self.below_anchor(opened) {
+            self.set_stale_flag(true);
         }
         self.raise_freshness_to(opened);
-        stale
     }
 
     /// Shows the unlocked vault. Returns how many trashed items the sweep stripped (the
@@ -1365,6 +1417,7 @@ impl AppState {
         // A file panel opened in this session closes with it (M-04). Its callback only
         // spawns, and the result is dropped by the `lock_gen` check.
         (self.icon_images.cancel_chooser)();
+        self.abandon_qr_scan();
         // Overlays of the unlocked session go first, so a "could not save" toast set
         // below survives onto the unlock screen. A standing danger toast stays.
         if !self.danger_toast_showing() {
@@ -1481,10 +1534,20 @@ impl AppState {
         }
     }
 
-    /// Called once a second: auto-lock, toast expiry, sync events.
+    /// Called once a second: auto-lock, clipboard clear, toast expiry, then sync events.
     /// `system_idle_secs` is `vault_macos::seconds_since_user_input()`.
+    ///
+    /// The lock (idle, sleep, post-wake) and the clipboard clear are decided before the
+    /// sync poll: the poll runs on the main thread and can wait for iCloud downloads, and
+    /// that wait must not delay a lock that is due (security review 2026-11-28 L-40).
     pub fn tick(&mut self, system_idle_secs: f64, cx: &mut Context<Self>) {
-        self.poll_sync(cx);
+        let now = self.clock.now();
+        let slept = self.last_tick.slept_until(now);
+        self.last_tick = now;
+        self.expire_clipboard_if_due(now);
+        if self.should_auto_lock(system_idle_secs, now, slept) {
+            self.lock(cx);
+        }
         if self
             .toast
             .as_ref()
@@ -1493,13 +1556,7 @@ impl AppState {
             self.toast = None;
             cx.notify();
         }
-        let now = self.clock.now();
-        let slept = self.last_tick.slept_until(now);
-        self.last_tick = now;
-        self.expire_clipboard_if_due(now);
-        if self.should_auto_lock(system_idle_secs, now, slept) {
-            self.lock(cx);
-        }
+        self.poll_sync(cx);
     }
 
     /// Clears our copy if its deadline passed, sleep included (L-13).
@@ -1582,6 +1639,7 @@ impl AppState {
         self.vault = Some(vault);
         self.locked = locked;
         self.clear_session();
+        self.abandon_qr_scan();
         self.attach_vault();
         self.refresh_touch();
     }
@@ -1619,9 +1677,10 @@ pub fn attachments_fake() -> Arc<attachments::fake::FakeStore> {
 }
 
 /// Toast after an unlock of a vault whose Argon2 costs are under the recommended floor
-/// (security review 2026-11-26 L-20; `KdfParams::below_recommended`).
+/// (security review 2026-11-26 L-20; `KdfParams::below_recommended`). It names
+/// Re-calibrate: a password change keeps the header's costs (L-41).
 pub const WEAK_KDF: &str = "This vault's encryption settings are below the recommended \
-     minimum. Change the master password to re-calibrate.";
+     minimum. Re-calibrate them in Settings \u{25b8} Security.";
 
 /// Tooltip of an "Unknown file" row in the Settings backups list, and the toast if such
 /// an entry is asked to open (L-04).
@@ -1723,8 +1782,7 @@ impl AppState {
 
     /// The unlock thread's format upgrade finished: on success forget this Mac's Touch ID
     /// setup (its slot is gone) and say so once; on failure only say so.
-    /// `quiet`: the success toast is dropped (a stale-file toast is showing, I-02).
-    fn format_upgraded(&mut self, result: Option<Upgrade>, quiet: bool) {
+    fn format_upgraded(&mut self, result: Option<Upgrade>) {
         match result {
             None => {}
             Some(done @ (Upgrade::Done | Upgrade::DoneReopened)) => {
@@ -1732,9 +1790,7 @@ impl AppState {
                     self.resubscribe();
                 }
                 self.touch_rotated();
-                if !quiet {
-                    self.set_toast(Toast::window(UPGRADED));
-                }
+                self.set_toast(Toast::window(UPGRADED));
             }
             Some(Upgrade::Failed { error, locked }) => {
                 match locked {
@@ -1751,7 +1807,8 @@ impl AppState {
                     }
                 }
                 self.set_toast(Toast::window(format!(
-                    "Could not upgrade the vault format: {error}"
+                    "Could not upgrade the vault format: {}",
+                    error_text(&error)
                 )));
             }
         }
@@ -1783,12 +1840,13 @@ fn error_message(e: &SyncError) -> String {
         SyncError::NoVault(p) if p.file_name().is_some_and(|n| n == VAULT_FILE_NAME) => {
             NOT_A_PACKAGE.into()
         }
-        SyncError::NoVault(p) => format!("No vault at {}. Removed from recents.", p.display()),
+        SyncError::NoVault(p) => format!("No vault at {}. Removed from recents.", disk_name(p)),
         SyncError::NotAPackage(_) => NOT_A_PACKAGE.into(),
-        SyncError::AlreadyExists(p) => format!("{} already exists.", p.display()),
+        SyncError::AlreadyExists(p) => format!("{} already exists.", disk_name(p)),
         // `open` and `unlock` take the package's shared lock and wait for a writer.
         SyncError::SaveLockTimeout(_) => sync::SAVE_BUSY.into(),
-        other => other.to_string(),
+        // L-36: free text that can carry file names and file data.
+        other => sync::error_text(other),
     }
 }
 
@@ -1801,7 +1859,9 @@ pub const LOCK_LOST: &str = "Could not save or back up your unsaved changes befo
 /// `SyncedVault::lock` did with unsaved edits (03 §8). Preservation is claimed only for
 /// [`LockOutcome::Snapshotted`]; a clean lock after a good save shows nothing.
 fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> {
-    match (outcome, save_error) {
+    // L-36: every caller's save error is cleaned here, whatever it passed.
+    let save_error = save_error.map(error_text);
+    match (outcome, save_error.as_deref()) {
         (LockOutcome::Snapshotted(_), None) => Some(Toast::window(LOCK_KEPT)),
         (LockOutcome::Snapshotted(_), Some(e)) => Some(Toast::window(format!(
             "Could not save before locking ({e}). {LOCK_KEPT}"

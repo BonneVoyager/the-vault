@@ -1346,6 +1346,61 @@ fn weak_kdf_vault_warns_on_open() {
     let o = vault(&f, PW, &["list"]);
     ok(&o);
     let err = String::from_utf8_lossy(&o.stderr);
-    let warning = "warning: this vault's encryption settings are below the recommended minimum; re-create it or change the master password on a current build";
+    let warning = "warning: this vault's encryption settings are below the recommended minimum; re-calibrate them in the Vault app (Settings ▸ Security) or re-create the vault";
     assert_eq!(err.lines().filter(|l| *l == warning).count(), 1, "{err}");
+}
+
+/// Run `vault args` with stderr connected to a pipe whose reader has already exited, and
+/// return the real exit code (written to a file by the inner shell, since the pipeline's own
+/// status is the reader's). Review L-43.
+fn exit_code_with_closed_stderr(file: &Path, pw: &str, args: &[&str]) -> i32 {
+    let dir = tempfile::tempdir().unwrap();
+    let rc_file = dir.path().join("rc");
+    let script = r#"{ "$@" 2>&1 >/dev/null; echo $? > "$RC_FILE"; } | { true; }"#;
+    let status = Command::new("sh")
+        .args(["-c", script, "sh", env!("CARGO_BIN_EXE_vault")])
+        .args([
+            "--vault",
+            file.to_str().unwrap(),
+            "--password-env",
+            "VAULT_TEST_PW",
+        ])
+        .args(args)
+        .env("VAULT_TEST_PW", pw)
+        .env("VAULT_DEV_KDF", "1")
+        .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111")
+        .env("RC_FILE", &rc_file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    std::fs::read_to_string(&rc_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}
+
+#[test]
+fn failures_keep_their_exit_code_when_stderr_is_a_closed_pipe() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+
+    // Controls: stderr captured normally.
+    let wrong = vault(&f, "not the password", &["list"]);
+    assert_eq!(wrong.status.code(), Some(2));
+    let missing = vault(&f, PW, &["get", "no-such-item"]);
+    assert_eq!(missing.status.code(), Some(1));
+
+    // Same commands, stderr to a pipe nobody reads.
+    assert_eq!(
+        exit_code_with_closed_stderr(&f, "not the password", &["list"]),
+        2
+    );
+    assert_eq!(
+        exit_code_with_closed_stderr(&f, PW, &["get", "no-such-item"]),
+        1
+    );
+    // A successful command is still a success.
+    assert_eq!(exit_code_with_closed_stderr(&f, PW, &["list"]), 0);
 }

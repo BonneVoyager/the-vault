@@ -79,7 +79,13 @@ impl AppState {
             return;
         }
         if let Err(e) = vault_macos::set_launch_at_login(on) {
-            self.show_toast(format!("Could not change Launch at login: {e}"), cx);
+            self.show_toast(
+                format!(
+                    "Could not change Launch at login: {}",
+                    super::error_text(&e)
+                ),
+                cx,
+            );
         }
         self.refresh_login_item();
         cx.notify();

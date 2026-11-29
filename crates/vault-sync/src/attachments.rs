@@ -27,11 +27,16 @@
 //! merge that brings the reference back, moves the blob back out ([`restore_quarantined`]).
 //! Rename refreshes ctime, so the quarantine age counts from the move (or from a peer's
 //! arrival).
+//!
+//! Names and sizes in quarantine are not trusted (security review 2026-11-28, L-31): a copy
+//! moves back only after it authenticates against the reference, and no copy of a referenced
+//! id expires while the blob in place is absent or does not authenticate.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -40,6 +45,8 @@ use vault_core::attachment::{self, AttachmentError};
 use vault_core::{AttachmentRef, Uuid};
 use zeroize::Zeroizing;
 
+use crate::backup::FileStamp;
+use crate::cloud::CloudHooks;
 use crate::error::SyncError;
 use crate::package;
 
@@ -235,15 +242,17 @@ pub(crate) struct PruneReport {
 ///    module docs) exceeds [`ORPHAN_GRACE`] is moved into quarantine, never deleted; a blob
 ///    tmp older than [`STALE_TMP_GRACE`] is deleted.
 ///
-/// `wanted` maps every referenced id to its sealed length. Step 2 runs before step 3, so a
-/// blob is never quarantined and expired in one pass. Anything else (other names,
+/// `wanted` knows every referenced id, its sealed length and how to authenticate a copy
+/// (L-31): step 1 moves back only a copy that authenticates, and step 2 keeps every copy of a
+/// referenced id whose blob in place is absent or does not authenticate. Step 2 runs before
+/// step 3, so a blob is never quarantined and expired in one pass. Anything else (other names,
 /// directories, symlinks, files stamped in the future or unreadable) is left alone. A missing
 /// directory is not an error; a symlinked `attachments/` or `orphaned/` is
 /// [`SyncError::UnsafePackageDir`] and nothing is touched. Individual failures are logged and
 /// skipped.
 pub(crate) fn prune(
     dir: &Path,
-    wanted: &HashMap<Uuid, u64>,
+    wanted: &dyn Wanted,
     now: SystemTime,
 ) -> Result<PruneReport, SyncError> {
     // A symlinked `attachments/` is refused, never followed (moves would land outside).
@@ -255,7 +264,7 @@ pub(crate) fn prune(
     let mut report = PruneReport::default();
     if has_quarantine {
         report.restored = restore_quarantined(dir, wanted)?;
-        report.expired = expire_quarantine(&qdir, now)?;
+        report.expired = expire_quarantine(dir, &qdir, wanted, now)?;
     }
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
@@ -271,7 +280,7 @@ pub(crate) fn prune(
         };
         let path = entry.path();
         match parse_blob_name(name) {
-            Some(id) if !wanted.contains_key(&id) => {
+            Some(id) if wanted.sealed_len(id).is_none() => {
                 if older_than(&path, ORPHAN_GRACE) && quarantine_blob(&qdir, &path, id) {
                     report.quarantined += 1;
                 }
@@ -319,8 +328,16 @@ fn quarantine_blob(qdir: &Path, path: &Path, id: Uuid) -> bool {
     false
 }
 
-/// Delete quarantined blobs older than [`QUARANTINE_GRACE`]. Returns how many went.
-fn expire_quarantine(qdir: &Path, now: SystemTime) -> Result<usize, SyncError> {
+/// Delete quarantined blobs older than [`QUARANTINE_GRACE`], except right-sized copies (the
+/// sealed length; an evicted file's logical size) of a referenced id whose blob in `dir` is
+/// absent or does not authenticate (L-31): one of them may be the only authentic copy. A copy
+/// of any other size cannot be the blob and expires as usual. Returns how many went.
+fn expire_quarantine(
+    dir: &Path,
+    qdir: &Path,
+    wanted: &dyn Wanted,
+    now: SystemTime,
+) -> Result<usize, SyncError> {
     let entries = match fs::read_dir(qdir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
@@ -329,16 +346,17 @@ fn expire_quarantine(qdir: &Path, now: SystemTime) -> Result<usize, SyncError> {
     let mut expired = 0;
     for entry in capped_entries(qdir, entries) {
         let entry = entry.map_err(|e| SyncError::io(qdir, e))?;
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(parse_quarantined_name)
-            .is_none()
-        {
+        let Some((id, _)) = entry.file_name().to_str().and_then(parse_quarantined_name) else {
             continue;
-        }
+        };
         let path = entry.path();
         if !older_than(&path, QUARANTINE_GRACE, now) {
+            continue;
+        }
+        let right_sized = wanted
+            .sealed_len(id)
+            .is_some_and(|len| fs::symlink_metadata(&path).is_ok_and(|m| m.len() == len));
+        if right_sized && !wanted.verifies(id, &dir.join(attachment::blob_file_name(id))) {
             continue;
         }
         match fs::remove_file(&path) {
@@ -354,16 +372,14 @@ fn expire_quarantine(qdir: &Path, now: SystemTime) -> Result<usize, SyncError> {
     Ok(expired)
 }
 
-/// Move quarantined blobs whose id is in `wanted` (id -> sealed length) back into `dir`
-/// (`attachments/`), unless a blob with that id is already there. Per id the candidate is
-/// chosen deterministically: the lowest copy number `n` (plain `<id>.bin` first) whose size
-/// equals the sealed length; a copy of the wrong size is never restored (it cannot be the
-/// referenced blob) and expires with the rest. Never replaces anything. Returns how many
-/// moved back; individual failures are logged and skipped.
-pub(crate) fn restore_quarantined(
-    dir: &Path,
-    wanted: &HashMap<Uuid, u64>,
-) -> Result<usize, SyncError> {
+/// Move quarantined blobs whose id is in `wanted` back into `dir` (`attachments/`), unless a
+/// blob with that id is already there. Per id the candidates are the copies whose size equals
+/// the sealed length (a copy of the wrong size cannot be the referenced blob), tried in copy
+/// number order (plain `<id>.bin` first); the first that authenticates against the reference
+/// ([`Wanted::verifies`]) moves back, one that does not stays in quarantine (L-31). Verified
+/// only when a move is about to happen, and memoised per file. Never replaces anything.
+/// Returns how many moved back; individual failures are logged and skipped.
+pub(crate) fn restore_quarantined(dir: &Path, wanted: &dyn Wanted) -> Result<usize, SyncError> {
     let qdir = quarantine_dir(dir);
     if wanted.is_empty() || !crate::package::check_dir(dir)? || !crate::package::check_dir(&qdir)? {
         return Ok(0);
@@ -373,42 +389,201 @@ pub(crate) fn restore_quarantined(
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(SyncError::io(&qdir, e)),
     };
-    // id -> (n, path) of the best candidate so far.
-    let mut best: BTreeMap<Uuid, (u32, PathBuf)> = BTreeMap::new();
+    // id -> (n, path) of every right-sized candidate.
+    let mut candidates: BTreeMap<Uuid, Vec<(u32, PathBuf)>> = BTreeMap::new();
     for entry in capped_entries(&qdir, entries) {
         let entry = entry.map_err(|e| SyncError::io(&qdir, e))?;
         let Some((id, n)) = entry.file_name().to_str().and_then(parse_quarantined_name) else {
             continue;
         };
-        let Some(&len) = wanted.get(&id) else {
+        let Some(len) = wanted.sealed_len(id) else {
             continue;
         };
         let path = entry.path();
         if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file() && m.len() == len) {
             continue;
         }
-        if best.get(&id).is_none_or(|(m, _)| n < *m) {
-            best.insert(id, (n, path));
-        }
+        candidates.entry(id).or_default().push((n, path));
     }
     let mut restored = 0;
-    for (id, (_, src)) in best {
+    for (id, mut copies) in candidates {
         let dst = dir.join(attachment::blob_file_name(id));
         if fs::symlink_metadata(&dst).is_ok() {
             continue;
         }
-        match crate::atomic::rename_no_replace(&src, &dst) {
-            Ok(()) => {
-                tracing::info!(attachment = %id, "restored a referenced attachment blob from quarantine");
-                restored += 1;
+        copies.sort();
+        for (_, src) in copies {
+            if !wanted.verifies(id, &src) {
+                continue;
             }
-            Err(SyncError::AlreadyExists(_)) => {}
-            Err(e) => {
-                tracing::warn!(path = %src.display(), error = %e, "could not restore attachment blob from quarantine");
+            match crate::atomic::rename_no_replace(&src, &dst) {
+                Ok(()) => {
+                    tracing::info!(attachment = %id, "restored a referenced attachment blob from quarantine");
+                    wanted.moved(&src, &dst);
+                    restored += 1;
+                }
+                Err(SyncError::AlreadyExists(_)) => {}
+                Err(e) => {
+                    tracing::warn!(path = %src.display(), error = %e, "could not restore attachment blob from quarantine");
+                }
             }
+            break;
         }
     }
     Ok(restored)
+}
+
+/// What orphan cleanup knows about the blobs the unlocked vault references (L-31).
+pub(crate) trait Wanted {
+    /// The sealed length of referenced blob `id`; `None` if `id` is not referenced.
+    fn sealed_len(&self, id: Uuid) -> Option<u64>;
+    /// No blob is referenced.
+    fn is_empty(&self) -> bool;
+    /// Whether the regular file at `path` (never followed, never downloaded) authenticates as
+    /// referenced blob `id`.
+    fn verifies(&self, id: Uuid, path: &Path) -> bool;
+    /// A verified file moved from `from` to `to` (same file, new ctime).
+    fn moved(&self, _from: &Path, _to: &Path) {}
+}
+
+/// Per-session memo of blob authentications (L-31): path -> (stamp checked, result). Keys are
+/// `attachments/<id>.bin` and `orphaned/<id>.bin[.n]` of referenced ids only, so bounded by
+/// 18 per referenced attachment.
+#[derive(Debug, Default)]
+pub(crate) struct BlobChecks {
+    seen: HashMap<PathBuf, (FileStamp, bool)>,
+    /// Full authentications done so far (test observability).
+    pub(crate) verifications: usize,
+}
+
+/// [`Wanted`] for an unlocked vault: its references, authenticated with vault-core's
+/// [`attachment::open`] (every chunk under the reference's key, plaintext to a sink).
+pub(crate) struct Refs<'a> {
+    pub vault_id: Uuid,
+    pub refs: HashMap<Uuid, &'a AttachmentRef>,
+    pub checks: &'a Mutex<BlobChecks>,
+    pub hooks: &'a dyn CloudHooks,
+}
+
+impl Refs<'_> {
+    fn checks(&self) -> std::sync::MutexGuard<'_, BlobChecks> {
+        self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Wanted for Refs<'_> {
+    fn sealed_len(&self, id: Uuid) -> Option<u64> {
+        self.refs.get(&id).map(|r| sealed_len(r))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.refs.is_empty()
+    }
+
+    fn verifies(&self, id: Uuid, path: &Path) -> bool {
+        let Some(&r) = self.refs.get(&id) else {
+            return false;
+        };
+        // An evicted file is not downloaded to be checked: it does not verify now.
+        if self.hooks.is_evicted(path) {
+            return false;
+        }
+        let Some(stamp) = FileStamp::of(path) else {
+            return false;
+        };
+        if let Some(&(s, ok)) = self.checks().seen.get(path)
+            && s == stamp
+        {
+            return ok;
+        }
+        self.checks().verifications += 1;
+        let ok = verify_blob_file(self.vault_id, r, path) && FileStamp::of(path) == Some(stamp);
+        if !ok {
+            tracing::warn!(path = %path.display(), attachment = %id, "blob does not authenticate against its reference");
+        }
+        self.checks().seen.insert(path.to_owned(), (stamp, ok));
+        ok
+    }
+
+    fn moved(&self, from: &Path, to: &Path) {
+        let mut checks = self.checks();
+        let Some((before, true)) = checks.seen.remove(from) else {
+            return;
+        };
+        if let Some(after) = FileStamp::of(to)
+            && (after.dev, after.ino, after.len) == (before.dev, before.ino, before.len)
+        {
+            checks.seen.insert(to.to_owned(), (after, true));
+        }
+    }
+}
+
+/// Exact size of the sealed blob for `r`: the plaintext size plus one AEAD tag per chunk
+/// (01 §4). Parsed references are validated (`size <= MAX_ATTACHMENT_SIZE`, nonce count), so
+/// this never exceeds `MAX_ATTACHMENT_SIZE` plus its chunk overhead.
+pub(crate) fn sealed_len(r: &AttachmentRef) -> u64 {
+    /// Poly1305 tag per chunk (01 §4: `ct_i = chunk_i + 16-byte tag`).
+    const TAG_LEN: u64 = 16;
+    let size = r.size.min(attachment::MAX_ATTACHMENT_SIZE);
+    size + attachment::chunk_count(size) * TAG_LEN
+}
+
+/// Why [`authenticate_blob`] failed.
+pub(crate) enum BlobCheck {
+    /// The bytes are not the blob `r` describes (forged, wrong key, short, long).
+    Rejected,
+    /// Reading (or the caller's tee) failed.
+    Io(io::Error),
+    Other(AttachmentError),
+}
+
+/// Authenticate `input` as the sealed blob of `r`: every chunk under the reference's key
+/// (core [`attachment::open`], plaintext into a sink; core wipes each chunk), and exactly
+/// [`sealed_len`] bytes read. Pass `input` bounded (`take(sealed_len + 1)`).
+pub(crate) fn authenticate_blob(
+    vault_id: Uuid,
+    r: &AttachmentRef,
+    input: impl Read,
+) -> Result<(), BlobCheck> {
+    let mut input = Counted {
+        inner: input,
+        read: 0,
+    };
+    match attachment::open(vault_id, r, &mut input, io::sink()) {
+        Ok(()) if input.read == sealed_len(r) => Ok(()),
+        Ok(()) | Err(AttachmentError::Tampered | AttachmentError::InvalidRef(_)) => {
+            Err(BlobCheck::Rejected)
+        }
+        Err(AttachmentError::Io(e)) => Err(BlobCheck::Io(e)),
+        Err(e) => Err(BlobCheck::Other(e)),
+    }
+}
+
+/// Counts the bytes read through it.
+struct Counted<R> {
+    inner: R,
+    read: u64,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        Ok(n)
+    }
+}
+
+/// The regular file at `path` (opened without following links) is exactly the sealed blob of
+/// `r`.
+fn verify_blob_file(vault_id: Uuid, r: &AttachmentRef, path: &Path) -> bool {
+    let expected = sealed_len(r);
+    let Ok(file) = package::open_regular(path) else {
+        return false;
+    };
+    if !file.metadata().is_ok_and(|m| m.len() == expected) {
+        return false;
+    }
+    authenticate_blob(vault_id, r, BufReader::new(file).take(expected + 1)).is_ok()
 }
 
 /// What the decryption thread sends.
@@ -589,6 +764,23 @@ mod tests {
 
     use super::*;
 
+    /// Test double: referenced ids with their sealed length; a file verifies when its bytes
+    /// start with `ok`.
+    #[derive(Default)]
+    struct Fake(HashMap<Uuid, u64>);
+
+    impl Wanted for Fake {
+        fn sealed_len(&self, id: Uuid) -> Option<u64> {
+            self.0.get(&id).copied()
+        }
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        fn verifies(&self, id: Uuid, path: &Path) -> bool {
+            self.0.contains_key(&id) && fs::read(path).is_ok_and(|b| b.starts_with(b"ok"))
+        }
+    }
+
     #[test]
     fn blob_names() {
         let id = Uuid::from_u128(0xABCDEF);
@@ -646,7 +838,7 @@ mod tests {
             .unwrap()
             .set_modified(SystemTime::now() - 2 * ORPHAN_GRACE)
             .unwrap();
-        let none = HashMap::new();
+        let none = Fake::default();
         assert_eq!(
             prune(dir.path(), &none, SystemTime::now()).unwrap(),
             PruneReport::default()
@@ -686,17 +878,18 @@ mod tests {
         }
     }
 
-    /// Collisions take the lowest free suffix; restore prefers the lowest number of the
-    /// right size; expiry deletes only after the second grace period.
+    /// Collisions take the lowest free suffix; restore takes the lowest copy number of the
+    /// right size that authenticates (L-31); expiry deletes only after the second grace period
+    /// and never while the referenced blob in place is missing or does not authenticate.
     #[test]
     fn quarantine_collisions_restore_and_expiry() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::from_u128(9);
         let blob = dir.path().join(attachment::blob_file_name(id));
         let qdir = quarantine_dir(dir.path());
-        let none = HashMap::new();
+        let none = Fake::default();
         let later = SystemTime::now() + ORPHAN_GRACE + Duration::from_secs(60);
-        for content in [&b"first"[..], b"second!", b"third"] {
+        for content in [&b"junk1"[..], b"second!", b"ok--3"] {
             fs::write(&blob, content).unwrap();
             assert_eq!(prune(dir.path(), &none, later).unwrap().quarantined, 1);
         }
@@ -715,16 +908,24 @@ mod tests {
             0o700
         );
 
-        // Wanted with length 5: `<id>.bin` ("first") wins over `.2` ("third"); "second!"
-        // (7 bytes) can never be restored for this reference.
-        let wanted = HashMap::from([(id, 5)]);
+        let wanted = Fake(HashMap::from([(id, 5)]));
+        // Missing in place: no right-sized copy of the referenced id expires, not even the
+        // junk; "second!" (7 bytes) cannot be the blob and goes.
+        let expire_all = SystemTime::now() + QUARANTINE_GRACE + Duration::from_secs(60);
+        assert_eq!(
+            expire_quarantine(dir.path(), &qdir, &wanted, expire_all).unwrap(),
+            1
+        );
+        assert!(!qdir.join(format!("{base}.1")).exists());
+        // Length 5: `<id>.bin` ("junk1") is right-sized but does not authenticate and stays;
+        // `.2` ("ok--3") does and moves back; "second!" (7 bytes) is never a candidate.
         assert_eq!(restore_quarantined(dir.path(), &wanted).unwrap(), 1);
-        assert_eq!(fs::read(&blob).unwrap(), b"first");
+        assert_eq!(fs::read(&blob).unwrap(), b"ok--3");
+        assert!(qdir.join(&base).exists(), "junk left in quarantine");
         // Present already: nothing moves.
         assert_eq!(restore_quarantined(dir.path(), &wanted).unwrap(), 0);
-        assert!(qdir.join(format!("{base}.2")).exists());
 
-        // Expiry: not before QUARANTINE_GRACE, then every copy of an unreferenced id.
+        // Expiry: not before QUARANTINE_GRACE, then every copy (the blob in place verifies).
         let report = prune(
             dir.path(),
             &wanted,
@@ -733,17 +934,36 @@ mod tests {
         .unwrap();
         assert_eq!(report.expired, 0);
         fs::write(qdir.join("notes.txt"), b"x").unwrap();
-        let report = prune(
-            dir.path(),
-            &wanted,
-            SystemTime::now() + QUARANTINE_GRACE + Duration::from_secs(60),
-        )
-        .unwrap();
-        assert_eq!(report.expired, 2);
+        let report = prune(dir.path(), &wanted, expire_all).unwrap();
+        assert_eq!(report.expired, 1);
+        assert!(!qdir.join(&base).exists());
         assert!(blob.exists(), "referenced blob outside quarantine is kept");
         assert!(
             qdir.join("notes.txt").exists(),
             "foreign names are left alone"
+        );
+    }
+
+    /// A referenced id whose blob in place does not authenticate keeps its quarantined copies.
+    #[test]
+    fn corrupt_blob_in_place_keeps_quarantined_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::from_u128(10);
+        let qdir = quarantine_dir(dir.path());
+        fs::create_dir(&qdir).unwrap();
+        fs::write(dir.path().join(attachment::blob_file_name(id)), b"bad!!").unwrap();
+        fs::write(qdir.join(quarantined_name(id, 0)), b"ok--1").unwrap();
+        let wanted = Fake(HashMap::from([(id, 5)]));
+        let later = SystemTime::now() + QUARANTINE_GRACE + Duration::from_secs(60);
+        assert_eq!(
+            prune(dir.path(), &wanted, later).unwrap(),
+            PruneReport::default()
+        );
+        assert!(qdir.join(quarantined_name(id, 0)).exists());
+        // Unreferenced: it goes.
+        assert_eq!(
+            prune(dir.path(), &Fake::default(), later).unwrap().expired,
+            1
         );
     }
 
@@ -757,7 +977,7 @@ mod tests {
         fs::write(&blob, b"x").unwrap();
         std::os::unix::fs::symlink(outside.path(), quarantine_dir(dir.path())).unwrap();
         let later = SystemTime::now() + ORPHAN_GRACE + Duration::from_secs(60);
-        let err = prune(dir.path(), &HashMap::new(), later).unwrap_err();
+        let err = prune(dir.path(), &Fake::default(), later).unwrap_err();
         assert!(matches!(err, SyncError::UnsafePackageDir(_)), "{err:?}");
         assert!(blob.exists());
         assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);

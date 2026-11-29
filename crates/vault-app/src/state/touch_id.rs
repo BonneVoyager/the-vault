@@ -273,7 +273,8 @@ impl AppState {
             }
             Some(Err(e)) => {
                 self.set_toast(Toast::window(format!(
-                    "Could not remove the old Touch ID setup: {e}"
+                    "Could not remove the old Touch ID setup: {}",
+                    super::error_text(&e)
                 )));
             }
         }
@@ -414,7 +415,10 @@ impl AppState {
             }
             Err(e) => {
                 self.count_touch_failure();
-                self.set_toast(Toast::window(format!("Touch ID failed: {e}")));
+                self.set_toast(Toast::window(format!(
+                    "Touch ID failed: {}",
+                    super::error_text(&e)
+                )));
             }
         }
     }
@@ -550,7 +554,7 @@ fn enroll(
     let slot = vault
         .edit(|v| v.add_enclave_slot(&kek, crate::text::now_millis()))
         .map_err(|e| EnrollError {
-            message: e.to_string(),
+            message: super::error_text(&e),
             unsaved: None,
         })?;
     let fail = |vault: &mut SyncedVault, message: String| {
@@ -561,10 +565,16 @@ fn enroll(
         }
     };
     if let Err(e) = vault.save() {
-        return Err(fail(vault, format!("Could not save the vault: {e}")));
+        return Err(fail(
+            vault,
+            format!("Could not save the vault: {}", super::error_text(&e)),
+        ));
     }
     if let Err(e) = bio.enroll(vault_id, &kek, slot) {
-        return Err(fail(vault, format!("Touch ID could not be turned on: {e}")));
+        return Err(fail(
+            vault,
+            format!("Touch ID could not be turned on: {}", super::error_text(&e)),
+        ));
     }
     Ok(slot)
 }
@@ -782,11 +792,8 @@ mod tests {
         std::fs::rename(path.join(".planted"), &file).unwrap();
         touch(&state, cx);
         state.read_with(cx, |s, _| {
-            assert_eq!(
-                s.toast.as_ref().map(|t| t.message.as_ref()),
-                Some(crate::state::sync::STALE_ON_UNLOCK)
-            );
-            assert!(s.sync.stale_file.is_some());
+            // L-37: the persistent strip, no toast.
+            assert!(s.stale_strip());
             assert_eq!(s.item_count(), 1);
         });
         assert_eq!(anchor(&state, cx), seen, "never lowered");

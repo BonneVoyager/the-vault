@@ -23,9 +23,9 @@ use zeroize::Zeroizing;
 
 mod edit;
 
-/// Write to stdout/stderr like `println!`/`eprintln!`, but a closed pipe (`| grep -q`, `| head`)
-/// ends the program quietly with status 0 instead of panicking. Any other write error still
-/// panics, as the std macros do.
+/// Write to stdout like `println!`, but a closed pipe (`| grep -q`, `| head`) ends the program
+/// quietly with status 0 instead of panicking. Any other write error still panics, as the std
+/// macro does. stderr does not go through here: see `eprintln!` below (review L-43).
 fn write_or_exit(res: std::io::Result<()>, what: &str) {
     match res {
         Ok(()) => {}
@@ -44,7 +44,9 @@ macro_rules! println {
 macro_rules! eprintln {
     ($($arg:tt)*) => {{
         use std::io::Write as _;
-        write_or_exit(writeln!(std::io::stderr(), $($arg)*), "stderr")
+        // A failed write to stderr (closed pipe or otherwise) is ignored: this macro also
+        // reports errors, and the exit code must stay the real one (review L-43).
+        let _ = writeln!(std::io::stderr(), $($arg)*);
     }};
 }
 
@@ -643,7 +645,7 @@ fn open_synced(path: &Path, password: &SecretString) -> Result<SyncedVault> {
 
 /// Printed after a successful unlock of a vault whose KDF costs are under
 /// [`KdfParams::below_recommended`]'s floor (security review 2026-11-26 L-20).
-const KDF_FLOOR_WARNING: &str = "warning: this vault's encryption settings are below the recommended minimum; re-create it or change the master password on a current build";
+const KDF_FLOOR_WARNING: &str = "warning: this vault's encryption settings are below the recommended minimum; re-calibrate them in the Vault app (Settings ▸ Security) or re-create the vault";
 
 /// Environment variable that unlocks `init --kdf-test-params` (L-20).
 const DEV_KDF_VAR: &str = "VAULT_DEV_KDF";

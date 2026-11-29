@@ -60,7 +60,6 @@ fn totp_code(field: &Field) -> Option<SecretString> {
 impl AppState {
     /// Resets everything tied to the unlocked session (lock, vault switch).
     pub(super) fn clear_session(&mut self) {
-        self.kdbx_import = None;
         self.selection = None;
         self.leave_edit_mode();
         self.revealed.clear();
@@ -227,7 +226,10 @@ impl AppState {
                 self.vault_changed();
                 self.schedule_autosave(cx);
             }
-            Err(e) => self.show_toast(format!("Could not update item: {e}"), cx),
+            Err(e) => self.show_toast(
+                format!("Could not update item: {}", super::error_text(&e)),
+                cx,
+            ),
         }
         cx.notify();
     }

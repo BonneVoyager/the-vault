@@ -68,3 +68,14 @@ receiver has no package, or the sender holds the cloud's current version and the
 edits; otherwise it is a conflict copy in one of four shapes (Dropbox-style and numbered, sibling and
 in-package). `--scenario NAME` runs one scenario, `--continue` keeps going after a failure, and the lab
 directory of a failure is always kept. The script builds `vault-cli` first.
+
+# Audit routine
+
+`cargo audit` runs in two places: the repository root and `qa/spec-checks`. `cargo deny check` stays
+root-only.
+
+`package.sh` builds with an explicit `--target-dir target` and deletes the old binary first, so a
+`CARGO_TARGET_DIR`, `CARGO_BUILD_TARGET` or cargo-config redirect makes it fail instead of signing a
+stale binary. `check-entitlements.sh` reads entitlements with `codesign -d --entitlements - --xml`
+only, treats an extraction or parse failure as a failed check, and also rejects the forbidden keys
+(get-task-allow, the cs.* injection and debugger keys) independently of the equality check.

@@ -130,7 +130,7 @@ fn relative_luminance(color: Hsla) -> f32 {
 }
 
 /// WCAG 2 contrast ratio between two colours (1.0 to 21.0).
-fn contrast(a: Hsla, b: Hsla) -> f32 {
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
     let (la, lb) = (relative_luminance(a), relative_luminance(b));
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }

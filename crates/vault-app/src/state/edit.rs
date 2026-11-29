@@ -713,8 +713,8 @@ pub(super) fn edit_result<T>(
 ) -> Result<T, String> {
     match r {
         Ok(Ok(t)) => Ok(t),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(e) => Err(e.to_string()),
+        Ok(Err(e)) => Err(super::error_text(&e)),
+        Err(e) => Err(super::error_text(&e)),
     }
 }
 
@@ -1235,7 +1235,7 @@ impl AppState {
             return;
         };
         if let Err(e) = edit_result(vault.edit(|v| v.delete(id, now))) {
-            return self.show_toast(format!("Could not delete: {e}"), cx);
+            return self.show_toast(format!("Could not delete: {}", super::error_text(&e)), cx);
         }
         self.leave_edit_mode();
         self.vault_changed();

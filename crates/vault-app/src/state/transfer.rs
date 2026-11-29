@@ -207,7 +207,7 @@ impl AppState {
                 true
             }
             Err(e) => {
-                self.show_toast(format!("Export failed: {e}"), cx);
+                self.show_toast(format!("Export failed: {}", super::error_text(&e)), cx);
                 false
             }
         }
@@ -243,7 +243,14 @@ impl AppState {
         let bytes = match read_capped(path, MAX_IMPORT_FILE_SIZE) {
             Ok(mut b) => SecretVec::new(std::mem::take(&mut *b)),
             Err(e) => {
-                self.show_toast(format!("Could not read {}: {e}", disk_name(path)), cx);
+                self.show_toast(
+                    format!(
+                        "Could not read {}: {}",
+                        disk_name(path),
+                        super::error_text(&e)
+                    ),
+                    cx,
+                );
                 return 0;
             }
         };
@@ -256,7 +263,7 @@ impl AppState {
         ) {
             Ok(items) => items,
             Err(e) => {
-                self.show_toast(format!("Import failed: {e}"), cx);
+                self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);
                 return 0;
             }
         };
@@ -287,7 +294,7 @@ impl AppState {
 
     /// Reads the 1PUX at `path` (refused over [`MAX_1PUX_FILE_SIZE`] before anything is
     /// allocated; vault-core bounds the `export.data` entry it extracts) and parses it on the
-    /// background executor (`Busy::Importing`), like the KeePass import: a 1 GiB read must
+    /// background executor (`Busy::Importing`): a 1 GiB read must
     /// not stall the UI. The items are inserted only if the session is still the one that
     /// started (not locked or closed meanwhile); a read or parse failure toasts.
     pub fn import_1pux_from(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -304,9 +311,15 @@ impl AppState {
             cx,
             move || {
                 // Wiped on drop, on every path out of here.
-                let bytes = read_capped(&path, MAX_1PUX_FILE_SIZE)
-                    .map_err(|e| format!("Could not read {}: {e}", disk_name(&path)))?;
-                import_1pux(&bytes, device, now).map_err(|e| format!("Import failed: {e}"))
+                let bytes = read_capped(&path, MAX_1PUX_FILE_SIZE).map_err(|e| {
+                    format!(
+                        "Could not read {}: {}",
+                        disk_name(&path),
+                        super::error_text(&e)
+                    )
+                })?;
+                import_1pux(&bytes, device, now)
+                    .map_err(|e| format!("Import failed: {}", super::error_text(&e)))
             },
             move |s, result, outcome, cx| {
                 if outcome != Outcome::Fresh || !s.main_active() {
@@ -335,7 +348,7 @@ impl AppState {
         match import_1pux(bytes.expose_secret(), self.device_id, now) {
             Ok(items) => self.insert_imported(items, now, cx),
             Err(e) => {
-                self.show_toast(format!("Import failed: {e}"), cx);
+                self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);
                 0
             }
         }
@@ -363,7 +376,7 @@ impl AppState {
             Ok(())
         });
         if let Err(e) = edit_result(result) {
-            self.show_toast(format!("Import failed: {e}"), cx);
+            self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);
             return 0;
         }
         self.vault_changed();

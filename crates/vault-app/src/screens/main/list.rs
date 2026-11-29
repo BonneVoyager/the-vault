@@ -225,7 +225,10 @@ fn render_row(
                     && let Err(err) = crate::screens::open_item_window(state.clone(), id, cx)
                 {
                     state.update(cx, |s, cx| {
-                        s.show_toast(format!("Could not open item: {err}"), cx)
+                        s.show_toast(
+                            format!("Could not open item: {}", crate::state::error_text(&err)),
+                            cx,
+                        )
                     });
                 }
             };

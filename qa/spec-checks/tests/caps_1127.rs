@@ -1,6 +1,5 @@
 //! Bug hunt 2026-11-27: 02 importer caps (L-14, L-16, M-05), the KDF floor (L-20) and the TOTP
 //! period cap (I-14), written from the spec text before reading the source.
-use spec_checks::*;
 use std::io::Write;
 use uuid::Uuid;
 use vault_core::import::*;
@@ -19,23 +18,46 @@ fn desc<T>(r: &Result<Vec<T>, ImportError>) -> String {
 
 /// 02: "CSV and 1PUX imports fail with `ImportError::TooLarge` past 100 000 items or 64 MiB of
 /// imported text". CSV: 100 000 rows import, 100 001 do not; one 65 MiB value does not.
+/// Re-expected 2026-11-28 (02 import budget, security review 2026-11-28 M-07/M-08 follow-up):
+/// every element now pays a fixed cost, so "100 000 title-only CSV rows still import, rows with
+/// two fields stop near 63 000": the item cap is checked on title-only rows, and 100 000 rows with
+/// a username and a password are now `TooLarge`.
 #[test]
 fn ic01_csv_item_and_text_caps() {
-    let mk = |n: usize| {
+    let mk = |n: usize, row: &str| {
         let mut s = String::from("title,username,password,url,notes,totp\n");
         for k in 0..n {
-            s.push_str(&format!("t{k},u,p,,,\n"));
+            s.push_str(&format!("t{k}{row}\n"));
         }
         s.into_bytes()
     };
     let mut bad = vec![];
-    let r = import_csv(&mk(100_000), &CsvMapping::default(), Uuid::new_v4(), 1);
+    let r = import_csv(
+        &mk(100_000, ",,,,,"),
+        &CsvMapping::default(),
+        Uuid::new_v4(),
+        1,
+    );
     if r.as_ref().map(|v| v.len()).ok() != Some(100_000) {
-        bad.push(format!("100 000 rows: {}", desc(&r)));
+        bad.push(format!("100 000 title-only rows: {}", desc(&r)));
     }
-    let r = import_csv(&mk(100_001), &CsvMapping::default(), Uuid::new_v4(), 1);
+    let r = import_csv(
+        &mk(100_001, ",,,,,"),
+        &CsvMapping::default(),
+        Uuid::new_v4(),
+        1,
+    );
     if !is_too_large(&r) {
-        bad.push(format!("100 001 rows: {}", desc(&r)));
+        bad.push(format!("100 001 title-only rows: {}", desc(&r)));
+    }
+    let r = import_csv(
+        &mk(100_000, ",u,p,,,"),
+        &CsvMapping::default(),
+        Uuid::new_v4(),
+        1,
+    );
+    if !is_too_large(&r) {
+        bad.push(format!("100 000 rows with two fields: {}", desc(&r)));
     }
     let big = format!(
         "title,username,password,url,notes,totp\nbig,u,p,,{},\n",
@@ -55,6 +77,280 @@ fn ic01_csv_item_and_text_caps() {
     let r = import_csv(s.as_bytes(), &CsvMapping::default(), Uuid::new_v4(), 1);
     if !is_too_large(&r) {
         bad.push(format!("~67 MiB over 70 000 items: {}", desc(&r)));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 02 import budget (security review 2026-11-28 M-07, M-08): "plus a fixed cost per element,
+/// close to its size in memory: per item `size_of::<Item>()` + 64 bytes, per field
+/// `size_of::<Field>()` + 64, per tag 40 ..."; "rows with two fields stop near 63 000". The cutoff
+/// for CSV rows `t<k>,u,p` is predicted from the public struct sizes (title, the `login` template
+/// tag, two fields with their names and values) and checked 2 % either side.
+#[test]
+fn ib01_csv_budget_charges_per_element() {
+    let row_cost = |k: usize| {
+        (std::mem::size_of::<Item>() + 64)
+            + format!("t{k}").len()
+            + (40 + "login".len())
+            + 2 * (std::mem::size_of::<Field>() + 64)
+            + "username".len()
+            + 1
+            + "password".len()
+            + 1
+    };
+    let budget = 64usize * 1024 * 1024;
+    let (mut spent, mut cut) = (0usize, 0usize);
+    while spent + row_cost(cut) <= budget {
+        spent += row_cost(cut);
+        cut += 1;
+    }
+    eprintln!("INFO predicted CSV cutoff for two-field rows: {cut}");
+    assert!(
+        (58_000..=68_000).contains(&cut),
+        "prediction {cut} is not near 63 000 (02): the struct sizes changed, update the check"
+    );
+    let mk = |n: usize| {
+        let mut s = String::from("title,username,password,url,notes,totp\n");
+        for k in 0..n {
+            s.push_str(&format!("t{k},u,p,,,\n"));
+        }
+        s.into_bytes()
+    };
+    let mut bad = vec![];
+    let under = cut * 98 / 100;
+    let r = import_csv(&mk(under), &CsvMapping::default(), Uuid::new_v4(), 1);
+    if r.as_ref().map(|v| v.len()).ok() != Some(under) {
+        bad.push(format!("{under} two-field rows (2 % under): {}", desc(&r)));
+    }
+    let over = cut * 102 / 100;
+    let r = import_csv(&mk(over), &CsvMapping::default(), Uuid::new_v4(), 1);
+    if !is_too_large(&r) {
+        bad.push(format!("{over} two-field rows (2 % over): {}", desc(&r)));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+fn pux(items: &[String]) -> Vec<u8> {
+    let data = format!(
+        r#"{{"accounts":[{{"vaults":[{{"items":[{}]}}]}}]}}"#,
+        items.join(",")
+    );
+    zip_entries(&[("export.data".into(), data.into_bytes())], true)
+}
+fn pux_item(category: &str, overview_extra: &str, details: &str) -> String {
+    format!(
+        r#"{{"uuid":"u","createdAt":1700000000,"updatedAt":1700000000,"state":"active","categoryUuid":"{category}","details":{details},"overview":{{"title":"T"{overview_extra}}}}}"#
+    )
+}
+fn section(title: &str, fields: &[(String, String)]) -> String {
+    let fs: Vec<String> = fields
+        .iter()
+        .map(|(n, v)| format!(r#"{{"title":{n:?},"value":{v}}}"#))
+        .collect();
+    format!(r#"{{"title":{title:?},"fields":[{}]}}"#, fs.join(","))
+}
+
+/// 02 import budget: "The budget counts ... section titles once per field" (security review
+/// 2026-11-28 M-08: section titles were not counted). One item, one section with a 1 MiB title:
+/// 30 one-byte fields import (about 30 MiB charged), 70 are `TooLarge` (about 70 MiB), although
+/// the archive holds the title once.
+#[test]
+fn ib02_1pux_section_title_charged_per_field() {
+    let title = "s".repeat(1024 * 1024);
+    let mk = |n: usize| {
+        let fields: Vec<(String, String)> = (0..n)
+            .map(|k| (format!("f{k}"), r#"{"string":"v"}"#.to_string()))
+            .collect();
+        let details = format!(r#"{{"sections":[{}]}}"#, section(&title, &fields));
+        pux(&[pux_item("001", "", &details)])
+    };
+    let mut bad = vec![];
+    let r = import_1pux(&mk(30), Uuid::new_v4(), 1);
+    if r.as_ref().map(|v| v.len()).ok() != Some(1) {
+        bad.push(format!(
+            "30 fields under a 1 MiB section title: {}",
+            desc(&r)
+        ));
+    }
+    let r = import_1pux(&mk(70), Uuid::new_v4(), 1);
+    if !is_too_large(&r) {
+        bad.push(format!(
+            "70 fields under a 1 MiB section title: {}",
+            desc(&r)
+        ));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 02 import budget: "an item may carry at most 10 000 fields and 1 000 tags" (security review
+/// 2026-11-28 M-07/M-08 follow-up). 1PUX: 10 000 section fields import, 10 001 are `TooLarge`;
+/// 999 source tags plus the `login` template tag (1 000) import, 1 000 source tags (1 001 with the
+/// template tag) are `TooLarge`.
+#[test]
+fn ib03_1pux_per_item_field_and_tag_caps() {
+    let fields_item = |n: usize| {
+        let fields: Vec<(String, String)> = (0..n)
+            .map(|k| (format!("f{k}"), r#"{"string":"v"}"#.to_string()))
+            .collect();
+        pux(&[pux_item(
+            "001",
+            "",
+            &format!(r#"{{"sections":[{}]}}"#, section("", &fields)),
+        )])
+    };
+    let tags_item = |n: usize| {
+        let tags: Vec<String> = (0..n).map(|k| format!("\"g{k}\"")).collect();
+        pux(&[pux_item(
+            "001",
+            &format!(r#","tags":[{}]"#, tags.join(",")),
+            "{}",
+        )])
+    };
+    let mut bad = vec![];
+    match import_1pux(&fields_item(10_000), Uuid::new_v4(), 1) {
+        Ok(v) if v.len() == 1 && v[0].fields.len() == 10_000 => {}
+        r => bad.push(format!("10 000 fields: {}", desc(&r))),
+    }
+    let r = import_1pux(&fields_item(10_001), Uuid::new_v4(), 1);
+    if !is_too_large(&r) {
+        bad.push(format!("10 001 fields: {}", desc(&r)));
+    }
+    match import_1pux(&tags_item(999), Uuid::new_v4(), 1) {
+        Ok(v) if v.len() == 1 && v[0].tags.len() == 1_000 => {}
+        r => bad.push(format!(
+            "999 tags + template: {} ({:?} tags)",
+            desc(&r),
+            r.as_ref().ok().map(|v| v[0].tags.len())
+        )),
+    }
+    let r = import_1pux(&tags_item(1_000), Uuid::new_v4(), 1);
+    if !is_too_large(&r) {
+        bad.push(format!("1 000 tags + template: {}", desc(&r)));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 02 masking on import (security review 2026-11-28 L-42): "a text field whose value starts with
+/// `otpauth://` (any case, leading whitespace allowed) becomes a `password`-kind field in CSV and
+/// 1PUX; in 1PUX so does a field whose name, lowercased and split into words at non-alphanumeric
+/// characters, contains `otp` together with `secret` or `seed`, has a word ending in `otp` beside
+/// the word `key`, or has a word `totp`, `hotp`, `2fa`, `mfa` or `authenticator`; a 1PUX `sshKey`
+/// is imported as a `password`-kind field and `details.password` of a Password-category item is
+/// read into one when no login field supplied it."
+#[test]
+fn ib04_import_masks_otp_secrets() {
+    let uri = "otpauth://totp/x?secret=GEZDGNBVGY3TQOJQ";
+    let mut bad = vec![];
+    // CSV: the username column is the text field
+    for (cell, want) in [
+        (uri.to_string(), FieldKind::Password),
+        (format!("  {}", uri.to_uppercase()), FieldKind::Password),
+        (format!("\t{uri}"), FieldKind::Password),
+        ("otpauth:/not-a-uri".to_string(), FieldKind::Text),
+        ("me@example.com".to_string(), FieldKind::Text),
+    ] {
+        let csv = format!("title,username,password,url,notes,totp\nt,\"{cell}\",,,,\n");
+        match import_csv(csv.as_bytes(), &CsvMapping::default(), Uuid::new_v4(), 1) {
+            Ok(v) => match v[0].fields.iter().find(|f| f.name == "username") {
+                Some(f) if f.kind == want => {}
+                f => bad.push(format!(
+                    "CSV username {cell:?}: {:?}, want {want:?}",
+                    f.map(|f| f.kind)
+                )),
+            },
+            Err(e) => bad.push(format!("CSV {cell:?}: {e:?}")),
+        }
+    }
+    // 1PUX section fields: name rules and the value rule
+    let s = |v: &str| format!(r#"{{"string":{v:?}}}"#);
+    let cases: Vec<(&str, String, FieldKind)> = vec![
+        ("TimeOtp-Secret-Hex", s("abc"), FieldKind::Password),
+        ("HmacOtp-Secret-Base32", s("abc"), FieldKind::Password),
+        ("TOTP Seed", s("abc"), FieldKind::Password),
+        ("OtpSecret", s("abc"), FieldKind::Password),
+        ("otp key", s("abc"), FieldKind::Password),
+        ("hmacotp_key", s("abc"), FieldKind::Password),
+        ("TOTP", s("abc"), FieldKind::Password),
+        ("hotp", s("abc"), FieldKind::Password),
+        ("2FA code", s("abc"), FieldKind::Password),
+        ("MFA", s("abc"), FieldKind::Password),
+        ("Authenticator", s("abc"), FieldKind::Password),
+        ("Recovery note", s(uri), FieldKind::Password),
+        (
+            "Recovery note 2",
+            s(&format!(" \n{}", uri.to_uppercase())),
+            FieldKind::Password,
+        ),
+        (
+            "Server key",
+            r#"{"sshKey":"-----BEGIN OPENSSH PRIVATE KEY-----"}"#.into(),
+            FieldKind::Password,
+        ),
+        ("TimeOtp-Period", s("30"), FieldKind::Text),
+        ("HmacOtp-Counter", s("4"), FieldKind::Text),
+        ("Desktop key", s("abc"), FieldKind::Text),
+        ("Laptop serial", s("abc"), FieldKind::Text),
+        ("keyboard", s("abc"), FieldKind::Text),
+    ];
+    let fields: Vec<(String, String)> = cases
+        .iter()
+        .map(|(n, v, _)| (n.to_string(), v.clone()))
+        .collect();
+    let details = format!(r#"{{"sections":[{}]}}"#, section("Extra", &fields));
+    match import_1pux(&pux(&[pux_item("001", "", &details)]), Uuid::new_v4(), 1) {
+        Ok(v) => {
+            for (n, _, want) in &cases {
+                match v[0].fields.iter().find(|f| f.name == *n) {
+                    Some(f) if f.kind == *want => {}
+                    f => bad.push(format!(
+                        "1PUX field {n:?}: {:?}, want {want:?}",
+                        f.map(|f| f.kind)
+                    )),
+                }
+            }
+        }
+        Err(e) => bad.push(format!("1PUX sections: {e:?}")),
+    }
+    // details.password of a Password-category item ("005"), only without a login password
+    let only = pux_item("005", "", r#"{"password":"hunter2"}"#);
+    let both = pux_item(
+        "005",
+        "",
+        r#"{"password":"from-details","loginFields":[{"designation":"password","value":"from-login"}]}"#,
+    );
+    match import_1pux(&pux(&[only, both]), Uuid::new_v4(), 1) {
+        Ok(v) if v.len() == 2 => {
+            let pws: Vec<Vec<(String, FieldKind, String)>> = v
+                .iter()
+                .map(|it| {
+                    it.fields
+                        .iter()
+                        .filter(|f| f.name.starts_with("password"))
+                        .map(|f| {
+                            (
+                                f.name.clone(),
+                                f.kind,
+                                secrecy::ExposeSecret::expose_secret(&f.value).clone(),
+                            )
+                        })
+                        .collect()
+                })
+                .collect();
+            let want0 = vec![(
+                "password".to_string(),
+                FieldKind::Password,
+                "hunter2".to_string(),
+            )];
+            let want1 = vec![(
+                "password".to_string(),
+                FieldKind::Password,
+                "from-login".to_string(),
+            )];
+            if pws[0] != want0 || pws[1] != want1 {
+                bad.push(format!("details.password: {pws:?}"));
+            }
+        }
+        r => bad.push(format!("details.password items: {}", desc(&r))),
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
@@ -225,49 +521,6 @@ fn ic03_1pux_item_cap() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 02 KeePass: "The gzip inflate inside the dependency ... is capped at 256 MiB of output ...;
-/// exceeding it is `ImportError::TooLarge`, whose text names only that bound." A KDBX4 whose
-/// compressed XML inflates past 256 MiB (one 300 MiB note).
-#[test]
-fn ic04_kdbx_inflate_cap() {
-    let mut db = keepass::Database::new();
-    db.config.kdf_config = keepass::config::KdfConfig::Argon2 {
-        iterations: 1,
-        memory: 1 << 20,
-        parallelism: 1,
-        version: argon2_rs::Version::Version13,
-    };
-    {
-        let mut root = db.root_mut();
-        let mut e = root.add_entry();
-        e.set_unprotected("Title", "bomb");
-        e.set_unprotected("Notes", "a".repeat(300 * 1024 * 1024));
-    }
-    let mut out = vec![];
-    db.save(&mut out, keepass::DatabaseKey::new().with_password("k"))
-        .unwrap();
-    drop(db);
-    eprintln!("INFO KDBX bomb file {} bytes", out.len());
-    let r = with_timeout(300, move || {
-        let r = import_kdbx(&out, &pw("k"), None, Uuid::new_v4(), 1);
-        match r {
-            Ok(v) => format!("Ok({})", v.len()),
-            Err(e) => format!("Err({e:?}) / {e}"),
-        }
-    })
-    .expect("import of the KDBX bomb hung");
-    eprintln!("INFO KDBX bomb: {r}");
-    assert!(r.starts_with("Err(TooLarge"), "{r}");
-    let lower = r.to_lowercase();
-    assert!(
-        !(lower.contains("xml")
-            || lower.contains("io error")
-            || lower.contains("gzip")
-            || lower.contains("deflate")),
-        "error text names more than the bound: {r}"
-    );
 }
 
 /// 02 kdf: "`KdfParams::below_recommended()` is true below 64 MiB or 3 passes (the least

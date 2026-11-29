@@ -300,15 +300,15 @@ fn delete_permanently_errors() {
 
 #[test]
 fn delete_permanently_drops_record_extras() {
-    // Record-level unknown keys can be planted by hand only below format version 3 (from 3
-    // on the manifest binds them, 01 §4, and the plant would be `Tampered(Item)`), so this
-    // uses the version 1 fixture; the save keeps it at version 1.
-    let mut v = unstamped_vault();
+    // A record-level unknown key is held by an open vault only from format version 3 on
+    // (below it the unlock drops it, 2026-11-28), and there the manifest binds it (01 §4):
+    // a plant by hand would be `Tampered(Item)`, so the key is written by a newer writer
+    // that holds the vault key (`rewrite_with_key`).
+    let mut v = new_vault();
     v.set_device_id(dev_a());
     let id = v.insert(sample_item(7, 1_000), 1_000);
     v.delete(id, 2_000).unwrap();
-    // Plant an unknown plaintext record-level key (01 §9) the way an older build preserves it.
-    let bytes = rewrite(&v.serialize(), |f| {
+    let bytes = rewrite_with_key(&v.serialize(), |f| {
         let rec = f.items.iter_mut().find(|r| r.id == id).unwrap();
         rec.extras
             .push((Value::Text("x-rec".into()), Value::Integer(9.into())));
@@ -701,7 +701,7 @@ fn strip_and_expire_saturate_at_u64_max() {
 // ---------------------------------------------------------------------------------------------
 
 /// `Item::new` plus tags and a favorite: what `vault add --title` with a field-less template
-/// or a title-only CSV / KeePass row produces.
+/// or a title-only CSV row produces.
 fn title_only(title: &str, now: u64) -> Item {
     let mut item = Item::new(title, dev_a(), now);
     item.tags = vec!["keep".into(), "work".into()];

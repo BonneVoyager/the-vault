@@ -15,8 +15,8 @@ their tests, or their progress log.
    `README.md`. Do NOT open `crates/*/tests`, `PROGRESS.md`, `.claude/`, or the source yet.
 2. **Write the checks first**, from the specs alone. Each check names the spec sentence it tests.
    Put them in the standalone crate `qa/spec-checks/` (outside the workspace: its own
-   `Cargo.toml` with `[workspace]` and path dependencies on `crates/vault-core` (features `sync`,
-   `kdbx`) and `crates/vault-sync` (feature `test-support`)), plus shell scripts under
+   `Cargo.toml` with `[workspace]` and path dependencies on `crates/vault-core` (feature `sync`)
+   and `crates/vault-sync` (feature `test-support`)), plus shell scripts under
    `qa/spec-checks/cli/` that drive the built `target/debug/vault` binary as a black box.
    If the crate already exists from an earlier run, keep every existing check and add new ones;
    existing checks are the regression ledger.
@@ -24,7 +24,7 @@ their tests, or their progress log.
    three "devices"; sync with two handles on one folder, hand-made conflict copies of BOTH shapes
    (sibling package and in-package `vault*.bin`); backups and retention; attachments; the CLI
    end to end including concurrent writers; corruption sweeps (every byte offset cut, random bit
-   flips, hostile KDF parameters, hostile KDBX headers); generator and TOTP against independent
+   flips, hostile KDF parameters, hostile CSV and 1PUX imports); generator and TOTP against independent
    computations. vault-macos and vault-app cannot be driven; read them and mark findings "code
    read only".
 3. **Run everything** (`cargo build -p vault-cli` first). Reproduce every failure a second time

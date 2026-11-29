@@ -111,19 +111,32 @@ struct RetRun {
 /// Creates a vault `rt.vault`, plants snapshots of its own bytes at `ages` (relative to `now`),
 /// plus the never-pruned kinds, sets the multiplier (None = never called), and runs retention via
 /// `backup_now` (03 §4 "Retention (run after each snapshot)").
+/// Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): copies of the current
+/// file under past names are newer than their names and displace nothing, so the vault is created
+/// 13.6 years ago and each planted snapshot is the vault as it was at its name (`dev::Past`).
 fn retention_run(now: SystemTime, ages: &[u64], mult: Option<f32>) -> RetRun {
     let d = tempdir();
     let pkg = d.path().join("rt.vault");
-    let mut a = Dev::create(&pkg);
+    let now_s = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let oldest = ages.iter().copied().max().unwrap_or(0);
+    let mut past = Past::new(now_s - oldest - 30 * DAY);
+    let mut sorted: Vec<u64> = ages.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let mut planted = vec![];
+    for &age in &sorted {
+        let n = snap_name("rt", UNIX_EPOCH + Duration::from_secs(now_s - age));
+        planted.push((n, age, past.at(now_s - age)));
+    }
+    past.at(now_s);
+    let mut a = past.install(&pkg);
     a.add_login("x", now_ms());
     a.s.save().unwrap();
     let bytes = std::fs::read(primary(&pkg)).unwrap();
     clear_backups(&pkg);
     let bd = backups_dir(&pkg);
     let mut by_name = HashMap::new();
-    for &age in ages {
-        let n = snap_name("rt", now - Duration::from_secs(age));
-        std::fs::write(bd.join(&n), &bytes).unwrap();
+    for (n, age, file) in planted {
+        std::fs::write(bd.join(&n), &file).unwrap();
         by_name.insert(n, age);
     }
     let old = now - Duration::from_secs((12.0 * YEAR) as u64);
@@ -306,22 +319,31 @@ fn bk03_retention_multiplier_clamp_and_nan() {
 /// retention: all three kept inside 24 h; one per day in the daily tier.
 #[test]
 fn bk04_same_second_suffixes_in_retention() {
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): the planted
+    // snapshots are the vault as it was at their names (created 10 days ago), the three
+    // same-second copies of one name have equal stamps (a tie is not older).
     let d = tempdir();
     let pkg = d.path().join("ss.vault");
-    let mut a = Dev::create(&pkg);
-    a.s.save().unwrap();
-    let bytes = std::fs::read(primary(&pkg)).unwrap();
-    clear_backups(&pkg);
     let now = SystemTime::now();
+    let now_s = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let mut past = Past::new(now_s - 10 * DAY);
+    let t5 = now_s - (5 * DAY + 3 * 3_600);
+    let t_recent = now_s - 2 * 3_600;
+    let day5_file = past.at(t5);
+    let recent_file = past.at(t_recent);
+    past.at(now_s);
+    let mut a = past.install(&pkg);
+    a.s.save().unwrap();
+    clear_backups(&pkg);
     let bd = backups_dir(&pkg);
     std::fs::create_dir_all(&bd).unwrap();
-    let recent = stamp(now - Duration::from_secs(2 * 3_600));
-    let day5 = stamp(now - Duration::from_secs(5 * DAY + 3 * 3_600));
+    let recent = stamp(UNIX_EPOCH + Duration::from_secs(t_recent));
+    let day5 = stamp(UNIX_EPOCH + Duration::from_secs(t5));
     let mut names = vec![];
-    for base in [&recent, &day5] {
+    for (base, file) in [(&recent, &recent_file), (&day5, &day5_file)] {
         for suf in ["", "-2", "-3"] {
             let n = format!("ss-{base}{suf}.vault.bin");
-            std::fs::write(bd.join(&n), &bytes).unwrap();
+            std::fs::write(bd.join(&n), file).unwrap();
             names.push(n);
         }
     }
@@ -1655,11 +1677,26 @@ fn bk10_vault_named_conflict_keeps_snapshot_kinds() {
 /// snapshots.
 #[test]
 fn bk11_vault_named_conflict_snapshot_policy_and_retention() {
+    // Rebuilt 2026-11-28 (03 §4 holder rule, security review 2026-11-28 L-30): the 60 planted
+    // snapshots are the vault as it was at their names (created 460 days ago), not copies of the
+    // current file, which would be newer than their names and displace nothing.
     let mut out = vec![];
     for name in ["ordinary", "conflict"] {
         let d = tempdir();
         let pkg = d.path().join(format!("{name}.vault"));
-        let mut a = Dev::create(&pkg);
+        let now = SystemTime::now();
+        let now_s = now.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let mut past = Past::new(now_s - 460 * DAY);
+        let mut planted = vec![];
+        for k in (0..60u64).rev() {
+            let t = now_s - (40 + k * 7) * DAY;
+            planted.push((
+                snap_name(name, UNIX_EPOCH + Duration::from_secs(t)),
+                past.at(t),
+            ));
+        }
+        past.at(now_s);
+        let mut a = past.install(&pkg);
         a.add_login("x", now_ms());
         a.s.save().unwrap();
         let first = ls(&backups_dir(&pkg)).len();
@@ -1668,11 +1705,8 @@ fn bk11_vault_named_conflict_snapshot_policy_and_retention() {
             a.s.save().unwrap();
         }
         let after_saves = ls(&backups_dir(&pkg)).len() - first;
-        let bytes = std::fs::read(primary(&pkg)).unwrap();
-        let now = SystemTime::now();
-        for k in 0..60u64 {
-            let n = snap_name(name, now - Duration::from_secs((40 + k * 7) * DAY));
-            std::fs::write(backups_dir(&pkg).join(n), &bytes).unwrap();
+        for (n, file) in &planted {
+            std::fs::write(backups_dir(&pkg).join(n), file).unwrap();
         }
         let before = ls(&backups_dir(&pkg)).len();
         a.s.backup_now().unwrap();

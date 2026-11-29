@@ -764,7 +764,7 @@ fn settings_security(cx: &mut TestAppContext) {
 fn settings_transfer(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (_, mut vcx) = settings(crate::state::TRANSFER_TAB, dir.path(), cx);
-    let targets = [SETTINGS, &["import-csv", "export-csv", "import-kdbx"]].concat();
+    let targets = [SETTINGS, &["import-csv", "export-csv"]].concat();
     audit(
         Case {
             label: "settings transfer",

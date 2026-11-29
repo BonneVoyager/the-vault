@@ -1366,14 +1366,15 @@ fn future_item(vault: &UnlockedVault) -> &Item {
     item
 }
 
-/// `stamp`: `None` for the committed bytes, `Some(1)` after a save by this build (L-02).
-fn assert_forward_header(locked: &LockedVault, stamp: Option<u64>) {
+/// The committed header as the structural layer reads it: unstamped, every unknown key and
+/// the opaque slot in place. (An unlocked vault, and so a save, no longer has the keys.)
+fn assert_forward_header(locked: &LockedVault) {
     check_kdf(locked);
     let header = locked.header();
     assert_eq!(header.extras, vec![header_extra()]);
     assert_eq!(header.kdf_extras, vec![kdf_extra()]);
-    assert_eq!(header.slots_modified_at, stamp);
-    assert_eq!(header.slots_device_id, stamp.map(|_| Uuid::nil()));
+    assert_eq!(header.slots_modified_at, None);
+    assert_eq!(header.slots_device_id, None);
     assert_eq!(header.slots.len(), 2);
     assert_eq!(
         header.slots[0],
@@ -1398,7 +1399,7 @@ fn assert_forward_header(locked: &LockedVault, stamp: Option<u64>) {
 #[test]
 fn v1_forward_unlocks_with_unknown_kinds_intact() {
     let locked = LockedVault::parse(FORWARD).unwrap();
-    assert_forward_header(&locked, None);
+    assert_forward_header(&locked);
     let vault = locked.unlock(&pw()).unwrap();
     future_item(&vault);
     assert_eq!(vault.items_including_deleted().count(), 1);
@@ -1416,63 +1417,100 @@ fn assert_forward_records(file: &VaultFile) {
     );
 }
 
+/// The committed bytes carry unknown keys at eight sites and an opaque slot; the
+/// structural layer (`VaultFile`, `LockedVault`) reads and re-emits all of them verbatim.
+/// An unlock keeps the ones the version 1 file authenticates (inside the encrypted item
+/// and field) and drops what nothing binds in a never-stamped file below version 3: the
+/// five plaintext unknown keys (header, `kdf` map, known slot, item record, manifest
+/// record; security review 2026-11-28 L-26/L-27) and the opaque slot (2026-11-29; until
+/// then a plain save rewrote all six).
 #[test]
-fn v1_forward_unknowns_survive_serialize_parse_roundtrip() {
-    // The committed bytes are canonical, so a structural parse -> to_bytes is byte-identical;
-    // this proves every one of the eight unknown-key sites (and the opaque slot) is re-emitted
-    // verbatim, in position.
+fn v1_forward_plain_save_keeps_encrypted_keys_and_drops_the_opaque_slot_and_plaintext_ones() {
+    // Canonical bytes, so a structural parse -> to_bytes is byte-identical: every site (and
+    // the opaque slot) is re-emitted verbatim, in position, by the format layer.
     let file = VaultFile::parse(FORWARD).unwrap();
     assert_eq!(file.to_bytes(), FORWARD);
     assert_forward_records(&file);
 
     let locked = LockedVault::parse(FORWARD).unwrap();
-    assert_forward_header(&locked, None);
+    assert_forward_header(&locked);
     let vault = locked.unlock(&pw()).unwrap();
+    assert_forward_header(&locked);
+    // In memory: no plaintext unknown key and only the slot this build can use.
+    let header = vault.header();
+    assert_eq!(header.format_version, 1);
+    assert!(header.extras.is_empty() && header.kdf_extras.is_empty());
+    assert_eq!(
+        header.slots.len(),
+        1,
+        "opaque slot dropped: unstamped header"
+    );
+    let password_slot = {
+        let mut slot = file.header.slots[1].clone();
+        slot.as_key_mut().unwrap().extras.clear();
+        slot
+    };
+    assert_eq!(header.slots[0], password_slot);
+    assert_eq!(
+        vault.slots().map(|(_, k)| k).collect::<Vec<_>>(),
+        [SlotKind::Password]
+    );
+
     let again = vault.serialize();
-    let relocked = LockedVault::parse(&again).unwrap();
-    assert_forward_header(&relocked, Some(1));
-    assert_forward_records(&VaultFile::parse(&again).unwrap());
-    let reopened = relocked.unlock(&pw()).unwrap();
+    let saved = VaultFile::parse(&again).unwrap();
+    assert_eq!(
+        saved.header.format_version, 1,
+        "a plain save keeps version 1"
+    );
+    assert_eq!(saved.header.slots_modified_at, Some(1), "L-02 first save");
+    assert_eq!(saved.header.slots_device_id, Some(Uuid::nil()));
+    assert!(saved.header.extras.is_empty(), "header key dropped");
+    assert!(saved.header.kdf_extras.is_empty(), "kdf key dropped");
+    assert_eq!(
+        saved.header.slots,
+        vec![password_slot],
+        "same wrapped key, unknown key dropped, no opaque slot"
+    );
+    assert_eq!(saved.items.len(), 1);
+    assert!(saved.items[0].extras.is_empty(), "record key dropped");
+    assert!(saved.manifest.extras.is_empty(), "manifest key dropped");
+
+    let reopened = LockedVault::parse(&again).unwrap().unlock(&pw()).unwrap();
     let a = future_item(&vault);
     let b = future_item(&reopened);
     assert_eq!(a.modified_at, b.modified_at);
     assert_eq!(a.tags, b.tags);
-    // Byte-equal extras at every level (Value equality is structural; the encodings are
-    // canonical so structural equality is byte equality). Sites 1-8: header, kdf, opaque
-    // slot, known slot, record, item payload, field, manifest.
-    assert_eq!(vault.header().extras, reopened.header().extras);
-    assert_eq!(vault.header().extras, vec![header_extra()]);
-    assert_eq!(reopened.header().kdf_extras, vec![kdf_extra()]);
-    assert_eq!(reopened.header().slots[0], Slot::Opaque(future_slot()));
-    assert_eq!(
-        reopened.header().slots[1].as_key().unwrap().extras,
-        vec![key_slot_extra()]
-    );
+    // The encrypted sites (item payload, field) are byte-equal after the save.
     assert_eq!(a.extras, b.extras);
     assert_eq!(b.extras, vec![kind_extra(FUTURE_ITEM_KIND), item_extra()]);
     assert_eq!(a.fields[0].extras, b.fields[0].extras);
     assert_eq!(b.fields[0].extras, vec![field_extra()]);
 
-    // A second save is canonical and still carries everything: the extras are not merely
-    // tolerated once but preserved by this build's own writer.
+    // A second save writes the same header: nothing is left to drop, nothing comes back.
     let twice = VaultFile::parse(&reopened.serialize()).unwrap();
-    assert_forward_records(&twice);
-    assert_eq!(twice.header.kdf_extras, vec![kdf_extra()]);
+    assert_eq!(twice.header, saved.header);
+    assert!(twice.items[0].extras.is_empty() && twice.manifest.extras.is_empty());
 }
 
+/// The fixture's opaque slot sits in a never-stamped header, so it is gone after the
+/// unlock (2026-11-29; before, it survived `change_password` in position). The password
+/// change works on the slot that is left. That an opaque slot a manifest vouches for does
+/// survive slot management is covered in `forward_compat.rs`.
 #[test]
-fn v1_forward_opaque_slot_survives_change_password() {
-    let mut vault = LockedVault::parse(FORWARD).unwrap().unlock(&pw()).unwrap();
+fn v1_forward_change_password_works_without_the_dropped_opaque_slot() {
+    let committed = LockedVault::parse(FORWARD).unwrap();
+    assert_eq!(committed.header().slots[0], Slot::Opaque(future_slot()));
+    let mut vault = committed.unlock(&pw()).unwrap();
     let new_pw = SecretString::new("a different passphrase".to_owned());
     vault
         .change_password(&pw(), &new_pw, KdfParams::for_tests(), T0)
         .unwrap();
-    assert_eq!(vault.header().slots[0], Slot::Opaque(future_slot()));
-    assert!(vault.header().slots[1].is_key_of(SlotKind::Password));
+    assert_eq!(vault.header().slots.len(), 1);
+    assert!(vault.header().slots[0].is_key_of(SlotKind::Password));
 
     let bytes = vault.serialize();
     let locked = LockedVault::parse(&bytes).unwrap();
-    assert_eq!(locked.header().slots[0], Slot::Opaque(future_slot()));
+    assert_eq!(locked.header().slots.len(), 1);
     assert_eq!(locked.unlock(&pw()).unwrap_err(), VaultError::WrongPassword);
     let reopened = locked.unlock(&new_pw).unwrap();
     future_item(&reopened);
@@ -1595,8 +1633,8 @@ fn every_fixture_in_the_directory_opens() {
             stamped(name) || named_version >= 3,
             "{name}: digest-bound iff stamped (v1/v2) or version 3"
         );
-        // Extras survive a save by this build. A save never changes the prefix version (a v1
-        // file stays v1; see `FORMAT_VERSION`).
+        // Item extras (encrypted) survive a save by this build. A save never changes the
+        // prefix version (a v1 file stays v1; see `FORMAT_VERSION`).
         let again = vault.serialize();
         let again_header = VaultFile::parse(&again).unwrap().header;
         let expected = if committed.0.is_some() {

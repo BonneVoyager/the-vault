@@ -30,23 +30,42 @@ fn opaque(id: u128) -> OpaqueSlot {
     .unwrap()
 }
 
-/// A populated vault whose header has an opaque slot *before* its password slot.
-/// The slot is spliced into the unstamped fixture bytes, then the file is unlocked,
-/// populated and saved (stamped, digest covering the opaque slot).
-fn with_opaque_first() -> (Vec<u8>, Uuid) {
-    let spliced = rewrite(unstamped_bytes(), |f| {
+/// A populated file whose header has an opaque slot *before* its password slot, written
+/// by a holder of the vault key (`rewrite_with_key`: the manifest vouches for the slot
+/// set), as a newer build would. `version` 1 gives a stamped version 1 file, 3 a fresh
+/// one. An opaque slot spliced by hand into a never-stamped file is not preserved any
+/// more: nothing vouches for it and the unlock drops it (2026-11-29,
+/// `pre_v3_unknown_keys.rs`).
+fn with_opaque_first_at(version: u16) -> (Vec<u8>, Uuid) {
+    let mut v = if version >= 3 {
+        new_vault()
+    } else {
+        unstamped_vault()
+    };
+    populate(&mut v, 2);
+    let saved = v.serialize();
+    assert_eq!(&saved[4..6], &version.to_be_bytes());
+    let bytes = rewrite_with_key(&saved, |f| {
         f.header.slots.insert(0, Slot::Opaque(opaque(0x55)));
     });
-    let mut v = unlock(&spliced).unwrap();
-    v.set_device_id(device());
-    populate(&mut v, 2);
-    (v.serialize(), Uuid::from_u128(0x55))
+    (bytes, Uuid::from_u128(0x55))
+}
+
+/// [`with_opaque_first_at`] for both bindings: the v1.1 digest of a stamped version 1
+/// header and the version 3 whole-header digest.
+fn with_opaque_first() -> [(Vec<u8>, Uuid); 2] {
+    [with_opaque_first_at(1), with_opaque_first_at(3)]
 }
 
 #[test]
 fn opaque_slot_is_skipped_on_unlock_and_preserved_in_position() {
-    let (bytes, opaque_id) = with_opaque_first();
-    let locked = LockedVault::parse(&bytes).unwrap();
+    for (bytes, opaque_id) in with_opaque_first() {
+        opaque_slot_is_skipped_and_preserved(&bytes, opaque_id);
+    }
+}
+
+fn opaque_slot_is_skipped_and_preserved(bytes: &[u8], opaque_id: Uuid) {
+    let locked = LockedVault::parse(bytes).unwrap();
     let kinds: Vec<_> = locked.slots().collect();
     assert_eq!(kinds.len(), 2);
     assert_eq!(kinds[0], (opaque_id, SlotKind::Other("future-kind".into())));
@@ -64,7 +83,7 @@ fn opaque_slot_is_skipped_on_unlock_and_preserved_in_position() {
     // Wrong password with an opaque slot present is still WrongPassword (a password slot
     // exists), not NoUsableSlot.
     assert_eq!(
-        LockedVault::parse(&bytes)
+        LockedVault::parse(bytes)
             .unwrap()
             .unlock(&secret("nope"))
             .unwrap_err(),
@@ -116,23 +135,24 @@ fn no_password_slot_is_no_usable_slot() {
 
 #[test]
 fn opaque_slot_can_be_removed_and_is_dropped_by_rotation() {
-    let (bytes, opaque_id) = with_opaque_first();
+    for (bytes, opaque_id) in with_opaque_first() {
+        let mut v = unlock(&bytes).unwrap();
+        assert_eq!(v.slots().count(), 2);
+        v.remove_slot(opaque_id, 5_000).unwrap();
+        assert_eq!(v.slots().count(), 1);
+        assert!(v.slots().all(|(_, k)| k == SlotKind::Password));
+        assert!(matches!(
+            v.remove_slot(opaque_id, 5_001).unwrap_err(),
+            VaultError::Malformed(_)
+        ));
 
-    let mut v = unlock(&bytes).unwrap();
-    v.remove_slot(opaque_id, 5_000).unwrap();
-    assert_eq!(v.slots().count(), 1);
-    assert!(v.slots().all(|(_, k)| k == SlotKind::Password));
-    assert!(matches!(
-        v.remove_slot(opaque_id, 5_001).unwrap_err(),
-        VaultError::Malformed(_)
-    ));
-
-    let mut v = unlock(&bytes).unwrap();
-    v.rotate_vault_key(&pw(), 5_000).unwrap();
-    assert_eq!(v.slots().count(), 1, "opaque slot dropped by rotation");
-    assert!(v.slots().all(|(_, k)| k == SlotKind::Password));
-    let reopened = unlock(&v.serialize()).unwrap();
-    assert_vaults_eq(&v, &reopened);
+        let mut v = unlock(&bytes).unwrap();
+        v.rotate_vault_key(&pw(), 5_000).unwrap();
+        assert_eq!(v.slots().count(), 1, "opaque slot dropped by rotation");
+        assert!(v.slots().all(|(_, k)| k == SlotKind::Password));
+        let reopened = unlock(&v.serialize()).unwrap();
+        assert_vaults_eq(&v, &reopened);
+    }
 }
 
 #[test]
@@ -372,10 +392,9 @@ fn duplicate_slot_ids_are_malformed() {
         VaultError::Malformed(_)
     ));
     // Distinct ids are fine, and the enclave slot is still found by id with an opaque slot
-    // ahead of it. The opaque slot is spliced into the *unstamped* file before the enclave
-    // slot is added, so the stamped header's digest covers it (splicing it into the stamped
-    // file would be a tamper, 01 §4).
-    let with_opaque = rewrite(unstamped_bytes(), |f| {
+    // ahead of it. The opaque slot is written by a key holder, so the header digest covers
+    // it (splicing it into the file by hand would be a tamper, 01 §4).
+    let with_opaque = rewrite_with_key(&new_vault().serialize(), |f| {
         f.header.slots.insert(0, Slot::Opaque(opaque(0x77)));
     });
     let mut v = unlock(&with_opaque).unwrap();
@@ -441,8 +460,14 @@ fn unknown_kind_strings_are_exact_matches_only() {
 
 #[test]
 fn opaque_slots_survive_slot_management_and_keep_order() {
-    // Spliced into the unstamped fixture bytes: every saved file is stamped and digest-bound
-    // (01 §4).
+    // Under the v1.1 digest of a stamped version 1 header and under version 3.
+    opaque_slots_survive_slot_management(&stamped_v1_bytes());
+    opaque_slots_survive_slot_management(&new_vault().serialize());
+}
+
+/// `base` is a saved file; the two opaque slots are added by a key holder
+/// (`rewrite_with_key`), since every saved header is digest-bound (01 §4).
+fn opaque_slots_survive_slot_management(base: &[u8]) {
     let nested = OpaqueSlot::new(
         Uuid::from_u128(0xA1),
         "future-kind",
@@ -462,7 +487,7 @@ fn opaque_slots_survive_slot_management_and_keep_order() {
     )
     .unwrap();
     let second = OpaqueSlot::new(Uuid::from_u128(0xA2), "another-future-kind", vec![]).unwrap();
-    let bytes = rewrite(unstamped_bytes(), |f| {
+    let bytes = rewrite_with_key(base, |f| {
         f.header.slots.insert(0, Slot::Opaque(nested.clone()));
         f.header.slots.push(Slot::Opaque(second.clone()));
     });
@@ -510,6 +535,20 @@ fn opaque_slots_survive_slot_management_and_keep_order() {
         ]
     );
     v.remove_slot(enclave, 5_001).unwrap();
+    assert_eq!(
+        kinds(&v),
+        [
+            other("future-kind"),
+            SlotKind::Password,
+            other("another-future-kind")
+        ]
+    );
+    // A password change replaces the password slot in place and leaves both opaque slots
+    // where they were (this was `fixtures::v1_forward_opaque_slot_survives_change_password`
+    // until that fixture's slot, in a never-stamped header, stopped surviving the unlock).
+    let stamp = v.header().slots_stamp();
+    v.change_password(&pw(), &pw(), vault_core::KdfParams::for_tests(), stamp + 1)
+        .unwrap();
     assert_eq!(
         kinds(&v),
         [

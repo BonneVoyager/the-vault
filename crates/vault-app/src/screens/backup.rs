@@ -134,8 +134,13 @@ fn read_backup(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
                 "This backup is larger than the {} MiB limit for a vault file.",
                 vault_sync::MAX_VAULT_FILE_SIZE / (1024 * 1024)
             ),
-            SyncError::Io { source, .. } => format!("Could not read the backup: {source}"),
-            other => other.to_string(),
+            SyncError::Io { source, .. } => {
+                format!(
+                    "Could not read the backup: {}",
+                    crate::state::error_text(&source)
+                )
+            }
+            other => crate::state::error_text(&other),
         })
 }
 
@@ -363,10 +368,11 @@ impl BackupWindow {
         let task = cx.background_executor().spawn(async move {
             // Capped and never through a link, like every vault-file read (03 §2).
             let bytes = read_backup(&path).map_err(Some)?;
-            let locked = LockedVault::parse(&bytes).map_err(|e| Some(e.to_string()))?;
+            let locked =
+                LockedVault::parse(&bytes).map_err(|e| Some(crate::state::error_text(&e)))?;
             locked.unlock(&password).map_err(|e| match e {
                 vault_core::VaultError::WrongPassword => None,
-                other => Some(other.to_string()),
+                other => Some(crate::state::error_text(&other)),
             })
         });
         cx.spawn(async move |this, cx| {

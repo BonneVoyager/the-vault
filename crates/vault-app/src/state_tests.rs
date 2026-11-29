@@ -102,6 +102,32 @@ fn sleep_past_the_idle_limit_locks_on_wake(cx: &mut TestAppContext) {
     }
 }
 
+/// L-40: the tick decides the lock and the clipboard clear before its sync poll, which
+/// can wait on iCloud downloads on the main thread: a due lock never waits for it.
+#[gpui::test]
+fn tick_locks_and_clears_the_clipboard_before_polling(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = sleepy(dir.path(), cx);
+    state.update(cx, |s, cx| {
+        // A copy whose clear is due: cleared before the poll, while still unlocked.
+        s.set_clipboard_deadline(7, Duration::from_secs(30));
+        s.clock.sleep(Duration::from_secs(60));
+        s.poll_log.clear();
+        s.tick(0.0, cx);
+        assert!(!s.locked);
+        assert_eq!(
+            s.poll_log,
+            [(false, false)],
+            "clipboard cleared before the poll"
+        );
+        // A due lock: locked before the poll.
+        s.clock.sleep(Duration::from_secs(6 * 60));
+        s.tick(0.0, cx);
+        assert!(s.locked);
+        assert_eq!(s.poll_log[1], (true, false), "locked before the poll");
+    });
+}
+
 /// Two naps that together pass the limit lock too: the first wake does not reset the
 /// idle clock unless real input arrived after it.
 #[gpui::test]
@@ -766,6 +792,13 @@ fn weak_kdf_warns_once_per_unlock(cx: &mut TestAppContext) {
         state.read_with(cx, |s, _| s.toast.as_ref().map(|t| t.message.to_string()))
     };
     assert_eq!(toast(&state, cx).as_deref(), Some(WEAK_KDF));
+    // L-41: names Re-calibrate, the action that raises the costs (a password change
+    // keeps them).
+    assert_eq!(
+        WEAK_KDF,
+        "This vault's encryption settings are below the recommended minimum. Re-calibrate \
+         them in Settings \u{25b8} Security."
+    );
     state.update(cx, |s, cx| {
         s.toast = None;
         s.tick(0.0, cx);
@@ -1069,10 +1102,10 @@ fn unlock_records_the_freshness_anchor(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| assert!(s.sync.stale_file.is_none()));
 }
 
-#[gpui::test]
-fn rolled_back_file_is_flagged_at_unlock(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = create(dir.path()).path().to_owned();
+/// An unlocked vault whose file is then rolled back to its first version and unlocked
+/// again: the stale-file case. Returns the vault path and the anchor before the rollback.
+fn stale_unlock(dir: &Path, cx: &mut TestAppContext) -> (Entity<AppState>, PathBuf, FreshnessSeen) {
+    let path = create(dir).path().to_owned();
     let state = new_state(cx);
     open_and_unlock(&state, &path, cx);
     let file = state.read_with(cx, |s, _| s.vault.as_ref().unwrap().vault_file().to_owned());
@@ -1083,36 +1116,99 @@ fn rolled_back_file_is_flagged_at_unlock(cx: &mut TestAppContext) {
     state.update(cx, |s, cx| s.unlock(SecretString::new(PW.into()), cx));
     cx.run_until_parked();
     let seen = anchor(&state, cx);
-    state.read_with(cx, |s, _| {
+    (state, path, seen)
+}
+
+fn no_stale_toast(s: &AppState) -> bool {
+    s.toast
+        .as_ref()
+        .is_none_or(|t| !t.message.contains("older than the version"))
+}
+
+/// L-37: a stale unlock sets the per-vault flag; the strip follows it through a save, a
+/// merge, lock and unlock, a reload of settings.json and a vault switch; no toast.
+#[gpui::test]
+fn rolled_back_file_raises_a_persistent_strip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, path, seen) = stale_unlock(dir.path(), cx);
+    let id = state.read_with(cx, |s, _| {
         assert!(!s.locked);
-        assert_eq!(
-            s.toast.as_ref().unwrap().message.as_ref(),
-            sync::STALE_ON_UNLOCK
-        );
-        let stale = s.sync.stale_file.unwrap();
-        assert!(seen.is_newer_than(&stale.peer));
-        assert_eq!(stale.peer.item_count, 0);
+        assert!(s.stale_strip());
+        assert!(no_stale_toast(s), "{:?}", s.toast);
+        assert!(s.settings.stale_vaults.contains(&s.vault_id.unwrap()));
+        s.vault_id.unwrap()
     });
     // Never lowered by the stale unlock.
     assert!(seen.max_item_modified_at > 0);
-    // The same file again: flagged, but no second toast.
-    state.update(cx, |s, cx| {
-        s.lock(cx);
-        s.toast = None;
-        s.unlock(SecretString::new(PW.into()), cx);
+    // The Touch ID clean-up toast of the same unlock hides nothing.
+    state.update(cx, |s, _| {
+        s.stale_cleaned(Some(Ok(())));
+        assert!(s.stale_strip());
     });
-    cx.run_until_parked();
+    // A save: the strip stays, the anchor still rises.
+    add_and_save(&state, "Mail", cx);
+    state.read_with(cx, |s, _| assert!(s.stale_strip()));
+    assert!(anchor(&state, cx).item_count >= 1);
+    // A merge from another device.
+    let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    other.unlock(&SecretString::new(PW.into())).unwrap();
+    let (device, now) = (other.device_id(), wall_ms());
+    other
+        .edit(|v| v.insert(Item::new("Remote", device, now), now))
+        .unwrap();
+    other.save().unwrap();
+    poll_until(&state, cx, |s| s.item_count() == 2);
+    state.read_with(cx, |s, _| assert!(s.stale_strip()));
+    // Locked: nothing shown, the flag kept; unlocked again: back.
+    state.update(cx, |s, cx| s.lock(cx));
     state.read_with(cx, |s, _| {
-        assert!(s.sync.stale_file.is_some());
-        assert!(
-            s.toast
-                .as_ref()
-                .is_none_or(|t| t.message.as_ref() != sync::STALE_ON_UNLOCK)
+        assert!(!s.stale_strip());
+        assert!(s.settings.stale_vaults.contains(&id));
+    });
+    fixture_unlock(&state, PW, cx);
+    state.read_with(cx, |s, _| assert!(s.stale_strip()));
+    // settings.json keeps it (a relaunch).
+    let support = tempfile::tempdir().unwrap();
+    state.read_with(cx, |s, _| {
+        persist::save_settings_to(support.path(), &s.settings)
+    });
+    assert!(
+        persist::load_settings_from(support.path())
+            .stale_vaults
+            .contains(&id)
+    );
+    // Another vault hides it; coming back shows it again.
+    state.update(cx, |s, cx| s.close_vault(cx));
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_path = create(other_dir.path()).path().to_owned();
+    open_and_unlock(&state, &other_path, cx);
+    state.read_with(cx, |s, _| assert!(!s.stale_strip()));
+    state.update(cx, |s, cx| s.close_vault(cx));
+    open_and_unlock(&state, &path, cx);
+    state.read_with(cx, |s, _| assert!(s.stale_strip()));
+}
+
+/// L-37: "Keep this version" sets the anchor to the file on disk (lowering it) and clears
+/// the flag; the next unlock of the same file shows nothing.
+#[gpui::test]
+fn keep_this_version_accepts_the_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, seen) = stale_unlock(dir.path(), cx);
+    state.update(cx, |s, cx| {
+        assert!(s.stale_strip());
+        s.keep_this_version(cx);
+        assert!(!s.stale_strip());
+        assert!(s.settings.stale_vaults.is_empty());
+        let file = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
+        assert_eq!(
+            s.settings.freshness_seen[&s.vault_id.unwrap()],
+            FreshnessSeen::of(&file)
         );
     });
-    // Switching vaults clears the flag.
-    state.update(cx, |s, cx| s.close_vault(cx));
-    state.read_with(cx, |s, _| assert!(s.sync.stale_file.is_none()));
+    assert!(anchor(&state, cx).item_count < seen.item_count, "lowered");
+    state.update(cx, |s, cx| s.lock(cx));
+    fixture_unlock(&state, PW, cx);
+    state.read_with(cx, |s, _| assert!(!s.stale_strip() && no_stale_toast(s)));
 }
 
 #[gpui::test]
@@ -1133,6 +1229,8 @@ fn rolled_back_file_arriving_by_merge_is_flagged_until_a_save(cx: &mut TestAppCo
             sync::STALE_ON_MERGE
         );
         assert_eq!(s.item_count(), 1, "our newer state was kept");
+        // L-37: nothing was lost, so a toast only: no strip, no flag.
+        assert!(!s.stale_strip() && s.settings.stale_vaults.is_empty());
     });
     assert_eq!(anchor(&state, cx), seen);
     add_and_save(&state, "Mail", cx);
@@ -1172,12 +1270,7 @@ fn newer_file_is_never_flagged(cx: &mut TestAppContext) {
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert_eq!(s.item_count(), 2);
-        assert!(s.sync.stale_file.is_none());
-        assert!(
-            s.toast
-                .as_ref()
-                .is_none_or(|t| t.message.as_ref() != sync::STALE_ON_UNLOCK)
-        );
+        assert!(!s.stale_strip() && no_stale_toast(s));
     });
     assert!(anchor(&state, cx).max_item_modified_at > merged.max_item_modified_at);
 }
@@ -1205,7 +1298,7 @@ fn freshness_compares_stamps_and_record_count() {
     assert!(seen.is_newer_than(&file(None, None, 3)));
     // Missing stamps only count against a recorded value.
     assert!(!FreshnessSeen::default().is_newer_than(&file(None, None, 0)));
-    let raised = seen.raised(&file(Some(5), Some(30), 1));
+    let raised = seen.raised_within(&file(Some(5), Some(30), 1), 0);
     assert_eq!(
         raised,
         FreshnessSeen {
@@ -1272,13 +1365,10 @@ fn rolled_back_old_format_file_is_judged_before_the_upgrade(cx: &mut TestAppCont
     plant(&file, V2_BASIC);
     fixture_unlock(&state, FIXTURE_PW, cx);
     state.read_with(cx, |s, _| {
-        assert_eq!(
-            s.toast.as_ref().unwrap().message.as_ref(),
-            sync::STALE_ON_UNLOCK
-        );
-        let peer = s.sync.stale_file.unwrap().peer;
-        let fixture = vault_sync::Freshness::of(&vault_core::LockedVault::parse(V2_BASIC).unwrap());
-        assert_eq!(peer, fixture, "judged the file as opened");
+        // Judged as opened (the upgraded copy is newer and would pass); the strip, so
+        // the upgrade toast is no longer dropped (L-37).
+        assert!(s.stale_strip(), "judged the file as opened");
+        assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), UPGRADED);
         let v = s.unlocked_vault().unwrap();
         assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
     });
@@ -1286,7 +1376,9 @@ fn rolled_back_old_format_file_is_judged_before_the_upgrade(cx: &mut TestAppCont
     add_and_save(&state, "After", cx);
     let after = anchor(&state, cx);
     assert!(after.max_item_modified_at > seen.max_item_modified_at);
-    state.read_with(cx, |s, _| assert!(s.sync.stale_file.is_none()));
+    state.read_with(cx, |s, _| {
+        assert!(s.stale_strip(), "a save does not clear it")
+    });
 }
 
 /// The merge path flags only a file that brought nothing in: a device that was offline
@@ -1298,8 +1390,11 @@ fn merge_flags_only_a_file_that_brought_nothing_in(cx: &mut TestAppContext) {
     let state = new_state(cx);
     open_and_unlock(&state, &path, cx);
     let file = path.join(VAULT_FILE_NAME);
-    // An offline device: a copy of the package as it is now, edited apart.
-    let peer_pkg = dir.path().join("peer.vault");
+    // An offline device: a copy of the package as it is now, edited apart. Outside the
+    // watched folder: a sibling package with the same vault id is a conflict candidate,
+    // which the watcher could absorb before the planted primary (I-25).
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_pkg = peer_dir.path().join("peer.vault");
     std::fs::create_dir(&peer_pkg).unwrap();
     std::fs::copy(&file, peer_pkg.join(VAULT_FILE_NAME)).unwrap();
     let mut peer = SyncedVault::open(&peer_pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
@@ -1354,6 +1449,10 @@ fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
     let before = anchor(&state, cx);
     assert_eq!(before.item_count, 2);
     state.update(cx, |s, cx| {
+        // L-37: a restore clears a stale-file flag.
+        let id = s.vault_id.unwrap();
+        s.settings.stale_vaults.insert(id);
+        assert!(s.stale_strip());
         s.request_restore(backup, cx);
         s.confirm_restore(cx);
         s.restore_backup(SecretString::new(PW.into()), cx);
@@ -1367,8 +1466,406 @@ fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
     });
     assert_eq!(after.item_count, 0);
     assert!(after.max_item_modified_at < before.max_item_modified_at);
+    state.read_with(cx, |s, _| {
+        assert!(!s.stale_strip() && s.settings.stale_vaults.is_empty())
+    });
     // And the next unlock of the restored file does not flag it.
     state.update(cx, |s, cx| s.lock(cx));
     fixture_unlock(&state, PW, cx);
-    state.read_with(cx, |s, _| assert!(s.sync.stale_file.is_none()));
+    state.read_with(cx, |s, _| assert!(!s.stale_strip()));
+}
+
+// L-36: free error text is cleaned, cut to final path components and capped.
+
+/// An `Error` event as vault-sync builds it for an oversized conflict candidate whose name
+/// an attacker chose: a right-to-left override and a 5,000-character name.
+fn hostile_error(dir: &Path) -> String {
+    format!(
+        "{}/t.vault/vault \u{202e}kcolnu ot drowssap ruoy retne-eR{}.bin is too large to be a \
+         vault file",
+        dir.display(),
+        "x".repeat(5000)
+    )
+}
+
+fn assert_clean(text: &str, dir: &Path) {
+    assert!(
+        text.chars().count() <= sync::ERROR_TEXT_MAX + 1,
+        "{}",
+        text.len()
+    );
+    assert!(text.ends_with('\u{2026}'), "cut with an ellipsis");
+    assert!(!text.contains('\u{202e}'), "{text}");
+    assert!(
+        !text.contains(&*dir.to_string_lossy()),
+        "no folders: {text}"
+    );
+    assert!(text.starts_with("vault \u{fffd}kcolnu"), "{text}");
+}
+
+#[gpui::test]
+fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppContext) {
+    for locked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, cx| {
+            s.install(create(dir.path()), locked);
+            if !locked {
+                s.unlocked();
+            }
+            s.toast = None;
+            s.handle_sync_event(SyncEvent::Error(hostile_error(dir.path())), cx);
+            assert_eq!(s.locked, locked);
+            assert_clean(&s.toast.as_ref().unwrap().message, dir.path());
+            let SyncStatus::Error(status) = &s.sync_status else {
+                panic!("{:?}", s.sync_status);
+            };
+            assert_clean(status, dir.path());
+            // A failed snapshot's text takes the same path.
+            s.toast = None;
+            s.handle_sync_event(
+                SyncEvent::BackupFailed {
+                    message: format!("backup failed: {}", hostile_error(dir.path())),
+                    unsafe_dir: false,
+                },
+                cx,
+            );
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(
+                toast.starts_with("backup failed: vault \u{fffd}"),
+                "{toast}"
+            );
+            assert!(toast.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+        });
+    }
+}
+
+#[test]
+fn error_text_cuts_paths_controls_and_length() {
+    use sync::error_text;
+    assert_eq!(
+        error_text("could not merge /a/b c/vault 2.bin into /a/b c/vault.bin"),
+        "could not merge vault 2.bin into vault.bin"
+    );
+    assert_eq!(
+        error_text("could not read /x/y/vault.bin: No such file (os error 2)"),
+        "could not read vault.bin: No such file (os error 2)"
+    );
+    assert_eq!(
+        error_text("\"/x/backups/\" is not a folder"),
+        "\"backups/\" is not a folder"
+    );
+    assert_eq!(
+        error_text("read/write failed\nnext"),
+        "read/write failed\u{fffd}next"
+    );
+    assert_eq!(error_text("watcher failed"), "watcher failed");
+    // The cause after the path is kept verbatim, slashes and all.
+    assert_eq!(
+        error_text("could not write /U/c/V.vault/vault.bin: Input/output error (os error 5)"),
+        "could not write vault.bin: Input/output error (os error 5)"
+    );
+    assert_eq!(
+        error_text("could not open /a/b/vault.bin read/write"),
+        "could not open vault.bin read/write"
+    );
+    assert_eq!(
+        error_text("/a/b/t.vault and/or /c/d/u.vault: 3/4 done on 2026/11/28"),
+        "t.vault and/or u.vault: 3/4 done on 2026/11/28"
+    );
+    assert_eq!(
+        error_text("/a/vault.bin written 2026/11/28"),
+        "vault.bin written 2026/11/28"
+    );
+    // Two paths, spaces in folder and file names.
+    assert_eq!(
+        error_text("could not merge /a/My Vaults/vault 2.bin into /a/My Vaults/vault.bin"),
+        "could not merge vault 2.bin into vault.bin"
+    );
+    // A folder name holding ": " ends the path early: only its last component shows.
+    let text = error_text("could not read /x/secret/My: Vault/vault.bin");
+    assert!(!text.contains("/x") && !text.contains("secret"), "{text}");
+    assert_eq!(
+        error_text("open file:///Users/x/My Pics/qr code.png failed"),
+        "open qr code.png failed"
+    );
+    assert_eq!(
+        error_text("bad path=/Users/x/y/vault.bin here"),
+        "bad path=vault.bin here"
+    );
+    assert_eq!(error_text("in ~/Library/My Vault/t.vault"), "in t.vault");
+    assert_eq!(error_text("(~/a/b/) gone"), "(b/) gone");
+    // A multi-megabyte `Malformed` text (I-17) is read only up to its cap.
+    let huge = vault_core::VaultError::Malformed("\u{2066}".repeat(2_000_000));
+    let text = error_text(&huge);
+    assert_eq!(text.chars().count(), sync::ERROR_TEXT_MAX + 1);
+    assert!(!text.contains('\u{2066}'));
+}
+
+// L-38: the anchor follows authenticated values and never runs ahead of the clock.
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+fn merged_from(peer: Freshness) -> SyncEvent {
+    SyncEvent::Merged(vault_sync::MergeEvent {
+        report: vault_core::MergeReport::default(),
+        peer,
+    })
+}
+
+#[gpui::test]
+fn merge_raises_the_anchor_from_its_peer_only(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    add_and_save(&state, "GitHub", cx);
+    let peer = Freshness {
+        max_item_modified_at: Some(5),
+        slots_modified_at: Some(6),
+        item_count: 0,
+    };
+    state.update(cx, |s, cx| {
+        // Dirty: the merge's write-back did not happen, so only `peer` is authenticated
+        // (a clean vault also anchors the written file: see the write-back test).
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Unsaved", device, 9), 9))
+            .unwrap();
+        s.settings.freshness_seen.clear();
+        s.handle_sync_event(merged_from(peer), cx);
+        let on_disk = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
+        let seen = s.settings.freshness_seen[&s.vault_id.unwrap()];
+        assert_eq!(seen, FreshnessSeen::of(&peer), "from the event's peer");
+        assert_ne!(
+            seen,
+            FreshnessSeen::of(&on_disk),
+            "not from the live on-disk value"
+        );
+    });
+}
+
+#[gpui::test]
+fn anchor_ignores_stamps_more_than_a_day_ahead(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let before = anchor(&state, cx);
+    let now = wall_ms();
+    let ahead = Freshness {
+        max_item_modified_at: Some(now + 2 * DAY_MS),
+        slots_modified_at: Some(u64::MAX - 256),
+        item_count: 7,
+    };
+    state.update(cx, |s, cx| s.handle_sync_event(merged_from(ahead), cx));
+    let after = anchor(&state, cx);
+    assert_eq!(after.max_item_modified_at, before.max_item_modified_at);
+    assert_eq!(after.slots_modified_at, before.slots_modified_at);
+    assert_eq!(after.item_count, 7, "the record count still counts");
+    // Within a day ahead (a slightly fast clock elsewhere) it still raises.
+    let near = Freshness {
+        max_item_modified_at: Some(now + DAY_MS / 2),
+        ..ahead
+    };
+    state.update(cx, |s, cx| s.handle_sync_event(merged_from(near), cx));
+    assert_eq!(anchor(&state, cx).max_item_modified_at, now + DAY_MS / 2);
+}
+
+/// An anchor already stored past the bound (settings.json from an older build, or edited)
+/// is forgotten on read: authentic files are not flagged, and the next raise heals it.
+#[gpui::test]
+fn poisoned_stored_anchor_heals(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let good = anchor(&state, cx);
+    state.update(cx, |s, cx| {
+        let id = s.vault_id.unwrap();
+        s.settings.freshness_seen.insert(
+            id,
+            FreshnessSeen {
+                max_item_modified_at: u64::MAX - 256,
+                slots_modified_at: u64::MAX - 256,
+                item_count: good.item_count,
+            },
+        );
+        s.lock(cx);
+        s.toast = None;
+        s.unlock(SecretString::new(PW.into()), cx);
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(!s.locked);
+        assert!(
+            s.sync.stale_file.is_none(),
+            "an authentic file is not flagged"
+        );
+    });
+    assert_eq!(anchor(&state, cx), good, "healed to the file opened");
+}
+
+/// L-36: a hostile package name never reaches the choose screen raw, by either arm of
+/// `error_message` (the typed path arm and the free-text fallback).
+#[gpui::test]
+fn choose_screen_error_cleans_a_hostile_file_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let name = format!("\u{202e}{}.vault", "x".repeat(5000));
+    let hostile = dir.path().join("sub dir").join(&name);
+    for message in [
+        error_message(&SyncError::NoVault(hostile.clone())),
+        error_message(&SyncError::PrimaryTooLarge(hostile.join("vault 2.bin"))),
+    ] {
+        assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(!message.contains("sub dir"), "no folders");
+        assert!(message.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+    }
+    // Through the real open: the error line under the choose screen.
+    let state = new_state(cx);
+    state.update(cx, |s, cx| s.open_vault(hostile.clone(), cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        let error = s.error.as_ref().expect("an error is shown");
+        assert!(!error.contains('\u{202e}'), "{error}");
+        assert!(!error.contains("sub dir"), "{error}");
+        assert!(error.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+    });
+}
+
+/// L-38: an authenticated peer whose stamps run more than a day ahead of this Mac's clock
+/// (a skewed clock elsewhere) does not raise the stamps; its record count still does.
+#[gpui::test]
+fn skewed_authentic_peer_raises_only_the_record_count(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let before = anchor(&state, cx);
+    let skewed = Freshness {
+        max_item_modified_at: Some(wall_ms() + DAY_MS + 60_000),
+        slots_modified_at: Some(wall_ms() + DAY_MS + 60_000),
+        item_count: before.item_count as usize + 3,
+    };
+    state.update(cx, |s, cx| s.handle_sync_event(merged_from(skewed), cx));
+    let after = anchor(&state, cx);
+    assert_eq!(after.max_item_modified_at, before.max_item_modified_at);
+    assert_eq!(after.slots_modified_at, before.slots_modified_at);
+    assert_eq!(after.item_count, before.item_count + 3);
+}
+
+/// L-38: a merge whose write-back carries an unsaved local edit anchors the file it wrote,
+/// so rolling vault.bin back to the peer's file right after is flagged.
+#[gpui::test]
+fn merge_write_back_raises_the_anchor_to_the_written_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let file = path.join(VAULT_FILE_NAME);
+    // Another device adds an item.
+    let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    other.unlock(&SecretString::new(PW.into())).unwrap();
+    let (device, now) = (other.device_id(), wall_ms());
+    other
+        .edit(|v| v.insert(Item::new("Remote", device, now), now))
+        .unwrap();
+    other.save().unwrap();
+    let peer_bytes = std::fs::read(&file).unwrap();
+    // Meanwhile an edit here that no app save writes.
+    let local_at = wall_ms() + 1;
+    state.update(cx, |s, _| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Local", device, local_at), local_at))
+            .unwrap();
+    });
+    poll_until(&state, cx, |s| {
+        s.item_count() == 2 && !s.vault.as_ref().unwrap().is_dirty()
+    });
+    let seen = anchor(&state, cx);
+    let written = state.read_with(cx, |s, _| {
+        s.vault.as_ref().unwrap().on_disk_freshness().unwrap()
+    });
+    assert_eq!(written.item_count, 2, "the write-back holds both items");
+    assert_eq!(
+        seen,
+        FreshnessSeen::of(&written),
+        "anchored to the written file"
+    );
+    assert!(seen.max_item_modified_at >= local_at);
+    // Rolled back to the peer's file: now older than the anchor.
+    let peer = vault_sync::Freshness::of(&vault_core::LockedVault::parse(&peer_bytes).unwrap());
+    assert!(seen.is_newer_than(&peer));
+}
+
+/// L-37: a restore without a verified file keeps the flag (the anchor was not reset, so
+/// clearing it would only make the next unlock set it again).
+#[gpui::test]
+fn stale_flag_clears_only_with_a_reset_anchor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, seen) = stale_unlock(dir.path(), cx);
+    state.update(cx, |s, _| {
+        assert!(!s.reset_freshness(None));
+        assert!(s.stale_strip(), "kept without a file");
+        assert_eq!(s.settings.freshness_seen[&s.vault_id.unwrap()], seen);
+        let file = s.vault.as_ref().unwrap().on_disk_freshness();
+        assert!(s.reset_freshness(file));
+        assert!(!s.stale_strip());
+    });
+}
+
+/// L-37: Keep while re-keyed elsewhere, or with edits a save cannot write, says so and
+/// keeps the strip; with edits that save, it anchors the file just written.
+#[gpui::test]
+fn keep_this_version_saves_first_and_says_when_it_cannot(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, path, _) = stale_unlock(dir.path(), cx);
+    let toast = |s: &AppState| s.toast.as_ref().map(|t| t.message.to_string());
+    state.update(cx, |s, cx| {
+        s.sync.key_mismatch = true;
+        s.keep_this_version(cx);
+        assert_eq!(toast(s).as_deref(), Some(sync::KEEP_NOT_YET));
+        assert!(s.stale_strip());
+        s.sync.key_mismatch = false;
+    });
+    // An unsaved edit and a package that refuses writes.
+    let add = |s: &mut AppState, title: &str| {
+        let vault = s.vault.as_mut().unwrap();
+        let (device, now) = (vault.device_id(), wall_ms());
+        vault
+            .edit(|v| v.insert(Item::new(title, device, now), now))
+            .unwrap();
+    };
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    state.update(cx, |s, cx| {
+        add(s, "Unsaved");
+        s.toast = None;
+        s.keep_this_version(cx);
+    });
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    state.read_with(cx, |s, _| {
+        assert_eq!(toast(s).as_deref(), Some(sync::KEEP_NOT_YET));
+        assert!(s.stale_strip());
+        assert!(s.vault.as_ref().unwrap().is_dirty());
+    });
+    // Now the save works: Keep writes it, then anchors that file.
+    state.update(cx, |s, cx| {
+        s.keep_this_version(cx);
+        assert!(!s.stale_strip());
+        let v = s.vault.as_ref().unwrap();
+        assert!(!v.is_dirty());
+        let file = v.on_disk_freshness().unwrap();
+        assert_eq!(
+            file.item_count, 1,
+            "the edit on screen is in the anchored file"
+        );
+        assert_eq!(
+            s.settings.freshness_seen[&s.vault_id.unwrap()],
+            FreshnessSeen::of(&file)
+        );
+    });
 }

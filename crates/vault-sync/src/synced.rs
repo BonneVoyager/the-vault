@@ -117,6 +117,10 @@ pub struct SyncedVault {
     locked: LockedVault,
     /// `Some` while unlocked. Dropping it zeroizes the key material (vault-core's `Keys`).
     unlocked: Option<UnlockedVault>,
+    /// `locked` was opened with the vault key at some point in this session (or written by
+    /// it). `false` from `open` until the first unlock; later unverified versions are
+    /// tracked by `locked_fallback` and `key_mismatch` (L-38).
+    locked_verified: bool,
     dirty: bool,
     last_written: Option<LastWritten>,
     /// Behind a mutex so `subscribe` can take `&self` as in 03 §8.
@@ -191,6 +195,8 @@ pub struct SyncedVault {
     orphan_pass: Option<(HashMap<Uuid, u64>, SystemTime, Duration)>,
     /// Backup header and authentication results for this session (L-04/L-06).
     backup_checks: Mutex<backup::Checks>,
+    /// Attachment blob authentication results for this session (L-31).
+    blob_checks: Mutex<crate::attachments::BlobChecks>,
     /// App policy run on the in-memory vault right before it is serialised for a write.
     before_write: Option<BeforeWrite>,
     /// Local folder for Unsaved copies when `backups/` is unusable (L-05); copies go into
@@ -241,6 +247,7 @@ impl SyncedVault {
             hooks,
             locked,
             unlocked: Some(vault),
+            locked_verified: true,
             dirty: false,
             last_written: None,
             subscribers: Mutex::default(),
@@ -265,6 +272,7 @@ impl SyncedVault {
             prune_clock_offset: Duration::ZERO,
             orphan_pass: None,
             backup_checks: Mutex::default(),
+            blob_checks: Mutex::default(),
             before_write: None,
             fallback_dir: None,
         };
@@ -351,6 +359,7 @@ impl SyncedVault {
             hooks,
             locked,
             unlocked: None,
+            locked_verified: false,
             dirty: false,
             last_written,
             subscribers: Mutex::default(),
@@ -375,6 +384,7 @@ impl SyncedVault {
             prune_clock_offset: Duration::ZERO,
             orphan_pass: None,
             backup_checks: Mutex::default(),
+            blob_checks: Mutex::default(),
             before_write: None,
             fallback_dir: None,
         })
@@ -521,6 +531,7 @@ impl SyncedVault {
         self.last_item_count = Some(vault.items().count());
         self.first_save_after_unlock = true;
         self.unlocked = Some(vault);
+        self.locked_verified = true;
         self.dirty = false;
         self.dirty_from_corrupt = false;
         self.key_mismatch = false;
@@ -842,6 +853,16 @@ impl SyncedVault {
         (c.header_reads, c.authentications)
     }
 
+    /// Tests only: plaintext freshness reads of snapshots about to be pruned (L-30) so far.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn backup_freshness_reads_for_tests(&self) -> usize {
+        self.backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .freshness_reads
+    }
+
     /// The validation every backup listing applies (L-04).
     fn expect<'a>(&'a self, authenticate: Option<backup::Authenticate<'a>>) -> backup::Expect<'a> {
         backup::Expect {
@@ -941,15 +962,20 @@ impl SyncedVault {
         kind: BackupKind,
     ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
         let (path, durable) = backup::write_snapshot(&self.path, bytes, now, kind)?;
+        // L-27: our own file counts as validated (and for the hourly rule), whatever its header.
+        self.backup_checks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .wrote(&path, now, kind);
         self.emit(SyncEvent::BackupTaken(path.clone()));
         // Retention deletes only on fully authenticated holders (L-04): needs the key.
         let key = self.unlocked.as_ref().map(UnlockedVault::export_vault_key);
         let (vault_id, device) = (self.locked.vault_id(), self.device_id);
         let authenticate = |bytes: &[u8]| {
-            key.as_ref().is_some_and(|k| {
-                LockedVault::parse(bytes)
-                    .is_ok_and(|l| l.vault_id() == vault_id && l.unlock_with_key(k, device).is_ok())
-            })
+            let k = key.as_ref()?;
+            let l = LockedVault::parse(bytes).ok()?;
+            (l.vault_id() == vault_id && l.unlock_with_key(k, device).is_ok())
+                .then(|| Freshness::of(&l))
         };
         let auth: Option<backup::Authenticate<'_>> = key.is_some().then_some(&authenticate);
         let expect = self.expect(auth);
@@ -1436,11 +1462,16 @@ impl SyncedVault {
         }
     }
 
-    /// [`Freshness`] of `vault.bin` as last read or written (the version the next unlock
-    /// opens; after an unlock, the version it opened). `None` while the primary is known to
-    /// be missing.
+    /// [`Freshness`] of `vault.bin` as last read or written, once it has opened with the vault
+    /// key (after an unlock, the version it opened). `None` while the primary is known to be
+    /// missing, and while the version last read has not been verified (L-38): not yet
+    /// unlocked since `open`, changed while locked and not unlocked since, or no longer
+    /// opening with our key ([`SyncEvent::KeyMismatch`] / [`SyncEvent::KeyRotatedOnDisk`]
+    /// until re-verified). A corrupt or tampered file is never adopted, so it leaves the last
+    /// verified value in place. Its plaintext stamps would otherwise be unauthenticated.
     pub fn on_disk_freshness(&self) -> Option<Freshness> {
-        (!self.primary_missing).then(|| Freshness::of(&self.locked))
+        let verified = self.locked_verified && self.locked_fallback.is_none() && !self.key_mismatch;
+        (verified && !self.primary_missing).then(|| Freshness::of(&self.locked))
     }
 
     /// Fingerprint of the last bytes this instance wrote to or read from `vault.bin`. Exposed

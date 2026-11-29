@@ -324,3 +324,156 @@ fn repair_with_nothing_planted_keeps_the_strip(cx: &mut TestAppContext) {
     });
     assert!(vcx.debug_bounds(BANNER).is_some());
 }
+
+// L-37: the stale-file strip.
+
+const STALE: &str = "stale-banner";
+
+fn flag_stale(state: &gpui::Entity<AppState>, vcx: &mut VisualTestContext) {
+    state.update(vcx, |s, cx| {
+        let id = s.vault_id.unwrap();
+        s.settings.stale_vaults.insert(id);
+        cx.notify();
+    });
+    frame(vcx);
+}
+
+/// Warning strip in the save-blocked strip's place; under it when both are up; its links
+/// open Settings ▸ Sync & Backup (strip stays) and accept the file (strip goes).
+#[gpui::test]
+fn stale_strip_sits_under_the_save_blocked_strip_and_its_links_work(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    vcx.simulate_resize(size(px(900.), px(640.)));
+    frame(&mut vcx);
+    flag_stale(&state, &mut vcx);
+    let stale = bounds(STALE, &mut vcx);
+    assert!(near(stale.top(), px(ui::TOP_BAND_HEIGHT)), "{stale:?}");
+    assert!(near(stale.right(), px(900.)));
+    assert!(near(bounds("item-list", &mut vcx).top(), stale.bottom()));
+    assert!(near(
+        bounds("detail-column", &mut vcx).top(),
+        stale.bottom()
+    ));
+    assert!(stale.contains(&bounds("stale-message", &mut vcx).center()));
+
+    // Both: save-blocked on top, stale directly under it, content under both.
+    refuse_for_size(&state, &mut vcx);
+    let blocked = bounds(BANNER, &mut vcx);
+    let stale = bounds(STALE, &mut vcx);
+    assert!(near(blocked.top(), px(ui::TOP_BAND_HEIGHT)));
+    assert!(
+        near(stale.top(), blocked.bottom()),
+        "{stale:?} vs {blocked:?}"
+    );
+    assert!(near(blocked.left(), stale.left()) && near(blocked.right(), stale.right()));
+    assert!(near(bounds("item-list", &mut vcx).top(), stale.bottom()));
+    assert!(near(
+        bounds("detail-column", &mut vcx).top(),
+        stale.bottom()
+    ));
+    state.update(&mut vcx, |s, cx| {
+        let result = s.vault.as_mut().unwrap().save();
+        s.finish_autosave_for_test(result, cx);
+    });
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(BANNER).is_none());
+    assert!(
+        vcx.debug_bounds(STALE).is_some(),
+        "a save does not clear it"
+    );
+
+    // "Show backups": the Sync & Backup tab, the strip stays.
+    assert_eq!(super::save_blocked::SHOW_BACKUPS, "Show backups");
+    let link = bounds("stale-show-backups", &mut vcx);
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    frame(&mut vcx);
+    state.update(&mut vcx, |s, cx| {
+        assert!(s.settings_open && s.settings_tab == crate::state::SYNC_TAB);
+        s.open_settings(false, cx);
+    });
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(STALE).is_some());
+
+    // "Keep this version": gone.
+    assert_eq!(super::save_blocked::KEEP_VERSION, "Keep this version");
+    let link = bounds("stale-keep-version", &mut vcx);
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(STALE).is_none());
+    state.read_with(&vcx, |s, _| assert!(s.settings.stale_vaults.is_empty()));
+}
+
+/// Locked, nothing is shown even with the flag set.
+#[gpui::test]
+fn stale_strip_is_not_shown_while_locked(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    flag_stale(&state, &mut vcx);
+    assert!(vcx.debug_bounds(STALE).is_some());
+    state.update(&mut vcx, |s, cx| s.lock(cx));
+    frame(&mut vcx);
+    assert!(vcx.debug_bounds(STALE).is_none());
+}
+
+/// The warning strip's text (the foreground colour) reaches WCAG 4.5:1 on its amber
+/// tint in both appearances.
+#[gpui::test]
+fn stale_strip_text_contrast(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, _, mut vcx) = open(true, dir.path(), cx);
+    for appearance in [
+        crate::state::Appearance::Light,
+        crate::state::Appearance::Dark,
+    ] {
+        vcx.update(|_, cx| {
+            let settings = crate::state::Settings {
+                appearance,
+                ..Default::default()
+            };
+            crate::theme::set_prefs(&settings, cx);
+            crate::theme::reapply(cx);
+            use gpui_component::ActiveTheme as _;
+            assert_eq!(
+                cx.theme().is_dark(),
+                appearance == crate::state::Appearance::Dark
+            );
+            let (fill, _, text) =
+                super::save_blocked::colours(super::save_blocked::Tone::Warning, cx);
+            let ratio = crate::theme::contrast(text, fill);
+            eprintln!("{appearance:?}: {ratio:.1}");
+            assert!(ratio >= 4.5, "{appearance:?}: {ratio}");
+        });
+    }
+}
+
+/// Both strips at the largest text size: under the taller search row, stacked, the list
+/// and detail columns below both.
+#[gpui::test]
+fn stacked_strips_follow_the_search_row_at_the_largest_text_size(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    vcx.simulate_resize(size(px(900.), px(640.)));
+    let largest = *crate::state::TextSize::ALL.last().unwrap();
+    state.update(&mut vcx, |s, cx| {
+        s.update_settings(cx, |st| st.text_size = largest)
+    });
+    frame(&mut vcx);
+    let search = bounds("list-search", &mut vcx);
+    flag_stale(&state, &mut vcx);
+    refuse_for_size(&state, &mut vcx);
+    let blocked = bounds(BANNER, &mut vcx);
+    let stale = bounds(STALE, &mut vcx);
+    assert!(near(blocked.top(), search.bottom() + px(ui::SEARCH_TOP)));
+    assert!(
+        near(stale.top(), blocked.bottom()),
+        "{stale:?} vs {blocked:?}"
+    );
+    assert!(stale.contains(&bounds("stale-keep-version", &mut vcx).center()));
+    assert!(near(bounds("item-list", &mut vcx).top(), stale.bottom()));
+    assert!(near(
+        bounds("detail-column", &mut vcx).top(),
+        stale.bottom()
+    ));
+    assert_eq!(bounds("list-search", &mut vcx), search);
+}

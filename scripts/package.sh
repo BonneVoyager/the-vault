@@ -224,8 +224,20 @@ export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$REMAP"
 
 # `dist` (workspace Cargo.toml): fat LTO, one codegen unit, stripped binary, packed dSYM.
 echo "==> Building vault-app (dist profile), version $VERSION, revision $REVISION"
-cargo build --locked --profile dist -p vault-app
-leaked="$(strings -a target/dist/vault-app | grep -cF "$HOME" || true)"
+# Explicit --target-dir plus a delete beforehand (review L-45): CARGO_TARGET_DIR, CARGO_BUILD_TARGET
+# or a cargo config could send the fresh binary elsewhere, and a leftover from an earlier run
+# would then be signed under this revision. Now a misdirected build fails at the check below.
+BUILD_DIR="target"
+DIST_BIN="$BUILD_DIR/dist/vault-app"
+DIST_DSYM="$BUILD_DIR/dist/vault-app.dSYM"
+rm -rf "$DIST_BIN" "$DIST_DSYM"
+echo "+ cargo build --locked --profile dist -p vault-app --target-dir $BUILD_DIR"
+cargo build --locked --profile dist -p vault-app --target-dir "$BUILD_DIR"
+if [[ ! -f "$DIST_BIN" ]]; then
+  echo "error: cargo did not produce $DIST_BIN (CARGO_BUILD_TARGET or a cargo config redirecting the output?); refusing to package" >&2
+  exit 1
+fi
+leaked="$(strings -a "$DIST_BIN" | grep -cF "$HOME" || true)"
 if [[ "$leaked" -ne 0 ]]; then
   echo "warning: $leaked strings in the binary still contain the home directory" >&2
 fi
@@ -233,14 +245,14 @@ fi
 echo "==> Assembling $APP"
 rm -rf target/package
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/dist/vault-app "$APP/Contents/MacOS/vault-app"
+cp "$DIST_BIN" "$APP/Contents/MacOS/vault-app"
 chmod 755 "$APP/Contents/MacOS/vault-app"
 # Debug symbols for crash symbolication stay next to the bundle, never inside it.
-# target/dist/vault-app.dSYM is a symlink into deps/, so copy with -L.
-if [[ -d target/dist/vault-app.dSYM ]]; then
-  cp -RL target/dist/vault-app.dSYM "$PKG_DIR/Vault.app.dSYM"
+# The dSYM is a symlink into deps/, so copy with -L.
+if [[ -d "$DIST_DSYM" ]]; then
+  cp -RL "$DIST_DSYM" "$PKG_DIR/Vault.app.dSYM"
 else
-  echo "warning: target/dist/vault-app.dSYM not found; crash reports cannot be symbolicated" >&2
+  echo "warning: $DIST_DSYM not found; crash reports cannot be symbolicated" >&2
 fi
 sed "s/@VERSION@/$VERSION/g" scripts/Info.plist > "$APP/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Add :VaultGitRevision string $REVISION" "$APP/Contents/Info.plist"

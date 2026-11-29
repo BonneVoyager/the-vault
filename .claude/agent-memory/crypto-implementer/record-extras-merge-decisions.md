@@ -146,3 +146,5 @@ the pair `(id, modified_at)` must never be saved with keys no input carried unde
 **How to apply:** any new per-record plaintext state goes through `item_winner` +
 `same_record`; never merge unknown keys key by key; avoid private intra-doc links in public
 docs (rustdoc warns; 14 pre-existing).
+
+**2026-11-28 update:** every unlock path now drops the plaintext unknown keys of a file below version 3, so an open pre-3 vault holds no record-level key at all; the gate and the `upgrade_format` drop are the second line, `with_record_keys` below 3 returns a vault without the keys, and all-<3 fleets converge on "none". See [[pre-v3-unlock-drop-decisions]].

@@ -8,8 +8,24 @@
 //! not the older RFC 7049 length-first rule).
 //! `ciborium` already emits definite lengths and shortest-form integers, and preserves `Value::Map`
 //! entry order, so sorting the `Value` tree before encoding is sufficient. Parsers reject maps
-//! with duplicate keys. Unknown keys are kept as `extras` and are re-emitted (sorted in with the
-//! known keys) on write.
+//! with duplicate keys, where two keys are the same key when their canonical encodings are
+//! equal. Unknown keys are kept as `extras` and are re-emitted (sorted in with the known
+//! keys) on write; an unknown key or value that would not read back, after that write, as
+//! something written identically again is `Malformed` as well (a bignum tag over an
+//! indefinite-length byte string is the known case). Together the two rules make whatever
+//! this parser accepts a file its own writer turns into one it accepts, and that output a
+//! fixpoint. That is the structural layer ([`VaultFile`]); an unlock of a file below
+//! version 3 then drops the plaintext unknown keys nothing authenticates, and the opaque
+//! slots of a never-stamped header (`vault.rs`, unlock step 6).
+//!
+//! # Bounds before decoding
+//!
+//! Parsing uses no key, so what a file can make it allocate is bounded first, by a walk over
+//! the CBOR heads that allocates nothing (`scan`): [`MAX_HEADER_LEN`], [`MIN_RECORD_LEN`],
+//! definite-length header map and body array, and for the unknown entries of every plaintext
+//! map [`MAX_UNKNOWN_BYTES`], [`MAX_UNKNOWN_ITEMS`], [`MAX_UNKNOWN_DEPTH`] and
+//! [`MAX_UNKNOWN_ITEMS_PER_FILE`]. The body is decoded one record at a time. Decrypted
+//! payloads are authenticated and are not capped.
 //!
 //! # Forward compatibility (01 §9)
 //!
@@ -40,6 +56,7 @@
 //! See [`Header::digest`], [`manifest_aad`], [`ManifestEntry`] and [`extras_digest`].
 
 use std::collections::BTreeSet;
+use std::fmt::{self, Write as _};
 
 use ciborium::Value;
 use secrecy::{ExposeSecret, SecretString};
@@ -255,6 +272,59 @@ fn malformed(msg: impl Into<String>) -> VaultError {
     VaultError::Malformed(msg.into())
 }
 
+/// Longest rendering of a value taken from the file that a `Malformed` message carries, in
+/// characters (security review 2026-11-28 I-17). An error text is shown, logged and copied
+/// by callers; without a bound its length was the attacker's choice (megabytes for a map
+/// key that is itself a large CBOR value).
+const MAX_QUOTED_CHARS: usize = 64;
+
+/// A `fmt::Write` sink that keeps the first [`MAX_QUOTED_CHARS`] characters and then stops
+/// the formatter, so a huge value is never rendered in full just to be cut afterwards.
+struct BoundedText {
+    out: String,
+    left: usize,
+    cut: bool,
+}
+
+impl fmt::Write for BoundedText {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for c in s.chars() {
+            if self.left == 0 {
+                self.cut = true;
+                return Err(fmt::Error);
+            }
+            self.out.push(c);
+            self.left -= 1;
+        }
+        Ok(())
+    }
+}
+
+/// `args` rendered, cut after [`MAX_QUOTED_CHARS`] characters with a trailing `…` when
+/// longer. Every value read from the file that goes into an error message goes through here
+/// (or through [`quoted`]); fixed text, lengths and ids do not need it.
+fn bounded(args: fmt::Arguments<'_>) -> String {
+    let mut w = BoundedText {
+        out: String::new(),
+        left: MAX_QUOTED_CHARS,
+        cut: false,
+    };
+    // An `Err` here is our own "stop": the sink never fails otherwise.
+    let _ = w.write_fmt(args);
+    if w.cut {
+        w.out.push('\u{2026}');
+    }
+    w.out
+}
+
+/// The `Debug` rendering of a **plaintext** value from the file, for an error message:
+/// debug-escaped (no raw control character survives) and bounded by [`bounded`]. Never call
+/// this on anything decrypted: a `Malformed` text must not carry payload bytes, see
+/// [`MapReader::sealed`].
+fn quoted(value: &dyn fmt::Debug) -> String {
+    bounded(format_args!("{value:?}"))
+}
+
 /// Upper-bound estimate of the encoded size of `value`, so `encode` can allocate once and never
 /// leave stale plaintext fragments behind in reallocated buffers.
 fn estimate_len(value: &Value) -> usize {
@@ -285,8 +355,12 @@ pub(crate) fn encode(value: &Value) -> Vec<u8> {
 /// Decode exactly one CBOR item from `bytes`; trailing bytes are `Malformed`.
 pub(crate) fn decode_exact(bytes: &[u8], what: &str) -> Result<Value, VaultError> {
     let mut reader: &[u8] = bytes;
-    let value: Value = ciborium::from_reader(&mut reader)
-        .map_err(|e| malformed(format!("{what}: invalid CBOR: {e}")))?;
+    let value: Value = ciborium::from_reader(&mut reader).map_err(|e| {
+        malformed(format!(
+            "{what}: invalid CBOR: {}",
+            bounded(format_args!("{e}"))
+        ))
+    })?;
     if !reader.is_empty() {
         return Err(malformed(format!(
             "{what}: {} trailing bytes after CBOR item",
@@ -359,6 +433,40 @@ fn build_map(known: Vec<(&str, Value)>, extras: &Extras) -> Value {
     Value::Map(entries)
 }
 
+/// The bytes the writer emits for map key `key`: the encoding of its canonical form. Two
+/// keys are the same key exactly when these bytes are equal. Only a key that is itself a
+/// container can differ from its plain encoding (a map key whose own entries are in another
+/// order), so scalars skip the clone.
+fn written_key_bytes(key: &Value) -> Vec<u8> {
+    match key {
+        Value::Map(_) | Value::Array(_) | Value::Tag(..) => encode(&canonicalize(key.clone())),
+        scalar => encode(scalar),
+    }
+}
+
+/// True when `entries`, written by this build and read back, would be written identically
+/// again: `encode(canonicalize(decode(w))) == w` for `w = encode(canonicalize(entries))`.
+///
+/// `ciborium` does not always hand back the value it was given. A bignum tag (2 or 3) over
+/// an *indefinite-length* byte string decodes to `Tag(2, Bytes)`, but the definite-length
+/// bytes the writer emits for that decode to an `Integer` (or, past 64 bits, to a bignum
+/// without its leading zeros, or to an error). A preserved value of that kind changes
+/// under our own save: a key can collide with another key, and under version 3 the digest
+/// taken over it no longer matches the file. The test is the round trip itself, not a list
+/// of known spellings, so it holds for whatever else the decoder may normalise.
+fn survives_rewrite(entries: &[(Value, Value)]) -> bool {
+    // The entries may be payload (a decrypted map): the two encodings are wiped; the
+    // `Value` trees cannot be, as everywhere else in this module.
+    let written = Zeroizing::new(encode(&canonicalize(Value::Map(entries.to_vec()))));
+    let mut reader: &[u8] = &written;
+    match ciborium::from_reader::<Value, _>(&mut reader) {
+        Ok(reread) => {
+            reader.is_empty() && *Zeroizing::new(encode(&canonicalize(reread))) == *written
+        }
+        Err(_) => false,
+    }
+}
+
 /// Pulls known keys out of a decoded map and hands back the rest as extras.
 struct MapReader {
     ctx: &'static str,
@@ -366,14 +474,40 @@ struct MapReader {
 }
 
 impl MapReader {
+    /// A map from the **plaintext** part of the file (header, `kdf`, slot, record).
+    ///
+    /// Duplicate keys are `Malformed`, and "duplicate" is decided on the keys **as the
+    /// writer would emit them** ([`written_key_bytes`]), not as the file spelled them
+    /// (security review 2026-11-28 L-26). Unknown keys are preserved and every map is
+    /// canonicalised on write, so two keys that differ only in the entry order of a map
+    /// inside the key (`{a:1,b:2}` and `{b:2,a:1}`) would otherwise pass here, be kept as
+    /// two extras and be written as the same key twice: a file this very parser refuses.
+    /// Comparing the written form makes "accepted here" imply "what we write from it is
+    /// accepted here", for every format version.
     fn new(ctx: &'static str, value: Value) -> Result<Self, VaultError> {
+        Self::read(ctx, value, true)
+    }
+
+    /// A map from a **decrypted** payload (`ItemPlain` and everything inside it). Same
+    /// duplicate rule as [`MapReader::new`], but the offending key is not put in the message:
+    /// it is payload content, and an error text must never carry any (the stricter reading
+    /// of "never log secrets"; a key is normally a name, but nothing here can know that).
+    fn sealed(ctx: &'static str, value: Value) -> Result<Self, VaultError> {
+        Self::read(ctx, value, false)
+    }
+
+    fn read(ctx: &'static str, value: Value, name_key: bool) -> Result<Self, VaultError> {
         let Value::Map(entries) = value else {
             return Err(malformed(format!("{ctx}: expected a map")));
         };
         let mut seen = BTreeSet::new();
         for (k, _) in &entries {
-            if !seen.insert(encode(k)) {
-                return Err(malformed(format!("{ctx}: duplicate map key {k:?}")));
+            if !seen.insert(written_key_bytes(k)) {
+                return Err(malformed(if name_key {
+                    format!("{ctx}: duplicate map key {}", quoted(k))
+                } else {
+                    format!("{ctx}: duplicate map key")
+                }));
             }
         }
         Ok(Self { ctx, entries })
@@ -392,8 +526,31 @@ impl MapReader {
             .ok_or_else(|| malformed(format!("{}: missing key {key:?}", self.ctx)))
     }
 
-    fn finish(self) -> Extras {
-        self.entries
+    /// The entries no known key claimed: the unknown keys this build preserves (01 §9).
+    ///
+    /// They are kept as decoded and written back canonically, so they must come through
+    /// one write-and-reread unchanged ([`survives_rewrite`]); a map with an unknown key or
+    /// value that does not is `Malformed` (security review 2026-11-28, L-26 follow-up).
+    /// Rejected rather than normalised: under version 3 the manifest vouches for these
+    /// entries, and verifying a digest over a form the file does not carry would turn a
+    /// spelling this build cannot write back into a silent rewrite or a misleading
+    /// `Tampered`. Together with the canonical duplicate check in `read` this is what
+    /// makes "accepted" imply "our own output is accepted, and is a fixpoint": the keys a
+    /// re-read sees are byte for byte the keys compared here. The message names no entry,
+    /// since in a decrypted map they are payload. Costs nothing for a map without
+    /// unknown keys, which is every map this project writes.
+    fn finish(mut self) -> Result<Extras, VaultError> {
+        if !self.entries.is_empty() && !survives_rewrite(&self.entries) {
+            return Err(malformed(format!(
+                "{}: an unknown key or value does not read back as written",
+                self.ctx
+            )));
+        }
+        // The vector was sized for every entry of the map; what is kept (per record, per
+        // slot, per field) should not hold on to that room. For no unknown keys this
+        // frees the buffer outright.
+        self.entries.shrink_to_fit();
+        Ok(self.entries)
     }
 }
 
@@ -487,6 +644,473 @@ fn opt_text(v: Option<Value>, what: &str) -> Result<Option<String>, VaultError> 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Bounds on the plaintext, enforced before any value tree is built
+// ---------------------------------------------------------------------------------------------
+
+/// Longest header (the CBOR map at offset 10) this build reads: 1 MiB. A longer one is
+/// `Malformed` before a byte of it is decoded. The largest header this project has
+/// produced is a vault with 200 enclave slots, about 29 KiB (a slot is 144 bytes), so the
+/// cap leaves a factor of thirty-five; it allows about 7,000 slots.
+pub const MAX_HEADER_LEN: usize = 1 << 20;
+
+/// The body array may declare at most `body_len / 64` records (`body_len` counted after
+/// the array head). No record that can pass its AEAD check is shorter than 65 bytes: the
+/// smallest is the manifest record of an empty vault (`t`, a 24-byte `nonce`, and a `ct` of
+/// the 16-byte tag plus the one-byte empty array); an item record is 77 bytes around its
+/// ciphertext, which is at least the tag. So no file a build of this project wrote, and
+/// none that could ever unlock, is refused. A body that declares more records than it
+/// could hold is `Malformed` at the array head, before anything is allocated for them.
+pub const MIN_RECORD_LEN: usize = 64;
+
+/// Most bytes, as encoded in the file, that the unknown entries of one plaintext map
+/// (header, `kdf` map, slot, record) may occupy together, keys and values: 64 KiB. An
+/// entry is exempt only when its key is a known name of that map and its value holds no
+/// array or map (so a ciphertext of any size is fine, and a known key given a container
+/// is counted). In an opaque slot the names of a key slot's five keys are the known
+/// ones; whatever else the slot carries is preserved and therefore counted.
+pub const MAX_UNKNOWN_BYTES: usize = 64 * 1024;
+
+/// Most CBOR data items (keys, values and everything nested in them; a tag and its content
+/// are two) that the unknown entries of one plaintext map may hold: 4,096.
+pub const MAX_UNKNOWN_ITEMS: usize = 4096;
+
+/// Deepest nesting inside an unknown entry of a plaintext map: 16 arrays, maps or tags
+/// around a scalar. (A tag is counted as a level: the stricter reading, and the decoder
+/// recurses on it like on a container.)
+pub const MAX_UNKNOWN_DEPTH: usize = 16;
+
+/// Most CBOR data items that all unknown entries of all plaintext maps of one file may hold
+/// together: 1,048,576. The per-map caps alone do not bound a file made of many maps (a
+/// decoded item costs about 32 bytes however small it is on disk), so without this a
+/// 64 MiB file of records full of one-byte unknown entries would still decode to
+/// gigabytes. One million items is ten unknown scalar keys on each of 50,000 records.
+pub const MAX_UNKNOWN_ITEMS_PER_FILE: usize = 1 << 20;
+
+/// A walk over the plaintext CBOR that allocates nothing and enforces the bounds above
+/// (security review 2026-11-28 L-28 and the review of the unknown-key rules).
+///
+/// `ciborium` builds the whole `Value` tree of whatever it is handed before any check can
+/// look at it, at about 32 bytes per item for input that can be one byte per item; the
+/// duplicate and round-trip checks then copy what is preserved. All of that ran before
+/// any key was used. So the bytes are walked first, head by head: the header length, the
+/// record count against the body length, and per map the size, item count and depth of
+/// everything that is not the value of a known key. Only then is anything decoded, the
+/// header as one item and the body one record at a time (so no tree ever spans more than
+/// one record).
+///
+/// The walk decides nothing but "within bounds": every byte it passes is decoded again by
+/// `ciborium` from the exact extent it found (`decode_exact` refuses trailing bytes), and
+/// the typed parser has the last word on structure. Where the two could disagree the walk
+/// errs towards counting: an entry is exempt from the unknown-entry caps only when its key
+/// is a known name of that map **and** its value holds no array or map; anything else is
+/// counted, whatever the typed parser will make of it later.
+///
+/// Not applied to decrypted payloads (`ItemPlain` and the maps inside it). They are
+/// authenticated, so only a holder of the vault key can shape them, and a cap there would
+/// let a newer build's larger item lock this build out of the whole vault. The round-trip
+/// rule of [`MapReader::finish`] does apply to them, because an unknown entry that changes
+/// under this build's own save would make an item differ from its own file.
+mod scan {
+    use super::{
+        MAX_HEADER_LEN, MAX_UNKNOWN_BYTES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_ITEMS,
+        MAX_UNKNOWN_ITEMS_PER_FILE, MIN_RECORD_LEN, VaultError, malformed,
+    };
+
+    /// The plaintext map being walked; decides which keys are known there.
+    #[derive(Clone, Copy)]
+    pub(super) enum Site {
+        Header,
+        Kdf,
+        Slot,
+        Record,
+    }
+
+    /// What the value of a known key is expected to be.
+    #[derive(Clone, Copy)]
+    enum Known {
+        /// A scalar: exempt from the caps when it holds no array or map.
+        Scalar,
+        /// The `kdf` map, walked as its own site.
+        Kdf,
+        /// The `slots` array, each element walked as a slot.
+        Slots,
+    }
+
+    impl Site {
+        /// The context string, the same one the typed parser uses for this map.
+        fn ctx(self) -> &'static str {
+            match self {
+                Site::Header => "header",
+                Site::Kdf => "header.kdf",
+                Site::Slot => "slot",
+                Site::Record => "record",
+            }
+        }
+
+        fn known(self, key: &[u8]) -> Option<Known> {
+            let scalars: &[&str] = match self {
+                Site::Header => match key {
+                    b"kdf" => return Some(Known::Kdf),
+                    b"slots" => return Some(Known::Slots),
+                    _ => &[
+                        "vault_id",
+                        "created_at",
+                        "slots_modified_at",
+                        "slots_device_id",
+                    ],
+                },
+                Site::Kdf => &["alg", "m_cost", "t_cost", "p_cost", "salt"],
+                // For an opaque slot only `id` and `kind` are interpreted; the other three
+                // are named here so that a slot of a known kind costs nothing.
+                Site::Slot => &["id", "kind", "nonce", "wrapped_key", "created_at"],
+                Site::Record => &["t", "id", "modified_at", "nonce", "ct"],
+            };
+            scalars
+                .iter()
+                .any(|name| name.as_bytes() == key)
+                .then_some(Known::Scalar)
+        }
+    }
+
+    /// Why the walk stopped. Turned into a `Malformed` text with the map's context.
+    enum Reject {
+        /// Not well-formed CBOR (or cut short).
+        Syntax,
+        Bytes,
+        Items,
+        Depth,
+        FileItems,
+    }
+
+    impl Reject {
+        fn at(self, ctx: &str) -> VaultError {
+            malformed(match self {
+                Reject::Syntax => format!("{ctx}: invalid CBOR"),
+                Reject::Bytes => {
+                    format!("{ctx}: unknown entries exceed {MAX_UNKNOWN_BYTES} bytes")
+                }
+                Reject::Items => {
+                    format!("{ctx}: unknown entries exceed {MAX_UNKNOWN_ITEMS} items")
+                }
+                Reject::Depth => {
+                    format!("{ctx}: unknown entry nested deeper than {MAX_UNKNOWN_DEPTH}")
+                }
+                Reject::FileItems => format!(
+                    "{ctx}: more than {MAX_UNKNOWN_ITEMS_PER_FILE} items in unknown entries"
+                ),
+            })
+        }
+    }
+
+    enum Head {
+        /// An integer, a simple value or a float: the head is the whole item.
+        Scalar,
+        Bytes(Option<u64>),
+        Text(Option<u64>),
+        Array(Option<u64>),
+        Map(Option<u64>),
+        Tag,
+        Break,
+    }
+
+    /// Items seen in one walk, and whether any of them was an array or a map.
+    #[derive(Default)]
+    struct Count {
+        items: usize,
+        containers: bool,
+    }
+
+    pub(super) struct Scanner<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> Scanner<'a> {
+        pub(super) fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, pos: 0 }
+        }
+
+        pub(super) fn pos(&self) -> usize {
+            self.pos
+        }
+
+        fn take(&mut self, n: u64) -> Result<&'a [u8], Reject> {
+            let n = usize::try_from(n).map_err(|_| Reject::Syntax)?;
+            let end = self.pos.checked_add(n).ok_or(Reject::Syntax)?;
+            let taken = self.bytes.get(self.pos..end).ok_or(Reject::Syntax)?;
+            self.pos = end;
+            Ok(taken)
+        }
+
+        fn head(&mut self) -> Result<Head, Reject> {
+            let first = self.take(1)?[0];
+            let argument = match first & 0x1f {
+                info @ 0..=23 => Some(u64::from(info)),
+                info @ 24..=27 => {
+                    let wide = self.take(1 << (info - 24))?;
+                    Some(wide.iter().fold(0, |n, b| (n << 8) | u64::from(*b)))
+                }
+                31 => None,
+                _ => return Err(Reject::Syntax),
+            };
+            Ok(match (first >> 5, argument) {
+                // For major type 7 the argument bytes just read are the value (a simple
+                // value or a float), so the item is complete either way.
+                (0 | 1 | 7, Some(_)) => Head::Scalar,
+                (2, len) => Head::Bytes(len),
+                (3, len) => Head::Text(len),
+                (4, len) => Head::Array(len),
+                (5, len) => Head::Map(len),
+                (6, Some(_)) => Head::Tag,
+                (7, None) => Head::Break,
+                _ => return Err(Reject::Syntax),
+            })
+        }
+
+        /// Consume a break (`0xff`) if one is next.
+        fn at_break(&mut self) -> Result<bool, Reject> {
+            let next = *self.bytes.get(self.pos).ok_or(Reject::Syntax)?;
+            if next == 0xff {
+                self.pos += 1;
+            }
+            Ok(next == 0xff)
+        }
+
+        /// The body of a byte (`text == false`) or text string whose head was just read.
+        /// An indefinite-length string is a run of chunks of the same type up to a break.
+        /// RFC 8949 wants the chunks definite; `ciborium` also reads an indefinite chunk
+        /// (as a nested run), and the walk follows the decoder, not the RFC, so that it
+        /// refuses nothing the decoder reads. The content is handed to `sink` in order.
+        fn string(
+            &mut self,
+            text: bool,
+            len: Option<u64>,
+            mut sink: impl FnMut(&[u8]),
+        ) -> Result<(), Reject> {
+            if let Some(len) = len {
+                sink(self.take(len)?);
+                return Ok(());
+            }
+            let mut open = 1usize;
+            while open > 0 {
+                if self.at_break()? {
+                    open -= 1;
+                    continue;
+                }
+                match (self.head()?, text) {
+                    (Head::Bytes(Some(len)), false) | (Head::Text(Some(len)), true) => {
+                        sink(self.take(len)?);
+                    }
+                    (Head::Bytes(None), false) | (Head::Text(None), true) => open += 1,
+                    _ => return Err(Reject::Syntax),
+                }
+            }
+            Ok(())
+        }
+
+        /// Walk one data item, counting it and everything in it. `depth` is how many more
+        /// arrays, maps or tags may still open.
+        fn item(&mut self, depth: usize, count: &mut Count) -> Result<(), Reject> {
+            count.items += 1;
+            if count.items > MAX_UNKNOWN_ITEMS {
+                return Err(Reject::Items);
+            }
+            // A tag is a level, but not a container for the exemption of known scalars (a
+            // bignum is a tag over a byte string).
+            let (len, per_element, container) = match self.head()? {
+                Head::Scalar => return Ok(()),
+                Head::Bytes(len) => return self.string(false, len, |_| ()),
+                Head::Text(len) => return self.string(true, len, |_| ()),
+                Head::Break => return Err(Reject::Syntax),
+                Head::Tag => (Some(1), 1, false),
+                Head::Array(len) => (len, 1, true),
+                Head::Map(len) => (len, 2, true),
+            };
+            count.containers |= container;
+            let depth = depth.checked_sub(1).ok_or(Reject::Depth)?;
+            let mut done = 0u64;
+            loop {
+                match len {
+                    Some(len) if done == len => return Ok(()),
+                    None if self.at_break()? => return Ok(()),
+                    _ => {}
+                }
+                for _ in 0..per_element {
+                    self.item(depth, count)?;
+                }
+                done += 1;
+            }
+        }
+
+        /// If the next item is a text string of at most 24 bytes, its content and length
+        /// (the longest known key has 17); the cursor is then past it. Otherwise `None`,
+        /// with the cursor where it was. Chunks of an indefinite-length string are joined,
+        /// as the decoder joins them, so the spelling of a key does not change what it is.
+        fn short_text(&mut self) -> Result<Option<([u8; 24], usize)>, Reject> {
+            let start = self.pos;
+            let Head::Text(len) = self.head()? else {
+                self.pos = start;
+                return Ok(None);
+            };
+            // `used` cannot overflow: every chunk lies inside the file.
+            let (mut buf, mut used) = ([0u8; 24], 0usize);
+            self.string(true, len, |chunk| {
+                let end = used + chunk.len();
+                if let Some(room) = buf.get_mut(used..end) {
+                    room.copy_from_slice(chunk);
+                }
+                used = end;
+            })?;
+            if used > buf.len() {
+                self.pos = start;
+                return Ok(None);
+            }
+            Ok(Some((buf, used)))
+        }
+
+        /// Walk the map of `site` at the cursor, applying the unknown-entry caps to it and
+        /// to the maps of the layout inside it. `file_items` is the running total for
+        /// [`MAX_UNKNOWN_ITEMS_PER_FILE`]. Something that is not a map is counted whole as
+        /// unknown data; the typed parser reports it.
+        pub(super) fn map(&mut self, site: Site, file_items: &mut usize) -> Result<(), VaultError> {
+            let here = |reject: Reject| reject.at(site.ctx());
+            let start = self.pos;
+            let (mut bytes, mut items) = (0usize, 0usize);
+            let mut charge = |from: usize, to: usize, count: &Count| {
+                bytes += to - from;
+                items += count.items;
+                match (bytes > MAX_UNKNOWN_BYTES, items > MAX_UNKNOWN_ITEMS) {
+                    (true, _) => Err(here(Reject::Bytes)),
+                    (_, true) => Err(here(Reject::Items)),
+                    _ => Ok(items),
+                }
+            };
+            let mut unknown_items = 0;
+            let len = match self.head().map_err(here)? {
+                Head::Map(len) => len,
+                _ => {
+                    self.pos = start;
+                    let mut count = Count::default();
+                    self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
+                    let items = charge(start, self.pos, &count)?;
+                    return add_to_file(file_items, items).map_err(here);
+                }
+            };
+            let mut done = 0u64;
+            loop {
+                match len {
+                    Some(len) if done == len => break,
+                    None if self.at_break().map_err(here)? => break,
+                    _ => {}
+                }
+                done += 1;
+                let entry = self.pos;
+                let known = match self.short_text().map_err(here)? {
+                    Some((key, len)) => site.known(&key[..len]),
+                    None => None,
+                };
+                let mut count = Count::default();
+                match known {
+                    Some(Known::Kdf) => self.map(Site::Kdf, file_items)?,
+                    Some(Known::Slots) => self.slots(file_items)?,
+                    Some(Known::Scalar) => {
+                        self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
+                        if count.containers {
+                            count.items += 1; // the key
+                            unknown_items = charge(entry, self.pos, &count)?;
+                        }
+                    }
+                    None => {
+                        self.pos = entry;
+                        self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
+                        self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
+                        unknown_items = charge(entry, self.pos, &count)?;
+                    }
+                }
+            }
+            add_to_file(file_items, unknown_items).map_err(here)
+        }
+
+        /// The value of `slots`: each element that is a map is walked as a slot. Elements
+        /// that are not maps (the typed parser refuses them) are counted together as
+        /// unknown data of the array, so a `slots` array of a million integers is not a
+        /// way around the caps. Something that is not an array is counted whole.
+        fn slots(&mut self, file_items: &mut usize) -> Result<(), VaultError> {
+            let start = self.pos;
+            let here = |reject: Reject| reject.at(Site::Slot.ctx());
+            let Head::Array(len) = self.head().map_err(here)? else {
+                self.pos = start;
+                return self.map(Site::Slot, file_items);
+            };
+            let mut strays = Count::default();
+            let mut done = 0u64;
+            loop {
+                match len {
+                    Some(len) if done == len => break,
+                    None if self.at_break().map_err(here)? => break,
+                    _ => {}
+                }
+                done += 1;
+                if self.bytes.get(self.pos).is_some_and(|b| b >> 5 == 5) {
+                    self.map(Site::Slot, file_items)?;
+                } else {
+                    let from = self.pos;
+                    self.item(MAX_UNKNOWN_DEPTH, &mut strays).map_err(here)?;
+                    if self.pos - from > MAX_UNKNOWN_BYTES {
+                        return Err(here(Reject::Bytes));
+                    }
+                }
+            }
+            add_to_file(file_items, strays.items).map_err(here)
+        }
+
+        /// The head of the body: a definite-length array whose declared record count fits
+        /// the bytes that follow ([`MIN_RECORD_LEN`]). Returns the count; the cursor is at
+        /// the first record.
+        pub(super) fn body_head(&mut self) -> Result<u64, VaultError> {
+            let records = match self.head() {
+                Ok(Head::Array(Some(records))) => records,
+                Ok(Head::Array(None)) => {
+                    return Err(malformed("body: indefinite-length array"));
+                }
+                Ok(_) => return Err(malformed("body: expected array")),
+                Err(reject) => return Err(reject.at("body")),
+            };
+            let room = (self.bytes.len() - self.pos) as u64;
+            if records > room / MIN_RECORD_LEN as u64 {
+                return Err(malformed(format!(
+                    "body: {records} records declared in {room} bytes"
+                )));
+            }
+            Ok(records)
+        }
+    }
+
+    fn add_to_file(file_items: &mut usize, items: usize) -> Result<(), Reject> {
+        *file_items = file_items.saturating_add(items);
+        if *file_items > MAX_UNKNOWN_ITEMS_PER_FILE {
+            return Err(Reject::FileItems);
+        }
+        Ok(())
+    }
+
+    /// The bounds on a header: its length, a definite-length map at the top, and the
+    /// unknown-entry caps on it, its `kdf` map and its slots.
+    pub(super) fn header(bytes: &[u8], file_items: &mut usize) -> Result<(), VaultError> {
+        if bytes.len() > MAX_HEADER_LEN {
+            return Err(malformed(format!(
+                "header: {} bytes, more than the {MAX_HEADER_LEN} this build reads",
+                bytes.len()
+            )));
+        }
+        if bytes.first() == Some(&0xbf) {
+            return Err(malformed("header: indefinite-length map"));
+        }
+        Scanner::new(bytes).map(Site::Header, file_items)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Header
 // ---------------------------------------------------------------------------------------------
 
@@ -575,7 +1199,7 @@ impl KeySlot {
             nonce,
             wrapped_key,
             created_at,
-            extras: m.finish(),
+            extras: m.finish()?,
         })
     }
 }
@@ -716,7 +1340,7 @@ impl Slot {
             None => Ok(Slot::Opaque(OpaqueSlot {
                 id,
                 kind: kind_str,
-                extras: m.finish(),
+                extras: m.finish()?,
             })),
         }
     }
@@ -867,7 +1491,10 @@ impl Header {
         let mut k = MapReader::new("header.kdf", m.required("kdf")?)?;
         let alg = as_text(k.required("alg")?, "kdf.alg")?;
         if alg != KDF_ALG_ARGON2ID {
-            return Err(malformed(format!("kdf.alg: unsupported algorithm {alg:?}")));
+            return Err(malformed(format!(
+                "kdf.alg: unsupported algorithm {}",
+                quoted(&alg)
+            )));
         }
         let kdf = KdfParams {
             m_cost_kib: as_u32(k.required("m_cost")?, "kdf.m_cost")?,
@@ -876,7 +1503,7 @@ impl Header {
             salt: as_fixed::<32>(k.required("salt")?, "kdf.salt")?,
         };
         kdf.validate()?;
-        let kdf_extras = k.finish();
+        let kdf_extras = k.finish()?;
 
         let slots = as_array(m.required("slots")?, "header.slots")?
             .into_iter()
@@ -912,12 +1539,26 @@ impl Header {
             slots,
             slots_modified_at,
             slots_device_id,
-            extras: m.finish(),
+            extras: m.finish()?,
         })
     }
 
-    /// Parse header bytes (the CBOR map only); see [`Header::from_value`].
+    /// Parse header bytes (the CBOR map only); see [`Header::from_value`]. The bounds of
+    /// the pre-scan apply first: [`MAX_HEADER_LEN`], a definite-length map, and the
+    /// unknown-entry caps ([`MAX_UNKNOWN_BYTES`], [`MAX_UNKNOWN_ITEMS`],
+    /// [`MAX_UNKNOWN_DEPTH`]) on the header, its `kdf` map and each slot.
     pub fn from_bytes(bytes: &[u8], format_version: u16) -> Result<Self, VaultError> {
+        Self::from_bytes_bounded(bytes, format_version, &mut 0)
+    }
+
+    /// [`Header::from_bytes`] as part of a file: `file_items` carries the count for
+    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] on into the body.
+    fn from_bytes_bounded(
+        bytes: &[u8],
+        format_version: u16,
+        file_items: &mut usize,
+    ) -> Result<Self, VaultError> {
+        scan::header(bytes, file_items)?;
         Self::from_value(decode_exact(bytes, "header")?, format_version)
     }
 }
@@ -966,7 +1607,7 @@ impl ItemRecord {
             modified_at,
             nonce,
             ct,
-            extras: m.finish(),
+            extras: m.finish()?,
         })
     }
 }
@@ -1000,7 +1641,7 @@ impl ManifestRecord {
         Ok(Self {
             nonce,
             ct,
-            extras: m.finish(),
+            extras: m.finish()?,
         })
     }
 }
@@ -1019,7 +1660,8 @@ impl Record {
             RECORD_ITEM => ItemRecord::from_reader(m).map(Record::Item),
             RECORD_MANIFEST => ManifestRecord::from_reader(m).map(Record::Manifest),
             other => Err(malformed(format!(
-                "record.t: unknown record type {other:?}"
+                "record.t: unknown record type {}",
+                quoted(&other)
             ))),
         }
     }
@@ -1038,6 +1680,16 @@ impl VaultFile {
     /// Parse the whole file layout (01 §1). Rejects bad magic, newer versions, a `header_len`
     /// past EOF, trailing bytes after the body array, a body without a manifest, and a manifest
     /// that is not the last record.
+    ///
+    /// Nothing here uses a key, so what a file can make this function allocate is bounded
+    /// before it is decoded (the pre-scan above this section; security review 2026-11-28
+    /// L-28): a header longer than [`MAX_HEADER_LEN`], an indefinite-length header map or
+    /// body array (no build of this project wrote one), a body that declares more records
+    /// than [`MIN_RECORD_LEN`] allows for its length, and unknown entries past
+    /// [`MAX_UNKNOWN_BYTES`], [`MAX_UNKNOWN_ITEMS`] or [`MAX_UNKNOWN_DEPTH`] in one map or
+    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] in all are `Malformed`. The body is then decoded one
+    /// record at a time, so the transient value tree never spans more than a record and
+    /// the peak stays near the size of the file.
     pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
         if bytes.len() < MAGIC.len() {
             return Err(VaultError::Truncated);
@@ -1059,27 +1711,52 @@ impl VaultFile {
         if body_start > bytes.len() {
             return Err(VaultError::Truncated);
         }
-        let header = Header::from_bytes(&bytes[PREFIX_LEN..body_start], version)?;
+        let mut unknown_items = 0;
+        let header = Header::from_bytes_bounded(
+            &bytes[PREFIX_LEN..body_start],
+            version,
+            &mut unknown_items,
+        )?;
 
-        let body = as_array(decode_exact(&bytes[body_start..], "body")?, "body")?;
-        let mut records = body
-            .into_iter()
-            .map(Record::from_value)
-            .collect::<Result<Vec<_>, _>>()?;
-        let manifest = match records.pop() {
-            Some(Record::Manifest(m)) => m,
-            Some(Record::Item(_)) => {
-                return Err(malformed("body: last record is not the manifest"));
+        let body = &bytes[body_start..];
+        let mut scanner = scan::Scanner::new(body);
+        let declared = scanner.body_head()?;
+        // Sized once: `declared` is at most `body.len() / MIN_RECORD_LEN`, so this is
+        // bounded by the file (about 1.5 times the body at worst) and never regrown.
+        let mut items = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+        // The last manifest record seen, whether it was the last record so far, and
+        // whether there was more than one.
+        let (mut manifest, mut manifest_last, mut manifests) = (None, false, 0usize);
+        for _ in 0..declared {
+            let start = scanner.pos();
+            scanner.map(scan::Site::Record, &mut unknown_items)?;
+            let record = decode_exact(&body[start..scanner.pos()], "body")?;
+            match Record::from_value(record)? {
+                Record::Item(item) => {
+                    items.push(item);
+                    manifest_last = false;
+                }
+                Record::Manifest(m) => {
+                    manifest = Some(m);
+                    manifest_last = true;
+                    manifests += 1;
+                }
             }
-            None => return Err(malformed("body: empty, manifest missing")),
+        }
+        if scanner.pos() != body.len() {
+            return Err(malformed(format!(
+                "body: {} trailing bytes after CBOR item",
+                body.len() - scanner.pos()
+            )));
+        }
+        let manifest = match manifest {
+            Some(m) if manifest_last && manifests == 1 => m,
+            Some(_) if manifest_last => {
+                return Err(malformed("body: manifest must be the last record"));
+            }
+            _ if declared == 0 => return Err(malformed("body: empty, manifest missing")),
+            _ => return Err(malformed("body: last record is not the manifest")),
         };
-        let items = records
-            .into_iter()
-            .map(|r| match r {
-                Record::Item(i) => Ok(i),
-                Record::Manifest(_) => Err(malformed("body: manifest must be the last record")),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             header,
             items,
@@ -1132,7 +1809,7 @@ fn attachment_to_value(a: &AttachmentRef) -> Value {
 /// [`validate_ref`]: `size` is at most `MAX_ATTACHMENT_SIZE` and
 /// `len(chunk_nonces) == max(1, ceil(size / chunk_size))`.
 fn attachment_from_value(value: Value) -> Result<AttachmentRef, VaultError> {
-    let mut m = MapReader::new("attachment", value)?;
+    let mut m = MapReader::sealed("attachment", value)?;
     let id = as_uuid(m.required("id")?, "attachment.id")?;
     let name = as_text(m.required("name")?, "attachment.name")?;
     let size = as_u64(m.required("size")?, "attachment.size")?;
@@ -1149,7 +1826,7 @@ fn attachment_from_value(value: Value) -> Result<AttachmentRef, VaultError> {
         key,
         chunk_nonces,
         added_at,
-        extras: m.finish(),
+        extras: m.finish()?,
     };
     validate_ref(&r).map_err(|e| malformed(format!("attachment {id}: {e}")))?;
     Ok(r)
@@ -1163,7 +1840,7 @@ fn attachment_tombstone_to_value(t: &AttachmentTombstone) -> Value {
 }
 
 fn attachment_tombstone_from_value(value: Value) -> Result<AttachmentTombstone, VaultError> {
-    let mut m = MapReader::new("removed_attachment", value)?;
+    let mut m = MapReader::sealed("removed_attachment", value)?;
     let id = as_uuid(m.required("id")?, "removed_attachment.id")?;
     let removed_at = as_u64(m.required("removed_at")?, "removed_attachment.removed_at")?;
     // No extras slot (like HistoryEntry); unknown keys here are dropped.
@@ -1184,7 +1861,7 @@ pub(crate) fn icon_to_value(i: &ItemIcon) -> Value {
 /// text `kind` and `value`; `color` may be absent or null, otherwise text. Anything else is
 /// `Malformed`, which fails the whole unlock like any other malformed item payload.
 fn icon_from_value(value: Value) -> Result<ItemIcon, VaultError> {
-    let mut m = MapReader::new("icon", value)?;
+    let mut m = MapReader::sealed("icon", value)?;
     let kind = as_text(m.required("kind")?, "icon.kind")?;
     let value = as_text(m.required("value")?, "icon.value")?;
     let color = opt_text(m.take("color"), "icon.color")?;
@@ -1192,7 +1869,7 @@ fn icon_from_value(value: Value) -> Result<ItemIcon, VaultError> {
         kind,
         value,
         color,
-        extras: m.finish(),
+        extras: m.finish()?,
     })
 }
 
@@ -1233,7 +1910,7 @@ pub(crate) fn canonical_bytes(v: Value) -> Vec<u8> {
 /// derives it, see [`decode_item_plain`]. A version 2 field without an `id`, and a
 /// present-but-not-16-bytes `id` under any version, is `Malformed`.
 fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), VaultError> {
-    let mut m = MapReader::new("field", value)?;
+    let mut m = MapReader::sealed("field", value)?;
     let id = match m.take("id") {
         Some(v) => Some(as_uuid(v, "field.id")?),
         None if format_version >= 2 => {
@@ -1262,7 +1939,7 @@ fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), 
             modified_at,
             section,
             icon,
-            extras: m.finish(),
+            extras: m.finish()?,
         },
         id.is_some(),
     ))
@@ -1314,7 +1991,7 @@ fn history_to_value(h: &HistoryEntry) -> Value {
 }
 
 fn history_from_value(value: Value) -> Result<HistoryEntry, VaultError> {
-    let mut m = MapReader::new("history", value)?;
+    let mut m = MapReader::sealed("history", value)?;
     let value = SecretString::new(as_text(m.required("value")?, "history.value")?);
     let replaced_at = as_u64(m.required("replaced_at")?, "history.replaced_at")?;
     // Optional (format version 2): missing or null is "unknown field"; anything else must
@@ -1339,7 +2016,7 @@ fn field_tombstone_to_value(t: &FieldTombstone) -> Value {
 }
 
 fn field_tombstone_from_value(value: Value) -> Result<FieldTombstone, VaultError> {
-    let mut m = MapReader::new("removed_field", value)?;
+    let mut m = MapReader::sealed("removed_field", value)?;
     let id = as_uuid(m.required("id")?, "removed_field.id")?;
     let removed_at = as_u64(m.required("removed_at")?, "removed_field.removed_at")?;
     // No extras slot (like AttachmentTombstone); unknown keys here are dropped.
@@ -1454,7 +2131,7 @@ pub fn decode_item_plain(
     format_version: u16,
 ) -> Result<Item, VaultError> {
     // NOTE: same limitation as `encode_item_plain`: the decoded `Value` tree is not zeroized.
-    let mut m = MapReader::new("item", decode_exact(plain, "item")?)?;
+    let mut m = MapReader::sealed("item", decode_exact(plain, "item")?)?;
     // `kind` is deliberately not taken: since 2026-10-30 it is an unknown key that stays in
     // `extras` (whatever its CBOR type) and round-trips verbatim.
     let title = as_text(m.required("title")?, "item.title")?;
@@ -1544,7 +2221,7 @@ pub fn decode_item_plain(
         removed_history,
         removed_fields,
         modified_at,
-        extras: m.finish(),
+        extras: m.finish()?,
     })
 }
 
@@ -1675,6 +2352,289 @@ mod tests {
             ["kdf", "kind", "tags", "slots", "vault_id", "created_at"]
         );
         assert!(is_canonical(&Value::Map(sorted)));
+    }
+
+    /// L-26: "duplicate" is decided on the key as the writer emits it. Two map-valued keys
+    /// with the same entries in another order are one key; so are they wrapped in an array
+    /// or a tag. Different content stays different, and a scalar is compared as encoded.
+    #[test]
+    fn duplicate_keys_are_compared_in_canonical_form() {
+        let int = |n: i64| Value::Integer(n.into());
+        let ab = Value::Map(vec![(text("a"), int(1)), (text("b"), int(2))]);
+        let ba = Value::Map(vec![(text("b"), int(2)), (text("a"), int(1))]);
+        assert_ne!(encode(&ab), encode(&ba), "different bytes as written");
+        assert_eq!(written_key_bytes(&ab), written_key_bytes(&ba));
+        let wrap: [fn(Value) -> Value; 3] = [
+            |v| v,
+            |v| Value::Array(vec![v]),
+            |v| Value::Tag(42, Box::new(v)),
+        ];
+        for w in wrap {
+            let dup = Value::Map(vec![(w(ab.clone()), int(1)), (w(ba.clone()), int(2))]);
+            for reader in [MapReader::new, MapReader::sealed] {
+                let Err(VaultError::Malformed(msg)) = reader("x", dup.clone()).map(|_| ()) else {
+                    panic!("accepted two keys the writer would emit as one");
+                };
+                assert!(msg.starts_with("x: duplicate map key"), "{msg}");
+            }
+            // What the writer makes of an accepted map is accepted again.
+            let other = Value::Map(vec![(text("a"), int(1)), (text("b"), int(3))]);
+            let ok = Value::Map(vec![(w(ba.clone()), int(1)), (w(other), int(2))]);
+            assert!(MapReader::new("x", ok.clone()).is_ok());
+            let rewritten = decode_exact(&encode(&canonicalize(ok)), "x").unwrap();
+            assert!(MapReader::new("x", rewritten).is_ok());
+        }
+        // Not the same key: the map, the array holding it, the tagged one; 1 and "1".
+        let distinct = Value::Map(vec![
+            (ab.clone(), int(1)),
+            (Value::Array(vec![ba.clone()]), int(2)),
+            (Value::Tag(42, Box::new(ba)), int(3)),
+            (int(1), int(4)),
+            (text("1"), int(5)),
+        ]);
+        assert!(MapReader::new("x", distinct).is_ok());
+    }
+
+    /// The pre-scan must find the same extent for every item as the decoder does, in every
+    /// spelling: head widths, floats, simple values, definite and indefinite strings,
+    /// arrays and maps, tags. One trailing byte after each item shows where each stops.
+    #[test]
+    fn the_pre_scan_reads_the_same_extents_as_the_decoder() {
+        use super::scan::Scanner;
+        let valid: &[&[u8]] = &[
+            &[0x00],
+            &[0x17],
+            &[0x18, 0x18],
+            &[0x19, 0x01, 0x00],
+            &[0x1a, 0x00, 0x01, 0x00, 0x00],
+            &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0],
+            &[0x20],
+            &[0x38, 0xff],
+            &[0x3b, 0, 0, 0, 0, 0, 0, 0, 9],
+            &[0xf4],
+            &[0xf5],
+            &[0xf6],
+            &[0xf9, 0x3e, 0x00],
+            &[0xfa, 0x3f, 0xc0, 0x00, 0x00],
+            &[0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0],
+            &[0xfb, 0x7f, 0xf8, 0, 0, 0, 0, 0, 1],
+            &[0x40],
+            &[0x45, 1, 2, 3, 4, 5],
+            &[0x58, 0x02, 9, 9],
+            &[0x5f, 0xff],
+            &[0x5f, 0x41, 0x01, 0x40, 0x42, 2, 3, 0xff],
+            // Not RFC 8949 (a chunk must be definite), but the decoder reads it.
+            &[0x5f, 0x5f, 0xff, 0x41, 0x07, 0xff],
+            &[0x7f, 0x7f, 0x61, b'a', 0xff, 0xff],
+            &[0x60],
+            &[0x63, b'a', b'b', b'c'],
+            &[0x7f, 0x61, b'a', 0x60, 0x62, b'b', b'c', 0xff],
+            &[0x80],
+            &[0x83, 0x01, 0x60, 0x80],
+            &[0x9f, 0xff],
+            &[0x9f, 0x01, 0x9f, 0x02, 0xff, 0xff],
+            &[0x98, 0x01, 0x00],
+            &[0xa0],
+            &[0xa2, 0x01, 0x02, 0x61, b'k', 0xa0],
+            &[0xbf, 0xff],
+            &[0xbf, 0x01, 0x02, 0x7f, 0x61, b'k', 0xff, 0x9f, 0xff, 0xff],
+            &[0xc2, 0x41, 0x00],
+            &[0xc2, 0x5f, 0x41, 0x00, 0xff],
+            &[0xc3, 0x49, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0xd8, 0x2a, 0x00],
+            &[0xd8, 0x2a, 0xc2, 0x80],
+            &[0xdb, 0, 0, 0, 0, 0, 0, 0, 42, 0x61, b'x'],
+        ];
+        for item in valid {
+            let mut bytes = item.to_vec();
+            bytes.push(0x00);
+            let mut reader: &[u8] = &bytes;
+            let decoded: Result<Value, _> = ciborium::from_reader(&mut reader);
+            assert!(decoded.is_ok(), "{item:02x?}: {:?}", decoded.err());
+            assert_eq!(reader.len(), 1, "{item:02x?}: the decoder's extent");
+            // An unknown key of a one-entry map: the walk must stop where the map ends.
+            let mut map = vec![0xa1];
+            map.extend_from_slice(item);
+            map.extend_from_slice(&[0xf6, 0x00]);
+            let mut scanner = Scanner::new(&map);
+            scanner.map(scan::Site::Header, &mut 0).unwrap();
+            assert_eq!(
+                scanner.pos(),
+                map.len() - 1,
+                "{item:02x?}: the walk's extent"
+            );
+            // And as the value of a known key.
+            let mut map = vec![0xa1, 0x62, b'c', b't'];
+            map.extend_from_slice(item);
+            map.push(0x00);
+            let mut scanner = Scanner::new(&map);
+            scanner.map(scan::Site::Record, &mut 0).unwrap();
+            assert_eq!(scanner.pos(), map.len() - 1, "{item:02x?}: known key");
+        }
+        // Not well-formed for either: reserved head values, a stray break, chunks of the
+        // wrong type, a string or container cut short.
+        let invalid: &[&[u8]] = &[
+            &[0x1c],
+            &[0x1f],
+            &[0x3f],
+            &[0xdf, 0x00],
+            &[0xfc],
+            &[0xff],
+            &[0x5f, 0x61, b'a', 0xff],
+            &[0x7f, 0x41, 0x01, 0xff],
+            &[0x5f, 0x5f, 0xff],
+            &[0x9f, 0x01],
+            &[0xbf, 0x01, 0xff],
+            &[0x82, 0x01],
+            &[0x45, 1, 2],
+            &[0x1b, 0, 0],
+        ];
+        for item in invalid {
+            let decoded: Result<Value, _> = ciborium::from_reader(*item);
+            assert!(decoded.is_err(), "{item:02x?}: the decoder accepts");
+            let mut map = vec![0xa1];
+            map.extend_from_slice(item);
+            map.push(0xf6);
+            let refused = Scanner::new(&map).map(scan::Site::Header, &mut 0);
+            assert_eq!(
+                refused.unwrap_err(),
+                malformed("header: invalid CBOR"),
+                "{item:02x?}"
+            );
+        }
+    }
+
+    /// Review 2026-11-29: an unknown entry must read back, after this build writes it, as
+    /// something this build writes identically. `ciborium` hands back `Tag(2, Bytes)` for
+    /// a bignum over an indefinite-length byte string, writes it definite, and reads that
+    /// as an integer: such an entry is `Malformed`, as a key, as a value, at any depth,
+    /// in a plaintext map and in a decrypted one, and the message names no entry.
+    #[test]
+    fn an_unknown_entry_that_changes_under_a_rewrite_is_malformed() {
+        let int = |n: i64| Value::Integer(n.into());
+        let big = |tag: u64, data: &[u8]| Value::Tag(tag, Box::new(bytes(data)));
+        // What the decoder yields for `c2 5f 41 00 ff`, and what our writer makes of it.
+        let from_file = decode_exact(&[0xc2, 0x5f, 0x41, 0x00, 0xff], "x").unwrap();
+        assert_eq!(from_file, big(2, &[0]));
+        assert_eq!(encode(&from_file), [0xc2, 0x41, 0x00]);
+        assert_eq!(decode_exact(&[0xc2, 0x41, 0x00], "x").unwrap(), int(0));
+
+        let stable: [Value; 6] = [
+            int(0),
+            text("a"),
+            Value::Float(f64::NAN),
+            // Past 16 bytes the decoder keeps the tag whatever the string's form.
+            big(2, &[1; 17]),
+            // 65 bits, no leading zero: a bignum both ways.
+            big(2, &[1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            Value::Map(vec![(int(2), int(1)), (int(1), Value::Array(vec![]))]),
+        ];
+        for v in &stable {
+            assert!(survives_rewrite(&[(v.clone(), v.clone())]), "{v:?}");
+        }
+        let unstable: [Value; 5] = [
+            big(2, &[0]),
+            big(3, &[7]),
+            // Leading zero: stripped once the string is definite.
+            big(2, &[0, 1, 0, 0, 0, 0, 0, 0, 0, 0]),
+            // Sixteen bytes under tag 3: our own output does not even decode.
+            big(3, &[0xff; 16]),
+            // The same at depth: under a map inside an array.
+            Value::Array(vec![Value::Map(vec![(text("k"), big(2, &[5]))])]),
+        ];
+        for v in &unstable {
+            assert!(!survives_rewrite(&[(v.clone(), Value::Null)]), "key {v:?}");
+            assert!(!survives_rewrite(&[(text("x"), v.clone())]), "value {v:?}");
+            for reader in [MapReader::new, MapReader::sealed] {
+                let map = Value::Map(vec![(text("known"), int(1)), (text("x"), v.clone())]);
+                let mut m = reader("ctx", map).expect("no duplicate here");
+                assert_eq!(m.take("known"), Some(int(1)));
+                assert_eq!(
+                    m.finish().unwrap_err(),
+                    malformed("ctx: an unknown key or value does not read back as written")
+                );
+            }
+        }
+        // Only what is preserved is tested: the same value under a known key is the
+        // typed parser's business, and a map without leftovers costs nothing.
+        let mut m = MapReader::new("ctx", Value::Map(vec![(text("known"), big(2, &[0]))])).unwrap();
+        assert_eq!(m.take("known"), Some(big(2, &[0])));
+        assert_eq!(m.finish().unwrap(), Vec::new());
+
+        // The review's pair, as bytes: `{0: null, bignum(0) over an indefinite string: null}`.
+        let pair = [0xa2, 0x00, 0xf6, 0xc2, 0x5f, 0x41, 0x00, 0xff, 0xf6];
+        let m = MapReader::new("header", decode_exact(&pair, "header").unwrap()).unwrap();
+        assert!(matches!(m.finish(), Err(VaultError::Malformed(_))));
+    }
+
+    /// I-17: a value from the file is quoted at most `MAX_QUOTED_CHARS` characters long,
+    /// debug-escaped, with `…` when cut; the formatter is stopped, not run to the end.
+    #[test]
+    fn quoted_values_are_bounded_and_escaped() {
+        assert_eq!(MAX_QUOTED_CHARS, 64);
+        assert_eq!(quoted(&"argon2i"), "\"argon2i\"");
+        // The quotes count: 62 characters fit whole, 63 are cut.
+        let fits = "k".repeat(MAX_QUOTED_CHARS - 2);
+        assert_eq!(quoted(&fits), format!("{fits:?}"));
+        let cut = quoted(&"k".repeat(MAX_QUOTED_CHARS - 1));
+        assert_eq!(cut.chars().count(), MAX_QUOTED_CHARS + 1);
+        assert!(cut.ends_with('\u{2026}') && cut.starts_with("\"kkk"));
+        // Multi-byte characters are counted as characters and never split.
+        let wide = quoted(&"\u{1F511}".repeat(500));
+        assert_eq!(wide.chars().count(), MAX_QUOTED_CHARS + 1);
+        // Control and format characters arrive escaped, never raw.
+        let hostile = quoted(&"a\n\u{1b}[31m\u{202e}\u{0}z");
+        assert_eq!(hostile, r#""a\n\u{1b}[31m\u{202e}\0z""#);
+        // A huge CBOR value as a key: megabytes in, one line out.
+        let big = Value::Map(
+            (0..50_000)
+                .map(|i| (Value::Integer(i.into()), Value::Bytes(vec![0xEE; 32])))
+                .collect(),
+        );
+        let dup = Value::Map(vec![(big.clone(), Value::Null), (big, Value::Null)]);
+        let Err(VaultError::Malformed(msg)) = MapReader::new("header", dup).map(|_| ()) else {
+            panic!("duplicate accepted");
+        };
+        assert!(msg.starts_with("header: duplicate map key Map([(Integer("));
+        assert_eq!(
+            msg.chars().count(),
+            "header: duplicate map key ".len() + MAX_QUOTED_CHARS + 1
+        );
+    }
+
+    /// A `Malformed` text never carries decrypted content: a duplicate key inside an item
+    /// payload (or any map inside it) is reported without the key.
+    #[test]
+    fn a_duplicate_key_in_a_decrypted_map_is_not_quoted() {
+        let secret = "hunter2-do-not-print";
+        let dup = |known: Vec<(Value, Value)>| {
+            let mut entries = known;
+            entries.push((text(secret), Value::Null));
+            entries.push((text(secret), Value::Null));
+            Value::Map(entries)
+        };
+        let id = Uuid::from_u128(7);
+        let plain = encode(&dup(Vec::new()));
+        let err = decode_item_plain(&plain, id, 1, FORMAT_VERSION).unwrap_err();
+        assert_eq!(err, malformed("item: duplicate map key"));
+        type Decode = fn(Value) -> Result<(), VaultError>;
+        let inner: [(&str, Decode); 6] = [
+            ("field", |v| field_from_value(v, FORMAT_VERSION).map(|_| ())),
+            ("history", |v| history_from_value(v).map(|_| ())),
+            ("attachment", |v| attachment_from_value(v).map(|_| ())),
+            ("icon", |v| icon_from_value(v).map(|_| ())),
+            ("removed_field", |v| {
+                field_tombstone_from_value(v).map(|_| ())
+            }),
+            ("removed_attachment", |v| {
+                attachment_tombstone_from_value(v).map(|_| ())
+            }),
+        ];
+        for (ctx, decode) in inner {
+            let err = decode(dup(Vec::new())).unwrap_err();
+            assert_eq!(err, malformed(format!("{ctx}: duplicate map key")));
+            assert!(!err.to_string().contains(secret));
+        }
     }
 
     #[test]
