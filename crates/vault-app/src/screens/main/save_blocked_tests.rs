@@ -481,6 +481,81 @@ fn other_unsafe_entries_raise_no_repair_strip(cx: &mut TestAppContext) {
     }
 }
 
+/// The strip for `SaveBlocked::ForeignVault` (owner decision 2026-11-30, option A).
+const REPLACED_OR_ALTERED: &str = "Not saving: the vault file on disk was replaced or altered \
+                                   since Vault last opened it. A backup may hold a good copy.";
+
+/// An edited vault id while locked, after a verified unlock in this session: the next
+/// unlock opens the copy this session verified, the strip says the file was replaced or
+/// altered and offers "Show backups", items stay readable, and nothing is written over
+/// the file, even after an edit.
+#[gpui::test]
+fn edited_vault_id_ends_on_the_replaced_or_altered_strip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    let items = state.read_with(&vcx, |s, _| {
+        s.vault.as_ref().unwrap().vault().unwrap().items().count()
+    });
+    assert!(items > 0);
+    state.update(&mut vcx, |s, cx| s.lock(cx));
+    vcx.run_until_parked();
+    let file = pkg.join(vault_sync::VAULT_FILE_NAME);
+    let mut bytes = std::fs::read(&file).unwrap();
+    let id = *vault_core::LockedVault::parse(&bytes)
+        .unwrap()
+        .header()
+        .vault_id
+        .as_bytes();
+    let at = bytes
+        .windows(16)
+        .position(|w| w == id)
+        .expect("vault id in the header");
+    bytes[at + 8] ^= 0x01;
+    std::fs::write(&file, &bytes).unwrap();
+
+    state.update(&mut vcx, |s, cx| {
+        s.unlock(vault_core::SecretString::new(super::tests::PW.into()), cx)
+    });
+    vcx.run_until_parked();
+    state.update(&mut vcx, |s, cx| s.tick(0.0, cx));
+    frame(&mut vcx);
+    state.read_with(&vcx, |s, _| {
+        assert!(!s.locked, "{:?}", s.error);
+        let notice = s.save_blocked().expect("strip state");
+        assert_eq!(notice.message.as_ref(), REPLACED_OR_ALTERED);
+        assert!(notice.offers_backups && !notice.offers_repair && !notice.offers_trash);
+        assert_eq!(
+            s.sync_status,
+            crate::state::SyncStatus::Error(REPLACED_OR_ALTERED.into()),
+            "the status line mirrors it"
+        );
+        let vault = s.vault.as_ref().unwrap().vault().expect("readable");
+        assert_eq!(vault.items().count(), items);
+    });
+    assert!(vcx.debug_bounds(BANNER).is_some());
+    let link = bounds("save-blocked-show-backups", &mut vcx);
+    assert!(bounds(BANNER, &mut vcx).contains(&link.center()));
+
+    // An edit and a save attempt still write nothing.
+    state.update(&mut vcx, |s, cx| {
+        s.toggle_favorite(cx);
+        let result = s.vault.as_mut().unwrap().save();
+        assert!(result.is_err(), "{result:?}");
+        s.finish_autosave_for_test(result, cx);
+    });
+    frame(&mut vcx);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes, "file untouched");
+    assert!(vcx.debug_bounds(BANNER).is_some());
+
+    // "Show backups" opens Settings on the Sync & Backup tab.
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    frame(&mut vcx);
+    state.read_with(&vcx, |s, _| {
+        assert!(s.settings_open && s.settings_tab == crate::state::SYNC_TAB);
+    });
+}
+
 // L-37: the stale-file strip.
 
 const STALE: &str = "stale-banner";

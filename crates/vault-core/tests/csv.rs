@@ -411,3 +411,17 @@ fn an_otpauth_cell_in_a_url_column_is_masked_but_notes_are_not() {
     assert_eq!(items[0].field("url").unwrap().kind, FieldKind::Password);
     assert_eq!(items[0].field("notes").unwrap().kind, FieldKind::Notes);
 }
+
+/// Bug hunt 2026-11-30: the column cap is exact in the header row too.
+#[test]
+fn csv_column_cap_is_exact_in_the_header_row() {
+    let head = "title,username,password,url,notes,totp";
+    let extra = |n: usize| ",x".repeat(n - 6);
+    let ok = format!("{head}{}\nt\n", extra(1_000));
+    assert!(import_csv(ok.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1).is_ok());
+    let over = format!("{head}{}\nt\n", extra(1_001));
+    assert!(matches!(
+        import_csv(over.as_bytes(), &CsvMapping::default(), Uuid::nil(), 1),
+        Err(ImportError::TooLarge(m)) if m == "a CSV row has more than 1000 columns"
+    ));
+}

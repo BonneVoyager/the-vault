@@ -17,7 +17,9 @@ use std::time::SystemTime;
 
 use gpui::{Context, SharedString};
 use vault_core::{Item, SecretString};
-use vault_sync::{BackupInfo, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault};
+use vault_sync::{
+    BackupInfo, BackupState, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault,
+};
 
 use super::local::{self, LocalSession};
 use super::{
@@ -56,6 +58,9 @@ pub struct SyncUi {
     pub key_rotated: bool,
     /// Newest first, as `SyncedVault::backups` returns them.
     pub backups: Vec<BackupInfo>,
+    /// `SyncedVault::backup_state` of each unvalidated entry of `backups` (I-19), by path,
+    /// taken when the list is refreshed (one provider query per entry), never per frame.
+    pub backup_states: std::collections::HashMap<PathBuf, BackupState>,
     pub backups_error: Option<SharedString>,
     /// The list was refused with `UnsafePackageDir` (L-05): `backups_error` holds
     /// [`BACKUPS_NEED_REPAIR`], shown muted rather than as an error.
@@ -142,6 +147,8 @@ pub struct SaveBlockedNotice {
     pub offers_trash: bool,
     /// Offer "Repair": a package entry that must be a folder is not one (L-05).
     pub offers_repair: bool,
+    /// Offer "Show backups": the file on disk was replaced or altered (another vault id).
+    pub offers_backups: bool,
 }
 
 /// Toast on the Merged that follows re-entering the password after a key rotation.
@@ -211,6 +218,7 @@ impl AppState {
             message: message.into(),
             offers_trash: false,
             offers_repair: false,
+            offers_backups: blocked == SaveBlocked::ForeignVault,
         });
     }
 
@@ -234,6 +242,7 @@ impl AppState {
             message: message.clone().into(),
             offers_trash: false,
             offers_repair: true,
+            offers_backups: false,
         });
         message
     }
@@ -440,6 +449,7 @@ impl AppState {
                     message: message.clone().into(),
                     offers_trash: true,
                     offers_repair: false,
+                    offers_backups: false,
                 });
                 Some(message)
             }
@@ -826,8 +836,14 @@ impl AppState {
             self.sync.backups_error = None;
             return;
         };
+        self.sync.backup_states.clear();
         match vault.backups() {
             Ok(list) => {
+                self.sync.backup_states = list
+                    .iter()
+                    .filter(|b| !b.validated)
+                    .map(|b| (b.path.clone(), vault.backup_state(b)))
+                    .collect();
                 self.sync.backups = list;
                 self.sync.backups_error = None;
                 self.sync.backups_truncated = vault.backups_truncated();
@@ -1260,8 +1276,11 @@ fn save_blocked_message(blocked: &SaveBlocked) -> &'static str {
         SaveBlocked::NewerVersion(_) => {
             "Not saving: a newer version of Vault wrote this vault. Update Vault to keep editing."
         }
+        // Another vault put there and this vault's id altered look the same (owner
+        // decision 2026-11-30, option A).
         SaveBlocked::ForeignVault => {
-            "Not saving: the vault file on disk now holds a different vault."
+            "Not saving: the vault file on disk was replaced or altered since Vault last \
+             opened it. A backup may hold a good copy."
         }
         // Placeholder until the UI work for L-02 (unlock once with the password).
         SaveBlocked::PasswordUnlockRequired => {

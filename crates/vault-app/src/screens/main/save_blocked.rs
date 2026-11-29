@@ -66,6 +66,11 @@ fn strips(s: &AppState) -> Vec<Strip> {
                 s.set_filter(Filter::RecentlyDeleted, cx)
             }));
         }
+        if notice.offers_backups {
+            actions.push(("save-blocked-show-backups", SHOW_BACKUPS, |s, cx| {
+                s.show_backups(cx)
+            }));
+        }
         if notice.offers_repair {
             actions.push(("save-blocked-repair", REPAIR, |s, cx| {
                 s.repair_vault_package(cx)

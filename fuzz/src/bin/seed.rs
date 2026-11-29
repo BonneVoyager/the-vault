@@ -20,6 +20,7 @@ fn main() {
     let fixtures = Path::new(&args[1]);
     let corpus = Path::new(&args[2]);
     write_committed_seeds(Path::new(&args[3]));
+    write_repeat_seeds(fixtures, Path::new(&args[3]));
     let inner = corpus.join("inner_payload");
     let pux = corpus.join("import_1pux");
     std::fs::create_dir_all(&inner).unwrap();
@@ -126,6 +127,131 @@ fn sample() -> Value {
         json!({"uuid": "e", "state": "archived", "categoryUuid": "001",
                "details": {}, "overview": {"title": "Old"}}),
     ])
+}
+
+/// End offset of the definite-length CBOR item at `pos` (the fixtures are canonical).
+fn cbor_end(b: &[u8], pos: usize) -> usize {
+    let (major, arg, hlen) = cbor_head(b, pos);
+    let body = pos + hlen;
+    match major {
+        6 => cbor_end(b, body),
+        0 | 1 | 7 => body,
+        2 | 3 => body + arg,
+        4 => (0..arg).fold(body, |p, _| cbor_end(b, p)),
+        5 => (0..2 * arg).fold(body, |p, _| cbor_end(b, p)),
+        _ => unreachable!(),
+    }
+}
+
+/// `(major type, argument, head length)` of the definite head at `pos`.
+fn cbor_head(b: &[u8], pos: usize) -> (u8, usize, usize) {
+    let (major, info) = (b[pos] >> 5, b[pos] & 31);
+    match info {
+        0..=23 => (major, usize::from(info), 1),
+        24 => (major, usize::from(b[pos + 1]), 2),
+        25 => (
+            major,
+            usize::from(u16::from_be_bytes([b[pos + 1], b[pos + 2]])),
+            3,
+        ),
+        26 => (
+            major,
+            u32::from_be_bytes(b[pos + 1..pos + 5].try_into().unwrap()) as usize,
+            5,
+        ),
+        27 if major == 0 || major == 7 => (major, 0, 9),
+        _ => panic!("fixture head not handled"),
+    }
+}
+
+/// Start of the value of text key `key` in the map at `map`.
+fn map_value(b: &[u8], map: usize, key: &str) -> usize {
+    let (major, n, hlen) = cbor_head(b, map);
+    assert_eq!(major, 5);
+    let mut p = map + hlen;
+    for _ in 0..n {
+        let k_end = cbor_end(b, p);
+        if b[p] == 0x60 | key.len() as u8 && &b[p + 1..k_end] == key.as_bytes() {
+            return k_end;
+        }
+        p = cbor_end(b, k_end);
+    }
+    panic!("no key {key}");
+}
+
+/// The map at `map` with one more entry appended: the same known key a second time.
+/// `wide` spells the key as an indefinite-length text string. Returns the new buffer.
+fn repeat_key(b: &[u8], map: usize, key: &str, wide: bool) -> Vec<u8> {
+    let (major, n, hlen) = cbor_head(b, map);
+    assert!(major == 5 && hlen == 1 && n < 23);
+    let end = cbor_end(b, map);
+    let mut out = b[..map].to_vec();
+    out.push(0xa0 | (n as u8 + 1));
+    out.extend_from_slice(&b[map + 1..end]);
+    if wide {
+        out.extend_from_slice(&[0x7f, 0x60 | key.len() as u8]);
+        out.extend_from_slice(key.as_bytes());
+        out.push(0xff);
+    } else {
+        out.push(0x60 | key.len() as u8);
+        out.extend_from_slice(key.as_bytes());
+    }
+    out.push(0x00); // the value is irrelevant: the key is the repeat
+    out.extend_from_slice(&b[end..]);
+    out
+}
+
+/// One file per covered map (header, `kdf`, a slot, an item record, the manifest record),
+/// each with one known key repeated, plus the wide spelling of the key for two of them.
+fn write_repeat_seeds(fixtures: &Path, seeds: &Path) {
+    let base = std::fs::read(fixtures.join("v3-basic.vault")).unwrap();
+    let header_len = u32::from_be_bytes(base[6..10].try_into().unwrap()) as usize;
+    let header = 10;
+    let body = 10 + header_len;
+    let first_record = body + cbor_head(&base, body).2;
+    let mut last_record = first_record;
+    let records = cbor_head(&base, body).1;
+    for _ in 1..records {
+        last_record = cbor_end(&base, last_record);
+    }
+    let in_header = |f: &dyn Fn(&[u8]) -> usize, key: &str, wide: bool| {
+        let at = f(&base);
+        let mut out = repeat_key(&base, at, key, wide);
+        let new_len = (header_len + out.len() - base.len()) as u32;
+        out[6..10].copy_from_slice(&new_len.to_be_bytes());
+        out
+    };
+    let kdf = |b: &[u8]| map_value(b, header, "kdf");
+    let slot = |b: &[u8]| {
+        let slots = map_value(b, header, "slots");
+        slots + cbor_head(b, slots).2
+    };
+    let dir = seeds.join("vault_parse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |name: &str, bytes: Vec<u8>| std::fs::write(dir.join(name), bytes).unwrap();
+    put(
+        "dup-header-vault_id.vault",
+        in_header(&|_| header, "vault_id", false),
+    );
+    put(
+        "dup-header-vault_id-wide.vault",
+        in_header(&|_| header, "vault_id", true),
+    );
+    put("dup-kdf-alg.vault", in_header(&kdf, "alg", false));
+    put("dup-slot-id.vault", in_header(&slot, "id", false));
+    put("dup-slot-id-wide.vault", in_header(&slot, "id", true));
+    put(
+        "dup-record-t.vault",
+        repeat_key(&base, first_record, "t", false),
+    );
+    put(
+        "dup-record-id-wide.vault",
+        repeat_key(&base, first_record, "id", true),
+    );
+    put(
+        "dup-manifest-t.vault",
+        repeat_key(&base, last_record, "t", false),
+    );
 }
 
 /// The committed seeds. Every file is deterministic, so rerunning leaves `git status` clean.

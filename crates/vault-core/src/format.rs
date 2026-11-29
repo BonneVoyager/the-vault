@@ -779,6 +779,25 @@ pub const MIN_RECORD_LEN: usize = 64;
 /// array or map (so a ciphertext of any size is fine, and a known key given a container
 /// is counted). In an opaque slot the names of a key slot's five keys are the known
 /// ones; whatever else the slot carries is preserved and therefore counted.
+///
+/// Two rules keep the exemption from being a way around the caps (bug hunt 2026-11-30,
+/// F1):
+///
+/// - **A known key appears at most once in its map.** The second entry under the same
+///   known name is `Malformed` where the walk meets it, in every map it covers (header,
+///   `kdf`, each slot, each record). The typed parser refuses such a map anyway (a
+///   duplicate key), but only after the whole map was decoded: a record of twenty million
+///   `"t": 0` entries passed every cap and cost gigabytes to refuse. So a map holds at
+///   most as many exempt entries as it has known names (seven in the header, five
+///   elsewhere).
+/// - **In a record only `ct` is exempt at any size.** An entry under `t`, `id`,
+///   `modified_at` or `nonce` that is longer than the longest this build writes for that
+///   key is counted as an unknown entry of the record, bytes and items. Such a value is
+///   either one the typed parser refuses or a wide spelling of a valid one (a `nonce` in
+///   one-byte chunks), and in the manifest record `id` and `modified_at` are not read at
+///   all but preserved, so megabytes under them were held and copied like any unknown
+///   entry without being capped like one. In the header's maps an over-long known value
+///   counts toward [`MAX_HEADER_FOREIGN_BYTES`] instead, as before.
 pub const MAX_UNKNOWN_BYTES: usize = 64 * 1024;
 
 /// Most CBOR data items (keys, values and everything nested in them; a tag and its content
@@ -813,8 +832,21 @@ pub const MAX_UNKNOWN_ITEMS_PER_FILE: usize = 1 << 20;
 /// `ciborium` from the exact extent it found (`decode_exact` refuses trailing bytes), and
 /// the typed parser has the last word on structure. Where the two could disagree the walk
 /// errs towards counting: an entry is exempt from the unknown-entry caps only when its key
-/// is a known name of that map **and** its value holds no array or map; anything else is
-/// counted, whatever the typed parser will make of it later.
+/// is a known name of that map **and** its value holds no array or map (and, in a record,
+/// is `ct` or no longer than this build writes it); anything else is counted, whatever
+/// the typed parser will make of it later.
+///
+/// What a known key is, here and for the typed parser. `MapReader::take` claims the entry
+/// whose key decoded to `Value::Text` equal to the name, and the decoder yields
+/// `Value::Text` for a text string head (major type 3) and nothing else, in any spelling:
+/// any head width, or indefinite length with the chunks joined. `Scanner::short_text`
+/// reads exactly those heads and joins the same chunks (the chunk rules are the
+/// decoder's, see `Scanner::string`), so the walk sees a known name exactly when the
+/// typed parser will; a unit test holds the two against each other for every name and
+/// spelling. Any other key (a byte string of the same letters, a tag around the name,
+/// a text longer than 24 bytes) is unknown to both and counted. Hence a known name the
+/// walk meets twice in one map is a map the typed parser's duplicate check refuses too:
+/// the walk only refuses it sooner, before anything is decoded.
 ///
 /// Not applied to decrypted payloads (`ItemPlain` and the maps inside it). They are
 /// authenticated, so only a holder of the vault key can shape them, and a cap there would
@@ -842,7 +874,8 @@ mod scan {
     enum Known {
         /// A scalar: exempt from the caps when it holds no array or map. The number is
         /// the longest entry (key and value) this build writes for the key; a longer one
-        /// counts toward [`MAX_HEADER_FOREIGN_BYTES`].
+        /// counts toward [`MAX_HEADER_FOREIGN_BYTES`] in the header's maps and as an
+        /// unknown entry in a record.
         Scalar(usize),
         /// The `kdf` map, walked as its own site.
         Kdf,
@@ -861,64 +894,71 @@ mod scan {
             }
         }
 
-        /// The longest value this build writes: an unsigned integer (nine bytes), a
-        /// `u32` (five), and a byte or text string of `n` bytes with its head.
-        fn known(self, key: &[u8]) -> Option<Known> {
+        /// The known key of this map that `key` (the content of a text string) names:
+        /// its place in the map's table (the bit of the repeat check in
+        /// [`Scanner::map`]), its name, and what its value is. The longest value this
+        /// build writes is an unsigned integer (nine bytes), a `u32` (five), or a byte or
+        /// text string of `n` bytes with its head.
+        fn known(self, key: &[u8]) -> Option<(usize, &'static str, Known)> {
+            use Known::Scalar;
             const U64: usize = 9;
             const U32: usize = 5;
             const fn string(n: usize) -> usize {
                 n + if n < 24 { 1 } else { 2 }
             }
-            let scalars: &[(&str, usize)] = match self {
-                Site::Header => match key {
-                    b"kdf" => return Some(Known::Kdf),
-                    b"slots" => return Some(Known::Slots),
-                    // Every key `Header::to_value` can write, in every version, whether
-                    // or not the file at hand has it yet: a key this build adds later
-                    // (the stamp pair on a first save, `key_epoch` on the first rotation)
-                    // must cost nothing, or a header that parsed at a cap would be
-                    // written back as one this very walk refuses (security review of
-                    // format 4, W3). The walk does not know the version, so `key_epoch`
-                    // is exempt below 4 too, where it is an unknown key: one scalar,
-                    // bounded by the header cap like every known scalar.
-                    _ => &[
-                        ("vault_id", string(16)),
-                        ("created_at", U64),
-                        ("slots_modified_at", U64),
-                        ("slots_device_id", string(16)),
-                        (KEY_EPOCH, U64),
-                    ],
-                },
+            let table: &[(&'static str, Known)] = match self {
+                // Every key `Header::to_value` can write, in every version, whether or
+                // not the file at hand has it yet: a key this build adds later (the
+                // stamp pair on a first save, `key_epoch` on the first rotation) must
+                // cost nothing, or a header that parsed at a cap would be written back
+                // as one this very walk refuses (security review of format 4, W3). The
+                // walk does not know the version, so `key_epoch` is exempt below 4 too,
+                // where it is an unknown key: one scalar, bounded by the header cap
+                // like every known scalar.
+                Site::Header => &[
+                    ("kdf", Known::Kdf),
+                    ("slots", Known::Slots),
+                    ("vault_id", Scalar(string(16))),
+                    ("created_at", Scalar(U64)),
+                    ("slots_modified_at", Scalar(U64)),
+                    ("slots_device_id", Scalar(string(16))),
+                    (KEY_EPOCH, Scalar(U64)),
+                ],
                 Site::Kdf => &[
-                    ("alg", string(8)), // "argon2id"
-                    ("m_cost", U32),
-                    ("t_cost", U32),
-                    ("p_cost", U32),
-                    ("salt", string(32)),
+                    ("alg", Scalar(string(8))), // "argon2id"
+                    ("m_cost", Scalar(U32)),
+                    ("t_cost", Scalar(U32)),
+                    ("p_cost", Scalar(U32)),
+                    ("salt", Scalar(string(32))),
                 ],
                 // For an opaque slot only `id` and `kind` are interpreted; the other three
                 // are named here so that a slot of a known kind costs nothing.
                 Site::Slot => &[
-                    ("id", string(16)),
-                    ("kind", string(8)), // "password", "recovery"
-                    ("nonce", string(24)),
-                    ("wrapped_key", string(48)),
-                    ("created_at", U64),
+                    ("id", Scalar(string(16))),
+                    ("kind", Scalar(string(8))), // "password", "recovery"
+                    ("nonce", Scalar(string(24))),
+                    ("wrapped_key", Scalar(string(48))),
+                    ("created_at", Scalar(U64)),
                 ],
-                // A record's sizes are not bounded here (a ciphertext has no limit) and
-                // nothing of a record counts toward the header.
+                // Only a ciphertext has no limit. The other four are the sizes of an item
+                // record; the manifest record has no `id` or `modified_at` of its own, and
+                // one found there is an unknown entry the typed parser preserves, exempt
+                // only at the size an item record's would have.
                 Site::Record => &[
-                    ("t", usize::MAX),
-                    ("id", usize::MAX),
-                    ("modified_at", usize::MAX),
-                    ("nonce", usize::MAX),
-                    ("ct", usize::MAX),
+                    ("t", Scalar(string(8))), // "manifest"
+                    ("id", Scalar(string(16))),
+                    ("modified_at", Scalar(U64)),
+                    ("nonce", Scalar(string(24))),
+                    ("ct", Scalar(usize::MAX)),
                 ],
             };
-            scalars
-                .iter()
-                .find(|(name, _)| name.as_bytes() == key)
-                .map(|(name, value)| Known::Scalar(value.saturating_add(string(name.len()))))
+            let index = table.iter().position(|(name, _)| name.as_bytes() == key)?;
+            let (name, known) = table[index];
+            let known = match known {
+                Scalar(value) => Scalar(value.saturating_add(string(name.len()))),
+                nested => nested,
+            };
+            Some((index, name, known))
         }
     }
 
@@ -930,6 +970,11 @@ mod scan {
         Items,
         Depth,
         FileItems,
+        /// The known key of this name for the second time in one map. The text is the
+        /// typed parser's for a duplicate key, but with the bare name where that one has
+        /// the debug form of the decoded key (`"t"`, not `Text("t")`), so a test can
+        /// tell which of the two refused a file.
+        Repeated(&'static str),
     }
 
     impl Reject {
@@ -948,6 +993,7 @@ mod scan {
                 Reject::FileItems => format!(
                     "{ctx}: more than {MAX_UNKNOWN_ITEMS_PER_FILE} items in unknown entries"
                 ),
+                Reject::Repeated(name) => format!("{ctx}: duplicate map key {name:?}"),
             })
         }
     }
@@ -1150,6 +1196,12 @@ mod scan {
         /// to the maps of the layout inside it. `file_items` is the running total for
         /// [`MAX_UNKNOWN_ITEMS_PER_FILE`]. Something that is not a map is counted whole as
         /// unknown data; the typed parser reports it.
+        ///
+        /// A known key of the site is taken once: its second entry ends the walk as
+        /// `Malformed`, whatever its value (bug hunt 2026-11-30, F1). Known entries are
+        /// the ones the caps do not count, so without this their number was bounded by
+        /// nothing but the file, and the decoder built a tree of all of them before the
+        /// typed parser's duplicate check saw the first pair.
         pub(super) fn map(&mut self, site: Site, file_items: &mut usize) -> Result<(), VaultError> {
             let here = |reject: Reject| reject.at(site.ctx());
             let start = self.pos;
@@ -1168,6 +1220,8 @@ mod scan {
                 }
             };
             let mut unknown_items = 0;
+            // One bit per known key of this site already met (a table has at most seven).
+            let mut seen = 0u32;
             let len = match self.head().map_err(here)? {
                 Head::Map(len) => len,
                 _ => {
@@ -1194,16 +1248,29 @@ mod scan {
                     Some((key, len)) => site.known(&key[..len]),
                     None => None,
                 };
+                let known = match known {
+                    Some((bit, name, _)) if seen & (1 << bit) != 0 => {
+                        return Err(here(Reject::Repeated(name)));
+                    }
+                    Some((bit, _, known)) => {
+                        seen |= 1 << bit;
+                        Some(known)
+                    }
+                    None => None,
+                };
                 let mut count = Count::default();
                 match known {
                     Some(Known::Kdf) => self.map(Site::Kdf, file_items)?,
                     Some(Known::Slots) => self.slots(file_items)?,
                     Some(Known::Scalar(longest)) => {
                         self.item(MAX_UNKNOWN_DEPTH, &mut count).map_err(here)?;
-                        if count.containers {
+                        let long = self.pos - entry > longest;
+                        if count.containers || (long && !in_header) {
+                            // A container, or in a record anything but `ct` that is
+                            // longer than this build writes it: an unknown entry.
                             count.items += 1; // the key
                             unknown_items = charge(entry, self.pos, &count)?;
-                        } else if self.pos - entry > longest {
+                        } else if long {
                             // Exempt from this map's caps as ever, but not a known key at
                             // a known size: it takes room of the header as a whole.
                             self.foreign += self.pos - entry;
@@ -1972,9 +2039,10 @@ impl VaultFile {
     /// before it is decoded (the pre-scan above this section; security review 2026-11-28
     /// L-28): a header longer than [`MAX_HEADER_LEN`], an indefinite-length header map or
     /// body array (no build of this project wrote one), a body that declares more records
-    /// than [`MIN_RECORD_LEN`] allows for its length, and unknown entries past
+    /// than [`MIN_RECORD_LEN`] allows for its length, unknown entries past
     /// [`MAX_UNKNOWN_BYTES`], [`MAX_UNKNOWN_ITEMS`] or [`MAX_UNKNOWN_DEPTH`] in one map or
-    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] in all are `Malformed`. The body is then decoded one
+    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] in all, and a known key that appears twice in its
+    /// map (see [`MAX_UNKNOWN_BYTES`]) are `Malformed`. The body is then decoded one
     /// record at a time, so the transient value tree never spans more than a record and
     /// the peak stays near the size of the file.
     pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
@@ -2836,6 +2904,151 @@ mod tests {
                 malformed("header: invalid CBOR"),
                 "{item:02x?}"
             );
+        }
+    }
+
+    /// Bug hunt 2026-11-30 F1: the pre-scan and the typed parser must agree on what a known
+    /// key is, in every spelling the decoder reads a text string in. For every known name
+    /// of every map: each spelling decodes to the name and is exempt once (nothing
+    /// counted, but in a record an entry spelled longer than this build writes it, which
+    /// is counted as one unknown entry); any two spellings in one map are refused by the
+    /// walk, with its own message, and by the typed parser's duplicate check, so the walk
+    /// refuses nothing the parser would take; and a key that only resembles the name is
+    /// known to neither, counted as an unknown entry and left to the parser.
+    #[test]
+    fn the_pre_scan_and_the_typed_parser_agree_on_what_a_known_key_is() {
+        use super::scan::{Scanner, Site};
+        // The names the typed parsers above take from each map.
+        let sites: [(Site, &str, &[&str]); 4] = [
+            (
+                Site::Header,
+                "header",
+                &[
+                    "vault_id",
+                    "created_at",
+                    "kdf",
+                    "slots",
+                    "slots_modified_at",
+                    "slots_device_id",
+                    KEY_EPOCH,
+                ],
+            ),
+            (
+                Site::Kdf,
+                "header.kdf",
+                &["alg", "m_cost", "t_cost", "p_cost", "salt"],
+            ),
+            (
+                Site::Slot,
+                "slot",
+                &["id", "kind", "nonce", "wrapped_key", "created_at"],
+            ),
+            (
+                Site::Record,
+                "record",
+                &["t", "id", "modified_at", "nonce", "ct"],
+            ),
+        ];
+        fn spellings(name: &str) -> Vec<Vec<u8>> {
+            let (n, b) = (name.len() as u8, name.as_bytes());
+            assert!(n < 24);
+            let definite = [&[0x60 | n][..], b].concat();
+            let per_byte: Vec<u8> = b.iter().flat_map(|c| [0x61, *c]).collect();
+            vec![
+                definite.clone(),
+                [&[0x78, n][..], b].concat(),
+                [&[0x79, 0, n][..], b].concat(),
+                [&[0x7a, 0, 0, 0, n][..], b].concat(),
+                [&[0x7b, 0, 0, 0, 0, 0, 0, 0, n][..], b].concat(),
+                [&[0x7f][..], &definite, &[0xff]].concat(),
+                [&[0x7f][..], &per_byte, &[0xff]].concat(),
+                [&[0x7f, 0x60][..], &definite, &[0x60, 0xff]].concat(),
+                [&[0x7f, 0x78, n][..], b, &[0xff]].concat(),
+                // Not RFC 8949 (a chunk must be definite), but the decoder reads it.
+                [&[0x7f, 0x7f][..], &per_byte, &[0xff, 0xff]].concat(),
+            ]
+        }
+        // The walk over one map: the unknown items it counted, or its refusal.
+        let walk = |site: Site, map: &[u8]| {
+            let (mut scanner, mut items) = (Scanner::new(map), 0);
+            scanner.map(site, &mut items)?;
+            assert_eq!(scanner.pos(), map.len());
+            Ok::<usize, VaultError>(items)
+        };
+        let typed = |ctx: &'static str, map: &[u8]| {
+            MapReader::new(ctx, decode_exact(map, ctx).unwrap()).map(|_| ())
+        };
+        for (site, ctx, names) in sites {
+            for name in names {
+                // A value the walk has nothing to count in: the nested map or array the
+                // name stands for, an integer otherwise.
+                let value: u8 = match (ctx, *name) {
+                    ("header", "kdf") => 0xa0,
+                    ("header", "slots") => 0x80,
+                    _ => 0x00,
+                };
+                let entry = |key: &[u8]| [key, &[value]].concat();
+                // The longest entry of a record key as this build writes it: the key,
+                // and "manifest", 16 bytes, a `u64`, 24 bytes with their heads.
+                let longest = match (ctx, *name) {
+                    ("record", "t") => 2 + 9,
+                    ("record", "id") => 3 + 17,
+                    ("record", "modified_at") => 12 + 9,
+                    ("record", "nonce") => 6 + 26,
+                    _ => usize::MAX,
+                };
+                let spelled = spellings(name);
+                for a in &spelled {
+                    let what = format!("{ctx} {name} {a:02x?}");
+                    let key: Value = ciborium::from_reader(&a[..]).unwrap();
+                    assert_eq!(key, text(name), "{what}");
+                    let once = [&[0xa1][..], &entry(a)].concat();
+                    let counted = if a.len() + 1 > longest { 2 } else { 0 };
+                    assert_eq!(walk(site, &once), Ok(counted), "{what}");
+                    assert_eq!(typed(ctx, &once), Ok(()), "{what}");
+                    for b in &spelled {
+                        let pair = [entry(a), entry(b)].concat();
+                        for twice in [
+                            [&[0xa2][..], &pair].concat(),
+                            [&[0xbf][..], &pair, &[0xff]].concat(),
+                        ] {
+                            assert_eq!(
+                                walk(site, &twice),
+                                Err(malformed(format!("{ctx}: duplicate map key {name:?}"))),
+                                "{what} + {b:02x?}"
+                            );
+                            // The typed parser on its own names the decoded key.
+                            assert_eq!(
+                                typed(ctx, &twice),
+                                Err(malformed(format!(
+                                    "{ctx}: duplicate map key Text({name:?})"
+                                ))),
+                                "{what} + {b:02x?}"
+                            );
+                        }
+                    }
+                }
+                // Not the name for either side: the same letters as a byte string, the
+                // name under a tag, a longer name. Counted (key and value), and a pair
+                // of them is the typed parser's to refuse.
+                let n = name.len() as u8;
+                let near: [Vec<u8>; 3] = [
+                    [&[0x40 | n][..], name.as_bytes()].concat(),
+                    [&[0xc1, 0x60 | n][..], name.as_bytes()].concat(),
+                    [&[0x60 | (n + 1)][..], name.as_bytes(), b"x"].concat(),
+                ];
+                for (i, key) in near.iter().enumerate() {
+                    let what = format!("{ctx} {name} near miss {i}");
+                    let decoded: Value = ciborium::from_reader(&key[..]).unwrap();
+                    assert_ne!(decoded, text(name), "{what}");
+                    let once = [&[0xa1][..], &entry(key)].concat();
+                    assert_eq!(walk(site, &once), Ok(2 + usize::from(i == 1)), "{what}");
+                    assert_eq!(typed(ctx, &once), Ok(()), "{what}");
+                    let twice = [&[0xa2][..], &entry(key), &entry(key)].concat();
+                    assert!(walk(site, &twice).is_ok(), "{what}");
+                    assert!(typed(ctx, &twice).is_err(), "{what}");
+                }
+            }
         }
     }
 

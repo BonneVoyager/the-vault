@@ -450,10 +450,10 @@ fn s10_lock_with_unsaved_edits() {
     let mut found = false;
     for e in std::fs::read_dir(backups_dir(&pkg)).unwrap() {
         let p = e.unwrap().path();
-        if let Ok(bytes) = std::fs::read(&p) {
-            if let Ok(u) = LockedVault::parse(&bytes).and_then(|l| l.unlock(&pw(PW))) {
-                found |= u.get(id).is_some();
-            }
+        if let Ok(bytes) = std::fs::read(&p)
+            && let Ok(u) = LockedVault::parse(&bytes).and_then(|l| l.unlock(&pw(PW)))
+        {
+            found |= u.get(id).is_some();
         }
     }
     assert!(

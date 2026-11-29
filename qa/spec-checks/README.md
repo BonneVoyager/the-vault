@@ -166,6 +166,25 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   relabels, upgrades 1/2/3→4, plain save, `key_epoch` counting/Malformed/tamper/ratchet/below-4
   LWW, `local_state_tag`) and `run_all.sh` `c4-01`–`c4-04` (init writes 4, upgrade hint, upgrade
   2/3→4).
+- 2026-11-30 (bug hunt on format 4, baseline 58195c6): `bounds_1130` (01 §1 parse bounds: header
+  length vs `Truncated`, indefinite top levels and inner indefinite containers, the record-count
+  bound, per-map and whole-file unknown-entry caps, the 256-slot cap with `try_add_enclave_slot` /
+  `add_enclave_slot`, the header margin edge searched per shape with every named call run on the
+  largest header that parses, `m_cost >= 8 x p_cost`, the "no usable slot would remain" exception,
+  and `pb09` repeated known record keys measured in a child), `api_1130`
+  (`change_password_and_rotate`, `attachment_refs`, `replace_attachment_refs` success and
+  all-or-nothing refusals, `replace_attachment_refs_and_rotate`, `key_epoch` as an unknown key in a
+  v3 file), `sync_1130` (`rotate_key` re-seal, cancel, refusals, quarantined copies, password
+  change, a v3 package; Repair of a non-regular `.lock` / `vault.bin` and `repair_package_at`
+  refusals; the in-session recreate; the local Unsaved copy when saving is blocked;
+  `backups_truncated`; `on_disk_freshness` after a foreign-key file and a missing primary),
+  `sweep_1130` (every cut and every key-path bit of v4 files, header bits on the password path,
+  hostile KDF in a v4 header, record order and duplicates, N7 and `u64::MAX` splices),
+  `import_1130` (CSV column cap and the quoting mirror, `TooLarge` texts, the widened masking rules,
+  the shared 10 000 field cap, counted non-object elements, repeated JSON keys, first value entry),
+  and a `run_all.sh` 2026-11-30 section (`c30-01`..`c30-15`: export no-replace publish and
+  leftovers, `vault upgrade` from 1 and on 4, no KeePass, a directory `.lock`, hostile files,
+  concurrent adds on v4, a conflict copy with repeated record keys).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

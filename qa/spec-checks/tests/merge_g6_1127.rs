@@ -70,13 +70,15 @@ fn check_merge(o: &Recs, th: &Recs, m: &Recs, label: &str) -> Vec<String> {
     bad
 }
 
+type Ledger = Vec<BTreeMap<(Vec<u8>, u64), Vec<Vec<u8>>>>;
+
 struct Sim {
     devs: Vec<UnlockedVault>,
     key: Vec<u8>,
     rng: rand::rngs::StdRng,
     /// Per device: (id, ma) → canonical plains that device has held (its own history: previous
     /// files and backups, 02 g6 "our own pre-merge record in a backup or the previous file").
-    ledger: Vec<BTreeMap<(Vec<u8>, u64), Vec<Vec<u8>>>>,
+    ledger: Ledger,
     clock: u64,
 }
 
@@ -149,7 +151,7 @@ impl Sim {
                 let _ = v.update(id, now, |it| it.title = format!("t{}", r % 4));
             }
             (2, Some(id)) => {
-                let _ = v.update(id, now, |it| it.favorite = r % 2 == 0);
+                let _ = v.update(id, now, |it| it.favorite = r.is_multiple_of(2));
             }
             (3, Some(id)) => {
                 let _ = v.update(id, now, |it| it.tags.push(format!("g{}", r % 3)));
@@ -171,7 +173,7 @@ impl Sim {
             }
             (_, Some(id)) => {
                 let _ = v.update(id, now, |it| {
-                    if r % 2 == 0 {
+                    if r.is_multiple_of(2) {
                         it.fields.retain(|f| f.name != "username");
                     } else {
                         it.fields
@@ -203,22 +205,23 @@ impl Sim {
                 continue;
             }
             for (who, dv) in [("ours", to), ("theirs", from)] {
-                if let Some(seen) = self.ledger[dv].get(&(id.clone(), *ma)) {
-                    if seen.iter().any(|x| x != p) && !seen.contains(p) {
-                        bad.push(format!(
+                if let Some(seen) = self.ledger[dv].get(&(id.clone(), *ma))
+                    && seen.iter().any(|x| x != p)
+                    && !seen.contains(p)
+                {
+                    bad.push(format!(
                             "{label}: item {} merged@{ma}: {who} history held that pair with other content",
                             short(id)
                         ));
-                    }
                 }
             }
             for (dv, l) in self.ledger.iter().enumerate() {
-                if dv != to && dv != from {
-                    if let Some(seen) = l.get(&(id.clone(), *ma)) {
-                        if !seen.contains(p) {
-                            reuse_info += 1;
-                        }
-                    }
+                if dv != to
+                    && dv != from
+                    && let Some(seen) = l.get(&(id.clone(), *ma))
+                    && !seen.contains(p)
+                {
+                    reuse_info += 1;
                 }
             }
         }

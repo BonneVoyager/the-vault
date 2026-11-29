@@ -915,10 +915,10 @@ fn fi12_version_flip_never_opens() {
         if label == "v2->1" && l.unlock_with_kek(sid, &kek).is_ok() {
             bad.push(format!("{label}: kek path opened"));
         }
-        if let Some(k) = fkey {
-            if l.unlock_with_key(&k, Uuid::new_v4()).is_ok() {
-                bad.push(format!("{label}: key path opened"));
-            }
+        if let Some(k) = fkey
+            && l.unlock_with_key(&k, Uuid::new_v4()).is_ok()
+        {
+            bad.push(format!("{label}: key path opened"));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

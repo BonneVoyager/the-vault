@@ -11,9 +11,9 @@ for t in $targets; do mkdir -p "$corpus/$t"; done
 # The vault fixtures are also kept as committed seeds (encrypted, no plaintext).
 mkdir -p "$seeds/vault_parse"
 cp "$fixtures"/*.vault "$seeds/vault_parse/"
-cp "$seeds/vault_parse"/*.vault "$corpus/vault_parse/"
 cd "$here"
 cargo +nightly run --quiet --release --bin seed -- "$fixtures" "$corpus" "$seeds"
+cp "$seeds/vault_parse"/*.vault "$corpus/vault_parse/"
 for t in vault_unlock_key import_csv totp_uri attachment_blob export_csv_roundtrip; do
   cp "$seeds/$t"/* "$corpus/$t/"
 done

@@ -376,6 +376,18 @@ impl Render for UnlockScreen {
             );
         } else {
             controls = controls.child(password_field);
+            // A failed unlock that says more than "wrong password" (L-01, I-15).
+            if let Some(status) = state.unlock_status() {
+                let key = format!("unlock-status {status}");
+                controls = controls.child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .debug_selector(move || key.clone())
+                        .child(status),
+                );
+            }
         }
         if let Some(hint) = touch_hint.filter(|_| blocked.is_none()) {
             controls = controls.child(
@@ -869,6 +881,73 @@ mod tests {
         assert_eq!(vcx.debug_bounds("unlock-switch"), Some(switch));
         assert!(vcx.debug_bounds("unlock-input-shake").is_some());
         assert!(field_focused(&screen, &mut vcx));
+    }
+
+    /// I-15 on the card: the old password after a password change elsewhere shakes and
+    /// shows its status line under the field; a plain wrong password shakes with no line;
+    /// a wrong password on the changed file shows the changed-costs line (L-01).
+    #[gpui::test]
+    fn changed_file_status_line_under_the_field(cx: &mut TestAppContext) {
+        use crate::state::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
+        let status = |text: &str| -> &'static str {
+            Box::leak(format!("unlock-status {text}").into_boxed_str())
+        };
+        let try_pw = |state: &Entity<AppState>, pw: &str, vcx: &mut VisualTestContext| {
+            state.update(vcx, |s, cx| s.lock(cx));
+            state.update(vcx, |s, cx| s.unlock(SecretString::new(pw.into()), cx));
+            vcx.run_until_parked();
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        try_pw(&state, "pw", &mut vcx);
+        assert!(!state.read_with(&vcx, |s, _| s.locked));
+
+        try_pw(&state, "wrong", &mut vcx);
+        assert!(vcx.debug_bounds("unlock-input-shake").is_some());
+        assert!(
+            vcx.debug_bounds(status("Wrong password. Try again."))
+                .is_none()
+        );
+        assert!(
+            vcx.debug_bounds(status(FILE_CHANGED_SINCE_VERIFIED))
+                .is_none()
+        );
+
+        // Another copy changes the password and the costs.
+        let path = state.read_with(&vcx, |s, _| s.vault_path.clone().unwrap());
+        let (old, new) = (
+            SecretString::new("pw".into()),
+            SecretString::new("new".into()),
+        );
+        let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        other.unlock(&old).unwrap();
+        let kdf = KdfParams {
+            t_cost: 2,
+            ..KdfParams::for_tests()
+        };
+        other
+            .edit(|v| v.change_password(&old, &new, kdf, 1))
+            .unwrap()
+            .unwrap();
+        other.save().unwrap();
+        drop(other);
+
+        try_pw(&state, "pw", &mut vcx);
+        state.read_with(&vcx, |s, _| assert_eq!(s.unlock_failures, 1));
+        assert!(vcx.debug_bounds("unlock-input-shake").is_some());
+        let line = vcx
+            .debug_bounds(status(FILE_CHANGED_SINCE_VERIFIED))
+            .expect("status line");
+        let field = vcx.debug_bounds("unlock-password").unwrap();
+        let button = vcx.debug_bounds("unlock-button").unwrap();
+        assert!(line.top() >= field.bottom() && line.bottom() <= button.top());
+
+        try_pw(&state, "wrong", &mut vcx);
+        assert!(vcx.debug_bounds(status(KDF_CHANGED)).is_some());
+        assert!(
+            vcx.debug_bounds(status(FILE_CHANGED_SINCE_VERIFIED))
+                .is_none()
+        );
     }
 
     #[gpui::test]

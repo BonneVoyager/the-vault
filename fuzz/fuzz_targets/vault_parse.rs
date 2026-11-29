@@ -16,10 +16,53 @@ use vault_core::{
     KdfParams, LockedVault, SecretString, SecretVec, Uuid, VaultError, VaultKeyHandle,
 };
 
+/// Known keys per map the pre-scan walks, mirrored from `Site::known` in
+/// `crates/vault-core/src/format.rs` (`scan` module; `KEY_EPOCH` is `"key_epoch"`). The context
+/// strings are the ones both the walk and the typed parser use (`Site::ctx`). Update with it.
+const WALKED_KNOWN_KEYS: &[(&str, &[&str])] = &[
+    (
+        "header",
+        &[
+            "kdf",
+            "slots",
+            "vault_id",
+            "created_at",
+            "slots_modified_at",
+            "slots_device_id",
+            "key_epoch",
+        ],
+    ),
+    ("header.kdf", &["alg", "m_cost", "t_cost", "p_cost", "salt"]),
+    (
+        "slot",
+        &["id", "kind", "nonce", "wrapped_key", "created_at"],
+    ),
+    ("record", &["t", "id", "modified_at", "nonce", "ct"]),
+];
+
+/// The pre-scan refuses a repeated known key with the bare name (`record: duplicate map key
+/// "t"`); the typed parser, which runs on the decoded tree, prints the debug form of the
+/// decoded key (`record: duplicate map key Text("t")`). The typed form for a known key of a
+/// walked map therefore means the walk let a repeat through to be decoded whole (security
+/// review 2026-11-30 F1). Only these four contexts are checked: decrypted maps (`item`,
+/// `field`, ...) never print the key, and unwalked contexts are not listed.
+fn walk_missed_repeat(text: &str) {
+    for (ctx, keys) in WALKED_KNOWN_KEYS {
+        for key in *keys {
+            let typed = format!("{ctx}: duplicate map key Text({key:?})");
+            assert!(
+                !text.starts_with(&typed),
+                "pre-scan missed a repeated known key: {text}"
+            );
+        }
+    }
+}
+
 /// Error text that may reach a toast or the CLI stays short (security review 2026-11-28).
 fn bounded(err: &VaultError) {
     if let VaultError::Malformed(text) = err {
         assert!(text.chars().count() <= 200, "Malformed text too long");
+        walk_missed_repeat(text);
     }
 }
 

@@ -929,6 +929,139 @@ check_closed_stderr "missing item" "$V" --password-env MPW get "no-such-item-$$"
 check_closed_stderr "export into a missing folder" "$V" --password-env MPW export --out "$T/no-such-dir/x.csv" --yes
 check_closed_stderr "nonexistent vault" "$V" --vault "$T/never.vault" --password-env MPW list
 
+# =====================================================================================
+# 2026-11-30 (bug hunt on format 4): export publish, upgrade from 1, no KeePass, broken .lock,
+# hostile files, concurrent writers on a version 4 vault. Written from the specs before the source.
+# =====================================================================================
+export VAULT_FILE="$T/e30.vault"
+v init --kdf-test-params >/dev/null 2>&1
+v add --title ExportMe --username u30 >/dev/null 2>&1
+mkdir -p "$T/out30"
+# 00 phase 1: "`vault export` syncs its output to disk and removes a partial file on a failed write";
+# CLI help: "--force  Overwrite --out if it already exists" (no-replace publish otherwise).
+printf 'precious\n' >"$T/out30/x.csv"
+v export --out "$T/out30/x.csv" --yes >"$T/o" 2>&1; rc=$?
+if [ $rc -ne 0 ] && [ "$(cat "$T/out30/x.csv")" = precious ]; then ok "c30-01 export refuses to replace an existing --out without --force"; else bad "c30-01 export replaced an existing file" "rc=$rc $(head -c 80 "$T/out30/x.csv")"; fi
+v export --out "$T/out30/x.csv" --yes --force >"$T/o" 2>&1; rc=$?
+if [ $rc -eq 0 ] && grep -q ExportMe "$T/out30/x.csv"; then ok "c30-02 export --force replaces it"; else bad "c30-02 export --force" "rc=$rc $(head -2 "$T/o")"; fi
+left=$(ls -A "$T/out30" | grep -v '^x.csv$' | tr '\n' ' ')
+[ -z "$left" ] && ok "c30-03 no hidden temp left beside a successful export" || bad "c30-03 leftovers beside the export" "$left"
+echo "INFO c30 export file mode $(mode "$T/out30/x.csv")"
+mkdir -p "$T/ro30"; chmod 500 "$T/ro30"
+v export --out "$T/ro30/y.csv" --yes >"$T/o" 2>&1; rc=$?
+left=$(ls -A "$T/ro30" | tr '\n' ' ')
+chmod 700 "$T/ro30"
+if [ $rc -ne 0 ] && [ -z "$left" ]; then ok "c30-04 export into a read-only folder fails and leaves nothing"; else bad "c30-04 export into a read-only folder" "rc=$rc left=[$left]"; fi
+# a stale hidden temp from an interrupted export, named like the app's (05 §2.5 `.vault-export-<8 hex>.tmp`)
+printf 'stale plaintext' >"$T/out30/.vault-export-deadbeef.tmp"; touch -t 202601010000 "$T/out30/.vault-export-deadbeef.tmp"
+v export --out "$T/out30/z.csv" --yes >/dev/null 2>&1
+if [ -e "$T/out30/.vault-export-deadbeef.tmp" ]; then echo "INFO c30 a stale .vault-export-*.tmp beside the output is not removed by the next CLI export (the CLI may use another name)"; else echo "INFO c30 a stale .vault-export-*.tmp was removed by the next export"; fi
+ls -A "$T/out30" | sed 's/^/INFO c30 out folder: /'
+
+# 01 §9: `vault upgrade` moves a version 1 file to 4; items kept; a second upgrade is a no-op.
+rm -rf "$T/u30.vault"; mkdir -p "$T/u30.vault"; cp "$FIXD/v1-basic.vault" "$T/u30.vault/vault.bin"; chmod 600 "$T/u30.vault/vault.bin"
+n0=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
+"$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
+n1=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
+if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0004" ] && [ "$n0" = "$n1" ]; then ok "c30-05 vault upgrade moves v1-basic to 4 with its items ($n1 lines)"; else bad "c30-05 upgrade v1" "rc=$rc version=$(fv4 "$T/u30.vault/vault.bin") lines $n0 -> $n1 $(head -2 "$T/o")"; fi
+h0=$(shasum "$T/u30.vault/vault.bin")
+"$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
+h1=$(shasum "$T/u30.vault/vault.bin")
+if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0004" ]; then ok "c30-06 vault upgrade on a version 4 vault: rc 0, still 4"; else bad "c30-06 upgrade on 4" "rc=$rc $(head -2 "$T/o")"; fi
+[ "$h0" = "$h1" ] && echo "INFO c30 upgrade on a current vault leaves the file byte-identical" || echo "INFO c30 upgrade on a current vault rewrote the file: $(head -1 "$T/o")"
+
+# 02 "import / export": KeePass import removed with the `kdbx` feature (2026-11-29).
+v import --format kdbx --in "$T/out30/x.csv" >"$T/o" 2>&1; rc=$?
+[ $rc -ne 0 ] && ok "c30-07 import --format kdbx refused (rc $rc)" || bad "c30-07 import --format kdbx accepted" "$(head -2 "$T/o")"
+feats=$(cd "$ROOT" && cargo metadata --format-version 1 --no-deps --offline 2>/dev/null | python3 -I -c 'import json,sys; m=json.load(sys.stdin); print(" ".join(sorted(next(p for p in m["packages"] if p["name"]=="vault-core")["features"])))')
+case " $feats " in *" kdbx "*) bad "c30-08 vault-core still has a kdbx feature" "$feats";; *) ok "c30-08 vault-core features [$feats] have no kdbx";; esac
+kp=$(cd "$ROOT" && cargo tree --workspace -e normal --offline 2>/dev/null | grep -ci keepass)
+[ "$kp" = "0" ] && ok "c30-09 no keepass crate in the workspace tree" || bad "c30-09 keepass in the tree" "$kp lines"
+
+# 03 §4 L-33: "`open`, save and restore report either as `UnsafePackageEntry(<package>/.lock | vault.bin)`".
+export VAULT_FILE="$T/l30.vault"
+v init --kdf-test-params >/dev/null 2>&1
+h0=$(shasum "$VAULT_FILE/vault.bin")
+rm -f "$VAULT_FILE/.lock"; mkdir "$VAULT_FILE/.lock"
+v list >"$T/o" 2>&1; rc=$?
+if [ $rc -ne 0 ] && grep -q "\.lock" "$T/o"; then ok "c30-10 a directory .lock: list fails naming .lock"; else bad "c30-10 directory .lock" "rc=$rc $(head -2 "$T/o")"; fi
+v add --title WithBrokenLock >"$T/o" 2>&1; rc=$?
+[ $rc -ne 0 ] && [ "$h0" = "$(shasum "$VAULT_FILE/vault.bin")" ] && ok "c30-11 a directory .lock: add fails, vault.bin untouched" || bad "c30-11 add with a directory .lock" "rc=$rc"
+grep -q "$T" "$T/o" && echo "INFO c30 the .lock error prints the full package path" || true
+rmdir "$VAULT_FILE/.lock"
+v list >/dev/null 2>&1 && ok "c30-12 works again once .lock is gone" || bad "c30-12 after removing .lock" ""
+
+# hostile files through the CLI: bounded one-line errors, no panic
+for case in hdrlen indefbody v5 slots257; do
+  rm -rf "$T/h30.vault"; mkdir -p "$T/h30.vault"
+  python3 -I - "$T/h30.vault/vault.bin" "$FIXD/v4-basic.vault" "$case" <<'PY'
+import sys, struct
+out, src, case = sys.argv[1], sys.argv[2], sys.argv[3]
+b = bytearray(open(src, 'rb').read())
+hl = struct.unpack('>I', b[6:10])[0]
+if case == 'hdrlen':
+    b[6:10] = struct.pack('>I', 0xFFFFFFF0)
+elif case == 'indefbody':
+    body = b[10+hl:]
+    assert body[0] in (0x82, 0x83, 0x84, 0x85, 0x86)
+    b = b[:10+hl] + bytes([0x9f]) + body[1:] + bytes([0xff])
+elif case == 'v5':
+    b[4:6] = struct.pack('>H', 5)
+elif case == 'slots257':
+    # header map: replace the slots array head by a 257-element head followed by 257 copies of the first slot is
+    # beyond a byte patch; write a slots value of 257 tiny maps instead (parse must refuse at the cap).
+    import re
+    h = bytes(b[10:10+hl])
+    i = h.find(b'\x65slots')
+    assert i >= 0
+    j = i + 6
+    # skip the existing slots array: find where the next key starts by re-encoding is complex; append
+    # a duplicate-free variant instead: rename the original key and add a new 257-entry slots array.
+    newslots = b'\x99\x01\x01' + b''.join(b'\xa2\x62id\x50' + bytes([k % 256]) * 15 + bytes([k // 256]) + b'\x64kind\x65hwkey' for k in range(257))
+    h2 = h[:i] + b'\x65slotz' + h[j:]
+    # bump map length by one (small maps only)
+    assert 0xa0 <= h2[0] <= 0xb7
+    h2 = bytes([h2[0] + 1]) + h2[1:] + b'\x65slots' + newslots
+    b = b[:6] + struct.pack('>I', len(h2)) + h2 + b[10+hl:]
+open(out, 'wb').write(bytes(b))
+PY
+  chmod 600 "$T/h30.vault/vault.bin"
+  "$V" --vault "$T/h30.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
+  len=$(wc -c <"$T/o" | tr -d ' ')
+  if [ $rc -ne 0 ] && ! grep -qi panick "$T/o" && [ "$len" -lt 600 ]; then ok "c30-13 hostile file ($case): rc $rc, no panic, $len bytes of output"; else bad "c30-13 hostile file ($case)" "rc=$rc len=$len $(head -c 200 "$T/o")"; fi
+  echo "INFO c30 $case: $(head -1 "$T/o" | sed "s|$T|<tmp>|g" | cut -c1-160)"
+done
+
+# 03 §2: concurrent CLI writers on a version 4 vault: every add survives, the file stays 4.
+export VAULT_FILE="$T/cw30.vault"
+v init --kdf-test-params >/dev/null 2>&1
+for k in 1 2 3 4 5 6 7 8 9 10; do ( v add --title "conc30-$k" >/dev/null 2>"$T/cw30-$k.err" ) & done; wait
+n=$(v list 2>/dev/null | grep -c "conc30-")
+if [ "$n" = 10 ] && [ "$(fv4 "$VAULT_FILE/vault.bin")" = "0004" ]; then ok "c30-14 10 concurrent adds on a v4 vault: all 10 kept, version 4"; else bad "c30-14 concurrent adds" "kept $n, version $(fv4 "$VAULT_FILE/vault.bin"); $(cat "$T"/cw30-*.err | head -3)"; fi
+export VAULT_FILE="$T/main.vault"
+
+# Found in the step-4 source read (bug hunt 2026-11-30, F1): 01 §1 parse bounds "before any part of
+# a file is decoded into a value tree ... an allocation-free walk ... rejects"; "the worst
+# structurally valid 64 MiB files parse in about 1 s at under 100 MiB". A per-file conflict copy
+# whose first record repeats the known key "t" 10 million times (about 30 MiB) is read by
+# `vault sync` before any key is used; peak RSS must stay under 300 MB.
+rm -rf "$T/d30.vault"
+v --vault "$T/d30.vault" init --kdf-test-params >/dev/null 2>&1
+python3 -I - "$T/d30.vault" <<'PY'
+import sys, struct, os
+pkg = sys.argv[1]
+b = open(os.path.join(pkg, 'vault.bin'), 'rb').read()
+hl = struct.unpack('>I', b[6:10])[0]
+n = 10_000_000
+rec = bytes([0xba]) + struct.pack('>I', n) + b'\x61t\x00' * n
+open(os.path.join(pkg, 'vault 2.bin'), 'wb').write(b[:10+hl] + b'\x82' + rec + b'\xa1\x61t\x68manifest')
+PY
+/usr/bin/time -l "$V" --vault "$T/d30.vault" --password-env MPW sync >"$T/o" 2>&1; rc=$?
+rss=$(awk '/maximum resident set size/ {print int($1/1048576)}' "$T/o")
+secs=$(awk '/ real / {print $1}' "$T/o")
+if [ "${rss:-99999}" -lt 300 ]; then ok "c30-15 a 30 MiB conflict copy with repeated record keys: peak ${rss} MB"; else bad "c30-15 a 30 MiB conflict copy with repeated record keys parses into a value tree before refusal" "peak ${rss} MB, ${secs} s, rc $rc"; fi
+rm -rf "$T/d30.vault"
+
 echo
 echo "CLI checks: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

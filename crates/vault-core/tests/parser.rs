@@ -441,9 +441,15 @@ fn malformed_text_quotes_at_most_64_characters_of_a_file_value() {
             set(record, "t", text(value));
         })
     };
+    // Under 64 KiB: a longer `t` no longer reaches the typed parser (bug hunt 2026-11-30
+    // F1: of a record's known keys only `ct` is exempt from the parse bounds at any size).
+    assert_eq!(
+        message(&record_type(&long)),
+        format!("record.t: unknown record type {quoted_big}")
+    );
     assert_eq!(
         message(&record_type(&big)),
-        format!("record.t: unknown record type {quoted_big}")
+        "record: unknown entries exceed 65536 bytes"
     );
 
     // A short value is quoted whole, without the ellipsis; escapes stay escapes.

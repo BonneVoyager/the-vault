@@ -499,12 +499,12 @@ fn ba01_unvalidated_entries_never_count_or_get_deleted() {
                 .collect();
             let last_valid = names.iter().rposition(|n| !planted.contains(n));
             let first_unvalid = names.iter().position(|n| planted.contains(n));
-            if let (Some(v), Some(u)) = (last_valid, first_unvalid) {
-                if u < v {
-                    bad.push(format!(
-                        "unvalidated entry listed before a validated one: {names:?}"
-                    ));
-                }
+            if let (Some(v), Some(u)) = (last_valid, first_unvalid)
+                && u < v
+            {
+                bad.push(format!(
+                    "unvalidated entry listed before a validated one: {names:?}"
+                ));
             }
         }
         Err(e) => bad.push(format!("backups(): {e:?}")),

@@ -25,6 +25,13 @@ pub const KDF_CHANGED: &str = "Wrong password. This vault's encryption settings 
     it was last unlocked on this Mac; if you did not re-calibrate them, the file may have been \
     altered.";
 
+/// Unlock card (and key-mismatch prompt) text for [`SyncError::FileChangedSinceVerified`]
+/// (security review 2026-11-28 I-15): the password opens the copy this session verified,
+/// not the file on disk now.
+pub const FILE_CHANGED_SINCE_VERIFIED: &str = "This password opens the vault as this Mac last \
+    saw it, but not the file that is there now. The vault file may have been altered or \
+    replaced, or its password changed on another device; a backup may hold a good copy.";
+
 /// The costs in the unlocked vault's header.
 pub(super) fn kdf_seen_of(vault: &SyncedVault) -> Option<KdfSeen> {
     vault.vault().map(|v| KdfSeen::from(&v.header().kdf))
@@ -165,9 +172,20 @@ impl AppState {
         }
     }
 
+    /// The unlock card's status line under the password field: only the two texts that
+    /// say more than "wrong password" ([`KDF_CHANGED`], [`FILE_CHANGED_SINCE_VERIFIED`]);
+    /// a plain wrong password is the shake alone (05 §2.2, no inline error).
+    pub fn unlock_status(&self) -> Option<SharedString> {
+        self.error
+            .clone()
+            .filter(|e| *e == KDF_CHANGED || *e == FILE_CHANGED_SINCE_VERIFIED)
+    }
+
     /// The unlock card's text for a failed password unlock: [`KDF_CHANGED`] for a wrong
-    /// password when `on_disk` differs from the costs recorded for this vault, otherwise
-    /// the usual message.
+    /// password when `on_disk` differs from the costs recorded for this vault,
+    /// [`FILE_CHANGED_SINCE_VERIFIED`] when the password opens only the copy verified
+    /// earlier (vault-sync returns that instead of a wrong password, so the two never
+    /// apply to one attempt), otherwise the usual message.
     pub(super) fn unlock_error_message(&self, e: &SyncError, on_disk: Option<KdfSeen>) -> String {
         // Before an unlock the entry is a hint, whoever it belongs to (L-39).
         let recorded = self
@@ -180,6 +198,7 @@ impl AppState {
             {
                 KDF_CHANGED.into()
             }
+            (SyncError::FileChangedSinceVerified(_), ..) => FILE_CHANGED_SINCE_VERIFIED.into(),
             _ => super::error_message(e),
         }
     }

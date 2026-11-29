@@ -645,14 +645,14 @@ fn mi09_random_scripts_with_field_ids_converge() {
                     continue;
                 };
                 for f in &it.fields {
-                    if let Some(g) = o.field_by_id(f.id) {
-                        if f.name != g.name || f.value.expose_secret() != g.value.expose_secret() {
-                            failures.push(format!(
+                    if let Some(g) = o.field_by_id(f.id)
+                        && (f.name != g.name || f.value.expose_secret() != g.value.expose_secret())
+                    {
+                        failures.push(format!(
                                 "  field {}: x=({}, {}, ma {}) item(ma {}, dev {}) | y=({}, {}, ma {}) item(ma {}, dev {})",
                                 f.id, f.name, f.value.expose_secret(), f.modified_at, it.modified_at, it.device_id,
                                 g.name, g.value.expose_secret(), g.modified_at, o.modified_at, o.device_id
                             ));
-                        }
                     }
                 }
             }
@@ -667,13 +667,13 @@ fn mi09_random_scripts_with_field_ids_converge() {
         // a removed id is never present while its marker is >= the field stamp
         for it in n.devs[0].items_including_deleted() {
             for t in &it.removed_fields {
-                if let Some(f) = it.field_by_id(t.id) {
-                    if t.removed_at >= f.modified_at {
-                        failures.push(format!(
-                            "seed {seed}: field {} present with marker {} >= {}",
-                            t.id, t.removed_at, f.modified_at
-                        ));
-                    }
+                if let Some(f) = it.field_by_id(t.id)
+                    && t.removed_at >= f.modified_at
+                {
+                    failures.push(format!(
+                        "seed {seed}: field {} present with marker {} >= {}",
+                        t.id, t.removed_at, f.modified_at
+                    ));
                 }
             }
             let mut fid: Vec<Uuid> = it.fields.iter().map(|f| f.id).collect();

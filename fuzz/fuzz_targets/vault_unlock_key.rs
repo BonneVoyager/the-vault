@@ -61,7 +61,7 @@ fuzz_target!(|data: &[u8]| {
 
 fn run(base: &[u8], key: &VaultKeyHandle, data: &[u8]) {
     let mut bytes = base.to_vec();
-    for patch in data.chunks_exact(3) {
+    for patch in data.as_chunks::<3>().0 {
         let at = usize::from(u16::from_le_bytes([patch[0], patch[1]])) % bytes.len();
         bytes[at] ^= patch[2];
     }

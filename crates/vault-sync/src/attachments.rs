@@ -131,6 +131,45 @@ pub(crate) fn quarantine_dir(attachments_dir: &Path) -> PathBuf {
     attachments_dir.join(QUARANTINE_DIR_NAME)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static QUARANTINE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `read_dir` of a quarantine folder; every listing of `orphaned/` goes through here so tests
+/// can count them (I-18: `attachment_state` must not list it).
+fn read_quarantine(qdir: &Path) -> io::Result<fs::ReadDir> {
+    #[cfg(any(test, feature = "test-support"))]
+    QUARANTINE_LISTINGS.with(|c| c.set(c.get() + 1));
+    fs::read_dir(qdir)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONFLICT_BLOB_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one candidate blob examined while copying from a conflicted package (I-18).
+pub(crate) fn note_conflict_blob_probe() {
+    #[cfg(any(test, feature = "test-support"))]
+    CONFLICT_BLOB_PROBES.with(|c| c.set(c.get() + 1));
+}
+
+/// Tests only: candidate blobs examined on this thread so far while copying from conflicted
+/// packages; with lookups by name this follows the referenced blobs, never planted names.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn conflict_blob_probes_for_tests() -> usize {
+    CONFLICT_BLOB_PROBES.with(std::cell::Cell::get)
+}
+
+/// Tests only: listings of an `attachments/orphaned/` folder made on this thread so far.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn quarantine_listings_for_tests() -> usize {
+    QUARANTINE_LISTINGS.with(std::cell::Cell::get)
+}
+
 /// Name of quarantined copy `n` of blob `id`: `<id>.bin` for 0, `<id>.bin.<n>` otherwise.
 fn quarantined_name(id: Uuid, n: u32) -> String {
     let base = attachment::blob_file_name(id);
@@ -189,7 +228,7 @@ pub(crate) fn remove_blob_copies(attachments_dir: &Path, id: Uuid) -> bool {
             return true;
         }
     }
-    let Ok(entries) = fs::read_dir(&qdir) else {
+    let Ok(entries) = read_quarantine(&qdir) else {
         tracing::warn!(path = %qdir.display(), "could not list quarantined blobs");
         return true;
     };
@@ -400,7 +439,7 @@ fn expire_quarantine(
     wanted: &dyn Wanted,
     now: SystemTime,
 ) -> Result<usize, SyncError> {
-    let entries = match fs::read_dir(qdir) {
+    let entries = match read_quarantine(qdir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(SyncError::io(qdir, e)),
@@ -446,7 +485,7 @@ pub(crate) fn restore_quarantined(dir: &Path, wanted: &dyn Wanted) -> Result<usi
     if wanted.is_empty() || !crate::package::check_dir(dir)? || !crate::package::check_dir(&qdir)? {
         return Ok(0);
     }
-    let entries = match fs::read_dir(&qdir) {
+    let entries = match read_quarantine(&qdir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(SyncError::io(&qdir, e)),

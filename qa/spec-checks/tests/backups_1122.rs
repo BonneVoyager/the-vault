@@ -493,10 +493,10 @@ fn bk07_backups_disabled() {
     let out = a.s.lock();
     let mut found = false;
     for n in ls(&backups_dir(&pkg)) {
-        if let Ok(bb) = std::fs::read(backups_dir(&pkg).join(&n)) {
-            if let Some(u) = bytes_ok(&bb, PW) {
-                found |= u.get(kept).is_some();
-            }
+        if let Ok(bb) = std::fs::read(backups_dir(&pkg).join(&n))
+            && let Some(u) = bytes_ok(&bb, PW)
+        {
+            found |= u.get(kept).is_some();
         }
     }
     assert!(
@@ -640,10 +640,10 @@ fn rs02_restore_while_dirty_keeps_unsaved_edit_somewhere() {
     a.s.restore_from(&snap, &pw(PW)).unwrap();
     let mut found = a.v().get(dirty).is_some();
     for n in ls(&backups_dir(&pkg)) {
-        if let Ok(b) = std::fs::read(backups_dir(&pkg).join(&n)) {
-            if let Some(u) = bytes_ok(&b, PW) {
-                found |= u.get(dirty).is_some();
-            }
+        if let Ok(b) = std::fs::read(backups_dir(&pkg).join(&n))
+            && let Some(u) = bytes_ok(&b, PW)
+        {
+            found |= u.get(dirty).is_some();
         }
     }
     eprintln!(
@@ -1142,10 +1142,10 @@ fn sb02_foreign_primary_then_lock_unlock() {
     }
     let mut found = false;
     for n in ls(&backups_dir(&pkg)) {
-        if let Ok(b) = std::fs::read(backups_dir(&pkg).join(&n)) {
-            if let Some(u) = bytes_ok(&b, PW) {
-                found |= u.get(unsaved).is_some();
-            }
+        if let Ok(b) = std::fs::read(backups_dir(&pkg).join(&n))
+            && let Some(u) = bytes_ok(&b, PW)
+        {
+            found |= u.get(unsaved).is_some();
         }
     }
     if !found {
@@ -1439,7 +1439,7 @@ fn sp03_special_entry_rereported_after_lock_unlock() {
     assert_eq!(n1, 1, "reported once");
     assert!(n2 > n1, "again after lock/unlock");
     assert!(
-        n4 >= n3 + 1,
+        n4 > n3,
         "FIFO sibling first seen while locked reported at the next unlock"
     );
 }

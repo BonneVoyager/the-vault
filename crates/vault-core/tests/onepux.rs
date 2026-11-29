@@ -1162,3 +1162,93 @@ fn field_value_entries_follow_document_order() {
         r#"{"zip":"2","city":"X"}"#
     );
 }
+
+/// Bug hunt 2026-11-30 F2 and its neighbours: every per-item cap sits exactly at its number,
+/// counting elements of any type: N is accepted, N + 1 refused at that element.
+#[test]
+fn per_item_caps_are_exact_for_any_element_type() {
+    let run = |overview: &str, details: &str| {
+        let item = format!(
+            r#"{{"state":"active","overview":{{"title":"C"{overview}}},"details":{{{details}}}}}"#
+        );
+        import_1pux(&raw_items(&item), Uuid::nil(), NOW)
+    };
+    let list = |n: usize, element: &str| vec![element; n].join(",");
+    // Tags: 999 source elements (the template tag takes the 1 000th place).
+    for (strings, others, ok) in [
+        (998, 1, true),
+        (999, 1, false),
+        (0, 999, true),
+        (0, 1_000, false),
+    ] {
+        let tags: Vec<String> = (0..strings)
+            .map(|i| format!(r#""t{i}""#))
+            .chain((0..others).map(|_| "7".to_owned()))
+            .collect();
+        let r = run(&format!(r#","tags":[{}]"#, tags.join(",")), "");
+        if ok {
+            assert_eq!(
+                r.unwrap()[0].tags.len(),
+                strings + 1,
+                "{strings} + {others}"
+            );
+        } else {
+            assert_eq!(
+                too_large(r),
+                "an item holds more than 1000 tags",
+                "{strings} + {others}"
+            );
+        }
+    }
+    // Fields: 10 000 elements over `loginFields` and section `fields`, objects or not.
+    let field = r#"{"title":"f","value":{"string":"v"}}"#;
+    for (element, n, ok) in [
+        (field, 10_000, true),
+        (field, 10_001, false),
+        ("0", 10_000, true),
+        ("0", 10_001, false),
+    ] {
+        let r = run(
+            "",
+            &format!(
+                r#""loginFields":[{}],"sections":[{{"fields":[{}]}}]"#,
+                list(n / 2, "0"),
+                list(n - n / 2, element)
+            ),
+        );
+        if ok {
+            r.unwrap();
+        } else {
+            assert_eq!(too_large(r), "an item holds more than 10000 fields");
+        }
+    }
+    // Sections: 10 000, objects or not.
+    for (element, n, ok) in [
+        ("{}", 10_000, true),
+        ("{}", 10_001, false),
+        ("0", 10_000, true),
+        ("0", 10_001, false),
+    ] {
+        let r = run("", &format!(r#""sections":[{}]"#, list(n, element)));
+        if ok {
+            r.unwrap();
+        } else {
+            assert_eq!(too_large(r), "an item holds more than 10000 sections");
+        }
+    }
+    // A field value: 10 000 nodes (the array itself is one).
+    for (elements, ok) in [(9_999, true), (10_000, false)] {
+        let r = run(
+            "",
+            &format!(
+                r#""sections":[{{"fields":[{{"title":"f","value":{{"string":[{}]}}}}]}}]"#,
+                list(elements, "0")
+            ),
+        );
+        if ok {
+            r.unwrap();
+        } else {
+            assert_eq!(too_large(r), "a field value holds too many elements");
+        }
+    }
+}

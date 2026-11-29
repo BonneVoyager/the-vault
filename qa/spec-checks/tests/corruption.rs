@@ -190,7 +190,7 @@ fn c04_noncanonical_header_tolerated_or_rejected() {
     f.extend_from_slice(&nb);
     f.extend_from_slice(&raw.body_bytes);
     let r = try_open(f);
-    assert!(!matches!(r, Err(_)), "panic");
+    assert!(!r.is_err(), "panic");
 }
 
 // ---------------------------------------------------------------------------------------------

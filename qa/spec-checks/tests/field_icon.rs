@@ -579,7 +579,7 @@ fn fi10_set_field_history_and_strip() {
     v.delete(id, 3000).unwrap();
     v.delete_permanently(id, 4000).unwrap();
     let s = v.serialize();
-    for (_, ic) in raw_icons(&s, FIXTURE_PW) {
+    if let Some((_, ic)) = raw_icons(&s, FIXTURE_PW).into_iter().next() {
         panic!("stripped tombstone still has a field (icon {ic:?})");
     }
 }

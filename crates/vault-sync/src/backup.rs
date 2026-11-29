@@ -98,6 +98,20 @@ pub enum BackupKind {
     Conflict,
 }
 
+/// How a listed backup stands (security review 2026-11-28 I-19), from
+/// `SyncedVault::backup_state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupState {
+    /// [`BackupInfo::validated`]: a local file whose header names this vault.
+    Validated,
+    /// Named like one of ours but evicted by the cloud provider (a cloud-only placeholder):
+    /// not downloaded to be checked. Never pruned, never a retention holder, not counted by
+    /// the hourly rule; restoring it downloads it first.
+    NotDownloaded,
+    /// A local file that did not pass the header check.
+    Unknown,
+}
+
 impl BackupInfo {
     /// A `conflict-<timestamp>-<orig>` package rather than one of our own snapshots.
     pub fn is_conflict(&self) -> bool {
@@ -526,7 +540,7 @@ pub(crate) struct Expect<'a> {
 }
 
 /// The file a check reads: a conflict package's `vault.bin`, else the entry itself.
-fn checked_path(info: &BackupInfo) -> PathBuf {
+pub(crate) fn checked_path(info: &BackupInfo) -> PathBuf {
     match info.kind {
         BackupKind::Conflict => package::vault_file(&info.path),
         _ => info.path.clone(),

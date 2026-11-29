@@ -65,6 +65,8 @@ pub use qr::QrScanner;
 pub use rotation::{KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT};
 #[cfg(test)]
 pub use rotation::{enter_final_for_tests, rotation_control_for_tests};
+#[cfg(test)]
+pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};

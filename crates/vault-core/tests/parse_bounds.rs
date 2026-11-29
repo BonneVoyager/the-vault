@@ -8,7 +8,10 @@
 //! - an indefinite-length header map or body array (no build of this project wrote one);
 //! - a body array that declares more records than `body_len / MIN_RECORD_LEN`;
 //! - unknown entries of one plaintext map past `MAX_UNKNOWN_BYTES`, `MAX_UNKNOWN_ITEMS` or
-//!   `MAX_UNKNOWN_DEPTH`, and of the whole file past `MAX_UNKNOWN_ITEMS_PER_FILE`.
+//!   `MAX_UNKNOWN_DEPTH`, and of the whole file past `MAX_UNKNOWN_ITEMS_PER_FILE`;
+//! - a known key that appears a second time in its map, and in a record a known key other
+//!   than `ct` past those caps when it is longer than this build writes it (bug hunt
+//!   2026-11-30, F1).
 //!
 //! Each bound is tested at its edge (just inside parses, just outside is `Malformed`), the
 //! hostile shapes of the review are refused by the walk itself (the message is one only
@@ -34,6 +37,7 @@ const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")
 const V1_BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
 const V1_FORWARD: &[u8] = include_bytes!("fixtures/v1-forward.vault");
 const V3_BASIC: &[u8] = include_bytes!("fixtures/v3-basic.vault");
+const V4_BASIC: &[u8] = include_bytes!("fixtures/v4-basic.vault");
 
 fn t(s: &str) -> Value {
     Value::Text(s.to_owned())
@@ -780,6 +784,374 @@ fn the_hostile_shapes_are_refused_by_the_walk_before_anything_is_decoded() {
             assert!(msg.ends_with(expected), "{name} {key}: {msg}");
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// Known keys: once per map, and in a record only `ct` at any size (bug hunt 2026-11-30 F1)
+// ---------------------------------------------------------------------------------------
+
+/// The known keys of each plaintext map, as the typed parser reads them, with the map's
+/// context in a `Malformed` text.
+const KNOWN: [(RawSite, &str, &[&str]); 5] = [
+    (
+        RawSite::Header,
+        "header",
+        &[
+            "vault_id",
+            "created_at",
+            "kdf",
+            "slots",
+            "slots_modified_at",
+            "slots_device_id",
+            "key_epoch",
+        ],
+    ),
+    (
+        RawSite::Kdf,
+        "header.kdf",
+        &["alg", "m_cost", "t_cost", "p_cost", "salt"],
+    ),
+    (
+        RawSite::Slots,
+        "slot",
+        &["id", "kind", "nonce", "wrapped_key", "created_at"],
+    ),
+    (
+        RawSite::ItemRecords,
+        "record",
+        &["t", "id", "modified_at", "nonce", "ct"],
+    ),
+    (
+        RawSite::ManifestRecord,
+        "record",
+        &["t", "id", "modified_at", "nonce", "ct"],
+    ),
+];
+
+/// A byte (major 2) or text (major 3) string of indefinite length, one chunk per byte.
+fn chunked(major: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![(major << 5) | 31];
+    for byte in content {
+        out.extend_from_slice(&[(major << 5) | 1, *byte]);
+    }
+    out.push(0xff);
+    out
+}
+
+/// A definite-length byte or text string of `len` bytes.
+fn string_of(major: u8, len: usize, fill: u8) -> Vec<u8> {
+    let mut out = head(major, len as u64);
+    out.resize(out.len() + len, fill);
+    out
+}
+
+/// `bytes` with the value of `key` in body record `index` replaced by the encoded item
+/// `value`, or the entry added when the record has no such key.
+fn with_record_value(bytes: &[u8], index: usize, key: &str, value: &[u8]) -> Vec<u8> {
+    let mut raw = RawFile::read(bytes);
+    let Value::Map(record) = &mut raw.body[index] else {
+        panic!("record map");
+    };
+    match record.iter_mut().find(|(k, _)| k.as_text() == Some(key)) {
+        Some(entry) => entry.1 = verbatim(value),
+        None => record.push((t(key), verbatim(value))),
+    }
+    raw.to_bytes_spelled(0)
+}
+
+/// Every committed fixture holds each known key at most once per map and parses. One more
+/// entry under a known name, in any map, is `Malformed` by the walk itself: the text has
+/// the bare name, where the typed parser's duplicate check (which would refuse the same
+/// file, but only after decoding the map) prints the decoded key as `Text("...")`. The
+/// spelling of the key and the kind of value make no difference: the repeat is decided
+/// on the key alone.
+#[test]
+fn a_known_key_a_second_time_in_its_map_is_refused_by_the_walk_in_every_fixture() {
+    let mut paths: Vec<_> = std::fs::read_dir(FIXTURE_DIR)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "vault"))
+        .collect();
+    paths.sort();
+    assert!(paths.len() >= 16);
+    for path in paths {
+        let bytes = std::fs::read(&path).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let clean = accepted(&bytes);
+        for (site, ctx, keys) in KNOWN {
+            if site == RawSite::ItemRecords && clean.items.is_empty() {
+                continue;
+            }
+            for key in keys {
+                // Two more entries under the name, neither spelled the way a writer
+                // spells it, so the map holds the name at least twice whether or not
+                // the fixture has the key (the stamp pair, `key_epoch`, a manifest
+                // record's `id`).
+                let wide = [&[0x78, key.len() as u8][..], key.as_bytes()].concat();
+                let pair = |value: &Value| {
+                    [
+                        (verbatim(&chunked(3, key.as_bytes())), value.clone()),
+                        (verbatim(&wide), value.clone()),
+                    ]
+                };
+                for value in [Value::Null, Value::Array(vec![]), Value::Map(vec![])] {
+                    assert_eq!(
+                        refused(&planted(&bytes, &[site], &pair(&value))),
+                        format!("{ctx}: duplicate map key {key:?}"),
+                        "{name} {site:?} {value:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A name is a known key only in its own map. Every fixture already has `created_at` in
+/// the header and in each slot, and `id` and `nonce` in slots and records; here every
+/// known name of the *other* maps is planted once into each map: the file parses and the
+/// entries are kept as that map's unknown keys. Planted twice they are an ordinary
+/// duplicate key, which the walk leaves to the typed parser (its text, not the walk's).
+#[test]
+fn the_same_name_in_two_different_maps_is_not_a_repeat() {
+    for (name, bytes) in [("v1-basic", V1_BASIC), ("v3-basic", V3_BASIC)] {
+        for (site, ctx, own) in KNOWN {
+            let elsewhere: std::collections::BTreeSet<&str> = KNOWN
+                .iter()
+                .flat_map(|(_, _, keys)| keys.iter().copied())
+                .filter(|key| !own.contains(key))
+                .collect();
+            assert!(elsewhere.len() >= 10);
+            let once: Vec<_> = elsewhere.iter().map(|key| (t(key), int(0))).collect();
+            let file = accepted(&planted(bytes, &[site], &once));
+            let kept = match site {
+                RawSite::Header => &file.header.extras,
+                RawSite::Kdf => &file.header.kdf_extras,
+                RawSite::Slots => match &file.header.slots[0] {
+                    Slot::Key(slot) => &slot.extras,
+                    Slot::Opaque(_) => panic!("{name}: a password slot"),
+                },
+                RawSite::ItemRecords => &file.items[0].extras,
+                RawSite::ManifestRecord => &file.manifest.extras,
+            };
+            assert_eq!(kept.len(), elsewhere.len(), "{name} {site:?}");
+            for key in elsewhere {
+                let twice = [(t(key), int(0)), (t(key), int(1))];
+                assert_eq!(
+                    refused(&planted(bytes, &[site], &twice)),
+                    format!("{ctx}: duplicate map key Text({key:?})"),
+                    "{name} {site:?}"
+                );
+            }
+        }
+    }
+}
+
+/// The bug hunter's file and its siblings, scaled down from 57 MiB to a few megabytes
+/// (the header ones to most of a megabyte, under the header's length cap). Entries under
+/// a known key with a scalar value are what no cap counts, so before the fix a map of a
+/// million of them passed the walk, was decoded whole (about 80 bytes of value tree per
+/// three-byte entry: 1.6 GB for the 57 MiB file) and only then refused as a duplicate.
+/// Each is now refused by the walk at the second entry, wherever the bulk sits.
+#[test]
+fn a_map_of_repeated_known_keys_is_refused_by_the_walk_before_anything_is_decoded() {
+    const N: usize = 1_000_000;
+    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+        let raw = RawFile::read(clean);
+        let manifest = raw.body.last().unwrap().clone();
+        let with_records = |records: Vec<Value>| {
+            let mut raw = raw.clone();
+            raw.body = records;
+            raw.to_bytes_spelled(0)
+        };
+        // The hunter's record: a map head declaring N entries, all `"t": 0`.
+        let mut all_t = vec![0xba];
+        all_t.extend_from_slice(&(N as u32).to_be_bytes());
+        all_t.extend(std::iter::repeat_n([0x61, b't', 0x00], N).flatten());
+        assert_eq!(all_t.len(), 5 + 3 * N);
+        let hostile = with_records(vec![verbatim(&all_t), manifest.clone()]);
+        assert_eq!(
+            refused(&hostile),
+            "record: duplicate map key \"t\"",
+            "{name}"
+        );
+        // The same as the manifest record, the only record of the file.
+        assert_eq!(
+            refused(&with_records(vec![verbatim(&all_t)])),
+            "record: duplicate map key \"t\"",
+            "{name}"
+        );
+        // A record with its five keys intact, then N more `"ct": h''`, also written as an
+        // indefinite-length map.
+        let Value::Map(intact) = item_record(1, 17, &[]) else {
+            unreachable!()
+        };
+        for indefinite in [false, true] {
+            let mut record = if indefinite {
+                vec![0xbf]
+            } else {
+                head(5, (5 + N) as u64)
+            };
+            for (key, value) in &intact {
+                record.extend(spell(key, 0));
+                record.extend(spell(value, 0));
+            }
+            record.extend(std::iter::repeat_n([0x62, b'c', b't', 0x40], N).flatten());
+            if indefinite {
+                record.push(0xff);
+            }
+            assert_eq!(
+                refused(&with_records(vec![verbatim(&record), manifest.clone()])),
+                "record: duplicate map key \"ct\"",
+                "{name}"
+            );
+        }
+        // In the header, its `kdf` map and a slot: the length cap bounded these to a
+        // megabyte, but the map was decoded whole all the same.
+        for (site, ctx, key, count) in [
+            (RawSite::Header, "header", "kdf", 150_000),
+            (RawSite::Header, "header", "slots", 100_000),
+            (RawSite::Header, "header", "created_at", 70_000),
+            (RawSite::Kdf, "header.kdf", "alg", 150_000),
+            (RawSite::Slots, "slot", "id", 200_000),
+        ] {
+            let mut raw = raw.clone();
+            raw.plant(site, &vec![(t(key), int(0)); count]);
+            let file = raw.to_bytes();
+            assert!((MAX_HEADER_LEN / 2..MAX_HEADER_LEN).contains(&header_len(&file)));
+            let expected = format!("{ctx}: duplicate map key {key:?}");
+            assert_eq!(refused(&file), expected, "{name}");
+        }
+    }
+}
+
+/// An element of the body that is not a map has no known keys at all: the walk counts it
+/// whole as unknown data of a record, so megabytes or millions of items in one are
+/// refused before the decoder sees them, and a small one is the typed parser's.
+#[test]
+fn a_body_element_that_is_not_a_map_is_counted_whole_as_unknown_data() {
+    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+        let raw = RawFile::read(clean);
+        let with_first = |element: &[u8]| {
+            let mut raw = raw.clone();
+            raw.body[0] = verbatim(element);
+            raw.to_bytes_spelled(0)
+        };
+        for (element, expected) in [
+            (
+                string_of(2, 1 << 20, 0),
+                "record: unknown entries exceed 65536 bytes",
+            ),
+            (
+                array_of(1_000_000, &[0x00]),
+                "record: unknown entries exceed 4096 items",
+            ),
+            (
+                vec![0x81; 100_000],
+                "record: unknown entry nested deeper than 16",
+            ),
+            (array_of(100, &[0x00]), "record: expected a map"),
+            (string_of(2, 60_000, 0), "record: expected a map"),
+        ] {
+            assert_eq!(refused(&with_first(&element)), expected, "{name}");
+        }
+    }
+}
+
+/// Of a record's five known keys only `ct` is exempt from the caps at any size. An entry
+/// under `t`, `id`, `modified_at` or `nonce` that is longer than this build writes it is
+/// counted as an unknown entry of the record: megabytes there are refused by the walk
+/// (in the manifest record, whose typed parser does not read `id` and `modified_at` but
+/// preserves them, a 57 MiB `id` used to parse and be held and copied four times over),
+/// while a valid value in a wide spelling still opens.
+#[test]
+fn in_a_record_only_the_ciphertext_is_exempt_at_any_size() {
+    const MIB: usize = 1 << 20;
+    let over = "record: unknown entries exceed 65536 bytes";
+    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+        let manifest = RawFile::read(clean).body.len() - 1;
+        assert!(manifest > 0, "{name}: an item record");
+        // A megabyte of ciphertext parses, as ever (it would fail to decrypt).
+        let big_ct = with_record_value(clean, 0, "ct", &string_of(2, MIB, 9));
+        assert_eq!(accepted(&big_ct).items[0].ct.len(), MIB);
+        // A megabyte under any other known key of an item record, as bytes, as text, as a
+        // bignum, as a run of one-byte chunks.
+        let tagged = [&[0xc2][..], &string_of(2, MIB, 1)].concat();
+        for (key, value) in [
+            ("id", string_of(2, MIB, 5)),
+            ("id", string_of(3, MIB, b'a')),
+            ("t", string_of(3, MIB, b'a')),
+            ("nonce", string_of(2, MIB, 7)),
+            ("nonce", chunked(2, &vec![7; 100_000])),
+            ("modified_at", tagged.clone()),
+            ("modified_at", string_of(2, MIB, 0)),
+        ] {
+            let file = with_record_value(clean, 0, key, &value);
+            assert_eq!(refused(&file), over, "{name} item {key}");
+        }
+        // The same in the manifest record, where `id` and `modified_at` are new entries.
+        for (key, value) in [
+            ("id", string_of(2, MIB, 5)),
+            ("modified_at", string_of(3, MIB, b'a')),
+            ("t", string_of(3, MIB, b'a')),
+            ("nonce", tagged.clone()),
+        ] {
+            let file = with_record_value(clean, manifest, key, &value);
+            assert_eq!(refused(&file), over, "{name} manifest {key}");
+        }
+        // Just past the written size the entry is merely counted, and the typed parser
+        // has the word.
+        let msg = refused(&with_record_value(clean, 0, "id", &string_of(2, 17, 5)));
+        assert_eq!(msg, "item.id: expected 16 bytes, got 17", "{name}");
+        let wide = with_record_value(clean, 0, "nonce", &string_of(2, 60_000, 5));
+        let msg = refused(&wide);
+        assert_eq!(msg, "item.nonce: expected 24 bytes, got 60000", "{name}");
+
+        // Counted exactly like an unknown entry. `id` in the manifest record is kept by
+        // the typed parser, so the edge shows as parse or no parse: an entry of exactly
+        // the byte cap (key 3, head 3) parses and one byte more does not...
+        let at = |entries: &[(Value, Value)]| planted(clean, &[RawSite::ManifestRecord], entries);
+        let id_of = |len: usize| (t("id"), Value::Bytes(vec![0xAB; len]));
+        let file = accepted(&at(&[id_of(MAX_UNKNOWN_BYTES - 6)]));
+        assert_eq!(file.manifest.extras.len(), 1, "{name}");
+        let one_more = at(&[id_of(MAX_UNKNOWN_BYTES - 5)]);
+        assert_eq!(refused(&one_more), over, "{name}");
+        // ...and next to unknown entries that fill the item cap, an `id` at the written
+        // size costs nothing while one a byte longer is two items too many.
+        let mut full = at_item_cap();
+        full.push(id_of(16));
+        assert_eq!(accepted(&at(&full)).manifest.extras.len(), 2049, "{name}");
+        full.pop();
+        full.push(id_of(17));
+        assert_eq!(
+            refused(&at(&full)),
+            "record: unknown entries exceed 4096 items",
+            "{name}"
+        );
+        full.remove(0);
+        accepted(&at(&full));
+    }
+
+    // A file this build wrote, with the known keys of its record in wide spellings: `id`
+    // and `nonce` in one-byte chunks (longer than written, so counted, and far inside
+    // the caps), the key `t` with a two-byte head. The same file, and it opens.
+    let mut v = new_vault();
+    v.insert(sample_item(1, 10), 10);
+    let bytes = v.serialize();
+    let mut raw = RawFile::read(&bytes);
+    let Value::Map(record) = &mut raw.body[0] else {
+        panic!("record map");
+    };
+    for (key, value) in record.iter_mut() {
+        match key.as_text() {
+            Some("id" | "nonce") => *value = verbatim(&chunked(2, value.as_bytes().unwrap())),
+            Some("t") => *key = verbatim(&[0x78, 0x01, b't']),
+            _ => {}
+        }
+    }
+    let respelled = raw.to_bytes_spelled(0);
+    assert!(respelled.len() > bytes.len() + 40);
+    assert_eq!(accepted(&respelled), accepted(&bytes));
+    assert_vaults_eq(&unlock(&respelled).unwrap(), &v);
 }
 
 // ---------------------------------------------------------------------------------------

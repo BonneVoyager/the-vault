@@ -134,8 +134,8 @@ fn v4a_entry_shapes_and_record_hash() {
     );
 }
 
-/// 01 §4 "Version 4": "an entry of any other shape in a version 4 file, or an entry with a
-/// `record_hash` in a file below 4, is `Malformed`" (and 01 §4 v3: "a three-element entry in a
+/// 01 §4 "Version 4": "an entry of any other shape in a version 4 file, or a
+/// four-element entry in a file below 4, is `Malformed`" (and 01 §4 v3: "a three-element entry in a
 /// version 1 or 2 file is `Malformed`"). Every entry is re-sealed under the key, so only the
 /// shape is wrong; both unlock paths.
 #[test]
@@ -566,7 +566,8 @@ fn header_epoch(b: &[u8]) -> Option<u64> {
 
 /// 01 §2 `key_epoch`: "absent reads as 0 and writers omit it while it is 0; every rotation
 /// (`rotate_vault_key`, `change_password_and_rotate`, 02) adds 1"; 02 `key_epoch()` "0 below
-/// version 4"; 01 §2 "In a file below version 4 ... a rotation there counts nothing". Also
+/// version 4"; 01 §2 "In a file below version 4 the key is never interpreted ...; a rotation of
+/// such a vault first moves it to version 4 (§9) and then counts, ending at epoch 1" (and 01 §9). Also
 /// `replace_attachment_refs_and_rotate` (02, the third rotation entry point, empty swaps), and a
 /// password change alone does not count. The rotated file opens with the ledger's opener (its
 /// whole-header digest covers `key_epoch`).

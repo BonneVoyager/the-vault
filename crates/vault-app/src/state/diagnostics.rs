@@ -386,6 +386,7 @@ mod tests {
                 message: leaky.clone().into(),
                 offers_trash: false,
                 offers_repair: false,
+                offers_backups: false,
             });
             diagnostics_text(s, now, &Host::default())
         });

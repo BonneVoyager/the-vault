@@ -76,10 +76,10 @@ fn diff_keys(a: &Value, b: &Value) -> Vec<String> {
     for src in [a, b] {
         if let Value::Map(e) = src {
             for (k, _) in e {
-                if let Some(k) = k.as_text() {
-                    if !keys.iter().any(|x| x == k) {
-                        keys.push(k.to_string());
-                    }
+                if let Some(k) = k.as_text()
+                    && !keys.iter().any(|x| x == k)
+                {
+                    keys.push(k.to_string());
                 }
             }
         }
@@ -340,13 +340,13 @@ fn monotone(before: &Plain, after: &Plain) -> Option<String> {
             }
             let (f0, f1) = (field_stamps(p0), field_stamps(p1));
             for (fid, s0) in &f0 {
-                if let Some(s1) = f1.get(fid) {
-                    if s1 < s0 {
-                        return Some(format!(
-                            "item {}: field stamp decreased {s0} -> {s1} while live",
-                            Uuid::from_bytes(*id)
-                        ));
-                    }
+                if let Some(s1) = f1.get(fid)
+                    && s1 < s0
+                {
+                    return Some(format!(
+                        "item {}: field stamp decreased {s0} -> {s1} while live",
+                        Uuid::from_bytes(*id)
+                    ));
                 }
             }
         }

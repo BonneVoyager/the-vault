@@ -14,7 +14,7 @@
 //!   has left, with the budget's own message ([`charge_text`]);
 //! - the elements of all `loginFields` and section `fields` lists of the item count toward one
 //!   cap of [`MAX_FIELDS_PER_ITEM`], its sections toward the same number, its tags toward
-//!   [`MAX_TAGS_PER_ITEM`]; elements of any type count, and an element that is not an object
+//!   [`MAX_SOURCE_TAGS`] (one of the [`MAX_TAGS_PER_ITEM`] is the template tag); elements of any type count, and an element that is not an object
 //!   (a string for a tag) is skipped without building anything;
 //! - a section field's `value` keeps one entry, collapsed to a string or scalar as soon as the
 //!   object ends; while it is read it may hold [`MAX_VALUE_NODES`] nodes and
@@ -45,6 +45,8 @@ const MAX_VALUE_KEYS: usize = 1_000;
 /// Most JSON nodes one section field's `value` may hold while it is read (a real one is a
 /// string or a small object). Only the chosen entry survives the object, as a string.
 const MAX_VALUE_NODES: usize = 10_000;
+/// Most tag elements an item's source `tags` may hold: the template tag takes the last place.
+const MAX_SOURCE_TAGS: usize = MAX_TAGS_PER_ITEM - 1;
 /// Most sections one item may hold.
 const MAX_SECTIONS_PER_ITEM: usize = MAX_FIELDS_PER_ITEM;
 
@@ -189,7 +191,9 @@ fn count<E: de::Error>(kind: u8) -> Result<(), E> {
         SECTIONS if s.sections > MAX_SECTIONS_PER_ITEM => {
             format!("an item holds more than {MAX_SECTIONS_PER_ITEM} sections")
         }
-        TAGS if s.tags > MAX_TAGS_PER_ITEM => {
+        // One of the item's tags is reserved for the template tag the importer adds, so the
+        // source may give 999 tag elements of any type (bug hunt 2026-11-30 F2).
+        TAGS if s.tags > MAX_SOURCE_TAGS => {
             format!("an item holds more than {MAX_TAGS_PER_ITEM} tags")
         }
         _ => return Ok(()),

@@ -1,6 +1,6 @@
 use super::*;
 use gpui::{AppContext as _, Entity, TestAppContext};
-use security::KDF_CHANGED;
+use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 use std::sync::Arc;
 use vault_core::{Item, SecretString};
 use vault_sync::NoopHooks;
@@ -933,6 +933,114 @@ fn wrong_password_names_changed_kdf_costs(cx: &mut TestAppContext) {
     assert_eq!(kdf_seen(&state, cx), Some(changed));
     let wrong = relock_and_unlock(&state, "wrong", cx);
     assert_eq!(wrong.as_deref(), Some("Wrong password. Try again."));
+}
+
+/// Another copy changes the password (and the costs) of the vault at `path` to `new`.
+fn change_password_elsewhere(path: &Path, new: &str) {
+    let (pw, new) = (SecretString::new(PW.into()), SecretString::new(new.into()));
+    let mut other = SyncedVault::open(path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    other.unlock(&pw).unwrap();
+    let kdf = KdfParams {
+        t_cost: 2,
+        ..KdfParams::for_tests()
+    };
+    other
+        .edit(|v| v.change_password(&pw, &new, kdf, 1))
+        .unwrap()
+        .unwrap();
+    other.save().unwrap();
+}
+
+/// I-15: after the password was changed elsewhere, the old password (which opens the copy
+/// this session verified) gets its own text and the shake, and nothing is recorded; a
+/// wrong password keeps the changed-costs text (vault-sync reports one or the other, so
+/// the two never meet); the new password opens it.
+#[gpui::test]
+fn old_password_on_a_changed_file_says_so_and_records_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let plain = relock_and_unlock(&state, "wrong", cx);
+    assert_eq!(plain.as_deref(), Some("Wrong password. Try again."));
+    change_password_elsewhere(&path, "new-pw");
+
+    let before = state.read_with(cx, |s, _| (s.settings.clone(), s.unlock_failures));
+    let old = relock_and_unlock(&state, PW, cx);
+    assert_eq!(old.as_deref(), Some(FILE_CHANGED_SINCE_VERIFIED));
+    state.read_with(cx, |s, _| {
+        assert!(s.locked && s.vault.as_ref().unwrap().vault().is_none());
+        // `lock` resets the shake counter; the failure counts once, for the shake.
+        assert_eq!(s.unlock_failures, 1);
+        assert_eq!(
+            s.settings, before.0,
+            "kdf_seen, Touch ID counters, per-vault entries"
+        );
+    });
+    let wrong = relock_and_unlock(&state, "wrong", cx);
+    assert_eq!(wrong.as_deref(), Some(KDF_CHANGED));
+    assert_eq!(relock_and_unlock(&state, "new-pw", cx), None);
+    state.read_with(cx, |s, _| assert!(!s.locked));
+}
+
+/// I-15 and the key-mismatch prompt: the prompt maps errors through the same function, so
+/// the error would get the same text there. vault-sync does not report it from that
+/// prompt today: the open (unlocked) handle keeps no verified fallback copy, so the old
+/// password after a rotation and password change elsewhere is a wrong password, named
+/// with the changed costs.
+#[gpui::test]
+fn key_mismatch_prompt_names_a_changed_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    open_and_unlock(&state, &path, cx);
+    let e = SyncError::FileChangedSinceVerified(path.join(VAULT_FILE_NAME));
+    state.read_with(cx, |s, _| {
+        assert_eq!(
+            s.unlock_error_message(&e, None),
+            FILE_CHANGED_SINCE_VERIFIED
+        );
+    });
+    // A key rotation (which the open session cannot follow) and a password change.
+    let pw = SecretString::new(PW.into());
+    let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    other.unlock(&pw).unwrap();
+    other
+        .edit(|v| v.rotate_vault_key(&pw, crate::text::now_millis()))
+        .unwrap()
+        .unwrap();
+    other.save().unwrap();
+    drop(other);
+    change_password_elsewhere(&path, "new-pw");
+    state.update(cx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Edit", device, 5), 5))
+            .unwrap();
+        s.vault_changed();
+        s.save_now(cx);
+    });
+    cx.run_until_parked();
+    state.update(cx, |s, cx| s.poll_sync(cx));
+    cx.run_until_parked();
+    state.update(cx, |s, cx| {
+        assert!(s.sync.key_mismatch, "{:?}", s.sync_status);
+        s.resolve_key_mismatch(SecretString::new(PW.into()), cx);
+    });
+    cx.run_until_parked();
+    let shown = state.read_with(cx, |s, _| s.sync.key_mismatch_error.clone());
+    assert_eq!(shown.as_deref(), Some(KDF_CHANGED));
+}
+
+#[test]
+fn file_changed_since_verified_text() {
+    assert_eq!(
+        FILE_CHANGED_SINCE_VERIFIED,
+        "This password opens the vault as this Mac last saw it, but not the file that is there \
+         now. The vault file may have been altered or replaced, or its password changed on \
+         another device; a backup may hold a good copy."
+    );
 }
 
 #[test]

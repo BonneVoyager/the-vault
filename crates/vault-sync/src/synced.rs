@@ -496,6 +496,20 @@ impl SyncedVault {
                 self.emit(SyncEvent::CorruptOnDisk);
                 v
             }
+            // I-15: the password may be right for the copy this handle last verified while the
+            // file on disk changed since (a header edit, or a password change elsewhere). Say
+            // so, without opening, adopting or marking anything: the session stays locked as
+            // after a wrong password. Password path only (a KEK failure has its own handling).
+            Err(VaultError::WrongPassword)
+                if password_path
+                    && self
+                        .locked_fallback
+                        .as_ref()
+                        .is_some_and(|prev| open(prev).is_ok()) =>
+            {
+                tracing::warn!(path = %self.file.display(), "the password opens the last verified copy, not the changed file");
+                return Err(SyncError::FileChangedSinceVerified(self.file.clone()));
+            }
             Err(e) => return Err(e.into()),
         };
         self.locked_fallback = None;
@@ -1099,6 +1113,21 @@ impl SyncedVault {
     /// already there), by a lock that needed none, and by a successful unlock.
     pub fn local_copy_missed(&self) -> bool {
         self.local_copy_missed.load(Ordering::Relaxed)
+    }
+
+    /// How `info` (an entry of [`backups`](SyncedVault::backups)) stands (I-19):
+    /// [`BackupState::Validated`] when [`BackupInfo::validated`], else
+    /// [`BackupState::NotDownloaded`] when the provider reports its file (a conflict package's
+    /// `vault.bin`) evicted, else [`BackupState::Unknown`]. One `is_evicted` hook call for an
+    /// unvalidated entry, nothing for a validated one; never downloads.
+    pub fn backup_state(&self, info: &BackupInfo) -> backup::BackupState {
+        if info.validated {
+            backup::BackupState::Validated
+        } else if self.hooks.is_evicted(&backup::checked_path(info)) {
+            backup::BackupState::NotDownloaded
+        } else {
+            backup::BackupState::Unknown
+        }
     }
 
     /// Whether the latest listing of `backups/` stopped at the 10,000-entry cap (L-32): then

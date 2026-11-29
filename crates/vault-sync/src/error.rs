@@ -126,6 +126,14 @@ pub enum SyncError {
     /// restore them (or remove the attachments) and retry.
     #[error("{} attachment(s) are not available on this Mac", .0.len())]
     AttachmentsUnavailable(Vec<(Uuid, Uuid)>),
+    /// `unlock(password)` (security review 2026-11-28 I-15): the password does not open the
+    /// vault file now on disk, but it does open the copy this handle last verified, so the
+    /// file changed since (its header was edited, or the password was changed on another
+    /// device; the two are not told apart). Nothing was opened or adopted; the vault stays
+    /// locked. Only a handle that has verified a copy earlier can report this; a fresh one
+    /// returns `Vault(WrongPassword)`.
+    #[error("{} has changed since it was last opened here and does not open with this password", .0.display())]
+    FileChangedSinceVerified(PathBuf),
 }
 
 impl SyncError {

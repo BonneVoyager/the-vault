@@ -827,6 +827,139 @@ fn conflict_package_with_extra_blob_is_absorbed_whole() {
     assert!(has_ref(&c, item, id));
 }
 
+/// I-18: a conflicted package whose `attachments/` holds more than 10,000 planted names is
+/// absorbed in bounded time (its referenced blob is looked up by name, the folder is not
+/// listed) and loses nothing: the blob is copied and every planted name moves with it.
+#[test]
+fn conflict_package_with_many_planted_names_is_absorbed_and_loses_nothing() {
+    let (dir, path, mut a, item) = setup();
+    a.start_watching().unwrap();
+    let staging = dir.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let file = vault_sync::VAULT_FILE_NAME;
+    fs::copy(path.join(file), staging.join(file)).unwrap();
+    let mut b = SyncedVault::open(&staging, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.unlock(&pw()).unwrap();
+    let id = add(&mut b, item, b"peer blob");
+    b.save().unwrap();
+    drop(b);
+    let planted = 10_500;
+    for n in 0..planted {
+        fs::write(
+            staging
+                .join("attachments")
+                .join(format!("{:032x}.bin", n + 1)),
+            b"",
+        )
+        .unwrap();
+    }
+    let conflict = dir.path().join("test 2.vault");
+    fs::rename(&staging, &conflict).unwrap();
+    let probes = vault_sync::conflict_blob_probes_for_tests();
+    let mut polls = 0;
+    assert!(wait_until(|| {
+        polls += 1;
+        a.poll();
+        !conflict.exists()
+    }));
+    // The cost follows the referenced blobs (one here, per pass that examined the package),
+    // never the planted names: a listing walk would examine all 10,501 entries.
+    let examined = vault_sync::conflict_blob_probes_for_tests() - probes;
+    assert!(
+        examined >= 1 && examined <= polls,
+        "{examined} blobs examined in {polls} polls"
+    );
+    assert!(has_ref(&a, item, id));
+    assert_eq!(read_all(&a, item, id).unwrap(), b"peer blob");
+    let absorbed = a
+        .backups()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.is_conflict())
+        .unwrap();
+    // Everything that was in its attachments/ moved with it: the planted names and its blob.
+    assert_eq!(
+        fs::read_dir(absorbed.path.join("attachments"))
+            .unwrap()
+            .count(),
+        planted + 1
+    );
+}
+
+/// Reports one path as evicted and claims every download succeeded.
+struct LyingEviction(PathBuf);
+
+impl CloudHooks for LyingEviction {
+    fn is_evicted(&self, path: &Path) -> bool {
+        path == self.0
+    }
+    fn ensure_downloaded(&self, _path: &Path, _timeout: Duration) -> Result<(), CloudError> {
+        Ok(())
+    }
+    fn pin(&self, _path: &Path) {}
+}
+
+/// A conflicted package references a blob it lacks, and the provider reports that absent
+/// path as evicted (then claims it downloaded): the copy fails, the package stays in place
+/// with everything in it, and nothing of ours is lost.
+#[test]
+fn conflict_package_with_a_phantom_evicted_blob_stays_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.vault");
+    let staging = dir.path().join("staging");
+    let conflict = dir.path().join("test 2.vault");
+    let mut a = SyncedVault::create(
+        &path,
+        &pw(),
+        KdfParams::for_tests(),
+        DEV_A,
+        Arc::new(NoopHooks),
+    )
+    .unwrap();
+    let item = a
+        .edit(|vault| vault.insert(Item::new("mail", Uuid::nil(), NOW), NOW))
+        .unwrap();
+    a.save().unwrap();
+    drop(a);
+    fs::create_dir(&staging).unwrap();
+    let file = vault_sync::VAULT_FILE_NAME;
+    fs::copy(path.join(file), staging.join(file)).unwrap();
+    let mut b = SyncedVault::open(&staging, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.unlock(&pw()).unwrap();
+    let id = add(&mut b, item, b"never arrives");
+    b.save().unwrap();
+    drop(b);
+    fs::remove_file(staging.join("attachments").join(blob_file_name(id))).unwrap();
+    let phantom = conflict.join("attachments").join(blob_file_name(id));
+    let hooks = Arc::new(LyingEviction(phantom));
+    let mut a = SyncedVault::open(&path, DEV_A, hooks).unwrap();
+    a.unlock(&pw()).unwrap();
+    let ours = fs::read(path.join(file)).unwrap();
+    a.start_watching().unwrap();
+    let probes = vault_sync::conflict_blob_probes_for_tests();
+    fs::rename(&staging, &conflict).unwrap();
+    for _ in 0..20 {
+        a.poll();
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        vault_sync::conflict_blob_probes_for_tests() > probes,
+        "the phantom blob was examined"
+    );
+    assert!(conflict.join(file).is_file(), "the package stays in place");
+    assert!(conflict.join("attachments").is_dir());
+    assert!(
+        !a.backups().unwrap().iter().any(|b| b.is_conflict()),
+        "nothing moved"
+    );
+    assert_eq!(a.attachment_state(id), AttachmentState::Missing);
+    assert_eq!(
+        fs::read(path.join(file)).unwrap(),
+        ours,
+        "our file untouched"
+    );
+}
+
 /// A blob we already have is not replaced by the conflicted package's copy.
 #[test]
 fn conflict_package_does_not_replace_existing_blobs() {

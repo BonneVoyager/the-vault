@@ -35,8 +35,11 @@ pub use attachments::{
     AttachmentReader, AttachmentState, ORPHAN_GRACE, QUARANTINE_DIR_NAME, QUARANTINE_GRACE,
     STALE_TMP_GRACE,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use attachments::{conflict_blob_probes_for_tests, quarantine_listings_for_tests};
 pub use backup::{
-    BackupInfo, BackupKind, RETENTION_MULTIPLIER_DEFAULT, RETENTION_MULTIPLIER_MAX,
+    BackupInfo, BackupKind, BackupState, RETENTION_MULTIPLIER_DEFAULT, RETENTION_MULTIPLIER_MAX,
     RETENTION_MULTIPLIER_MIN, retain,
 };
 pub use cloud::{CloudError, CloudHooks, NoopHooks, SyncLocation, classify_location};

@@ -295,6 +295,9 @@ impl SyncedVault {
     /// are not re-verified here; a corrupt one is still caught by the reader's AEAD check
     /// (reported as tampered) and, once unreferenced, by orphan cleanup.
     ///
+    /// Only the blobs `wanted` names are looked at, each by its file name (no listing of the
+    /// package's `attachments/`, I-18); anything else in that folder travels with the package.
+    ///
     /// Each source is downloaded first; any other failure (I/O, cloud) stops the copy and is
     /// returned so the caller leaves the conflicted package in place. Returns the number of
     /// blobs copied.
@@ -307,25 +310,15 @@ impl SyncedVault {
         if wanted.is_empty() || !package::check_dir(&src_dir)? {
             return Ok(0);
         }
-        let entries = match fs::read_dir(&src_dir) {
-            Ok(e) => e,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
-            Err(e) => return Err(SyncError::io(&src_dir, e)),
-        };
+        // I-18: look up each wanted blob by its name instead of listing the folder, so the
+        // cost follows the references, never the number of names planted beside them (no
+        // partial listing can exist, so no referenced blob can be missed by a cut).
         let vault_id = self.locked.vault_id();
         let mut copied = 0;
-        for entry in entries {
-            let entry = entry.map_err(|e| SyncError::io(&src_dir, e))?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(attachments::parse_blob_name) else {
-                continue;
-            };
-            let Some(&r) = wanted.get(&id) else {
-                tracing::debug!(attachment = %id, "not copying an unreferenced blob");
-                continue;
-            };
+        for (&id, &r) in wanted {
+            attachments::note_conflict_blob_probe();
             let expected = sealed_len(r);
-            let src = entry.path();
+            let src = src_dir.join(attachment::blob_file_name(id));
             let dst = attachments::blob_path(&self.path, id);
             if fs::symlink_metadata(&dst).is_ok() || self.hooks.is_evicted(&dst) {
                 continue;

@@ -108,7 +108,7 @@ fn r01_retention_buckets() {
     assert!(weeks <= 13, "one per week for 12 weeks: {weeks}");
     let months = kept.iter().filter(|h| **h >= 30 * 24 + 12 * 7 * 24).count();
     assert!(
-        months <= 36 && months >= 1,
+        (1..=36).contains(&months),
         "one per month (cap 36): {months}"
     );
     // each day in the 30-day window that had a snapshot still has one
