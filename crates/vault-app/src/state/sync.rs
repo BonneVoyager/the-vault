@@ -212,7 +212,17 @@ impl AppState {
     /// Strip and status line for [`SyncError::UnsafePackageDir`] (L-05): saves and restores
     /// are refused until the entry is moved aside. Returns the strip's text.
     fn raise_unsafe_package_dir(&mut self, path: &Path) -> String {
-        let message = unsafe_package_dir_message(path);
+        self.raise_repairable(unsafe_package_dir_message(path))
+    }
+
+    /// The Repair strip for a broken `.lock` or `vault.bin` of this package (L-33), the
+    /// entry from [`AppState::session_broken_entry`]. Returns the strip's text.
+    fn raise_unsafe_package_entry(&mut self, entry: &Path) -> String {
+        self.raise_repairable(super::package_repair::unsafe_package_entry_message(entry))
+    }
+
+    /// Strip (with Repair) and status line showing `message`. Returns it.
+    fn raise_repairable(&mut self, message: String) -> String {
         self.sync_status = SyncStatus::Error(message.clone().into());
         self.sync.save_failing = true;
         self.sync.save_blocked = Some(SaveBlockedNotice {
@@ -417,6 +427,9 @@ impl AppState {
                 Some(message)
             }
             Err(SyncError::UnsafePackageDir(path)) => Some(self.raise_unsafe_package_dir(&path)),
+            Err(e) if let Some(entry) = self.session_broken_entry(&e) => {
+                Some(self.raise_unsafe_package_entry(&entry))
+            }
             // Transient: toasted only. A reason already on the strip stays while saves
             // keep failing (the status line keeps it too); a new run of failures, after a
             // success or an unlock reset `save_failing`, drops a stale one.
@@ -459,7 +472,11 @@ impl AppState {
         let busy = matches!(result, Err(SyncError::SaveLockTimeout(_)));
         let changed = matches!(result, Err(SyncError::PrimaryChangedDuringSave(_)));
         let too_large = matches!(result, Err(SyncError::VaultTooLarge { .. }));
-        let unsafe_dir = matches!(result, Err(SyncError::UnsafePackageDir(_)));
+        let unsafe_dir = match &result {
+            Err(SyncError::UnsafePackageDir(_)) => true,
+            Err(e) => self.session_broken_entry(e).is_some(),
+            Ok(()) => false,
+        };
         // Only a busy lock or a racing writer is worth one retry; a too-large vault is
         // refused the same way until it shrinks.
         let retry = (busy || changed) && !self.sync.busy_retried && !self.locked;
@@ -929,7 +946,12 @@ impl AppState {
                 }
                 (Outcome::Fresh, Err(e)) => {
                     this.vault = Some(vault);
-                    if let Some(r) = this.sync.restore.as_mut() {
+                    // L-33: likewise for a broken `.lock` or `vault.bin`.
+                    if let Some(entry) = this.session_broken_entry(&e) {
+                        this.sync.restore = None;
+                        this.raise_unsafe_package_entry(&entry);
+                        this.set_toast(Toast::window(REPAIR_FIRST));
+                    } else if let Some(r) = this.sync.restore.as_mut() {
                         r.error = Some(super::error_message(&e).into());
                     }
                 }
@@ -985,8 +1007,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// "Repair" on the save-blocked strip (L-05): vault-sync renames a planted non-folder
-    /// `backups` or `attachments` entry aside (never deletes), then the dirty vault saves.
+    /// "Repair" on the save-blocked strip (L-05, L-33): vault-sync renames a planted
+    /// non-folder `backups` or `attachments` entry, or a non-regular `.lock` or `vault.bin`,
+    /// aside (never deletes), then the dirty vault saves (recreating a moved `vault.bin`).
     /// Runs on the main thread like delete: one or two renames, under the save lock (which
     /// can wait up to its 10 s timeout if another process is writing).
     pub fn repair_vault_package(&mut self, cx: &mut Context<Self>) {
@@ -1009,13 +1032,7 @@ impl AppState {
                 }
             }
             Ok(_) => self.show_toast(NOTHING_TO_REPAIR, cx),
-            Err(e) => self.show_toast(
-                format!(
-                    "Could not repair the vault package: {}",
-                    super::error_message(&e)
-                ),
-                cx,
-            ),
+            Err(e) => self.show_toast(super::package_repair::repair_failed_message(&e), cx),
         }
         cx.notify();
     }

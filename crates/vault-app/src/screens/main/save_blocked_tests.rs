@@ -325,6 +325,162 @@ fn repair_with_nothing_planted_keeps_the_strip(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds(BANNER).is_some());
 }
 
+/// The strip for a broken `.lock` or `vault.bin` in the open vault's package (L-33).
+fn not_a_regular_file(name: &str) -> String {
+    format!(
+        "Not saving: \u{201c}{name}\u{201d} inside the vault package is not a regular file. \
+         Repair moves it aside."
+    )
+}
+
+/// Replaces the package entry `name` with an empty directory of that name.
+fn plant_dir(pkg: &std::path::Path, name: &str) {
+    let entry = pkg.join(name);
+    if entry.is_file() {
+        std::fs::remove_file(&entry).unwrap();
+    }
+    std::fs::create_dir(&entry).unwrap();
+}
+
+fn quarantined(pkg: &std::path::Path, name: &str) -> bool {
+    let prefix = format!("{name}.quarantined-");
+    std::fs::read_dir(pkg)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+}
+
+/// L-33 in an open session: a real save refused because `.lock` or `vault.bin` is a
+/// directory raises the strip naming it, with Repair; Repair moves it aside, clears the
+/// strip and saves (recreating `vault.bin`).
+#[gpui::test]
+fn broken_lock_or_vault_file_offers_repair_and_saves(cx: &mut TestAppContext) {
+    for name in [".lock", "vault.bin"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(true, dir.path(), cx);
+        let pkg = package(&state, &mut vcx);
+        plant_dir(&pkg, name);
+        state.update(&mut vcx, |s, cx| {
+            s.toggle_favorite(cx);
+            let result = s.vault.as_mut().unwrap().save();
+            assert!(
+                matches!(&result, Err(SyncError::UnsafePackageEntry(p)) if p == &pkg.join(name)),
+                "{name}: {result:?}"
+            );
+            s.toast = None;
+            s.finish_autosave_for_test(result, cx);
+        });
+        frame(&mut vcx);
+        let expected = not_a_regular_file(name);
+        state.read_with(&vcx, |s, _| {
+            let notice = s.save_blocked().expect("strip state");
+            assert_eq!(notice.message.as_ref(), expected, "{name}");
+            assert!(notice.offers_repair && !notice.offers_trash);
+        });
+        // Toasted once, like a planted `backups`.
+        assert_eq!(toast(&state, &mut vcx), Some(expected.clone()));
+        assert!(vcx.debug_bounds(LINK).is_none());
+
+        click_repair(&mut vcx);
+        assert_eq!(
+            toast(&state, &mut vcx).as_deref(),
+            Some("Moved 1 item(s) aside; saving again."),
+            "{name}"
+        );
+        state.read_with(&vcx, |s, _| {
+            assert!(s.save_blocked().is_none(), "{name}");
+            assert!(!s.vault.as_ref().unwrap().is_dirty(), "{name}: saved again");
+        });
+        assert!(vcx.debug_bounds(BANNER).is_none());
+        assert!(quarantined(&pkg, name), "{name}: renamed, never deleted");
+        if name == "vault.bin" {
+            assert!(pkg.join(name).is_file(), "recreated by the save");
+        }
+    }
+}
+
+/// The in-session Repair while another process holds the package's repair lock past
+/// the (shortened) lock timeout: the friendly save-lock text, and the strip stays.
+#[gpui::test]
+fn in_session_repair_lock_timeout_keeps_the_friendly_text(cx: &mut TestAppContext) {
+    vault_sync::shorten_lock_timeout_for_tests(std::time::Duration::from_millis(200));
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    plant_dir(&pkg, ".lock");
+    state.update(&mut vcx, |s, cx| {
+        s.toggle_favorite(cx);
+        let result = s.vault.as_mut().unwrap().save();
+        s.finish_autosave_for_test(result, cx);
+    });
+    frame(&mut vcx);
+    let held = std::fs::File::open(&pkg).unwrap();
+    held.lock().unwrap();
+    click_repair(&mut vcx);
+    assert_eq!(
+        toast(&state, &mut vcx).as_deref(),
+        Some("Another process is writing this vault. Try again in a moment.")
+    );
+    state.read_with(&vcx, |s, _| {
+        assert!(s.save_blocked().is_some_and(|n| n.offers_repair));
+    });
+    assert!(pkg.join(".lock").is_dir(), "nothing moved");
+    held.unlock().unwrap();
+}
+
+/// L-33: a restore refused because `.lock` is a directory raises the same strip and the
+/// "Repair the vault package first." toast, as a planted `backups` does.
+#[gpui::test]
+fn restore_refused_by_a_broken_lock_offers_repair(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    let backup = state.update(&mut vcx, |s, _| {
+        s.vault.as_mut().unwrap().backup_now().unwrap();
+        s.refresh_backups();
+        s.sync.backups[0].path.clone()
+    });
+    plant_dir(&pkg, ".lock");
+    state.update(&mut vcx, |s, cx| {
+        s.request_restore(backup, cx);
+        s.confirm_restore(cx);
+        s.restore_backup(vault_core::SecretString::new(super::tests::PW.into()), cx);
+    });
+    vcx.run_until_parked();
+    frame(&mut vcx);
+    state.read_with(&vcx, |s, _| {
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.as_ref()),
+            Some(crate::state::REPAIR_FIRST)
+        );
+        let notice = s.save_blocked().expect("strip state");
+        assert_eq!(notice.message.as_ref(), not_a_regular_file(".lock"));
+        assert!(notice.offers_repair);
+        assert!(s.sync.restore.is_none());
+    });
+    assert!(vcx.debug_bounds(REPAIR).is_some());
+}
+
+/// Only this package's own `.lock` and `vault.bin` get the strip: a refused backup file
+/// or attachment blob is not something Repair moves.
+#[gpui::test]
+fn other_unsafe_entries_raise_no_repair_strip(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    for entry in [
+        pkg.join("backups").join("x.vault.bin"),
+        pkg.join("attachments").join(".lock"),
+        dir.path().join("other.vault").join("vault.bin"),
+    ] {
+        state.update(&mut vcx, |s, cx| {
+            s.toggle_favorite(cx);
+            s.finish_autosave_for_test(Err(SyncError::UnsafePackageEntry(entry.clone())), cx);
+            assert!(s.save_blocked().is_none(), "{entry:?}");
+        });
+    }
+}
+
 // L-37: the stale-file strip.
 
 const STALE: &str = "stale-banner";

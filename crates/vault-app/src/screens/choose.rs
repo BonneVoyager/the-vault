@@ -11,13 +11,18 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::spinner::Spinner;
-use gpui_component::{ActiveTheme as _, Disableable as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit_assets::IconName;
 
 use crate::cloud;
 use crate::persist;
 use crate::state::{AppState, Busy, ChooseIntent, LEGACY_LAYOUT, Screen};
 use crate::ui::{self, Clickable as _};
+
+/// The link after a damaged-entry message (L-33), worded as the save-blocked strip's.
+const REPAIR: &str = "Repair";
+/// The card's busy row while Repair runs (it can wait up to 10 s for the save lock).
+const REPAIRING: &str = "Repairing vault package…";
 
 /// The welcome card's subtitle with recent vaults listed, and without.
 const WELCOME_WITH_RECENTS: &str = "Open a recent vault, create a new one, or open a file.";
@@ -61,6 +66,8 @@ pub struct ChooseScreen {
     was_calibrating: bool,
     /// "Create new vault": takes focus when a focused × removed the last recent.
     create_focus: FocusHandle,
+    /// The damaged-entry message's "Repair" link (L-33).
+    repair_focus: FocusHandle,
     /// Tracked by the dimmed create form while calibrating, to tell (and drop) focus
     /// that Tab moved into it.
     form_focus: FocusHandle,
@@ -117,6 +124,7 @@ impl ChooseScreen {
             forget_focus: HashMap::new(),
             was_calibrating: false,
             create_focus: cx.focus_handle().tab_stop(true),
+            repair_focus: cx.focus_handle(),
             form_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
@@ -378,6 +386,7 @@ impl ChooseScreen {
         let state = self.state.read(cx);
         let busy = state.busy;
         let error = state.error.clone();
+        let repair = state.open_repair_shown().is_some();
         let recent = state.recent_vaults.clone();
         let legacy = state.legacy_recents.clone();
         let theme = cx.theme();
@@ -473,8 +482,16 @@ impl ChooseScreen {
         if busy == Some(Busy::Calibrating) {
             controls = controls.child(busy_row(CALIBRATING, cx));
         }
+        if busy == Some(Busy::RepairingPackage) {
+            controls = controls.child(busy_row(REPAIRING, cx));
+        }
         if let Some(error) = error {
-            controls = controls.child(div().text_sm().text_color(theme.danger).child(error));
+            let message = div().text_sm().text_color(theme.danger).child(error);
+            controls = controls.child(if repair {
+                self.repair_row(message, busy.is_none(), cx)
+            } else {
+                message
+            });
         }
         let controls = controls
             .child(
@@ -528,6 +545,33 @@ impl ChooseScreen {
             },
             cx,
         )
+    }
+
+    /// A damaged `.lock` or `vault.bin` (L-33): the message with a trailing "Repair",
+    /// laid out and styled as the save-blocked strip's link.
+    fn repair_row(&self, message: gpui::Div, enabled: bool, cx: &mut Context<Self>) -> gpui::Div {
+        ui::h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(8.))
+            .child(message.flex_1().min_w_0())
+            .child(
+                div().flex_none().child(
+                    Button::new("choose-repair")
+                        .link()
+                        .small()
+                        .label(REPAIR)
+                        .track_focus(&self.repair_focus)
+                        .debug_selector(move || {
+                            format!("choose-repair {}", if enabled { "ready" } else { "busy" })
+                        })
+                        .disabled(!enabled)
+                        .clickable_when(enabled)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.update(cx, |s, cx| s.repair_open_package(cx));
+                        })),
+                ),
+            )
     }
 
     fn render_create(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -731,8 +775,10 @@ fn all_forget() -> bool {
     false
 }
 
+/// A spinner and muted `text`; tests see it as `choose-busy {text}`.
 fn busy_row(text: &'static str, cx: &gpui::App) -> gpui::Div {
     ui::h_flex()
+        .debug_selector(move || format!("choose-busy {text}"))
         .gap(px(8.))
         .child(Spinner::new())
         .child(ui::muted(text, cx))
@@ -1470,3 +1516,6 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod repair_tests;

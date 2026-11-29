@@ -137,12 +137,19 @@ fn retention_hint(m: f32) -> String {
 /// One labelled settings row: label left, control right. Its divider comes from
 /// [`section`]. The label column may shrink below its text width (`min_w_0`) and the
 /// control never shrinks, so a wide control wraps the label instead of running past the
-/// pane's right edge.
+/// pane's right edge. The label's test selector is `settings-label {label}`.
 fn row(label: &'static str, control: impl IntoElement) -> gpui::Div {
     ui::h_flex()
         .py(px(10.))
         .gap(px(12.))
-        .child(div().flex_1().min_w_0().text_sm().child(label))
+        .child(
+            div()
+                .debug_selector(move || format!("settings-label {label}"))
+                .flex_1()
+                .min_w_0()
+                .text_sm()
+                .child(label),
+        )
         .child(div().flex_none().child(control))
 }
 
@@ -284,7 +291,9 @@ impl SettingsView {
     fn general(&self, cx: &App) -> gpui::Div {
         let settings = self.state.read(cx).settings.clone();
         let state = self.state.clone();
-        let rows = vec![
+        // Owner order 2026-11-30: Launch at login (when shown), Show in Dock, Auto-lock,
+        // then the rest.
+        let rest = vec![
             row(
                 "Auto-lock after",
                 choice(
@@ -349,10 +358,11 @@ impl SettingsView {
                 .aria_label("Text size"),
             ),
         ];
-        let rows = rows
+        let rows = self
+            .login_item_row(cx)
             .into_iter()
             .chain([self.dock_row(cx)])
-            .chain(self.login_item_row(cx))
+            .chain(rest)
             .map(|r| (r, None))
             .collect();
         section("general", rows, cx)
@@ -1092,61 +1102,24 @@ mod tests {
         assert!(!state.read_with(&vcx, |s, _| s.settings_open));
     }
 
-    /// "Show Vault in Dock" sits directly above "Launch at login", carries its hint, and
-    /// toggling it flips and persists `show_in_dock`.
+    /// Owner order 2026-11-30: "Launch at login", "Show Vault in Dock", "Auto-lock after",
+    /// then the rest; each hinted row carries its hint, and toggling Dock flips and
+    /// persists `show_in_dock`. Outside an .app bundle the list starts with Dock.
     #[gpui::test]
-    fn settings_dock_row_above_login_and_toggles(cx: &mut TestAppContext) {
+    fn settings_login_dock_auto_lock_lead_general_and_dock_toggles(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let vault = SyncedVault::create(
-            &dir.path().join("t.vault"),
-            &SecretString::new("pw".into()),
-            KdfParams::for_tests(),
-            Uuid::new_v4(),
-            Arc::new(NoopHooks),
-        )
-        .unwrap();
-        cx.update(gpui_component::init);
-        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
-        let window = cx.add_window(|window, cx| {
-            theme::apply(window, cx);
-            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
-            Root::new(view, window, cx)
-        });
-        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        let (state, mut vcx) = general_window(dir.path(), cx);
         state.update(&mut vcx, |s, cx| {
-            s.install_unlocked_for_tests(vault);
-            s.open_settings(true, cx);
             // Pretend to run from an .app bundle so the login row shows.
             s.login_item = Some(vault_macos::LoginItemStatus::Disabled);
+            cx.notify();
         });
-        show_tab(0, &state, &mut vcx);
+        vcx.run_until_parked();
 
-        let rows: Vec<_> = (0..)
-            .map_while(|ix| row_bounds("general", ix, &mut vcx))
-            .collect();
-        let hint = vcx
-            .debug_bounds(
-                "settings-dock-hint: Also hides the menu bar. \
-                 A padlock in the menu bar opens Vault instead.",
-            )
-            .expect("General tab renders the hint text");
-        let dock = rows
-            .iter()
-            .position(|r| r.contains(&hint.center()))
-            .unwrap();
-        assert_eq!(
-            dock,
-            rows.len() - 2,
-            "Dock row directly above the login row"
-        );
-        assert!(rows[dock].bottom() <= rows[dock + 1].top());
-        let login_hint = vcx
-            .debug_bounds("settings-login-hint: Starts in the menu bar when the Dock icon is off.")
-            .expect("login row renders its hint");
-        assert!(
-            rows[dock + 1].contains(&login_hint.center()),
-            "hint sits in the login row"
-        );
+        assert_eq!(general_order(&mut vcx), GENERAL_ORDER);
+        let rows = general_rows(&mut vcx);
+        assert!(rows[0].bottom() <= rows[1].top());
+        let first_top = rows[0].top();
 
         assert!(state.read_with(&vcx, |s, _| s.settings.show_in_dock));
         let switch = vcx.debug_bounds("settings-dock-switch").unwrap();
@@ -1173,7 +1146,192 @@ mod tests {
             Some(vault_macos::LoginItemStatus::RequiresApproval),
             &mut vcx
         ));
+        assert_eq!(
+            general_order(&mut vcx),
+            GENERAL_ORDER,
+            "approval keeps the slot"
+        );
         assert!(!set_login(None, &mut vcx), "no row, no hint");
+        // Hidden: the list starts with Dock, nothing left in the login row's place and
+        // no divider trails the last row.
+        assert_eq!(general_order(&mut vcx), &GENERAL_ORDER[1..]);
+        assert_eq!(
+            general_rows(&mut vcx)[0].top(),
+            first_top,
+            "no gap above Dock"
+        );
+        assert_eq!(
+            check_dividers(&mut vcx),
+            [("general", GENERAL_ORDER.len() - 1)]
+        );
+    }
+
+    /// The General tab's rows, top to bottom, with the launch-at-login row shown.
+    const GENERAL_ORDER: [&str; 7] = [
+        "Launch at login",
+        "Show Vault in Dock",
+        "Auto-lock after",
+        "Lock on sleep, screen lock or user switch",
+        "Clear clipboard after",
+        "Appearance",
+        "Text size",
+    ];
+
+    /// The settings view under a root that runs `ui::update_focus_ring`, as the main
+    /// window's root does around the real sheet (the segmented controls' ring needs it).
+    struct RingRoot(Entity<SettingsView>);
+
+    impl Render for RingRoot {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ui::update_focus_ring(window, cx);
+            div().size_full().child(self.0.clone())
+        }
+    }
+
+    /// A settings window on the General tab over a fresh unlocked vault in `dir`.
+    fn general_window(
+        dir: &std::path::Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppState>, VisualTestContext) {
+        let vault = SyncedVault::create(
+            &dir.join("t.vault"),
+            &SecretString::new("pw".into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        cx.update(gpui_component::init);
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        let window = cx.add_window(|window, cx| {
+            theme::apply(window, cx);
+            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
+            let root = cx.new(|_| RingRoot(view));
+            Root::new(root, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.install_unlocked_for_tests(vault);
+            s.open_settings(true, cx);
+        });
+        show_tab(0, &state, &mut vcx);
+        (state, vcx)
+    }
+
+    fn general_rows(vcx: &mut VisualTestContext) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        (0..)
+            .map_while(|ix| row_bounds("general", ix, vcx))
+            .collect()
+    }
+
+    /// The label of each General row, top to bottom: hinted rows by their hint, plain
+    /// rows by their label's selector.
+    fn general_order(vcx: &mut VisualTestContext) -> Vec<&'static str> {
+        let hinted = [
+            (
+                "Launch at login",
+                "settings-login-hint: Starts in the menu bar when the Dock icon is off.",
+            ),
+            (
+                "Show Vault in Dock",
+                "settings-dock-hint: Also hides the menu bar. \
+                 A padlock in the menu bar opens Vault instead.",
+            ),
+        ];
+        let marks: Vec<(&'static str, gpui::Point<gpui::Pixels>)> = GENERAL_ORDER
+            .iter()
+            .filter_map(|label| {
+                let selector = hinted
+                    .iter()
+                    .find(|(l, _)| l == label)
+                    .map_or_else(|| format!("settings-label {label}"), |(_, s)| s.to_string());
+                let key: &'static str = Box::leak(selector.into_boxed_str());
+                vcx.debug_bounds(key).map(|b| (*label, b.center()))
+            })
+            .collect();
+        general_rows(vcx)
+            .iter()
+            .map(|row| {
+                let found: Vec<_> = marks.iter().filter(|(_, c)| row.contains(c)).collect();
+                assert_eq!(found.len(), 1, "one label per row: {found:?}");
+                found[0].0
+            })
+            .collect()
+    }
+
+    /// Quads painted with the theme's ring colour as a border, in window points.
+    fn ring_quads(vcx: &mut VisualTestContext) -> Vec<gpui::Bounds<gpui::Pixels>> {
+        vcx.update(|window, cx| {
+            let ring = cx.theme().ring;
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| q.border_color == ring && q.border_widths.left.0 > 0.)
+                .map(|q| {
+                    let b = q.bounds;
+                    gpui::Bounds::new(
+                        gpui::point(px(b.origin.x.0 / scale), px(b.origin.y.0 / scale)),
+                        gpui::size(px(b.size.width.0 / scale), px(b.size.height.0 / scale)),
+                    )
+                })
+                .collect()
+        })
+    }
+
+    /// The General rows Tab visits, in order: each Tab step's focus ring mapped to the
+    /// row holding it (steps outside the rows, like the tab bar, are skipped; repeated
+    /// stops in one row, like a segmented control's, count once).
+    fn general_tab_order(vcx: &mut VisualTestContext) -> Vec<&'static str> {
+        let order = general_order(vcx);
+        let rows = general_rows(vcx);
+        let mut visited: Vec<&'static str> = Vec::new();
+        for step in 0..40 {
+            // Nothing focused, "tab" does nothing: the first step is Root's action itself,
+            // then real Tabs, so rings that wait for keyboard modality draw.
+            if step == 0 {
+                vcx.update(|window, cx| window.focus_next(cx));
+            } else {
+                vcx.simulate_keystrokes("tab");
+            }
+            vcx.run_until_parked();
+            let ring = ring_quads(vcx);
+            let Some(ix) = rows
+                .iter()
+                .position(|r| ring.iter().any(|q| r.contains(&q.center())))
+            else {
+                continue;
+            };
+            if visited.last() == Some(&order[ix]) {
+                continue;
+            }
+            if visited.contains(&order[ix]) {
+                break; // wrapped around
+            }
+            visited.push(order[ix]);
+        }
+        visited
+    }
+
+    /// Tab walks the General rows in their visual order, with and without the
+    /// launch-at-login row.
+    #[gpui::test]
+    fn general_tab_order_follows_the_rows(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = general_window(dir.path(), cx);
+        assert_eq!(general_tab_order(&mut vcx), &GENERAL_ORDER[1..]);
+        for status in [
+            vault_macos::LoginItemStatus::Disabled,
+            vault_macos::LoginItemStatus::RequiresApproval,
+        ] {
+            state.update(&mut vcx, |s, cx| {
+                s.login_item = Some(status);
+                cx.notify();
+            });
+            vcx.update(|window, cx| window.blur(cx));
+            vcx.run_until_parked();
+            assert_eq!(general_tab_order(&mut vcx), GENERAL_ORDER, "{status:?}");
+        }
     }
 
     /// Sync & Backup: "Automatic backups" carries its hint; the retention tabs name the

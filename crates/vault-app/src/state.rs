@@ -31,6 +31,7 @@ pub mod diagnostics;
 mod edit;
 mod generator;
 mod icon_images;
+mod package_repair;
 mod prefs;
 mod qr;
 mod rotation;
@@ -51,6 +52,7 @@ pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
 };
 pub use icon_images::IconImages;
+pub use package_repair::{OpenRepair, REPAIRED_NO_VAULT};
 pub use prefs::{LoginRow, set_dock_icon};
 pub use qr::QrScanner;
 pub use rotation::{KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT};
@@ -163,6 +165,8 @@ pub enum Busy {
     ReadingAttachment,
     /// Reading and parsing a 1PUX export.
     Importing,
+    /// Moving a broken `.lock` or `vault.bin` aside before opening (L-33).
+    RepairingPackage,
 }
 
 impl Busy {
@@ -681,6 +685,9 @@ pub struct AppState {
     pub unlock_failures: u32,
     /// Set when this build cannot unlock the vault at all; cleared by `close_vault`.
     pub unlock_blocked: Option<UnlockBlocked>,
+    /// The choose card's "Repair" for a package `open` refused over a broken `.lock` or
+    /// `vault.bin` (L-33); shown while `error` is its message. Cleared by `close_vault`.
+    pub open_repair: Option<OpenRepair>,
     /// Bumped on every unlock; keys the locked→unlocked crossfade.
     pub unlock_count: u32,
     /// macOS "Reduce motion": skip the unlock crossfade, the shake and the TOTP pulse.
@@ -814,6 +821,7 @@ impl AppState {
             error: None,
             unlock_failures: 0,
             unlock_blocked: None,
+            open_repair: None,
             unlock_count: 0,
             reduce_motion: false,
             unlock_finish: None,
@@ -1139,6 +1147,12 @@ impl AppState {
 
     /// Opens the vault package at `path` (locked) and shows the unlock screen.
     pub fn open_vault(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_vault_at(path, false, cx);
+    }
+
+    /// [`Self::open_vault`]; `after_repair` is the retry after the choose card's Repair,
+    /// which words a missing `vault.bin` differently and offers no second Repair.
+    fn open_vault_at(&mut self, path: PathBuf, after_repair: bool, cx: &mut Context<Self>) {
         if self.refuse_while_replacing(cx) || self.busy.is_some() {
             return;
         }
@@ -1169,6 +1183,7 @@ impl AppState {
                     }
                     Err(e) => {
                         let mut message = error_message(&e);
+                        let mut repair = None;
                         match &e {
                             // Only a vanished package leaves recents; a package that lost
                             // its vault.bin stays, the message says what is wrong.
@@ -1180,14 +1195,28 @@ impl AppState {
                                 this.legacy_recents.insert(path.clone());
                                 message = LEGACY_LAYOUT.into();
                             }
-                            // A broken `.lock` or `vault.bin` (L-33). A Repair action
-                            // would attach to this error on the choose screen.
+                            // The damaged entry was a folder named `vault.bin`, now aside.
+                            SyncError::NoVault(p)
+                                if after_repair
+                                    && p.file_name().is_some_and(|n| n == VAULT_FILE_NAME) =>
+                            {
+                                message = REPAIRED_NO_VAULT.into();
+                            }
+                            // A broken `.lock` or `vault.bin` (L-33): the card offers
+                            // Repair for exactly these two.
                             SyncError::UnsafePackageEntry(entry) => {
                                 message = damaged_entry_message(entry);
+                                repair = package_repair::repairable_package(entry, &path);
                             }
                             _ => {}
                         }
-                        this.error = Some(message.into());
+                        let message: SharedString = message.into();
+                        this.open_repair = repair.map(|package| OpenRepair {
+                            open: path.clone(),
+                            package,
+                            message: message.clone(),
+                        });
+                        this.error = Some(message);
                     }
                 }
             },
@@ -1382,10 +1411,13 @@ impl AppState {
         // Signalled when `work` returns, so quit can wait for it (`wait_for_background`).
         let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
         self.background_done = Some(done_rx);
-        // Known limitation: the vault is moved into `work`. If `work` panics, the task
-        // drops it (zeroizing the keys), `finish` never runs, `busy` stays set and the
-        // session must be reopened (⌘O). Unsaved edits in it are lost; vault-sync's
+        // Known limitation: the vault is moved into `work`, and a panic in `work` that
+        // the caller does not catch itself (key replacement does) aborts the whole app:
+        // gpui 0.3.10's macOS dispatcher runs background tasks through an `extern "C"`
+        // trampoline with no `catch_unwind` (gpui-pre-apple `dispatcher.rs`), so the
+        // unwind cannot cross it. Unsaved edits in memory are lost then; vault-sync's
         // operations used here do not panic on I/O or crypto errors, they return them.
+        // Only gpui's test dispatcher lets such a task end without `finish` running.
         let task = cx.background_executor().spawn(async move {
             #[cfg(test)]
             if !work_time.is_zero() {
@@ -1612,6 +1644,7 @@ impl AppState {
         self.busy = None;
         self.error = None;
         self.unlock_blocked = None;
+        self.open_repair = None;
         self.screen = Screen::Choose;
         cx.notify();
     }

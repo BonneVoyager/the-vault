@@ -339,7 +339,8 @@ impl AppState {
         let task_control = control.clone();
         let finish_control = control.clone();
         // Set by the task as its last step: a task that ended without it panicked past
-        // the guard below or was dropped, and its completion will never run.
+        // the guard below (test dispatcher only; the shipped app aborts then) or was
+        // dropped, and its completion will never run.
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let task_finished = finished.clone();
         self.run_bg_cx(
@@ -460,7 +461,10 @@ impl AppState {
     }
 
     /// The task ended without its completion (it can no longer give the vault back):
-    /// handled as a panic, without a handle to show the unlock screen with.
+    /// handled as a panic, without a handle to show the unlock screen with. Reachable only
+    /// under gpui's test dispatcher: in the shipped app a panic past the task's own
+    /// `catch_unwind` aborts the process (gpui 0.3.10 runs background tasks through an
+    /// `extern "C"` trampoline that does not catch unwinds), so nothing is left to free.
     fn replacement_abandoned(
         &mut self,
         vault_id: Uuid,
