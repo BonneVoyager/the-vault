@@ -82,6 +82,55 @@ fn main() {
     assert_eq!(*log.borrow(), ["open", "open", "lock_or_unlock", "quit"]);
     log.borrow_mut().clear();
 
+    // Activation is requested synchronously, before `open`, on the left
+    // click, "Open Vault" and "Unlock…" only; never on Hide, Lock or Quit.
+    let seen: Rc<RefCell<Vec<(&'static str, u64)>>> = Rc::new(RefCell::new(Vec::new()));
+    let at = |name: &'static str| -> Box<dyn Fn()> {
+        let seen = seen.clone();
+        Box::new(move || {
+            seen.borrow_mut()
+                .push((name, vault_macos::test_activation_requests()))
+        })
+    };
+    let act = StatusItem::install(
+        true,
+        false,
+        StatusItemCallbacks {
+            open: at("open"),
+            hide: at("hide"),
+            lock_or_unlock: at("lock_or_unlock"),
+            quit: at("quit"),
+        },
+    )
+    .unwrap();
+    let base = vault_macos::test_activation_requests();
+    act.test_click();
+    act.test_menu_action(0);
+    act.test_menu_action(1);
+    act.set_window_shown(true);
+    act.test_menu_action(0);
+    act.test_menu_action(3);
+    act.test_click();
+    act.set_locked(false);
+    act.test_menu_action(1);
+    act.set_locked(true);
+    act.test_menu_action(1);
+    assert_eq!(
+        *seen.borrow(),
+        [
+            ("open", base + 1),
+            ("open", base + 2),
+            ("lock_or_unlock", base + 3), // Unlock…
+            ("hide", base + 3),
+            ("quit", base + 3),
+            ("open", base + 4),
+            ("lock_or_unlock", base + 4), // Lock
+            ("lock_or_unlock", base + 5), // Unlock…
+        ],
+        "activate counted before open and Unlock…, never otherwise"
+    );
+    drop(act);
+
     // Main window shown: the first item reads "Hide Vault" and runs `hide`;
     // the left click still runs `open`. Back to "Open Vault" when hidden.
     item.set_window_shown(true);

@@ -48,6 +48,16 @@ pub fn set_dock_icon(show: bool, cx: &mut App) {
     cx.set_activation_policy(dock_policy(show));
 }
 
+/// True when AppKit's activation policy is `Regular` right now (Dock icon shown), 04 §5b.
+/// Main thread only (false elsewhere). In tests: whether the last policy recorded on
+/// this thread is `Regular` (the test platform has no policy and runs off the main thread).
+pub fn dock_icon_shown_now() -> bool {
+    #[cfg(test)]
+    return tests::current_policy() == Some(ActivationPolicy::Regular);
+    #[cfg(not(test))]
+    vault_macos::dock_icon_visible()
+}
+
 /// [`set_dock_icon`] on toggling, then re-activates the app either way: back on, AppKit
 /// needs it to draw the menu bar; off, a frontmost app switching to accessory can lose
 /// its active state and let the Settings sheet slip behind other windows. With no
@@ -114,8 +124,24 @@ pub(crate) mod tests {
         static APPLIED: RefCell<Vec<ActivationPolicy>> = const { RefCell::new(Vec::new()) };
     }
 
+    thread_local! {
+        /// The policy [`dock_icon_shown_now`] reports on this thread (tests only).
+        static CURRENT: std::cell::Cell<Option<ActivationPolicy>> =
+            const { std::cell::Cell::new(None) };
+    }
+
     pub(crate) fn record_policy(policy: ActivationPolicy) {
         APPLIED.with(|a| a.borrow_mut().push(policy));
+        CURRENT.set(Some(policy));
+    }
+
+    pub(crate) fn current_policy() -> Option<ActivationPolicy> {
+        CURRENT.get()
+    }
+
+    /// Simulates a policy change made outside `set_dock_icon` (Launch Services).
+    pub(crate) fn set_current_policy(policy: Option<ActivationPolicy>) {
+        CURRENT.set(policy);
     }
 
     thread_local! {
@@ -144,7 +170,9 @@ pub(crate) mod tests {
     }
 
     /// The reopen handler (Finder / Dock / status item) re-asserts Accessory when the
-    /// Dock icon is off and leaves the policy alone when it is on (04 §5b).
+    /// Dock icon is off and the policy has become Regular (Launch Services), never when
+    /// it already is Accessory, and leaves the policy alone when the Dock icon is on
+    /// (04 §5b).
     #[gpui::test]
     fn reopen_reapplies_accessory_when_dock_off(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
@@ -156,19 +184,86 @@ pub(crate) mod tests {
         take_applied_policies();
 
         state.update(cx, |s, _| s.settings.show_in_dock = false);
+        set_current_policy(Some(ActivationPolicy::Regular));
         cx.update(crate::reopen_main_window);
         cx.run_until_parked();
         assert_eq!(take_applied_policies(), vec![ActivationPolicy::Accessory]);
 
-        // Window already open: the early-return path re-asserts it too.
+        // Window already open, policy already Accessory: not set again.
+        cx.update(crate::reopen_main_window);
+        cx.run_until_parked();
+        assert!(take_applied_policies().is_empty());
+
+        // Window open, policy flipped back to Regular: the early-return path re-asserts.
+        set_current_policy(Some(ActivationPolicy::Regular));
         cx.update(crate::reopen_main_window);
         cx.run_until_parked();
         assert_eq!(take_applied_policies(), vec![ActivationPolicy::Accessory]);
 
         state.update(cx, |s, _| s.settings.show_in_dock = true);
+        set_current_policy(Some(ActivationPolicy::Regular));
         cx.update(crate::reopen_main_window);
         cx.run_until_parked();
         assert!(take_applied_policies().is_empty());
+        set_current_policy(Some(ActivationPolicy::Accessory));
+        cx.update(crate::reopen_main_window);
+        cx.run_until_parked();
+        assert!(take_applied_policies().is_empty(), "Dock on: never touched");
+        set_current_policy(None);
+    }
+
+    /// Both reopen branches (window opened now; window already open) run the front-raise
+    /// once, not synchronously inside the call (where `cx.defer` would run), and with the
+    /// main window in existence. Its order relative to `activate_window`'s task and the
+    /// cross-app ordering cannot be tested: the test platform activates synchronously.
+    #[gpui::test]
+    fn reopen_raises_once_later_with_the_main_window(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        let state = cx.new(|_| AppState::new(vault_core::Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, _| s.settings.show_in_dock = false);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::actions::bind_keys(cx);
+            crate::actions::register(&state, cx);
+            cx.set_global(crate::RunningVault(state.clone()));
+        });
+        crate::take_raises();
+
+        // No window yet: the reopen opens one.
+        cx.update(crate::reopen_main_window);
+        assert!(
+            crate::take_raises().is_empty(),
+            "not inside the reopen call"
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(
+            crate::take_raises(),
+            vec![true],
+            "once, with the main window"
+        );
+
+        // Window already open.
+        cx.update(crate::reopen_main_window);
+        assert!(
+            crate::take_raises().is_empty(),
+            "not inside the reopen call"
+        );
+        cx.run_until_parked();
+        assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+        assert_eq!(
+            crate::take_raises(),
+            vec![true],
+            "once, with the main window"
+        );
+
+        // Dock icon on: the same raise.
+        state.update(cx, |s, _| s.settings.show_in_dock = true);
+        cx.update(crate::reopen_main_window);
+        cx.run_until_parked();
+        assert_eq!(crate::take_raises(), vec![true]);
+        take_applied_policies();
+        set_current_policy(None);
     }
 
     /// Toggling the Dock icon activates only when a window exists: with none (background

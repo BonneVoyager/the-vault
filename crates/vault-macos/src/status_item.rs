@@ -9,6 +9,17 @@
 //!
 //! Main thread only; callbacks run on the main thread. [`StatusItem`] is
 //! `!Send`, so it is also dropped on the main thread.
+//!
+//! Activation: the left click, "Open Vault" and "Unlock…" (shown while
+//! locked; the app opens the window for it) call `NSApp.activate()`
+//! synchronously, before their callback, while AppKit is still handling the click.
+//! On macOS 14+ activation is a request the system may refuse; making it
+//! inside the user's click on our own item is what lets it count as user
+//! initiated (`open` may run later, e.g. after the app hops to its own
+//! queue). Nothing else happens here: no window is ordered and the
+//! activation policy is not touched; raising the window is the app's job
+//! (`bring_key_or_main_window_to_front`). "Hide Vault", "Lock", "Quit
+//! Vault" and the menu-opening click do not activate.
 
 use crate::MacError;
 
@@ -122,6 +133,15 @@ impl StatusItem {
     }
 }
 
+/// Test support: how many times a status item on this thread requested
+/// activation (`NSApp.activate()`). Always 0 off macOS. Only with the
+/// `test-support` feature.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn test_activation_requests() -> u64 {
+    imp::activation_requests()
+}
+
 /// Test support: size of the hand-drawn padlock used when the SF Symbol is
 /// missing. `None` off the main thread or off macOS.
 #[doc(hidden)]
@@ -171,6 +191,9 @@ mod imp {
         popping: Cell<bool>,
         /// The first menu item runs `hide` when true, `open` otherwise.
         window_shown: Cell<bool>,
+        /// Last `set_locked` value: the second menu item reads "Unlock…"
+        /// and requests activation when true.
+        locked: Cell<bool>,
     }
 
     define_class!(
@@ -190,6 +213,7 @@ mod imp {
                 if is_menu_click(self.mtm()) {
                     self.pop_menu();
                 } else {
+                    request_activation(self.mtm());
                     self.run(|cb| &cb.open);
                 }
             }
@@ -200,6 +224,7 @@ mod imp {
                 if self.ivars().window_shown.get() {
                     self.run(|cb| &cb.hide);
                 } else {
+                    request_activation(self.mtm());
                     self.run(|cb| &cb.open);
                 }
             }
@@ -207,6 +232,9 @@ mod imp {
             // SAFETY: as above.
             #[unsafe(method(lockClicked:))]
             fn lock_clicked(&self, _sender: Option<&AnyObject>) {
+                if self.ivars().locked.get() {
+                    request_activation(self.mtm());
+                }
                 self.run(|cb| &cb.lock_or_unlock);
             }
 
@@ -219,11 +247,12 @@ mod imp {
     );
 
     impl Target {
-        fn new(mtm: MainThreadMarker, window_shown: bool) -> Retained<Self> {
+        fn new(mtm: MainThreadMarker, locked: bool, window_shown: bool) -> Retained<Self> {
             let this = Self::alloc(mtm).set_ivars(TargetIvars {
                 live: RefCell::new(None),
                 popping: Cell::new(false),
                 window_shown: Cell::new(window_shown),
+                locked: Cell::new(locked),
             });
             // SAFETY: `init` is NSObject's designated initializer and the
             // ivars were set above.
@@ -285,6 +314,25 @@ mod imp {
             unsafe { button.performClick(None) };
             item.setMenu(None);
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    thread_local! {
+        /// `request_activation` calls on this thread (see `activation_requests`).
+        static ACTIVATION_REQUESTS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn activation_requests() -> u64 {
+        ACTIVATION_REQUESTS.with(Cell::get)
+    }
+
+    /// Asks for activation while the click is being handled (see the
+    /// module docs); counted for tests.
+    fn request_activation(mtm: MainThreadMarker) {
+        #[cfg(feature = "test-support")]
+        ACTIVATION_REQUESTS.with(|c| c.set(c.get() + 1));
+        crate::activation::request(&NSApplication::sharedApplication(mtm));
     }
 
     /// The `&str` / `String` payload of a panic, or a placeholder.
@@ -357,7 +405,7 @@ mod imp {
                 NSStatusBar::systemStatusBar().removeStatusItem(&item);
                 return Err(MacError::Other("status item has no button".into()));
             };
-            let target = Target::new(mtm, window_shown);
+            let target = Target::new(mtm, locked, window_shown);
 
             let menu = NSMenu::new(mtm);
             let window_item = menu_item(
@@ -400,6 +448,7 @@ mod imp {
         }
 
         pub fn set_locked(&self, locked: bool) {
+            self.target.ivars().locked.set(locked);
             let desc = NSString::from_str(accessibility_description(locked));
             self.button
                 .setImage(Some(&padlock(self.mtm, locked, &desc)));
@@ -597,6 +646,11 @@ mod imp {
 
     pub fn fallback_glyph_size(_locked: bool) -> Option<(f64, f64)> {
         None
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn activation_requests() -> u64 {
+        0
     }
 }
 

@@ -60,7 +60,7 @@ pub use local::{
     LocalSession, StaleMark, Tagged, USE_OLD_FILE, USE_THIS_VAULT, USE_THIS_VAULT_PROMPT,
 };
 pub use package_repair::{OpenRepair, REPAIRED_NO_VAULT};
-pub use prefs::{LoginRow, set_dock_icon};
+pub use prefs::{LoginRow, dock_icon_shown_now, set_dock_icon};
 pub use qr::QrScanner;
 pub use rotation::{KeyReplacement, REPLACE_KEY_HINT, REPLACE_KEY_LABEL, ROTATE_HINT};
 #[cfg(test)]

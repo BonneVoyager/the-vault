@@ -43,8 +43,9 @@ fn reopen_main_window(cx: &mut App) {
     };
     // Dock icon off: re-assert Accessory before activating (04 §5b). The bundle is
     // LSUIElement, so this is belt and braces against Launch Services re-registering
-    // the app as foreground when it is opened again from Finder; idempotent.
-    if !state.read(cx).settings.show_in_dock {
+    // the app as foreground when it is opened again from Finder. Only when the policy
+    // really is Regular: setting it again just before activating can cost the activation.
+    if !state.read(cx).settings.show_in_dock && state::dock_icon_shown_now() {
         state::set_dock_icon(false, cx);
     }
     if let Some(handle) = actions::main_window(cx) {
@@ -52,6 +53,7 @@ fn reopen_main_window(cx: &mut App) {
         handle
             .update(cx, |_, window, _| window.activate_window())
             .ok();
+        raise_main_window_after_activation(cx);
         return;
     }
 
@@ -66,12 +68,48 @@ fn reopen_main_window(cx: &mut App) {
             handle
                 .update(cx, |_, window, _| window.activate_window())
                 .ok();
+            raise_main_window_after_activation(cx);
             if !sidebar_visible {
                 ui::apply_main_min_size(false);
             }
         }
         Err(err) => eprintln!("vault: failed to reopen main window: {err:#}"),
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// One entry per front-raise run on this thread: whether a main window existed then.
+    static RAISES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drains the front-raise runs recorded on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn take_raises() -> Vec<bool> {
+    RAISES.with(|r| std::mem::take(&mut *r.borrow_mut()))
+}
+
+/// Puts the main window in front of other apps' windows even when activation is refused
+/// or late (macOS 14+ cooperative activation; `cx.activate(true)` is the deprecated
+/// `activateIgnoringOtherApps:`). Call right after `window.activate_window()`.
+///
+/// Ordering: gpui-pre 0.3.10's macOS `activate_window` spawns a foreground task that calls
+/// `makeKeyAndOrderFront`; foreground spawns go onto the GCD main queue (FIFO) as soon as
+/// they are created. This is a foreground spawn created after it, so it runs after the
+/// main window is first among the app's windows, and the vault-macos call (key window,
+/// else the frontmost titled window) picks the main window. `cx.defer` would not do: it
+/// runs when the current update's effects flush, before the queued task.
+fn raise_main_window_after_activation(cx: &mut App) {
+    // AppKit runs outside `cx.update`, as gpui's own `makeKeyAndOrderFront` task does: a
+    // window event re-entering gpui from AppKit must not find the app already borrowed.
+    cx.spawn(async move |_cx| {
+        #[cfg(test)]
+        _cx.update(|cx| RAISES.with(|r| r.borrow_mut().push(actions::main_window(cx).is_some())));
+        if !vault_macos::bring_key_or_main_window_to_front() {
+            log::debug!("reopen: no main-style window brought to the front");
+        }
+    })
+    .detach();
 }
 
 /// Global action handlers plus the quit hook.

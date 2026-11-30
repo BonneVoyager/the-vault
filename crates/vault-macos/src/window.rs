@@ -11,6 +11,32 @@
 //!
 //! We set it as best effort only. It must not be relied on, or described to
 //! users, as protection against screenshots or screen recording.
+//!
+//! The module also sizes the main window ([`set_min_content_size_for_view`],
+//! [`set_key_window_min_content_size`]) and raises it
+//! ([`bring_key_or_main_window_to_front`]).
+//!
+//! # Bringing a window to the front (macOS 14+ cooperative activation)
+//!
+//! From the macOS SDK headers (`NSApplication.h`, `NSRunningApplication.h`):
+//! `-[NSApplication activateIgnoringOtherApps:]` is deprecated ("Use
+//! NSApp.activate instead") and the `ignoringOtherApps` option "is deprecated
+//! in macOS 14 and will have no effect". `-[NSApplication activate]` (macOS
+//! 14+) only *requests* activation: "You shouldn't assume the app will be
+//! active immediately after sending this message. The framework also does not
+//! guarantee that the app will be activated at all." Cooperative activation
+//! means the active app may first `yieldActivationToApplication:` to us; that
+//! is the other app's call, so it is of no use to a status-item click.
+//!
+//! So [`bring_key_or_main_window_to_front`] requests activation with
+//! `NSApp.activate()` and does not depend on it: it then orders the window
+//! with `orderFrontRegardless` (front of its level even while the app is not
+//! active, without changing the key or main window) and makes it key with
+//! `makeKeyWindow` (AppKit keeps it as the key window for when activation
+//! lands). `makeKeyAndOrderFront:` alone, which gpui uses, only orders the
+//! window in front of the app's own windows while another app is active.
+//! The activation policy, the app's hidden state, other windows and every
+//! other window property (`sharingType` included) are left alone.
 
 /// Sets `sharingType = NSWindowSharingNone` on `window`. Best effort only:
 /// macOS no longer guarantees that this hides the window from capture (see
@@ -64,6 +90,39 @@ pub unsafe fn set_min_content_size_for_view(
 /// call is off the main thread, or off macOS.
 pub fn set_key_window_min_content_size(width: f64, height: f64) -> bool {
     imp::set_key_window_min_content_size(width, height)
+}
+
+/// Requests activation of this app and raises its main window above every
+/// other app's windows, for the menu bar status item and the Dock reopen.
+///
+/// Candidates are visible, not miniaturized and main-style (titled, not an
+/// `NSPanel`, not a sheet; the same style filter as
+/// [`set_key_window_min_content_size`]). The window is `NSApp.keyWindow` if it
+/// is a candidate, otherwise the frontmost candidate in `NSApp.orderedWindows`
+/// (front to back, so the most recently ordered-front one). Hidden,
+/// ordered-out and miniaturized windows are never picked, so nothing the user
+/// put away is shown again.
+///
+/// Then, in order: `NSApp.activate()` (macOS 14+; `activateIgnoringOtherApps:`
+/// only if the runtime lacks `activate`, which no supported macOS does), then
+/// `orderFrontRegardless`, then `makeKeyWindow` if the window can become key
+/// and has no attached sheet (a sheet stays key; its parent is only raised).
+/// Activation is asynchronous and may be refused by the system; the window is
+/// ordered to the front either way. See the module docs.
+///
+/// Returns true if a window was found and raised. Returns false when not on
+/// the main thread, when no window passes the filter, and always off macOS.
+pub fn bring_key_or_main_window_to_front() -> bool {
+    imp::bring_key_or_main_window_to_front()
+}
+
+/// Test support: how many times [`bring_key_or_main_window_to_front`] sent
+/// `makeKeyWindow` on this thread. Always 0 off macOS. Only with the
+/// `test-support` feature.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub fn test_make_key_calls() -> u64 {
+    imp::make_key_calls()
 }
 
 #[cfg(target_os = "macos")]
@@ -122,6 +181,46 @@ mod imp {
             .is_some_and(|w| apply(&w, width, height))
     }
 
+    pub fn bring_key_or_main_window_to_front() -> bool {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return false;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        let panel = AnyClass::get(c"NSPanel");
+        // Shown (not ordered out, not app-hidden) and not in the Dock.
+        let eligible =
+            |w: &NSWindow| w.isVisible() && !w.isMiniaturized() && is_main_style(w, panel);
+        let window = app.keyWindow().filter(|w| eligible(w)).or_else(|| {
+            let ordered = app.orderedWindows();
+            (0..ordered.count())
+                .map(|i| ordered.objectAtIndex(i))
+                .find(|w| eligible(w))
+        });
+        let Some(window) = window else {
+            return false;
+        };
+        crate::activation::request(&app);
+        window.orderFrontRegardless();
+        // With a sheet attached the sheet stays key; the parent is only raised.
+        if window.canBecomeKeyWindow() && window.attachedSheet().is_none() {
+            #[cfg(feature = "test-support")]
+            MAKE_KEY_CALLS.with(|c| c.set(c.get() + 1));
+            window.makeKeyWindow();
+        }
+        true
+    }
+
+    #[cfg(feature = "test-support")]
+    thread_local! {
+        /// `makeKeyWindow` calls from `bring_key_or_main_window_to_front`.
+        static MAKE_KEY_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn make_key_calls() -> u64 {
+        MAKE_KEY_CALLS.with(std::cell::Cell::get)
+    }
+
     pub fn exclude_app_windows_from_capture() -> usize {
         let Some(mtm) = MainThreadMarker::new() else {
             return 0;
@@ -153,5 +252,14 @@ mod imp {
 
     pub fn set_key_window_min_content_size(_width: f64, _height: f64) -> bool {
         false
+    }
+
+    pub fn bring_key_or_main_window_to_front() -> bool {
+        false
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn make_key_calls() -> u64 {
+        0
     }
 }

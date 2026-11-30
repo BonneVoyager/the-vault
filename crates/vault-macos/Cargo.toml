@@ -44,7 +44,9 @@ objc2-foundation = { version = "=0.3.2", default-features = false, features = ["
 # NSRunningApplication: NSApplicationActivationPolicy for dock.rs (Dock icon visibility).
 # NSStatusBar/NSStatusItem/NSStatusBarButton/NSButton/NSControl/NSView/NSImage/NSMenu/
 # NSMenuItem/NSEvent/NSBezierPath: menu bar status item in status_item.rs (spec 04 §5c).
-objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "bitflags", "NSWorkspace", "NSPasteboard", "NSAccessibility", "NSImageRep", "NSBitmapImageRep", "objc2-core-graphics", "NSResponder", "NSWindow", "NSApplication", "NSGraphics", "NSColor", "NSColorSpace", "objc2-core-foundation", "NSPanel", "NSSavePanel", "NSOpenPanel", "block2", "NSRunningApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSImage", "NSMenu", "NSMenuItem", "NSEvent", "NSBezierPath"] }
+# NSApplicationScripting: NSApp.orderedWindows (front-to-back) for
+# bring_key_or_main_window_to_front in window.rs; no new crate.
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "bitflags", "NSWorkspace", "NSPasteboard", "NSAccessibility", "NSImageRep", "NSBitmapImageRep", "objc2-core-graphics", "NSResponder", "NSWindow", "NSApplication", "NSGraphics", "NSColor", "NSColorSpace", "objc2-core-foundation", "NSPanel", "NSSavePanel", "NSOpenPanel", "block2", "NSRunningApplication", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSImage", "NSMenu", "NSMenuItem", "NSEvent", "NSBezierPath", "NSApplicationScripting"] }
 # CGEventSourceSecondsSinceLastEventType for idle detection; bitmap contexts for the gray
 # conversion of QR image files (qr.rs).
 objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["std", "CGEventSource", "CGEventTypes", "CGImage", "CGColorSpace", "CGContext", "CGBitmapContext"] }
@@ -70,7 +72,8 @@ block2 = "=0.6.2"
 objc2-service-management = { version = "=0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
 
 [features]
-# Test-only hooks (`test_image_decoder_calls`). Never enable outside tests.
+# Test-only hooks (`test_image_decoder_calls`, `test_activation_requests`,
+# `test_make_key_calls`). Never enable outside tests.
 test-support = []
 
 [dev-dependencies]
@@ -119,4 +122,10 @@ harness = false
 # Skipped without a window server session or with VAULT_SKIP_GUI_TESTS.
 [[test]]
 name = "modal_queue"
+harness = false
+
+# bring_key_or_main_window_to_front: off-main-thread / no-window guards always; shows
+# real windows (~2 s) only in a GUI session without VAULT_SKIP_GUI_TESTS.
+[[test]]
+name = "front"
 harness = false

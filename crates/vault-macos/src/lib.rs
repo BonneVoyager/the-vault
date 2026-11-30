@@ -4,6 +4,7 @@
 //! Packaging (spec 04 §7) is not implemented yet. Every public function here has a
 //! `cfg(not(target_os = "macos"))` stub so dependents build on other hosts.
 
+mod activation;
 pub mod bookmark;
 mod device;
 mod error;
@@ -24,9 +25,11 @@ pub use idle::{
 pub use pasteboard::{CONCEALED_TYPE, ChangeCount, Clipboard, PLAIN_TEXT_TYPE};
 #[cfg(target_os = "macos")]
 pub use window::exclude_window_from_capture;
+#[cfg(feature = "test-support")]
+pub use window::test_make_key_calls;
 pub use window::{
-    exclude_app_windows_from_capture, set_key_window_min_content_size,
-    set_min_content_size_for_view,
+    bring_key_or_main_window_to_front, exclude_app_windows_from_capture,
+    set_key_window_min_content_size, set_min_content_size_for_view,
 };
 
 mod biometric;
@@ -58,4 +61,6 @@ mod dock;
 pub use dock::{dock_icon_visible, set_dock_icon_visible};
 
 mod status_item;
+#[cfg(feature = "test-support")]
+pub use status_item::test_activation_requests;
 pub use status_item::{StatusItem, StatusItemCallbacks, test_fallback_glyph_size};
