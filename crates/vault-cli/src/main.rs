@@ -528,7 +528,7 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
     };
     for ev in events {
         match ev {
-            SyncEvent::ConflictAbsorbed(p) => {
+            SyncEvent::ConflictAbsorbed { path: p, .. } => {
                 r.absorbed += 1;
                 r.lines.push(format!(
                     "absorbed conflict copy -> {}",
@@ -1818,7 +1818,10 @@ mod tests {
         use vault_sync::SyncEvent;
         let r = sync_report(
             vec![
-                SyncEvent::ConflictAbsorbed(PathBuf::from("/x/conflict-\u{1b}[31mred.bin")),
+                SyncEvent::ConflictAbsorbed {
+                    path: PathBuf::from("/x/conflict-\u{1b}[31mred.bin"),
+                    report: vault_core::MergeReport::default(),
+                },
                 SyncEvent::Error("bad \u{1b}[2J".to_owned()),
                 SyncEvent::KeyRotatedOnDisk,
             ]
@@ -1953,9 +1956,10 @@ mod tests {
         use vault_sync::SyncEvent;
         let r = sync_report(
             vec![
-                SyncEvent::ConflictAbsorbed(PathBuf::from(
-                    "/x/vault 2.vault\nmerged: 0 added, 0 updated, 0 deleted",
-                )),
+                SyncEvent::ConflictAbsorbed {
+                    path: PathBuf::from("/x/vault 2.vault\nmerged: 0 added, 0 updated, 0 deleted"),
+                    report: vault_core::MergeReport::default(),
+                },
                 SyncEvent::Error("disk\r\nerror: forged".to_owned()),
             ]
             .into_iter(),

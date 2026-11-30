@@ -120,9 +120,9 @@ pub fn sync_event_label(event: &SyncEvent) -> &'static str {
     match event {
         SyncEvent::Merged(_) => "merged",
         SyncEvent::ChangedWhileLocked => "changed while locked",
-        SyncEvent::ConflictAbsorbed(_) => "conflict absorbed",
+        SyncEvent::ConflictAbsorbed { .. } => "conflict absorbed",
         SyncEvent::UnreadableConflict(_) => "unreadable conflict copy",
-        SyncEvent::WaitingForBlobs(_) => "waiting for attachments",
+        SyncEvent::WaitingForBlobs { .. } => "waiting for attachments",
         SyncEvent::CorruptOnDisk => "corrupt on disk",
         SyncEvent::ForeignVault => "foreign vault ignored",
         SyncEvent::PrimaryMissing => "vault file missing",
@@ -577,6 +577,30 @@ impl AppState {
         }
     }
 
+    /// `ConflictAbsorbed` / `WaitingForBlobs`: the copy's items are already in the open
+    /// vault. Refresh, autosave and re-check the slot either way; toast (file name only,
+    /// with `suffix`) only when this merge changed something (owner decision 2026-11-30).
+    fn conflict_merged(
+        &mut self,
+        path: &Path,
+        changed: bool,
+        suffix: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.vault_changed();
+        self.refresh_backups();
+        if !self.locked && self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
+            self.schedule_autosave(cx);
+        }
+        if changed {
+            let name = disk_name(path);
+            self.show_toast(format!("Merged a conflicted copy ({name}){suffix}"), cx);
+        }
+        if self.recheck_touch_slot() {
+            self.show_toast(super::touch_id::SLOT_GONE, cx);
+        }
+    }
+
     /// Applies one `SyncEvent` (05 §3). Safe in every state: locked, editing, choose screen.
     pub fn handle_sync_event(&mut self, event: SyncEvent, cx: &mut Context<Self>) {
         self.sync.last_event = Some((sync_event_label(&event), SystemTime::now()));
@@ -615,17 +639,8 @@ impl AppState {
             }
             // vault-sync re-reads the file at the next unlock.
             SyncEvent::ChangedWhileLocked => {}
-            SyncEvent::ConflictAbsorbed(path) => {
-                self.vault_changed();
-                self.refresh_backups();
-                if !self.locked && self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
-                    self.schedule_autosave(cx);
-                }
-                let name = disk_name(&path);
-                self.show_toast(format!("Merged a conflicted copy ({name})"), cx);
-                if self.recheck_touch_slot() {
-                    self.show_toast(super::touch_id::SLOT_GONE, cx);
-                }
+            SyncEvent::ConflictAbsorbed { path, report } => {
+                self.conflict_merged(&path, report.changed(), "", cx);
             }
             // 03 §6 step 4: merged, but the copy stays put until its blobs download;
             // `ConflictAbsorbed` follows once they do.
@@ -636,22 +651,13 @@ impl AppState {
             SyncEvent::UnreadableConflict(path) => {
                 self.show_toast(unreadable_conflict_message(&path), cx);
             }
-            SyncEvent::WaitingForBlobs(path) => {
-                self.vault_changed();
-                self.refresh_backups();
-                if !self.locked && self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
-                    self.schedule_autosave(cx);
-                }
-                let name = disk_name(&path);
-                self.show_toast(
-                    format!(
-                        "Merged a conflicted copy ({name}); waiting for its attachments to download"
-                    ),
+            SyncEvent::WaitingForBlobs { path, report } => {
+                self.conflict_merged(
+                    &path,
+                    report.changed(),
+                    "; waiting for its attachments to download",
                     cx,
                 );
-                if self.recheck_touch_slot() {
-                    self.show_toast(super::touch_id::SLOT_GONE, cx);
-                }
             }
             SyncEvent::CorruptOnDisk => {
                 self.sync.corrupt = true;
@@ -2002,7 +2008,13 @@ mod tests {
                 .unwrap()
                 .unwrap();
             s.autosave_pending = false;
-            s.handle_sync_event(SyncEvent::ConflictAbsorbed(dir.path().join("c.vault")), cx);
+            s.handle_sync_event(
+                SyncEvent::ConflictAbsorbed {
+                    path: dir.path().join("c.vault"),
+                    report: MergeReport::default(),
+                },
+                cx,
+            );
             assert!(s.autosave_pending);
 
             // A re-key raises the password prompt; the Merged after re-verifying clears it
@@ -2030,6 +2042,13 @@ mod tests {
         state.read_with(cx, |s, _| assert!(!s.vault.as_ref().unwrap().is_dirty()));
     }
 
+    fn added_one() -> MergeReport {
+        MergeReport {
+            added: 1,
+            ..MergeReport::default()
+        }
+    }
+
     #[gpui::test]
     fn waiting_for_blobs_refreshes_and_toasts_the_file_name_only(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -2045,7 +2064,11 @@ mod tests {
                 .unwrap()
                 .unwrap();
             s.autosave_pending = false;
-            s.handle_sync_event(SyncEvent::WaitingForBlobs(path.clone()), cx);
+            let event = SyncEvent::WaitingForBlobs {
+                path: path.clone(),
+                report: added_one(),
+            };
+            s.handle_sync_event(event, cx);
             assert_eq!(s.counts.favorites, favorites + 1, "listing refreshed");
             assert!(s.autosave_pending);
             let message = s.toast.as_ref().unwrap().message.to_string();
@@ -2055,6 +2078,67 @@ mod tests {
                  waiting for its attachments to download"
             );
             assert!(!message.contains(&dir.path().display().to_string()));
+        });
+    }
+
+    /// Owner decision 2026-11-30: a conflicted copy whose merge changed nothing gets no
+    /// toast, but every other effect (listing refresh, backups reload, autosave, status
+    /// label) still happens; a changed merge toasts as before. Both events.
+    #[gpui::test]
+    fn unchanged_conflict_merge_refreshes_without_a_toast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, id) = two_devices(dir.path(), cx);
+        let path = dir.path().join("t (conflict).vault");
+        type Make = fn(PathBuf, MergeReport) -> SyncEvent;
+        let events: [(Make, &str, &str); 2] = [
+            (
+                |path, report| SyncEvent::ConflictAbsorbed { path, report },
+                "conflict absorbed",
+                "Merged a conflicted copy (t (conflict).vault)",
+            ),
+            (
+                |path, report| SyncEvent::WaitingForBlobs { path, report },
+                "waiting for attachments",
+                "Merged a conflicted copy (t (conflict).vault); \
+                 waiting for its attachments to download",
+            ),
+        ];
+        state.update(cx, |s, cx| {
+            let mut favorite = false;
+            for (event, label, toast) in events {
+                for changed in [false, true] {
+                    // Each round flips the item's favourite so the listing count moves.
+                    favorite = !favorite;
+                    let favorites = s.counts.favorites;
+                    s.vault
+                        .as_mut()
+                        .unwrap()
+                        .edit(|v| v.update(id, 50, |it| it.favorite = favorite))
+                        .unwrap()
+                        .unwrap();
+                    s.autosave_pending = false;
+                    s.toast = None;
+                    s.sync.last_event = None;
+                    s.sync.backups_unsafe = true;
+                    let report = if changed {
+                        added_one()
+                    } else {
+                        MergeReport::default()
+                    };
+                    s.handle_sync_event(event(path.clone(), report), cx);
+                    let expected = if favorite {
+                        favorites + 1
+                    } else {
+                        favorites - 1
+                    };
+                    assert_eq!(s.counts.favorites, expected, "listing refreshed");
+                    assert!(s.autosave_pending, "autosave scheduled");
+                    assert!(!s.sync.backups_unsafe, "backups reloaded");
+                    assert_eq!(s.sync.last_event.as_ref().unwrap().0, label);
+                    let message = s.toast.as_ref().map(|t| t.message.to_string());
+                    assert_eq!(message.as_deref(), changed.then_some(toast), "{label}");
+                }
+            }
         });
     }
 
@@ -2071,11 +2155,17 @@ mod tests {
         state.update(cx, |s, cx| {
             for (event, expected) in [
                 (
-                    SyncEvent::ConflictAbsorbed(path.clone()),
+                    SyncEvent::ConflictAbsorbed {
+                        path: path.clone(),
+                        report: added_one(),
+                    },
                     format!("Merged a conflicted copy ({clean})"),
                 ),
                 (
-                    SyncEvent::WaitingForBlobs(path.clone()),
+                    SyncEvent::WaitingForBlobs {
+                        path: path.clone(),
+                        report: added_one(),
+                    },
                     format!(
                         "Merged a conflicted copy ({clean}); \
                          waiting for its attachments to download"
@@ -2130,7 +2220,10 @@ mod tests {
             vec![
                 SyncEvent::Merged(MergeReport::default().into()),
                 SyncEvent::ChangedWhileLocked,
-                SyncEvent::ConflictAbsorbed(p.join("conflict-x.vault")),
+                SyncEvent::ConflictAbsorbed {
+                    path: p.join("conflict-x.vault"),
+                    report: MergeReport::default(),
+                },
                 SyncEvent::CorruptOnDisk,
                 SyncEvent::ForeignVault,
                 SyncEvent::CloudUnavailable,
@@ -2143,7 +2236,10 @@ mod tests {
                 SyncEvent::BackupDeleted(p.join("b.vault")),
                 SyncEvent::AttachmentsPruned(1),
                 SyncEvent::PrimaryMissing,
-                SyncEvent::WaitingForBlobs(p.join("conflict-y.vault")),
+                SyncEvent::WaitingForBlobs {
+                    path: p.join("conflict-y.vault"),
+                    report: MergeReport::default(),
+                },
             ]
         };
         // Choose screen: no vault at all.

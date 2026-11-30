@@ -1327,12 +1327,25 @@ mod tests {
 
     #[gpui::test]
     fn conflict_absorbed_rechecks_the_slot(cx: &mut TestAppContext) {
-        merged_conflict_rechecks_the_slot(vault_sync::SyncEvent::ConflictAbsorbed, cx);
+        // Unchanged merge: no conflict toast, but the slot is still re-checked.
+        merged_conflict_rechecks_the_slot(
+            |path| vault_sync::SyncEvent::ConflictAbsorbed {
+                path,
+                report: Default::default(),
+            },
+            cx,
+        );
     }
 
     #[gpui::test]
     fn waiting_for_blobs_rechecks_the_slot(cx: &mut TestAppContext) {
-        merged_conflict_rechecks_the_slot(vault_sync::SyncEvent::WaitingForBlobs, cx);
+        merged_conflict_rechecks_the_slot(
+            |path| vault_sync::SyncEvent::WaitingForBlobs {
+                path,
+                report: Default::default(),
+            },
+            cx,
+        );
     }
 
     fn merged_conflict_rechecks_the_slot(

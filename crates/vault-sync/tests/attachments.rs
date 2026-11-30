@@ -813,12 +813,16 @@ fn conflict_package_with_extra_blob_is_absorbed_whole() {
             .is_file()
     );
     let seen: Vec<SyncEvent> = events.try_iter().collect();
-    assert!(seen.contains(&SyncEvent::ConflictAbsorbed(absorbed.path.clone())));
+    assert!(
+        seen.iter().any(
+            |e| matches!(e, SyncEvent::ConflictAbsorbed { path, .. } if *path == absorbed.path)
+        )
+    );
     // Its blob was there all along: nothing to wait for.
     assert!(
         !seen
             .iter()
-            .any(|e| matches!(e, SyncEvent::WaitingForBlobs(_))),
+            .any(|e| matches!(e, SyncEvent::WaitingForBlobs { .. })),
         "{seen:?}"
     );
     // On disk too: a fresh open sees the reference.
@@ -1003,7 +1007,7 @@ fn conflict_package_waits_for_a_late_blob() {
     let mut seen: Vec<SyncEvent> = Vec::new();
     let waiting = |seen: &[SyncEvent]| {
         seen.iter()
-            .filter(|e| matches!(e, SyncEvent::WaitingForBlobs(_)))
+            .filter(|e| matches!(e, SyncEvent::WaitingForBlobs { .. }))
             .count()
     };
     let staging = dir.path().join("staging");
@@ -1038,7 +1042,7 @@ fn conflict_package_waits_for_a_late_blob() {
     seen.extend(events.try_iter());
     assert_eq!(
         seen.iter()
-            .filter(|e| **e == SyncEvent::WaitingForBlobs(conflict.clone()))
+            .filter(|e| matches!(e, SyncEvent::WaitingForBlobs { path, .. } if *path == conflict))
             .count(),
         1,
         "{seen:?}"
@@ -1059,7 +1063,7 @@ fn conflict_package_waits_for_a_late_blob() {
     assert!(
         !seen
             .iter()
-            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     );
 
     fs::rename(
@@ -1075,14 +1079,107 @@ fn conflict_package_waits_for_a_late_blob() {
     seen.extend(events.try_iter());
     let absorbed_at = seen
         .iter()
-        .position(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+        .position(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
         .expect("ConflictAbsorbed after the blob arrived");
     let waited_at = seen
         .iter()
-        .position(|e| matches!(e, SyncEvent::WaitingForBlobs(_)))
+        .position(|e| matches!(e, SyncEvent::WaitingForBlobs { .. }))
         .unwrap();
     assert!(waited_at < absorbed_at);
     assert_eq!(waiting(&seen), 1, "{seen:?}");
+}
+
+/// A waiting package's merge reports carry what it changed (owner decision 2026-11-30): the
+/// first `WaitingForBlobs` reports the new reference; a re-check that merges nothing new
+/// stays silent; a replaced `vault.bin` with a new item is reported by a second
+/// `WaitingForBlobs`; the final `ConflictAbsorbed` (nothing new left) is unchanged.
+#[test]
+fn waiting_package_reports_each_change_once() {
+    let (dir, path, mut a, item) = setup();
+    a.start_watching().unwrap();
+    let events = a.subscribe();
+    let mut seen: Vec<SyncEvent> = Vec::new();
+    let staging = dir.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let file = vault_sync::VAULT_FILE_NAME;
+    fs::copy(path.join(file), staging.join(file)).unwrap();
+    let mut b = SyncedVault::open(&staging, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.unlock(&pw()).unwrap();
+    let id = add(&mut b, item, b"late");
+    b.save().unwrap();
+    let in_transit = dir.path().join("in-transit.bin");
+    fs::rename(
+        staging.join("attachments").join(blob_file_name(id)),
+        &in_transit,
+    )
+    .unwrap();
+    let conflict = dir.path().join("test 2.vault");
+    fs::rename(&staging, &conflict).unwrap();
+    let waits = |seen: &[SyncEvent]| -> Vec<vault_core::MergeReport> {
+        seen.iter()
+            .filter_map(|e| match e {
+                SyncEvent::WaitingForBlobs { report, .. } => Some(*report),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(wait_until(|| {
+        a.poll();
+        seen.extend(events.try_iter());
+        !waits(&seen).is_empty()
+    }));
+    let first = waits(&seen)[0];
+    assert!(first.changed(), "{first:?}");
+    assert_eq!(first.updated, 1, "{first:?}");
+
+    // A re-check with nothing new: silent.
+    fs::write(conflict.join("attachments").join("unrelated.bin"), b"x").unwrap();
+    assert!(wait_until(|| a.poll() > 0));
+    for _ in 0..10 {
+        a.poll();
+        thread::sleep(Duration::from_millis(50));
+    }
+    seen.extend(events.try_iter());
+    assert_eq!(waits(&seen).len(), 1, "{seen:?}");
+
+    // The provider delivers a newer `vault.bin` for the package, with one more item.
+    b.edit(|v| v.insert(Item::new("later on b", Uuid::nil(), NOW + 2), NOW + 2))
+        .unwrap();
+    let tmp = conflict.join(".vault.bin.tmp");
+    fs::write(&tmp, b.vault().unwrap().serialize()).unwrap();
+    fs::rename(&tmp, conflict.join(file)).unwrap();
+    assert!(
+        wait_until(|| {
+            a.poll();
+            seen.extend(events.try_iter());
+            waits(&seen).len() == 2
+        }),
+        "{seen:?}"
+    );
+    let second = waits(&seen)[1];
+    assert!(second.changed(), "{second:?}");
+    assert_eq!(second.added, 1, "{second:?}");
+    assert!(conflict.exists());
+
+    fs::rename(
+        &in_transit,
+        conflict.join("attachments").join(blob_file_name(id)),
+    )
+    .unwrap();
+    assert!(wait_until(|| {
+        a.poll();
+        !conflict.exists()
+    }));
+    seen.extend(events.try_iter());
+    let last = seen
+        .iter()
+        .find_map(|e| match e {
+            SyncEvent::ConflictAbsorbed { report, .. } => Some(*report),
+            _ => None,
+        })
+        .expect("absorbed");
+    assert!(!last.changed(), "{last:?}");
+    assert_eq!(waits(&seen).len(), 2, "{seen:?}");
 }
 
 /// A conflicted package without `vault.bin` that only holds blobs (they arrived after the
@@ -1248,7 +1345,7 @@ fn waiting_events(
 ) -> usize {
     seen.extend(events.try_iter());
     seen.iter()
-        .filter(|e| **e == SyncEvent::WaitingForBlobs(path.to_owned()))
+        .filter(|e| matches!(e, SyncEvent::WaitingForBlobs { path: p, .. } if p == path))
         .count()
 }
 
@@ -1298,7 +1395,7 @@ fn same_named_copy_waits_again_after_disappearing_while_unwatched() {
     seen.extend(events.try_iter());
     assert!(
         seen.iter()
-            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     );
     assert_eq!(waiting_events(&events, &mut seen, &conflict), 2);
 }
@@ -1339,7 +1436,7 @@ fn still_waiting_package_is_reported_again_after_lock_and_unlock() {
     seen.extend(events.try_iter());
     assert!(
         seen.iter()
-            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     );
 }
 

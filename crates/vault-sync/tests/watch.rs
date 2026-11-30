@@ -516,7 +516,7 @@ fn absorb_sibling(name: &str) {
         wait_until(|| {
             a.poll();
             ea.pump();
-            ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+            ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
         }),
         "{name} not absorbed"
     );
@@ -526,7 +526,7 @@ fn absorb_sibling(name: &str) {
         .seen
         .iter()
         .find_map(|e| match e {
-            SyncEvent::ConflictAbsorbed(p) => Some(p.clone()),
+            SyncEvent::ConflictAbsorbed { path, .. } => Some(path.clone()),
             _ => None,
         })
         .unwrap();
@@ -551,7 +551,7 @@ fn absorb_sibling(name: &str) {
     // No attachments, so nothing to wait for.
     drain_for(&mut a, 2);
     ea.pump();
-    assert!(!ea.any(|e| matches!(e, SyncEvent::WaitingForBlobs(_))));
+    assert!(!ea.any(|e| matches!(e, SyncEvent::WaitingForBlobs { .. })));
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn foreign_vault_sibling_is_left_alone() {
         ea.any(|e| *e == SyncEvent::ForeignVault)
     }));
     assert_eq!(fs::read(planted.join(VAULT_FILE_NAME)).unwrap(), bytes);
-    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))));
+    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
     assert_eq!(titles(&a), ["mail"]);
 }
 
@@ -686,13 +686,16 @@ fn conflict_seen_while_locked_is_absorbed_on_unlock() {
     assert!(wait_until(|| a.poll() > 0));
     ea.pump();
     assert!(copy.exists());
-    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))));
+    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
 
     a.unlock(&pw()).unwrap();
     ea.pump();
     assert_eq!(titles(&a), ["from b", "mail"]);
     assert!(!copy.exists());
-    assert_eq!(ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))), 1);
+    assert_eq!(
+        ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })),
+        1
+    );
 }
 
 #[test]
@@ -902,7 +905,7 @@ fn restore_while_locked_absorbs_queued_conflicts() {
     let mut ea = Events::new(&a);
     a.restore_from(&snap, &pw()).unwrap();
     ea.pump();
-    assert!(ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))));
+    assert!(ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
     assert!(!copy.exists());
     assert!(titles(&a).contains(&"from b".to_owned()));
 }
@@ -955,7 +958,7 @@ fn watcher_ignores_attachments_backups_and_non_package_siblings() {
     assert!(drain_for(&mut a, 5) > 0, "sibling produced no signal");
     ea.pump();
     assert!(file_copy.is_file());
-    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_) | SyncEvent::Merged(_))));
+    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. } | SyncEvent::Merged(_))));
     assert_eq!(titles(&a), ["mail"]);
 
     // Positive control: the primary itself is still watched.
@@ -985,7 +988,7 @@ fn conflict_package_whose_vault_file_arrives_late_is_absorbed() {
     assert!(wait_until(|| {
         a.poll();
         ea.pump();
-        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     }));
     assert_eq!(titles(&a), ["from b", "mail"]);
     assert!(!copy.exists());
@@ -1007,7 +1010,7 @@ fn absorb_inner_file(name: &str) {
         wait_until(|| {
             a.poll();
             ea.pump();
-            ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+            ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
         }),
         "{name} not absorbed"
     );
@@ -1017,7 +1020,7 @@ fn absorb_inner_file(name: &str) {
         .seen
         .iter()
         .find_map(|e| match e {
-            SyncEvent::ConflictAbsorbed(p) => Some(p.clone()),
+            SyncEvent::ConflictAbsorbed { path, .. } => Some(path.clone()),
             _ => None,
         })
         .unwrap();
@@ -1046,6 +1049,202 @@ fn dropbox_per_file_conflicted_copy_is_absorbed() {
 #[test]
 fn numbered_per_file_copy_is_absorbed() {
     absorb_inner_file("vault 2.bin");
+}
+
+/// Shapes of a conflicted copy for [`absorbed_report`].
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    PerFile,
+    Package,
+}
+
+/// What B's copy holds relative to A when A absorbs it.
+#[derive(Clone, Copy)]
+enum Held {
+    /// B's state untouched: the same items as A.
+    Identical,
+    /// B's state, while A has added an item since: everything in the copy is already in A.
+    Contained,
+    /// B's state plus an item A lacks.
+    NewEdit,
+    /// B's state after a password change: only the header (slots, KDF) is newer.
+    HeaderOnly,
+}
+
+/// A absorbs a conflicted copy of B's state in `shape`; returns the merge report that
+/// `ConflictAbsorbed` carried (owner decision 2026-11-30: no toast when unchanged).
+fn absorbed_report(shape: Shape, copy: Held) -> vault_core::MergeReport {
+    let (dir, path, mut a, mut b, _id) = two_devices();
+    match copy {
+        Held::Identical => {}
+        Held::Contained => {
+            a.edit(|v| v.insert(Item::new("only a", Uuid::nil(), T0), T0))
+                .unwrap();
+            a.save().unwrap();
+        }
+        Held::NewEdit => {
+            b.edit(|v| v.insert(Item::new("from b", Uuid::nil(), T0), T0))
+                .unwrap();
+        }
+        Held::HeaderOnly => {
+            b.edit(|v| {
+                v.change_password(&pw(), &secret("new pw"), KdfParams::for_tests(), wall_ms())
+            })
+            .unwrap()
+            .unwrap();
+        }
+    }
+    a.start_watching().unwrap();
+    let mut ea = Events::new(&a);
+    let bytes = b.vault().unwrap().serialize();
+    let planted = match shape {
+        Shape::PerFile => {
+            let p = path.parent().unwrap().join("vault 2.bin");
+            plant(&p, &bytes);
+            p
+        }
+        Shape::Package => {
+            let p = dir.path().join("test 2.vault");
+            plant_package(&p, &bytes);
+            p
+        }
+    };
+    let found = |ea: &Events| {
+        ea.seen.iter().find_map(|e| match e {
+            SyncEvent::ConflictAbsorbed { report, .. } => Some(*report),
+            _ => None,
+        })
+    };
+    assert!(
+        wait_until(|| {
+            a.poll();
+            ea.pump();
+            found(&ea).is_some()
+        }),
+        "copy not absorbed"
+    );
+    assert!(!planted.exists(), "copy moved even when nothing changed");
+    assert!(a.backups().unwrap().iter().any(|i| i.is_conflict()));
+    found(&ea).unwrap()
+}
+
+#[test]
+fn absorbed_identical_copy_reports_unchanged() {
+    for shape in [Shape::PerFile, Shape::Package] {
+        let report = absorbed_report(shape, Held::Identical);
+        assert!(!report.changed(), "{report:?}");
+    }
+}
+
+#[test]
+fn absorbed_copy_already_contained_reports_unchanged() {
+    for shape in [Shape::PerFile, Shape::Package] {
+        let report = absorbed_report(shape, Held::Contained);
+        assert!(!report.changed(), "{report:?}");
+    }
+}
+
+#[test]
+fn absorbed_copy_with_new_edit_reports_changed() {
+    for shape in [Shape::PerFile, Shape::Package] {
+        let report = absorbed_report(shape, Held::NewEdit);
+        assert!(report.changed(), "{report:?}");
+        assert_eq!(report.added, 1, "{report:?}");
+    }
+}
+
+#[test]
+fn absorbed_copy_with_header_only_change_reports_changed() {
+    for shape in [Shape::PerFile, Shape::Package] {
+        let report = absorbed_report(shape, Held::HeaderOnly);
+        assert!(report.header_updated, "{report:?}");
+        assert_eq!(report.added + report.updated + report.deleted, 0);
+        assert!(report.changed(), "{report:?}");
+    }
+}
+
+/// Which step fails on the first attempt in [`absorbed_after_failure`].
+#[derive(Clone, Copy, Debug)]
+enum Fail {
+    /// The save after the merge (the package directory is read-only).
+    Save,
+    /// The move into `backups/` (`backups/` is read-only).
+    Move,
+}
+
+/// A absorbs a copy of B holding a new item, but the first attempt fails at `fail`; the copy
+/// stays. Once the failure is gone and the copy is delivered again (same bytes), the retry
+/// merges nothing new, and its `ConflictAbsorbed` must still report the first attempt's change.
+fn absorbed_after_failure(shape: Shape, fail: Fail) {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, path, mut a, mut b, _id) = two_devices();
+    let package = path.parent().unwrap().to_owned();
+    let backups = package.join("backups");
+    fs::create_dir_all(&backups).unwrap();
+    b.edit(|v| v.insert(Item::new("from b", Uuid::nil(), T0), T0))
+        .unwrap();
+    let bytes = b.vault().unwrap().serialize();
+    let planted = match shape {
+        Shape::PerFile => package.join("vault 2.bin"),
+        Shape::Package => dir.path().join("test 2.vault"),
+    };
+    let deliver = || match shape {
+        Shape::PerFile => plant(&planted, &bytes),
+        Shape::Package => plant_package(&planted, &bytes),
+    };
+    // A per-file copy is planted before the package goes read-only.
+    deliver();
+    let locked_dir = match fail {
+        Fail::Save => &package,
+        Fail::Move => &backups,
+    };
+    fs::set_permissions(locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    a.start_watching().unwrap();
+    let mut ea = Events::new(&a);
+    let failed = wait_until(|| {
+        a.poll();
+        ea.pump();
+        ea.any(|e| matches!(e, SyncEvent::Error(_)))
+    });
+    fs::set_permissions(locked_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed, "{shape:?}/{fail:?}: no error; {:?}", ea.seen);
+    assert!(planted.exists());
+    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
+    assert_eq!(titles(&a), ["from b", "mail"], "merged in memory");
+
+    deliver();
+    let found = |ea: &Events| {
+        ea.seen.iter().find_map(|e| match e {
+            SyncEvent::ConflictAbsorbed { report, .. } => Some(*report),
+            _ => None,
+        })
+    };
+    assert!(
+        wait_until(|| {
+            a.poll();
+            ea.pump();
+            found(&ea).is_some()
+        }),
+        "{shape:?}/{fail:?}: not absorbed on retry; {:?}",
+        ea.seen
+    );
+    let report = found(&ea).unwrap();
+    assert!(report.changed(), "{shape:?}/{fail:?}: {report:?}");
+    assert_eq!(report.added, 1, "{report:?}");
+    assert!(!planted.exists());
+    assert_eq!(on_disk(&path).unlock(&pw()).unwrap().items().count(), 2);
+}
+
+#[test]
+fn save_failure_then_retry_reports_the_change() {
+    absorbed_after_failure(Shape::PerFile, Fail::Save);
+    absorbed_after_failure(Shape::Package, Fail::Save);
+}
+
+#[test]
+fn move_failure_then_retry_reports_the_change() {
+    absorbed_after_failure(Shape::PerFile, Fail::Move);
+    absorbed_after_failure(Shape::Package, Fail::Move);
 }
 
 #[test]
@@ -1237,7 +1436,7 @@ fn package_named_in_another_normalisation_form_is_still_primary() {
     eb.pump();
     assert!(eb.any(merged));
     assert!(
-        !eb.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))),
+        !eb.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })),
         "{:?}",
         eb.seen
     );
@@ -1280,7 +1479,7 @@ fn sibling_in_another_normalisation_form_is_absorbed() {
     assert!(wait_until(|| {
         a.poll();
         ea.pump();
-        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     }));
     assert_eq!(titles(&a), ["from b", "mail"]);
     assert!(!copy.exists());
@@ -1297,7 +1496,10 @@ fn sibling_in_another_normalisation_form_is_absorbed() {
         unrelated.join(VAULT_FILE_NAME).is_file(),
         "unrelated vault moved"
     );
-    assert_eq!(ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))), 1);
+    assert_eq!(
+        ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })),
+        1
+    );
 }
 
 /// Review [11]: 300 conflicted copies beside the vault. At most 256 are queued at once, one
@@ -1314,7 +1516,7 @@ fn many_candidates_are_capped_and_absorbed_in_batches() {
     a.start_watching().unwrap();
     assert_eq!(a.pending_candidates_for_tests(), 256);
     let mut ea = Events::new(&a);
-    let absorbed = |ea: &Events| ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)));
+    let absorbed = |ea: &Events| ea.count(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }));
     let is_error = |e: &SyncEvent| matches!(e, SyncEvent::Error(_));
 
     a.poll();
@@ -1381,7 +1583,7 @@ fn channel_overflow_forces_a_rescan() {
     assert!(a.poll() > 0);
     ea.pump();
     assert!(!copy.exists(), "rescan did not absorb the copy");
-    assert!(ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_))));
+    assert!(ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
     assert_eq!(titles(&a), ["from b's copy", "from b's save", "mail"]);
 }
 
@@ -1575,7 +1777,7 @@ fn unreadable_inner_copy_is_reported_once(make: impl FnOnce(&[u8]) -> Vec<u8>) {
     assert_eq!(fs::read(&copy).unwrap(), bytes, "candidate was touched");
     assert!(!ea.any(|e| matches!(
         e,
-        SyncEvent::ConflictAbsorbed(_) | SyncEvent::Error(_) | SyncEvent::ForeignVault
+        SyncEvent::ConflictAbsorbed { .. } | SyncEvent::Error(_) | SyncEvent::ForeignVault
     )));
     assert_eq!(titles(&a), ["mail"]);
 }
@@ -1669,7 +1871,7 @@ fn unreadable_sibling_package_is_reported_once(make: impl FnOnce(&[u8]) -> Vec<u
     assert_eq!(fs::read(copy.join(VAULT_FILE_NAME)).unwrap(), bytes);
     assert!(!ea.any(|e| matches!(
         e,
-        SyncEvent::ConflictAbsorbed(_) | SyncEvent::Error(_) | SyncEvent::ForeignVault
+        SyncEvent::ConflictAbsorbed { .. } | SyncEvent::Error(_) | SyncEvent::ForeignVault
     )));
     assert_eq!(titles(&a), ["mail"]);
 }
@@ -1722,7 +1924,7 @@ fn unreadable_copy_is_reported_again_after_it_became_readable() {
     assert!(wait_until(|| {
         a.poll();
         ea.pump();
-        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_)))
+        ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. }))
     }));
     assert!(!copy.exists());
     assert_eq!(titles(&a), ["from b", "mail"]);
@@ -1849,7 +2051,7 @@ fn unsafe_candidate_is_reported_once(create: impl FnOnce(&Path, &Path, &[u8]) ->
     ea.pump();
     assert_eq!(ea.count(unreadable(&name)), 1, "{:?}", ea.seen);
     assert!(fs::symlink_metadata(&candidate).is_ok(), "{name} was moved");
-    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed(_) | SyncEvent::Error(_))));
+    assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. } | SyncEvent::Error(_))));
     assert_eq!(titles(&a), ["mail"]);
     assert!(!a.backups().unwrap().iter().any(|i| i.is_conflict()));
     assert_eq!(on_disk(&path).unlock(&pw()).unwrap().items().count(), 1);

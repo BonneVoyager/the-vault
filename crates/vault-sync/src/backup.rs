@@ -3,8 +3,8 @@
 //! Snapshots live in `<name>.vault/backups/` as `<name>-<YYYY-MM-DDTHH-MM-SSZ>.vault.bin`
 //! (UTC), copies of the package's `vault.bin`. Two snapshots in the same second get `-2`,
 //! `-3`, ... before `.vault.bin`. Conflict absorptions (03 §6) move the whole conflicted
-//! package into the same directory as `conflict-<timestamp>-<original name>/`; they are listed
-//! but never rotated. Any other entry there is ignored and never deleted.
+//! package into the same directory as `conflict-<timestamp>-<original name>/`, or a per-file
+//! copy as `conflict-<timestamp>-<original stem>.vault.bin`; they are listed but never rotated. Any other entry there is ignored and never deleted.
 //!
 //! Names are not trusted (security review 2026-11-26, L-04): a listed file counts as one of
 //! ours only after its fixed-size prefix and plaintext header read as a vault with this vault's
@@ -94,7 +94,8 @@ pub enum BackupKind {
     /// impossible (opens with that session's password), or the raw bytes of an unparseable
     /// primary, kept before `restore_from` replaced it (may not open at all).
     Unsaved,
-    /// `conflict-<timestamp>-<original name>/`: an absorbed conflicted package (03 §6).
+    /// `conflict-<timestamp>-<original name>/`: an absorbed conflicted package, or
+    /// `conflict-<timestamp>-<original stem>.vault.bin`: an absorbed per-file copy (03 §6).
     Conflict,
 }
 
@@ -113,7 +114,8 @@ pub enum BackupState {
 }
 
 impl BackupInfo {
-    /// A `conflict-<timestamp>-<orig>` package rather than one of our own snapshots.
+    /// An absorbed conflicted copy (`conflict-<timestamp>-<orig>`: a package directory, or a
+    /// per-file copy's `.vault.bin` file) rather than one of our own snapshots.
     pub fn is_conflict(&self) -> bool {
         self.kind == BackupKind::Conflict
     }
@@ -539,11 +541,16 @@ pub(crate) struct Expect<'a> {
     pub authenticate: Option<Authenticate<'a>>,
 }
 
-/// The file a check reads: a conflict package's `vault.bin`, else the entry itself.
+/// The file a check reads: a conflict package's `vault.bin`, else the entry itself. A
+/// conflict entry is either shape on disk (03 §6 step 4): a whole package moved in as a
+/// directory, or a per-file copy moved in as `conflict-<stamp>-<stem>.vault.bin`; decided by
+/// an `lstat` (a symlinked entry is the entry itself, which no check follows).
 pub(crate) fn checked_path(info: &BackupInfo) -> PathBuf {
-    match info.kind {
-        BackupKind::Conflict => package::vault_file(&info.path),
-        _ => info.path.clone(),
+    let is_dir = || fs::symlink_metadata(&info.path).is_ok_and(|m| m.is_dir());
+    if info.kind == BackupKind::Conflict && is_dir() {
+        package::vault_file(&info.path)
+    } else {
+        info.path.clone()
     }
 }
 

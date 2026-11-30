@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use vault_core::{Header, LockedVault, Slot, SlotKind, UnlockedVault, Uuid, VaultError};
+use vault_core::{
+    Header, LockedVault, MergeReport, Slot, SlotKind, UnlockedVault, Uuid, VaultError,
+};
 
 use super::attachments::wanted_blobs;
 use super::{
@@ -432,15 +434,18 @@ impl SyncedVault {
         let Some(opened) = self.open_conflict(path, path, kind) else {
             return;
         };
-        if !self.merge_conflict(&opened) {
+        let Some(report) = self.merge_conflict(path, &opened) else {
             return;
-        }
+        };
         match backup::absorb_conflict_file(&self.path, path, SystemTime::now()) {
             Ok(dst) => {
                 self.forget_sibling(path);
-                self.emit(SyncEvent::ConflictAbsorbed(dst));
+                self.emit(SyncEvent::ConflictAbsorbed { path: dst, report });
             }
-            Err(e) => self.emit_error(e),
+            Err(e) => {
+                self.stash_unreported(path, report);
+                self.emit_error(e);
+            }
         }
     }
 
@@ -512,19 +517,29 @@ impl SyncedVault {
             Err(SyncError::Cloud(e)) => return self.cloud_unavailable(path, &e),
             Err(e) => return self.emit_error(e),
         }
-        if !self.merge_conflict(&opened) {
+        let Some(report) = self.merge_conflict(path, &opened) else {
             return;
-        }
+        };
         // A blob the package's items reference may still be arriving inside it: moving the
         // package now would strand it. Keep the package until the blob shows up (its arrival
         // is an event for this package).
         if let Some(id) = self.blob_missing_both_sides(&opened) {
             tracing::info!(path = %path.display(), attachment = %id, "conflicted package merged; waiting for its blobs before moving it");
-            // Once per deferred package, not on every re-check while nothing arrived.
+            // Once per deferred package, not on every re-check while nothing arrived; again
+            // when a re-check merged something new (the copy's `vault.bin` was replaced).
             let key = package::path_key(path);
-            if let Entry::Vacant(slot) = self.waiting_for_blobs.entry(key) {
-                slot.insert(path.to_owned());
-                self.emit(SyncEvent::WaitingForBlobs(path.to_owned()));
+            let first = match self.waiting_for_blobs.entry(key) {
+                Entry::Vacant(slot) => {
+                    slot.insert(path.to_owned());
+                    true
+                }
+                Entry::Occupied(_) => false,
+            };
+            if first || report.changed() {
+                self.emit(SyncEvent::WaitingForBlobs {
+                    path: path.to_owned(),
+                    report,
+                });
             }
             return;
         }
@@ -532,9 +547,12 @@ impl SyncedVault {
         match backup::absorb_conflict_package(&self.path, path, SystemTime::now()) {
             Ok(dst) => {
                 self.forget_sibling(path);
-                self.emit(SyncEvent::ConflictAbsorbed(dst));
+                self.emit(SyncEvent::ConflictAbsorbed { path: dst, report });
             }
-            Err(e) => self.emit_error(e),
+            Err(e) => {
+                self.stash_unreported(path, report);
+                self.emit_error(e);
+            }
         }
     }
 
@@ -615,25 +633,49 @@ impl SyncedVault {
         }
     }
 
-    /// Step 3: merge `opened` into ours and save. `false` (reported) on failure; the copy
-    /// must then stay where it is.
-    fn merge_conflict(&mut self, opened: &UnlockedVault) -> bool {
-        let Some(ours) = self.unlocked.as_mut() else {
-            return false;
-        };
-        match ours.merge_from(opened) {
-            Ok(report) if report.changed() => self.dirty = true,
-            Ok(_) => {}
+    /// Step 3: merge `opened` (the copy at candidate `path`) into ours and save. Returns what
+    /// this copy changed in ours since it was last reported: this merge's report (the same
+    /// type [`SyncEvent::Merged`] carries) folded with any change an earlier attempt made but
+    /// could not report. The caller emits it, or hands it back with
+    /// [`Self::stash_unreported`] when the copy cannot be moved. `None` (reported) on failure:
+    /// the copy must then stay where it is, and a change this merge made is kept for the retry.
+    fn merge_conflict(&mut self, path: &Path, opened: &UnlockedVault) -> Option<MergeReport> {
+        let ours = self.unlocked.as_mut()?;
+        let report = match ours.merge_from(opened) {
+            Ok(r) => r,
             Err(e) => {
                 self.emit_error(e.into());
-                return false;
+                return None;
             }
+        };
+        if report.changed() {
+            self.dirty = true;
         }
+        let earlier = self.unreported_merges.remove(&package::path_key(path));
+        let report = earlier.map_or(report, |e| fold_reports(e, report));
         if let Err(e) = self.save() {
+            self.stash_unreported(path, report);
             self.emit_error(e);
-            return false;
+            return None;
         }
-        true
+        Some(report)
+    }
+
+    /// Keep a merge `report` for the copy at `path` that no event carried (the save or the move
+    /// failed) until the copy's next `WaitingForBlobs` / `ConflictAbsorbed`. Unchanged reports
+    /// are not kept; past [`MAX_UNREPORTED_MERGES`] copies a new one is dropped (logged).
+    fn stash_unreported(&mut self, path: &Path, report: MergeReport) {
+        if !report.changed() {
+            return;
+        }
+        let key = package::path_key(path);
+        if !self.unreported_merges.contains_key(&key)
+            && self.unreported_merges.len() >= MAX_UNREPORTED_MERGES
+        {
+            tracing::warn!(path = %path.display(), "too many conflicted copies with unreported merges; not tracking this one");
+            return;
+        }
+        self.unreported_merges.insert(key, report);
     }
 
     /// An attachment that `theirs` references and our merged vault still references, whose
@@ -688,6 +730,7 @@ impl SyncedVault {
         self.sibling_reports.remove(&key);
         self.waiting_for_blobs.remove(&key);
         self.unreadable_conflicts.remove(&key);
+        self.unreported_merges.remove(&key);
     }
 
     /// Work deferred while locked: rewrite a corrupt primary and absorb queued copies.
@@ -855,4 +898,20 @@ fn looks_rotated(ours: &Header, theirs: &Header) -> bool {
         rewrapped |= disk.nonce != mine.nonce || disk.wrapped_key != mine.wrapped_key;
     }
     rewrapped
+}
+
+/// Cap on [`super::SyncedVault`]'s `unreported_merges` (keyed by paths anyone with write
+/// access to the folder can create; an entry also needs a copy that opens with our key).
+pub(super) const MAX_UNREPORTED_MERGES: usize = 256;
+
+/// `a` then `b` as one report: counts add up, `header_updated` if either took the header,
+/// `unchanged` is the later merge's.
+fn fold_reports(a: MergeReport, b: MergeReport) -> MergeReport {
+    MergeReport {
+        added: a.added + b.added,
+        updated: a.updated + b.updated,
+        deleted: a.deleted + b.deleted,
+        unchanged: b.unchanged,
+        header_updated: a.header_updated || b.header_updated,
+    }
 }

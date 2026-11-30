@@ -15,7 +15,16 @@ pub enum SyncEvent {
     /// or adopted after a re-verified key mismatch.
     Merged(MergeEvent),
     ChangedWhileLocked,
-    ConflictAbsorbed(PathBuf),
+    /// A conflicted copy (03 §6) was merged and saved, and moved to `path` in `backups/`.
+    /// `report` is everything this copy changed in the unlocked vault since it was last
+    /// reported (by a `WaitingForBlobs`), with the same meaning as [`SyncEvent::Merged`]'s:
+    /// this merge folded with earlier attempts whose save or move failed. `report.changed()`
+    /// is false when the copy held nothing ours lacked (identical, or already contained), and
+    /// the app shows no toast then (owner decision 2026-11-30). The event is emitted either way.
+    ConflictAbsorbed {
+        path: PathBuf,
+        report: MergeReport,
+    },
     CorruptOnDisk,
     ForeignVault,
     CloudUnavailable,
@@ -74,7 +83,15 @@ pub enum SyncEvent {
     /// not on every re-check; it comes again after the package was absorbed or disappeared,
     /// and once more for a package still waiting after `lock` + unlock or after watching is
     /// stopped and restarted. The path is as received from the filesystem (not sanitised).
-    WaitingForBlobs(PathBuf),
+    /// `report` is everything this copy changed in the unlocked vault since it was last
+    /// reported, as for [`SyncEvent::ConflictAbsorbed`]. Also emitted again, with a changed
+    /// report, when a re-check of a waiting package merged something new (its `vault.bin` was
+    /// replaced); a re-report after `lock` + unlock or a watching restart that merged nothing
+    /// new carries an unchanged report.
+    WaitingForBlobs {
+        path: PathBuf,
+        report: MergeReport,
+    },
     /// A conflict candidate at this path (03 §6: a whole-package sibling, whose `vault.bin` is
     /// meant, or a per-file copy such as `vault 2.bin`) is not a vault file this build can open: it
     /// is a symlink, FIFO or other special file (03 §2 D-1; never followed, opened or moved), it

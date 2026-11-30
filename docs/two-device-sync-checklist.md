@@ -34,7 +34,7 @@ What this checklist does not repeat: `scripts/sync-lab.sh` already proves, throu
 | 2.1 | A, B | Both unlocked, "Login1" visible. Both go offline. | n/a | [ ] |
 | 2.2 | A | Edit Username to `alice`, Save (`Cmd+S`). | Saved locally. | [ ] |
 | 2.3 | B | Edit URL to `https://example.org`, Save. | Saved locally. | [ ] |
-| 2.4 | A, B | Both online, Wait. | Both show `alice` and the new URL; each saw "Vault updated from another device" (03 §5 field merge by id; sync.rs). | [ ] |
+| 2.4 | A, B | Both online, Wait. | Both show `alice` and the new URL (03 §5 field merge by id; sync.rs). The toast depends on the provider: "Vault updated from another device" when the provider delivered the other device's file as `vault.bin`, or "Merged a conflicted copy (…)" when it kept both files and made a conflicted copy, which is what Dropbox does after two offline edits (owner run 2026-11-30). Either is a pass. | [ ] |
 | 2.5 | A, B | Compare `vault.bin` hashes when idle. | Identical (03 §5: idempotent, converges in two rounds). | [ ] |
 
 ### S3 Concurrent edit of the same field, history check

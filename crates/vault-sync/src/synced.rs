@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::{Receiver, Sender};
 use vault_core::{
-    KdfParams, LockedVault, SecretString, SecretVec, SlotKind, UnlockedVault, Uuid, VaultError,
+    KdfParams, LockedVault, MergeReport, SecretString, SecretVec, SlotKind, UnlockedVault, Uuid,
+    VaultError,
 };
 
 use crate::atomic::{FileId, Mode, write_atomic_stat};
@@ -172,6 +173,14 @@ pub struct SyncedVault {
     /// `start_watching`, `stop_watching` and `lock` (whose entries are re-checked at the next
     /// unlock), so a package still waiting after any of those is reported once more.
     waiting_for_blobs: HashMap<PathBuf, PathBuf>,
+    /// What merging a conflicted copy changed in ours that no event has reported yet (the save
+    /// or the move into `backups/` failed, so the copy stays and is retried):
+    /// [`package::path_key`] -> accumulated report, only ever holding changed reports. Folded
+    /// into the next `WaitingForBlobs` / `ConflictAbsorbed` for that copy; an entry goes when
+    /// that event is emitted or the copy disappears. In memory only, kept across `lock`, and
+    /// capped at [`reconcile::MAX_UNREPORTED_MERGES`] (only copies that open with our key and
+    /// change ours get an entry).
+    unreported_merges: HashMap<PathBuf, MergeReport>,
     /// Conflict candidates reported as [`SyncEvent::UnreadableConflict`]:
     /// [`package::path_key`] -> (path as received, blake3 of the vault file's bytes read).
     /// A re-check that reads other bytes reports again and updates the entry; the same bytes
@@ -273,6 +282,7 @@ impl SyncedVault {
             locked_fallback: None,
             sibling_reports: HashMap::new(),
             waiting_for_blobs: HashMap::new(),
+            unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             primary_missing: false,
             primary_seen: None,
@@ -389,6 +399,7 @@ impl SyncedVault {
             locked_fallback: None,
             sibling_reports: HashMap::new(),
             waiting_for_blobs: HashMap::new(),
+            unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             primary_missing: false,
             primary_seen: None,

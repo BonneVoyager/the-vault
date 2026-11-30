@@ -182,7 +182,7 @@ fn wait_for(
 }
 
 fn absorbed(e: &SyncEvent) -> bool {
-    matches!(e, SyncEvent::ConflictAbsorbed(_))
+    matches!(e, SyncEvent::ConflictAbsorbed { .. })
 }
 
 fn bad(e: &SyncEvent) -> bool {
