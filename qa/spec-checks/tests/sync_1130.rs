@@ -680,67 +680,58 @@ fn newer_stub(pkg: &Path) {
     std::fs::write(primary(pkg), b).unwrap();
 }
 
-/// 03 §4 (L-34): "When saving is blocked (any `SaveBlocked`) ... and a fallback folder is set, the
-/// Unsaved copy at lock is written to `backups/` AND to the local folder, and the local path is
-/// returned; if the local write fails the package path is returned, a `SyncEvent::Error` is emitted
-/// and `local_copy_missed()` is true".
+/// 03 §4 (owner decision 2026-12-01, replaces the L-34 dual copy): when saving is blocked (any
+/// `SaveBlocked`) the Unsaved copy at lock goes to the local backups folder only; the outcome is
+/// `Snapshotted(path in <root>/<vault id>/)`, nothing is written to `<pkg>/backups/`. With no
+/// backups root the outcome is `Unpreserved(NoBackupsDir)`; with an unusable root it is
+/// `Unpreserved`.
 #[test]
 fn sy08_local_copy_when_saving_blocked() {
     let mut bad = vec![];
-    for local_ok in [true, false] {
+    for mode in ["root", "none", "unusable"] {
         let d = tempdir();
         let pkg = d.path().join("lb.vault");
-        let fb = d.path().join("fallback");
         let mut a = Dev::create(&pkg);
-        if local_ok {
-            a.s.set_fallback_dir(Some(fb.clone()));
-        } else {
-            std::fs::write(&fb, b"a file where the folder should be").unwrap();
-            a.s.set_fallback_dir(Some(fb.clone()));
+        match mode {
+            "none" => a.s.set_backups_dir(None),
+            "unusable" => {
+                let f = d.path().join("rootfile");
+                std::fs::write(&f, b"a file where the folder should be").unwrap();
+                a.s.set_backups_dir(Some(f));
+            }
+            _ => {}
         }
         a.add_login("blocked edit", now_ms());
         newer_stub(&pkg);
         let r = a.s.save();
         if !matches!(r, Err(SyncError::SaveBlocked(_))) {
-            bad.push(format!(
-                "local_ok={local_ok}: save over a newer file: {r:?}"
-            ));
+            bad.push(format!("{mode}: save over a newer file: {r:?}"));
         }
-        let before = ls(&pkg.join("backups"));
         let out = a.s.lock();
         a.drain();
-        let added: Vec<String> = ls(&pkg.join("backups"))
-            .into_iter()
-            .filter(|n| !before.contains(n))
-            .collect();
-        if !added.iter().any(|n| n.contains("unsaved")) {
-            bad.push(format!(
-                "local_ok={local_ok}: no Unsaved copy in backups/ ({added:?})"
-            ));
+        if pkg.join("backups").exists() {
+            bad.push(format!("{mode}: <pkg>/backups/ was created"));
         }
-        match (&out, local_ok) {
-            (vault_sync::LockOutcome::Snapshotted(p), true) => {
-                if !p.starts_with(&fb) {
-                    bad.push(format!("local path not returned: {p:?}"));
+        match (&out, mode) {
+            (vault_sync::LockOutcome::Snapshotted(p), "root") => {
+                let dir = backups_root(&pkg).join(a.dev_vault_id());
+                if p.parent() != Some(dir.as_path()) {
+                    bad.push(format!("copy not in <root>/<vault id>/: {p:?}"));
                 }
-                if a.s.local_copy_missed() {
-                    bad.push("local_copy_missed true after a local copy".into());
+                if !p.file_name().unwrap().to_string_lossy().contains("unsaved") {
+                    bad.push(format!("not an Unsaved copy: {p:?}"));
                 }
-            }
-            (vault_sync::LockOutcome::Snapshotted(p), false) => {
-                if !p.starts_with(&pkg) {
-                    bad.push(format!(
-                        "local write failed: returned {p:?} (want the package path)"
-                    ));
-                }
-                if !a.s.local_copy_missed() {
-                    bad.push("local_copy_missed false after a failed local write".into());
-                }
-                if !a.seen.iter().any(|e| e.starts_with("Error")) {
-                    bad.push(format!("no SyncEvent::Error: {:?}", a.seen));
+                if !a.seen.iter().any(|e| e.starts_with("BackupTaken")) {
+                    bad.push(format!("no BackupTaken: {:?}", a.seen));
                 }
             }
-            (o, _) => bad.push(format!("local_ok={local_ok}: lock {o:?}")),
+            (vault_sync::LockOutcome::Unpreserved(e), "none") => {
+                if !matches!(e, SyncError::NoBackupsDir) {
+                    bad.push(format!("no root: Unpreserved({e:?}), want NoBackupsDir"));
+                }
+            }
+            (vault_sync::LockOutcome::Unpreserved(_), "unusable") => {}
+            (o, _) => bad.push(format!("{mode}: lock {o:?}")),
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
@@ -755,7 +746,7 @@ fn sy09_backups_truncated() {
     let mut a = Dev::create(&pkg);
     a.add_login("x", now_ms());
     a.s.save().unwrap();
-    let bk = pkg.join("backups");
+    let bk = bk(&pkg);
     let _ = a.s.backups();
     let mut bad: Vec<String> = vec![];
     if a.s.backups_truncated() {

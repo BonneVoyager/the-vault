@@ -1,21 +1,19 @@
-//! Absorbed conflicted copies in `backups/` (03 §4, §6): a per-file copy (Dropbox, Google
-//! Drive, Syncthing) is a plain `conflict-<stamp>-<stem>.vault.bin` file, a whole-package copy
-//! (iCloud) a `conflict-<stamp>-<name>.vault/` directory. Both shapes list as validated
-//! Conflict entries, open, restore and survive retention (owner report 2026-11-30: per-file
-//! copies listed as "Unknown file").
+//! Conflicted copies are merged and then deleted (03 §6, owner decision 2026-12-01: "Conflict
+//! copy shouldn't exist, it should be graceful"). A per-file copy (Dropbox, Google Drive,
+//! Syncthing: `<pkg>/vault 2.bin`) goes once the merge is durably saved and the file is still
+//! the version merged; a whole-package copy (iCloud: `<name> 2.vault/`) goes the same way,
+//! entry by entry, keeping only what the app does not recognise. Nothing is ever written to
+//! the package's old `backups/`, and what an earlier build left there is ignored.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
-use vault_core::{Item, KdfParams, LockedVault, SecretString, Uuid};
-use vault_sync::{
-    BackupInfo, BackupKind, BackupState, CloudError, CloudHooks, NoopHooks, SyncError, SyncEvent,
-    SyncedVault, VAULT_FILE_NAME,
-};
+use vault_core::{Item, KdfParams, LockedVault, MergeReport, SecretString, Uuid};
+use vault_sync::{NoopHooks, SyncEvent, SyncedVault, VAULT_FILE_NAME};
 
 const NOW: u64 = 1_700_000_000_000;
 const DEVICE_A: Uuid = Uuid::from_u128(0xA);
@@ -36,9 +34,9 @@ fn titles(v: &SyncedVault) -> Vec<String> {
     t
 }
 
-/// A's package (one saved item "mail") in a new temp dir, A unlocked, and the bytes of B's
-/// copy of it with one more item, "from b" (what a provider keeps as the conflicted copy).
-fn two_devices() -> (TempDir, PathBuf, SyncedVault, Vec<u8>) {
+/// A's package (one saved item "mail") in a new temp dir, A unlocked, and B (same package,
+/// unlocked) holding one more item, "from b", unsaved: what a provider keeps as the copy.
+fn two_devices() -> (TempDir, PathBuf, SyncedVault, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
     let package = dir.path().join("test.vault");
     let mut a = SyncedVault::create(
@@ -49,6 +47,7 @@ fn two_devices() -> (TempDir, PathBuf, SyncedVault, Vec<u8>) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    a.set_backups_dir(Some(dir.path().join("local")));
     a.edit(|v| v.insert(Item::new("mail", DEVICE_A, NOW), NOW))
         .unwrap();
     a.save().unwrap();
@@ -56,214 +55,295 @@ fn two_devices() -> (TempDir, PathBuf, SyncedVault, Vec<u8>) {
     b.unlock(&pw()).unwrap();
     b.edit(|v| v.insert(Item::new("from b", DEVICE_B, NOW + 1), NOW + 1))
         .unwrap();
-    let theirs = b.vault().unwrap().serialize();
-    (dir, package, a, theirs)
+    (dir, package, a, b)
 }
 
-/// Watch until A reports `ConflictAbsorbed` for a candidate planted before watching started
-/// (the start-up scan queues it), and return the path it was moved to.
-fn absorb(a: &mut SyncedVault) -> PathBuf {
+/// Put `bytes` at `dst` atomically (as a provider does).
+fn plant(dst: &Path, bytes: &[u8]) {
+    let tmp = dst.with_file_name(".planting");
+    fs::write(&tmp, bytes).unwrap();
+    fs::rename(&tmp, dst).unwrap();
+}
+
+/// Watch (the start-up scan queues candidates planted before) until A has emitted
+/// `ConflictAbsorbed` and `done` holds; return every `ConflictAbsorbed` seen.
+fn absorb_until(a: &mut SyncedVault, done: impl Fn() -> bool) -> Vec<(PathBuf, MergeReport)> {
     let rx = a.subscribe();
     a.start_watching().unwrap();
     let start = Instant::now();
+    let mut seen = Vec::new();
     loop {
         a.poll();
-        if let Some(p) = rx.try_iter().find_map(|e| match e {
-            SyncEvent::ConflictAbsorbed { path, .. } => Some(path),
+        seen.extend(rx.try_iter().filter_map(|e| match e {
+            SyncEvent::ConflictAbsorbed { path, report } => Some((path, report)),
             _ => None,
-        }) {
+        }));
+        if !seen.is_empty() && done() {
+            // Anything still queued shows up within a few more polls.
+            for _ in 0..10 {
+                a.poll();
+                thread::sleep(Duration::from_millis(20));
+            }
+            seen.extend(rx.try_iter().filter_map(|e| match e {
+                SyncEvent::ConflictAbsorbed { path, report } => Some((path, report)),
+                _ => None,
+            }));
             a.stop_watching();
-            return p;
+            return seen;
         }
         assert!(start.elapsed() < Duration::from_secs(60), "never absorbed");
         thread::sleep(Duration::from_millis(25));
     }
 }
 
-fn entry(v: &SyncedVault, path: &Path) -> BackupInfo {
-    v.backups()
+fn names(dir: &Path) -> Vec<String> {
+    let mut n: Vec<String> = fs::read_dir(dir)
         .unwrap()
-        .into_iter()
-        .find(|b| b.path == path)
-        .unwrap_or_else(|| panic!("{} not listed", path.display()))
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    n.sort();
+    n
 }
 
-/// What the app's backup viewer does: the entry itself when it is a file, its `vault.bin`
-/// when it is a directory, read capped and unlocked with the password.
-fn open_entry(path: &Path) -> Vec<String> {
-    let file = if fs::symlink_metadata(path).unwrap().is_dir() {
-        path.join(VAULT_FILE_NAME)
-    } else {
-        path.to_owned()
-    };
-    let bytes = vault_sync::read_package_entry_capped(&file).unwrap();
-    let vault = LockedVault::parse(&bytes).unwrap().unlock(&pw()).unwrap();
-    let mut t: Vec<String> = vault.items().map(|i| i.title.clone()).collect();
-    t.sort();
-    t
-}
+#[test]
+fn per_file_copy_is_merged_and_deleted() {
+    let (_dir, package, mut a, b) = two_devices();
+    let copy = package.join("vault (Mac's conflicted copy 2026-11-30).bin");
+    plant(&copy, &b.vault().unwrap().serialize());
 
-/// Everything a listed, absorbed conflict entry must support, whatever its shape.
-fn assert_usable_conflict(a: &mut SyncedVault, package: &Path, moved: &Path) {
-    let info = entry(a, moved);
-    assert_eq!(info.kind, BackupKind::Conflict);
-    assert!(info.validated, "absorbed conflict not validated");
-    assert_eq!(a.backup_state(&info), BackupState::Validated);
-    assert!(info.size > 0);
-    // Validated entries list before unvalidated ones; a validated conflict is among them.
+    let seen = absorb_until(&mut a, || !copy.exists());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, copy);
+    assert_eq!(seen[0].1.added, 1);
+    assert_eq!(titles(&a), ["from b", "mail"]);
+    assert_eq!(names(&package), [".lock", VAULT_FILE_NAME]);
     assert!(
         a.backups()
             .unwrap()
             .iter()
-            .take_while(|b| b.validated)
-            .any(|b| b.path == moved)
+            .all(|b| b.path.parent() != Some(&*package))
     );
-    assert_eq!(open_entry(moved), ["from b", "mail"]);
-
-    // A retention pass (a deletion snapshots, then prunes) keeps it, still validated, and
-    // the memo spares it a second header read.
-    let reads = a.backup_checks_for_tests().0;
-    let id = a
-        .vault()
-        .unwrap()
-        .items()
-        .find(|i| i.title == "from b")
-        .unwrap()
-        .id;
-    a.edit(|v| v.delete(id, NOW + 2)).unwrap().unwrap();
-    a.save().unwrap();
-    assert!(fs::symlink_metadata(moved).is_ok());
-    assert!(entry(a, moved).validated);
-    let after = a.backup_checks_for_tests().0;
-    // Only the new snapshot was read (at most once by retention and once by the listing).
-    assert!(after - reads <= 2, "{reads} -> {after}");
-
-    a.restore_from(moved, &pw()).unwrap();
-    assert_eq!(titles(a), ["from b", "mail"]);
-    assert!(
-        fs::symlink_metadata(moved).is_ok(),
-        "restore moved the entry"
-    );
-    // And it can be deleted from Settings.
-    a.delete_backup(moved).unwrap();
-    assert!(fs::symlink_metadata(moved).is_err());
-    assert!(package.join(VAULT_FILE_NAME).is_file());
 }
 
 #[test]
-fn absorbed_per_file_conflicted_copy_lists_validated_and_restores() {
-    let (_dir, package, mut a, theirs) = two_devices();
-    let copy = package.join("vault (Mac's conflicted copy 2026-11-30).bin");
-    fs::write(&copy, &theirs).unwrap();
-
-    let moved = absorb(&mut a);
-    assert!(!copy.exists());
-    assert!(fs::symlink_metadata(&moved).unwrap().is_file());
-    let name = moved.file_name().unwrap().to_str().unwrap();
-    assert!(
-        name.starts_with("conflict-")
-            && name.ends_with("-vault (Mac's conflicted copy 2026-11-30).vault.bin"),
-        "{name}"
-    );
-    assert_eq!(entry(&a, &moved).size, theirs.len() as u64);
-    assert_eq!(titles(&a), ["from b", "mail"]);
-    assert_usable_conflict(&mut a, &package, &moved);
-}
-
-#[test]
-fn absorbed_conflict_package_lists_validated_and_restores() {
-    let (dir, package, mut a, theirs) = two_devices();
+fn conflict_package_is_merged_and_deleted() {
+    let (dir, package, mut a, b) = two_devices();
     let sibling = dir.path().join("test 2.vault");
     fs::create_dir(&sibling).unwrap();
-    fs::write(sibling.join(VAULT_FILE_NAME), &theirs).unwrap();
+    plant(
+        &sibling.join(VAULT_FILE_NAME),
+        &b.vault().unwrap().serialize(),
+    );
+    fs::write(sibling.join(".lock"), b"").unwrap();
 
-    let moved = absorb(&mut a);
-    assert!(!sibling.exists());
-    assert!(fs::symlink_metadata(&moved).unwrap().is_dir());
-    assert_eq!(entry(&a, &moved).size, theirs.len() as u64);
+    let seen = absorb_until(&mut a, || !sibling.exists());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, sibling);
     assert_eq!(titles(&a), ["from b", "mail"]);
-    assert_usable_conflict(&mut a, &package, &moved);
+    assert!(fs::symlink_metadata(&sibling).is_err());
+    assert!(!package.join("backups").exists());
 }
 
-/// A per-file conflict entry holding another vault, or garbage, stays unvalidated (Unknown),
-/// and a restore from the foreign one is refused.
+/// Entries the app does not recognise (a stray file, a symlink, an old `backups/`) stay with
+/// the folders holding them; the vault file is gone, so the remnant is never merged or
+/// reported again, and nothing outside is touched.
 #[test]
-fn per_file_conflict_entry_of_another_vault_or_garbage_is_not_validated() {
-    let (dir, package, a, _theirs) = two_devices();
-    let other = SyncedVault::create(
-        &dir.path().join("other.vault"),
-        &pw(),
-        KdfParams::for_tests(),
-        DEVICE_B,
-        Arc::new(NoopHooks),
-    )
-    .unwrap();
-    let backups = package.join("backups");
-    let foreign = backups.join("conflict-2026-11-30T10-00-00Z-vault 2.vault.bin");
-    let garbage = backups.join("conflict-2026-11-30T10-00-01Z-vault 3.vault.bin");
-    fs::copy(other.vault_file(), &foreign).unwrap();
-    fs::write(&garbage, b"not a vault at all").unwrap();
-    // A directory entry whose vault.bin is garbage, for parity.
-    let pkg = backups.join("conflict-2026-11-30T10-00-02Z-test 2.vault");
-    fs::create_dir(&pkg).unwrap();
-    fs::write(pkg.join(VAULT_FILE_NAME), b"garbage").unwrap();
-
-    let mut a = a;
-    for p in [&foreign, &garbage, &pkg] {
-        let info = entry(&a, p);
-        assert_eq!(info.kind, BackupKind::Conflict);
-        assert!(!info.validated, "{}", p.display());
-        assert_eq!(a.backup_state(&info), BackupState::Unknown);
-    }
-    assert!(matches!(
-        a.restore_from(&foreign, &pw()),
-        Err(SyncError::ForeignVault { .. })
-    ));
-    // Retention never deletes them.
-    let id = a.vault().unwrap().items().next().unwrap().id;
-    a.edit(|v| v.delete(id, NOW + 2)).unwrap().unwrap();
-    a.save().unwrap();
-    assert!(foreign.exists() && garbage.exists() && pkg.exists());
-}
-
-/// Reports one chosen path evicted (cloud-only) and never downloads it.
-#[derive(Default)]
-struct Evicted(Mutex<Option<PathBuf>>);
-
-impl CloudHooks for Evicted {
-    fn is_evicted(&self, path: &Path) -> bool {
-        self.0.lock().unwrap().as_deref() == Some(path)
-    }
-    fn ensure_downloaded(&self, path: &Path, _timeout: Duration) -> Result<(), CloudError> {
-        if self.is_evicted(path) {
-            Err(CloudError::Timeout)
-        } else {
-            Ok(())
-        }
-    }
-    fn pin(&self, _path: &Path) {}
-}
-
-/// An evicted per-file conflict entry is `NotDownloaded` (I-19): the hook is asked about the
-/// file itself, not about `<file>/vault.bin`.
-#[test]
-fn evicted_per_file_conflict_entry_is_not_downloaded() {
-    let (_dir, package, a, theirs) = two_devices();
-    drop(a);
-    let moved = package
+fn conflict_package_with_unrecognised_entries_keeps_only_those() {
+    let (dir, _package, mut a, b) = two_devices();
+    let sibling = dir.path().join("test 2.vault");
+    fs::create_dir_all(sibling.join("backups")).unwrap();
+    plant(
+        &sibling.join(VAULT_FILE_NAME),
+        &b.vault().unwrap().serialize(),
+    );
+    fs::write(sibling.join("notes.txt"), b"mine").unwrap();
+    let outside = dir.path().join("outside.txt");
+    fs::write(&outside, b"outside").unwrap();
+    std::os::unix::fs::symlink(&outside, sibling.join("link")).unwrap();
+    let old_snapshot = sibling
         .join("backups")
-        .join("conflict-2026-11-30T10-00-00Z-vault 2.vault.bin");
-    fs::write(&moved, &theirs).unwrap();
-    let hooks = Arc::new(Evicted::default());
-    *hooks.0.lock().unwrap() = Some(moved.clone());
-    let mut v = SyncedVault::open(&package, DEVICE_A, hooks.clone()).unwrap();
-    v.unlock(&pw()).unwrap();
-    let info = entry(&v, &moved);
-    assert!(!info.validated);
-    assert_eq!(v.backup_state(&info), BackupState::NotDownloaded);
-    // Once downloaded it validates on the next listing (no stale verdict cached).
-    *hooks.0.lock().unwrap() = None;
-    let info = entry(&v, &moved);
-    assert!(info.validated);
-    assert_eq!(v.backup_state(&info), BackupState::Validated);
+        .join("test-2020-01-01T00-00-00Z.vault.bin");
+    fs::write(&old_snapshot, b"old").unwrap();
+
+    let vault_bin = sibling.join(VAULT_FILE_NAME);
+    let seen = absorb_until(&mut a, || !vault_bin.exists());
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(titles(&a), ["from b", "mail"]);
+    assert_eq!(names(&sibling), ["backups", "link", "notes.txt"]);
+    assert_eq!(fs::read(&old_snapshot).unwrap(), b"old");
+    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+
+    // Watching again: the remnant is no candidate any more.
+    let rx = a.subscribe();
+    a.start_watching().unwrap();
+    for _ in 0..20 {
+        a.poll();
+        thread::sleep(Duration::from_millis(25));
+    }
+    let again: Vec<SyncEvent> = rx.try_iter().collect();
+    assert!(
+        !again.iter().any(|e| matches!(
+            e,
+            SyncEvent::ConflictAbsorbed { .. }
+                | SyncEvent::UnreadableConflict(_)
+                | SyncEvent::Error(_)
+        )),
+        "{again:?}"
+    );
+    assert_eq!(names(&sibling), ["backups", "link", "notes.txt"]);
+}
+
+/// A per-file copy replaced between its merge and its deletion (here: while the merge is
+/// being saved) is not deleted unmerged: it stays, its replacement is merged on its own
+/// event, and only then is the copy deleted. The one `ConflictAbsorbed` reports both merges.
+#[test]
+fn copy_replaced_between_merge_and_delete_is_merged_again() {
+    let (_dir, package, mut a, mut b) = two_devices();
+    let copy = package.join("vault 2.bin");
+    plant(&copy, &b.vault().unwrap().serialize());
+    b.edit(|v| v.insert(Item::new("later on b", DEVICE_B, NOW + 2), NOW + 2))
+        .unwrap();
+    let newer = b.vault().unwrap().serialize();
+    let landing = copy.clone();
+    vault_sync::before_next_primary_write_for_tests(move || plant(&landing, &newer));
+
+    let seen = absorb_until(&mut a, || !copy.exists());
+    assert_eq!(titles(&a), ["from b", "later on b", "mail"]);
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen[0].0, copy);
+    assert_eq!(seen[0].1.added, 2, "both merges reported: {:?}", seen[0].1);
+    assert_eq!(names(&package), [".lock", VAULT_FILE_NAME]);
+}
+
+/// A package `backups/` left by an earlier build, holding absorbed conflict copies (a
+/// per-file one with an item ours lacks, and a package) and a snapshot, is never merged,
+/// moved, listed or changed, while a real copy beside it is merged and deleted.
+#[test]
+fn old_conflict_leftovers_in_the_package_backups_are_ignored() {
+    let (_dir, package, mut a, b) = two_devices();
+    let theirs = b.vault().unwrap().serialize();
+    let old = package.join("backups");
+    let old_file = old.join("conflict-2026-11-30T10-00-00Z-vault 2.vault.bin");
+    let old_pkg = old.join("conflict-2026-11-30T10-00-01Z-test 2.vault");
+    fs::create_dir_all(&old_pkg).unwrap();
+    fs::write(&old_file, &theirs).unwrap();
+    fs::write(old_pkg.join(VAULT_FILE_NAME), &theirs).unwrap();
+    fs::write(old.join("vault 2.bin"), &theirs).unwrap();
+    let before = names(&old);
+
+    // Nothing there is a candidate: with no copy elsewhere, nothing happens.
+    let rx = a.subscribe();
+    a.start_watching().unwrap();
+    for _ in 0..20 {
+        a.poll();
+        thread::sleep(Duration::from_millis(25));
+    }
+    a.stop_watching();
+    assert!(
+        !rx.try_iter()
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })),
+    );
+    assert_eq!(titles(&a), ["mail"]);
+
+    // A real copy is merged and deleted; the leftovers stay as they were.
+    let mut c = b;
+    c.edit(|v| v.insert(Item::new("real copy", DEVICE_B, NOW + 3), NOW + 3))
+        .unwrap();
+    let copy = package.join("vault 3.bin");
+    plant(&copy, &c.vault().unwrap().serialize());
+    absorb_until(&mut a, || !copy.exists());
+    assert_eq!(titles(&a), ["from b", "mail", "real copy"]);
+    assert_eq!(names(&old), before);
+    assert_eq!(fs::read(&old_file).unwrap(), theirs);
+    let opened = LockedVault::parse(&fs::read(old_pkg.join(VAULT_FILE_NAME)).unwrap());
+    assert!(opened.is_ok());
+    assert!(
+        a.backups()
+            .unwrap()
+            .iter()
+            .all(|i| !i.path.starts_with(&old))
+    );
+}
+
+/// The copy rewritten IN PLACE (same inode, same size, other bytes) while its merge is saved:
+/// the bytes no longer hash to what was merged, so it is not deleted. (Here the rewrite flips
+/// one byte, so its re-check reports it, as unreadable or as not opening, and leaves it.)
+#[test]
+fn copy_rewritten_in_place_after_its_merge_is_not_deleted() {
+    let (_dir, package, mut a, b) = two_devices();
+    let copy = package.join("vault 2.bin");
+    let first = b.vault().unwrap().serialize();
+    plant(&copy, &first);
+    let mut rewritten = first.clone();
+    let last = rewritten.len() - 1;
+    rewritten[last] ^= 1;
+    let (landing, bytes) = (copy.clone(), rewritten.clone());
+    vault_sync::before_next_primary_write_for_tests(move || {
+        use std::io::Write;
+        let ino = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&landing).unwrap());
+        let mut f = fs::OpenOptions::new().write(true).open(&landing).unwrap();
+        f.write_all(&bytes).unwrap();
+        let now = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&landing).unwrap());
+        assert_eq!(now, ino, "same inode");
+    });
+
+    let rx = a.subscribe();
+    a.start_watching().unwrap();
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while start.elapsed() < Duration::from_secs(30)
+        && !seen.iter().any(|e| {
+            matches!(e, SyncEvent::UnreadableConflict(p) if *p == copy)
+                || matches!(e, SyncEvent::Error(m) if m.contains("vault 2.bin"))
+        })
+    {
+        a.poll();
+        seen.extend(rx.try_iter());
+        thread::sleep(Duration::from_millis(25));
+    }
+    a.stop_watching();
+    assert_eq!(titles(&a), ["from b", "mail"], "the first merge stands");
+    assert_eq!(fs::read(&copy).unwrap(), rewritten, "kept, unchanged");
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })),
+        "{seen:?}"
+    );
+    assert_eq!(names(&package), [".lock", "vault 2.bin", VAULT_FILE_NAME]);
+}
+
+/// A crash between the private rename and the delete leaves `.<name>.merged-<hex>`: at the
+/// next start it is put back and merged and deleted by the ordinary flow, per-file and inside
+/// a sibling package; a lookalike name that does not match the pattern stays untouched.
+#[test]
+fn private_leftovers_are_recovered_and_merged_at_the_next_start() {
+    let (dir, package, mut a, mut b) = two_devices();
+    let per_file = package.join(".vault 2.bin.merged-00000000000000aa");
+    plant(&per_file, &b.vault().unwrap().serialize());
+    b.edit(|v| v.insert(Item::new("in package", DEVICE_B, NOW + 2), NOW + 2))
+        .unwrap();
+    let sibling = dir.path().join("test 2.vault");
+    fs::create_dir(&sibling).unwrap();
+    plant(
+        &sibling.join(".vault.bin.merged-00000000000000bb"),
+        &b.vault().unwrap().serialize(),
+    );
+    let lookalike = package.join(".vault 3.bin.merged-00000000000000BB");
+    fs::write(&lookalike, b"not ours").unwrap();
+
+    let seen = absorb_until(&mut a, || {
+        !per_file.exists() && !package.join("vault 2.bin").exists() && !sibling.exists()
+    });
+    assert_eq!(titles(&a), ["from b", "in package", "mail"], "{seen:?}");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    assert_eq!(fs::read(&lookalike).unwrap(), b"not ours");
+    assert_eq!(
+        names(&package),
+        [
+            ".lock",
+            ".vault 3.bin.merged-00000000000000BB",
+            VAULT_FILE_NAME
+        ]
+    );
 }

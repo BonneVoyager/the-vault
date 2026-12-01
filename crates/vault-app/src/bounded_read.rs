@@ -3,8 +3,8 @@
 //! the bytes on drop and words the too-large error for the user.
 //!
 //! The shared reader follows symlinks. That is fine here: every path is one the user chose in
-//! an open panel, not one found by scanning a synced folder. Backups (found by listing the
-//! synced `backups/` folder) go through `vault_sync::read_package_entry_capped` instead,
+//! an open panel, not one found by scanning a synced folder. Backups (found by listing this
+//! Mac's backups folder) go through `vault_sync::read_package_entry_capped` instead,
 //! which never follows a link (03 §2 D-1).
 
 use std::io::{self, ErrorKind};

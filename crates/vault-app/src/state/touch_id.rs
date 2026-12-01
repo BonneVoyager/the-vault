@@ -463,6 +463,7 @@ impl AppState {
         let Some(mut vault) = self.vault.take() else {
             return;
         };
+        super::local_backups::unclaimed(&mut vault);
         let bio = self.biometrics.clone();
         let reason = touch_reason(&self.vault_name());
         self.run_bg_timed(
@@ -491,9 +492,13 @@ impl AppState {
                         this.end_unlock_toasts();
                     }
                     (_, true) => {
-                        this.report_lock(None, &super::lock_vault(&mut vault));
                         this.vault = Some(vault);
+                        // Claimed first, so the lock keeps unsaved state in the right folder.
                         this.claim_local(session, false);
+                        if let Some(vault) = this.vault.as_mut() {
+                            let lock = super::lock_vault(vault);
+                            this.report_lock(None, &lock);
+                        }
                     }
                     (_, false) => this.vault = Some(vault),
                 }

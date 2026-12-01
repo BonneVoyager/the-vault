@@ -32,6 +32,7 @@ mod edit;
 mod generator;
 mod icon_images;
 mod local;
+mod local_backups;
 mod package_repair;
 mod prefs;
 mod qr;
@@ -72,7 +73,7 @@ use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};
 pub use sync::BACKUPS_TRUNCATED;
 #[cfg(test)]
-pub use sync::{BACKUPS_NEED_REPAIR, NOTHING_TO_REPAIR, REPAIR_FIRST};
+pub use sync::{NOTHING_TO_REPAIR, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
 pub use touch_id::{TouchAuto, TouchDenied, TouchIdPolicy, TouchUi};
 pub use transfer::{export_cloud_hint, write_private};
@@ -721,9 +722,13 @@ pub struct AppState {
     pub(crate) fake_work_time: Duration,
     /// False in tests so they never touch the user's recent.json or settings.json.
     persist_recent: bool,
-    /// Local folder for Unsaved copies when a package's `backups` is unusable (L-05):
-    /// `<support dir>/unsaved`, `None` when `persist_recent` is off (tests set their own).
-    unsaved_dir: Option<PathBuf>,
+    /// This Mac's support folder, which holds the local backups root
+    /// ([`local_backups::BACKUPS`]) and the Unsaved folder of earlier builds; `None` when
+    /// `persist_recent` is off (tests get a temporary one).
+    local_dir: Option<PathBuf>,
+    /// Tests: the folder behind `local_dir`, removed with the state.
+    #[cfg(test)]
+    _local_tmp: tempfile::TempDir,
     clipboard: Clipboard,
     clipboard_clear: Option<Task<()>>,
     /// When the last copy must be cleared, checked on every tick and input, so a deadline
@@ -751,6 +756,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(device_id: Uuid, recent_vaults: Vec<PathBuf>, persist_recent: bool) -> Self {
+        // Tests get a private support folder each, so backups work as in the app.
+        #[cfg(test)]
+        let local_tmp = tempfile::tempdir().expect("test support folder");
+        #[cfg(test)]
+        let test_local = Some(local_tmp.path().to_owned());
+        #[cfg(not(test))]
+        let test_local = None;
         Self {
             vault: None,
             locked: true,
@@ -851,10 +863,12 @@ impl AppState {
             #[cfg(test)]
             fake_work_time: Duration::ZERO,
             lock_gen: 0,
-            unsaved_dir: persist_recent
+            local_dir: persist_recent
                 .then(persist::support_dir)
                 .flatten()
-                .map(|d| d.join("unsaved")),
+                .or(test_local),
+            #[cfg(test)]
+            _local_tmp: local_tmp,
             persist_recent,
             // Tests never touch the real pasteboard.
             #[cfg(not(test))]
@@ -968,11 +982,12 @@ impl AppState {
         self.device_id
     }
 
-    /// Tests: the fallback folder for Unsaved copies, applied to the open vault too.
+    /// Tests: the support folder holding the local backups root, applied to the open vault
+    /// too.
     #[cfg(test)]
-    pub fn set_unsaved_dir(&mut self, dir: PathBuf) {
-        self.unsaved_dir = Some(dir);
-        self.apply_fallback_dir();
+    pub fn set_local_dir(&mut self, dir: PathBuf) {
+        self.local_dir = Some(dir);
+        self.apply_backups_root();
     }
 
     #[cfg(test)]
@@ -989,6 +1004,13 @@ impl AppState {
     /// Installs an already unlocked vault and shows the main screen (render tests).
     #[cfg(test)]
     pub fn install_unlocked_for_tests(&mut self, vault: SyncedVault) {
+        // A vault given a backups root by [`test_backups_root`] keeps it.
+        if let Some(local) = vault
+            .backups_vault_dir()
+            .and_then(|d| Some(d.parent()?.parent()?.to_owned()))
+        {
+            self.local_dir = Some(local);
+        }
         self.install(vault, false);
         self.unlocked();
     }
@@ -1287,6 +1309,7 @@ impl AppState {
         let Some(mut vault) = self.vault.take() else {
             return;
         };
+        local_backups::unclaimed(&mut vault);
         let check = self.touch_check();
         let bio = self.biometrics.clone();
         let (device_id, hooks) = (self.device_id, cloud::hooks());
@@ -1349,10 +1372,13 @@ impl AppState {
                 }
                 (Outcome::Locked, Ok(())) => {
                     let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
-                    let outcome = lock_vault(&mut vault);
-                    this.report_lock(None, &outcome);
                     this.vault = Some(vault);
+                    // Claimed first, so the lock keeps unsaved state in the right folder.
                     this.claim_local(session, true);
+                    if let Some(vault) = this.vault.as_mut() {
+                        let outcome = lock_vault(vault);
+                        this.report_lock(None, &outcome);
+                    }
                     this.remember_kdf(seen, cx);
                     this.password_unlocked(false);
                     this.stale_cleaned(cleaned);
@@ -1857,6 +1883,14 @@ struct ClipboardDeadline {
 }
 
 /// A fresh in-memory attachment store for render tests.
+/// Tests: gives a bare `SyncedVault` a backups root beside its package (`<folder>/backups`),
+/// which [`AppState::install_unlocked_for_tests`] keeps.
+#[cfg(test)]
+pub fn test_backups_root(vault: &mut SyncedVault) {
+    let folder = vault.path().parent().expect("package folder").to_owned();
+    vault.set_backups_dir(Some(folder.join(local_backups::BACKUPS)));
+}
+
 #[cfg(test)]
 pub fn attachments_fake() -> Arc<attachments::fake::FakeStore> {
     attachments::fake::FakeStore::new()
@@ -1867,10 +1901,6 @@ pub fn attachments_fake() -> Arc<attachments::fake::FakeStore> {
 /// Re-calibrate: a password change keeps the header's costs (L-41).
 pub const WEAK_KDF: &str = "This vault's encryption settings are below the recommended \
      minimum. Re-calibrate them in Settings \u{25b8} Security.";
-
-/// Tooltip of an "Unknown file" row in the Settings backups list, and the toast if such
-/// an entry is asked to open (L-04).
-pub const NOT_THIS_VAULT: &str = "Not a backup of this vault";
 
 /// Shown once after a password unlock moved a file below [`vault_core::FORMAT_VERSION`] to
 /// the current format.
@@ -1958,7 +1988,8 @@ fn upgrade_format(
             })
         }
         // Cannot get back to the file's state: lock, so nothing upgraded is saved by a
-        // later edit (the lock's unsaved snapshot goes to backups/, never the file).
+        // later edit (the lock's unsaved snapshot goes to this Mac's backups folder, never
+        // the file).
         Err(_) => Some(Upgrade::Failed {
             error,
             locked: Some(lock_vault(vault)),
@@ -2061,39 +2092,23 @@ fn error_message(e: &SyncError) -> String {
     }
 }
 
-/// Lock toast: unsaved edits went to an Unsaved backup.
-pub const LOCK_KEPT: &str = "Unsaved changes were kept in the backups folder.";
-/// Lock toast: unsaved edits went to the local fallback folder (L-05), not the package
-/// (security review 2026-11-28 I-26).
-pub const LOCK_KEPT_LOCAL: &str = "Unsaved changes were kept on this Mac (Settings \u{25b8} Sync & \
+/// Lock toast: unsaved edits went to an Unsaved backup, which is always in this Mac's
+/// local backups folder (owner decision 2026-12-01; security review 2026-11-28 I-26).
+pub const LOCK_KEPT: &str = "Unsaved changes were kept on this Mac (Settings \u{25b8} Sync & \
      Backup lists it as Unsaved edits).";
 /// Lock toast (danger): unsaved edits could be neither saved nor backed up.
 pub const LOCK_LOST: &str = "Could not save or back up your unsaved changes before locking.";
 
 /// The toast for a lock. `save_error` is a failed save right before it; `outcome` is what
-/// `SyncedVault::lock` did with unsaved edits (03 §8); `unsaved_dir` is the local fallback
-/// folder, which tells a copy kept there from one in the package's backups folder.
-/// Preservation is claimed only for [`LockOutcome::Snapshotted`]; a clean lock after a
-/// good save shows nothing.
-fn lock_toast(
-    save_error: Option<&str>,
-    outcome: &LockOutcome,
-    unsaved_dir: Option<&Path>,
-) -> Option<Toast> {
+/// `SyncedVault::lock` did with unsaved edits (03 §8). Preservation is claimed only for
+/// [`LockOutcome::Snapshotted`]; a clean lock after a good save shows nothing.
+fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> {
     // L-36: every caller's save error is cleaned here, whatever it passed.
     let save_error = save_error.map(error_text);
-    let kept = |path: &Path| {
-        if unsaved_dir.is_some_and(|d| path.starts_with(d)) {
-            LOCK_KEPT_LOCAL
-        } else {
-            LOCK_KEPT
-        }
-    };
     match (outcome, save_error.as_deref()) {
-        (LockOutcome::Snapshotted(path), None) => Some(Toast::window(kept(path))),
-        (LockOutcome::Snapshotted(path), Some(e)) => Some(Toast::window(format!(
-            "Could not save before locking ({e}). {}",
-            kept(path)
+        (LockOutcome::Snapshotted(_), None) => Some(Toast::window(LOCK_KEPT)),
+        (LockOutcome::Snapshotted(_), Some(e)) => Some(Toast::window(format!(
+            "Could not save before locking ({e}). {LOCK_KEPT}"
         ))),
         // Not transient: say why, so the user knows what to shrink before editing on.
         (LockOutcome::Unpreserved(SyncError::VaultTooLarge { bytes, cap }), _) => {
@@ -2111,55 +2126,27 @@ fn lock_toast(
     }
 }
 
-/// Lock toast (danger): the Unsaved copy is only inside the package, the local one could
-/// not be written (security review 2026-11-28 L-34).
-pub const LOCK_LOCAL_MISSED: &str = "Unsaved changes were kept only inside the vault folder; \
-     the copy on this Mac could not be written.";
-
-/// What a `SyncedVault::lock` did, with vault-sync's L-34 flag read from the same handle
-/// right after it (it describes that lock, and the handle may be dropped next).
+/// What a `SyncedVault::lock` did.
 pub(crate) struct VaultLock {
     pub outcome: LockOutcome,
-    pub local_missed: bool,
 }
 
-/// Locks `vault` and reads [`VaultLock::local_missed`] before anything else can.
+/// Locks `vault`.
 pub(crate) fn lock_vault(vault: &mut SyncedVault) -> VaultLock {
-    let outcome = vault.lock();
     VaultLock {
-        outcome,
-        local_missed: vault.local_copy_missed(),
-    }
-}
-
-/// [`lock_toast`], except that a kept copy whose local twin could not be written is the
-/// [`LOCK_LOCAL_MISSED`] danger toast instead of the ordinary kept text.
-fn vault_lock_toast(
-    save_error: Option<&str>,
-    lock: &VaultLock,
-    unsaved_dir: Option<&Path>,
-) -> Option<Toast> {
-    match (&lock.outcome, lock.local_missed) {
-        (LockOutcome::Snapshotted(_), true) => Some(Toast::danger(match save_error {
-            Some(e) => format!(
-                "Could not save before locking ({}). {LOCK_LOCAL_MISSED}",
-                error_text(e)
-            ),
-            None => LOCK_LOCAL_MISSED.to_owned(),
-        })),
-        (outcome, _) => lock_toast(save_error, outcome, unsaved_dir),
+        outcome: vault.lock(),
     }
 }
 
 impl AppState {
-    /// Shows [`vault_lock_toast`] for a `SyncedVault::lock`, if there is one. The
+    /// Shows [`lock_toast`] for a `SyncedVault::lock`, if there is one. The
     /// `SyncEvent::Error` vault-sync also emits for an Unpreserved lock must not replace
     /// the danger toast (see the event handler).
     pub(super) fn report_lock(&mut self, save_error: Option<&str>, lock: &VaultLock) {
         if let LockOutcome::Unpreserved(e) = &lock.outcome {
             eprintln!("vault: unsaved changes lost at lock: {e}");
         }
-        if let Some(toast) = vault_lock_toast(save_error, lock, self.unsaved_dir.as_deref()) {
+        if let Some(toast) = lock_toast(save_error, &lock.outcome) {
             self.set_toast(toast);
         }
     }

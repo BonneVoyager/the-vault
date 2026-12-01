@@ -10,6 +10,10 @@ T="$(mktemp -d "$TMPROOT/cli-XXXXXX")"
 trap 'rm -rf "$T"' EXIT
 export MPW="tidy-Walrus-orbit-Velvet-42"
 export VAULT_FILE="$T/main.vault"
+# Backups root (2026-12-01): the CLI reads VAULT_BACKUPS_DIR; never the user's real folder. `bkd` is the
+# folder of the one vault that has written to the current root (`<root>/<vault id>`).
+export VAULT_BACKUPS_DIR="$T/bkroot"
+bkd() { ls -d "$VAULT_BACKUPS_DIR"/*/ 2>/dev/null | head -1 | sed 's:/$::'; }
 # `init --kdf-test-params` is gated behind this since security review 2026-11-26 L-20.
 export VAULT_DEV_KDF=1
 PASS=0; FAIL=0
@@ -289,7 +293,7 @@ mv "$T/stage2.vault" "$T/sy 2.vault"
 v sync >"$T/o" 2>&1; rc=$?
 v list >"$T/o2" 2>&1
 if [ $rc -eq 0 ] && grep -q FromPerFile "$T/o2" && grep -q FromSibling "$T/o2"; then ok "sync absorbs per-file and sibling-package copies"; else bad "sync absorb" "rc=$rc $(cat "$T/o") $(cat "$T/o2")"; fi
-if [ ! -e "$VAULT_FILE/vault 2.bin" ] && [ ! -e "$T/sy 2.vault" ] && ls "$VAULT_FILE/backups" | grep -q "^conflict-"; then ok "sync moves both copies into backups/"; else bad "sync move" "$(ls "$VAULT_FILE" "$VAULT_FILE/backups" "$T" | tr '\n' ' ')"; fi
+if [ ! -e "$VAULT_FILE/vault 2.bin" ] && [ ! -e "$T/sy 2.vault" ] && [ ! -e "$VAULT_FILE/backups" ] && ! ls "$VAULT_BACKUPS_DIR"/*/ 2>/dev/null | grep -q "conflict-"; then ok "sync deletes both absorbed copies; nothing under backups/ or conflict-*"; else bad "sync delete" "$(ls "$VAULT_FILE" "$T" | tr '\n' ' ') $(ls "$VAULT_BACKUPS_DIR"/*/ 2>&1| tr '\n' ' ')"; fi
 
 # NFD-named sibling of an NFC-named package (03 §3/§6 normalisation-insensitive)
 NFCP="$T/$(printf 'Caf\xc3\xa9').vault"
@@ -511,7 +515,7 @@ if [ $rc = 0 ] && [ "$h0" = "$h1" ] && [ "$m0" = "$m1" ]; then ok "sync with not
 head -c 3000 /dev/urandom >"$VAULT_FILE/vault 2.bin"
 v sync >"$T/o" 2>&1; rc=$?
 echo "INFO sync with an unparseable per-file copy: rc=$rc $(grep -v '^note: a different vault' "$T/o" | head -2 | tr '\n' ' ')"
-if [ -e "$VAULT_FILE/vault 2.bin" ] || ls "$VAULT_FILE/backups" 2>/dev/null | grep -q 'vault 2'; then ok "unparseable conflict copy is never deleted"; else bad "unparseable conflict copy vanished" "$(ls "$VAULT_FILE" "$VAULT_FILE/backups")"; fi
+if [ -e "$VAULT_FILE/vault 2.bin" ]; then ok "unparseable conflict copy stays in place"; else bad "unparseable conflict copy vanished" "$(ls "$VAULT_FILE")"; fi
 rm -f "$VAULT_FILE/vault 2.bin"
 # ... "fails with "not converged" if any problem was reported": a per-file copy that parses but fails to merge
 python3 - "$VAULT_FILE/vault.bin" "$VAULT_FILE/vault 2.bin" <<'PY'
@@ -670,6 +674,7 @@ grep -n 'Hold ⌥' "$ROOT/README.md" | sed 's/^/INFO README: /'
 # 03 §6 step 1: "is not a regular file / directory (symlink, FIFO …) → emit SyncEvent::UnreadableConflict(path)
 # once … and leave it in place (`vault sync` reports it and exits "not converged" …)"
 export VAULT_FILE="$T/sp22.vault"
+export VAULT_BACKUPS_DIR="$T/bk-sp22"
 v init --kdf-test-params >/dev/null 2>&1
 v add --title SP22 >/dev/null 2>&1
 lim() { perl -e 'alarm shift; exec @ARGV' "$@"; }
@@ -707,7 +712,7 @@ okc=1; for k in $(seq 1 10); do grep -q "BK22-$k\$\|BK22-$k " "$T/o2" || okc=0; 
 [ $okc = 1 ] && ok "10 concurrent adds: all succeed and survive" || bad "10 concurrent adds" "rc: $(cat "$T"/b*.rc | tr '\n' ' ')" "$(tr '\n' ' ' <"$T/o2")"
 ls -a "$VAULT_FILE" | grep -q '\.tmp-' && bad "tmp file left in the package" "$(ls -a "$VAULT_FILE")" || ok "no tmp file left after concurrent writers"
 nb=0; nbad=0; badmode=""
-for f in "$VAULT_FILE"/backups/*; do
+for f in "$(bkd)"/*; do
   [ -f "$f" ] || continue; nb=$((nb+1))
   rm -rf "$T/bkopen.vault"; mkdir "$T/bkopen.vault"; cp "$f" "$T/bkopen.vault/vault.bin"
   "$V" --vault "$T/bkopen.vault" --password-env MPW list >/dev/null 2>&1 || nbad=$((nbad+1))
@@ -716,16 +721,18 @@ done
 rm -rf "$T/bkopen.vault"
 [ $nb -ge 1 ] && [ $nbad = 0 ] && ok "all $nb backups open with the master password" || bad "backups openable" "$nbad of $nb failed"
 [ -z "$badmode" ] && ok "backup files are mode 0600" || bad "backup file modes (vault.bin is 0600)" "$badmode"
-echo "INFO backups/ dir mode $(stat -f %Lp "$VAULT_FILE/backups"), package mode $(stat -f %Lp "$VAULT_FILE")"
-# 03 §2 D-1 "`backups/` … must not be symlinks": a save never writes a snapshot through a symlinked backups/.
-mkdir -p "$T/bk-elsewhere"; mv "$VAULT_FILE/backups" "$T/bk-real"; ln -s "$T/bk-elsewhere" "$VAULT_FILE/backups"
+echo "INFO backups folder mode $(stat -f %Lp "$(bkd)"), package mode $(stat -f %Lp "$VAULT_FILE")"
+[ ! -e "$VAULT_FILE/backups" ] && ok "no backups/ folder created in the package" || bad "backups/ created in the package" "$(ls "$VAULT_FILE")"
+# 03 §2 D-1 (2026-12-01): the local `<root>/<vault id>` folder must not be a symlink: a save never writes a
+# snapshot through it, and the refusal is reported.
+BKD="$(bkd)"
+mkdir -p "$T/bk-elsewhere"; mv "$BKD" "$T/bk-real"; ln -s "$T/bk-elsewhere" "$BKD"
 lim 60 "$V" --password-env MPW add --title ThroughLink >"$T/o" 2>&1; rc=$?
-[ -z "$(ls -A "$T/bk-elsewhere")" ] && ok "no snapshot written through a symlinked backups/ (add rc $rc)" || bad "snapshot written through symlinked backups/" "$(ls "$T/bk-elsewhere")"
-# each CLI process is a "first save after unlock" (03 §4), so this add attempts a snapshot; the library
-# reports the refusal as an Error event (bk09); D-1 "never a silent fallback" — the CLI must pass it on
-grep -qi "backup" "$T/o" && ok "add reports the refused snapshot through a symlinked backups/" || bad "add with a symlinked backups/ skips the policy snapshot silently (rc $rc)" "output: $(sed "s|$T|<tmp>|g" "$T/o" | tr '\n' ' ')"
-rm -f "$VAULT_FILE/backups"; mv "$T/bk-real" "$VAULT_FILE/backups"; rm -rf "$T/bk-elsewhere"
+[ -z "$(ls -A "$T/bk-elsewhere")" ] && ok "no snapshot written through a symlinked backups folder (add rc $rc)" || bad "snapshot written through symlinked backups folder" "$(ls "$T/bk-elsewhere")"
+grep -qi "backup" "$T/o" && ok "add reports the refused snapshot through a symlinked backups folder" || bad "add with a symlinked backups folder skips the policy snapshot silently (rc $rc)" "output: $(sed "s|$T|<tmp>|g" "$T/o" | tr '\n' ' ')"
+rm -f "$BKD"; mv "$T/bk-real" "$BKD"; rm -rf "$T/bk-elsewhere"
 export VAULT_FILE="$T/main.vault"
+export VAULT_BACKUPS_DIR="$T/bkroot"
 
 # =====================================================================================
 # 2026-11-27 (bug hunt): reveal escaping, KDF floor gate, TOTP period cap, format 3 upgrade,
@@ -890,19 +897,19 @@ for fx in v2-basic v3-basic; do
   "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
   if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o"; then ok "c4-04 upgraded $fx opens without a hint"; else bad "c4-04 upgraded $fx" "rc=$rc $(head -2 "$T/o")"; fi
 done
-# ---- planted plain file named backups (03 §4 L-05; 00 phase 1 "every mutating command ... prints
-# each sync error raised by its save ... `warning: …` without changing the exit code, which only a
-# failed save makes non-zero"; 03 §8 BackupFailed "the CLI prints it like Error")
+# ---- old `<pkg>/backups` entry (2026-12-01): never read, written or reported; the CLI backs up to the root
 export VAULT_FILE="$T/pb.vault"
+export VAULT_BACKUPS_DIR="$T/bk-pb"
 v init --kdf-test-params >/dev/null 2>&1
 rm -rf "$VAULT_FILE/backups"; printf 'planted' >"$VAULT_FILE/backups"
 v add --title PlantedB >"$T/o" 2>"$T/e"; rc=$?
 v list >"$T/o2" 2>/dev/null; saved=0; grep -q PlantedB "$T/o2" && saved=1
-if { [ $rc -eq 0 ] && [ $saved = 1 ]; } || { [ $rc -ne 0 ] && [ $saved = 0 ]; }; then ok "planted backups file: add rc $rc consistent with saved=$saved"; else bad "planted backups file: exit code vs save" "rc=$rc saved=$saved"; fi
-grep -qi "backup" "$T/e" && ok "planted backups file: add reports it on stderr" || bad "planted backups file: add is silent" "stderr: $(head -2 "$T/e")"
-[ "$(cat "$VAULT_FILE/backups")" = planted ] && ok "planted backups file left in place by the CLI" || bad "CLI touched the planted backups file" ""
-echo "INFO planted backups file: add rc $rc saved $saved; stderr $(sed "s|$T|<tmp>|g" "$T/e" | head -2 | tr '\n' '|')"
+if [ $rc -eq 0 ] && [ $saved = 1 ]; then ok "old package backups file: add succeeds and saves"; else bad "old package backups file: add" "rc=$rc saved=$saved $(head -2 "$T/e")"; fi
+grep -qi "backup" "$T/e" && bad "old package backups file: add mentions backups" "stderr: $(head -2 "$T/e")" || ok "old package backups file: no backup warning"
+[ "$(cat "$VAULT_FILE/backups")" = planted ] && ok "old package backups file left in place by the CLI" || bad "CLI touched the old package backups file" ""
+ls "$(bkd)"/*.vault.bin >/dev/null 2>&1 && ok "snapshot written to the backups root" || bad "no snapshot in the backups root" "$(ls -R "$VAULT_BACKUPS_DIR" 2>&1 | head -5)"
 export VAULT_FILE="$T/main.vault"
+export VAULT_BACKUPS_DIR="$T/bkroot"
 
 # ---- exit code with stderr a closed pipe (2026-11-29) ------------------------------------------
 # Security review 2026-11-28 L-43: "The CLI exits 0 on any failure when stderr is a closed pipe";

@@ -834,33 +834,67 @@ fn touch_id_on_a_header_at_the_slot_cap_is_refused(cx: &mut TestAppContext) {
     assert!(!bio.calls().iter().any(|c| matches!(c, Call::Enroll(..))));
 }
 
-/// The Unsaved fallback: an owning session uses `<unsaved>/<vault_id>/`; a session whose id
-/// has another file's entries uses `<unsaved>/other/<vault_id>/` and never writes or lists
-/// the owner's folder.
+/// This Mac's backups root (owner decision 2026-12-01): an owning session uses
+/// `<support>/backups/` (vault-sync adds `<vault id>/`); a session whose id has another
+/// file's entries uses `<support>/backups/other/` and never writes, lists or prunes the
+/// owner's folder. Unsaved copies an earlier build left in `<support>/unsaved[/other]/<id>/`
+/// move into the session's folder when it opens and are listed; the emptied old folders go.
 #[gpui::test]
-fn unsaved_fallback_of_a_foreign_session_is_a_separate_folder(cx: &mut TestAppContext) {
+fn backups_root_per_session_and_old_unsaved_copies_move(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let base = tempfile::tempdir().unwrap();
     let base = base.path().to_owned();
+    let (owner_root, foreign_root) = (base.join("backups"), base.join("backups").join("other"));
     let real = make_real(dir.path());
     let (state, _bio) = new_state(cx);
-    state.update(cx, |s, _| s.set_unsaved_dir(base.clone()));
+    state.update(cx, |s, _| s.set_local_dir(base.clone()));
     let id = enrolled_real(&state, &real, cx);
+    let ours = |s: &AppState| s.vault.as_ref().unwrap().backups_vault_dir();
     state.read_with(cx, |s, _| {
-        assert_eq!(s.session_fallback_dir(), Some(base.clone()))
+        assert_eq!(s.session_backups_root(), Some(owner_root.clone()));
+        assert_eq!(ours(s), Some(owner_root.join(id.to_string())));
     });
+    // Copies an earlier build kept for each session, named as vault-sync names them; a
+    // name already taken in the new folder stays where it is.
+    let old_own = base.join("unsaved").join(id.to_string());
+    let old_foreign = base.join("unsaved").join("other").join(id.to_string());
+    let bytes = std::fs::read(real.join("vault.bin")).unwrap();
+    for d in [&old_own, &old_foreign] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("t-2020-01-01T00-00-00Z-unsaved.vault.bin"), &bytes).unwrap();
+    }
+    std::os::unix::fs::symlink(
+        &real,
+        old_own.join("t-2020-01-02T00-00-00Z-unsaved.vault.bin"),
+    )
+    .unwrap();
+    let owner_files = |id: Uuid| {
+        let mut names: Vec<_> = std::fs::read_dir(owner_root.join(id.to_string()))
+            .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+            .unwrap_or_default();
+        names.sort();
+        names
+    };
+    let before = owner_files(id);
     let impostor = make_impostor(&real, PW, dir.path());
     open_and_unlock(&state, &impostor, IMPOSTOR_PW, cx);
     state.read_with(cx, |s, _| {
-        assert_eq!(s.session_fallback_dir(), Some(base.join("other")));
+        assert_eq!(s.session_backups_root(), Some(foreign_root.clone()));
+        assert_eq!(ours(s), Some(foreign_root.join(id.to_string())));
     });
-    // The impostor's package refuses saves and backups: its lock keeps the edits locally.
-    let planted = impostor.join("backups");
-    if planted.is_dir() {
-        std::fs::remove_dir_all(&planted).unwrap();
-    }
-    std::fs::write(&planted, b"x").unwrap();
+    assert!(
+        foreign_root
+            .join(id.to_string())
+            .join("t-2020-01-01T00-00-00Z-unsaved.vault.bin")
+            .is_file()
+    );
+    assert!(!old_foreign.exists() && !base.join("unsaved").join("other").exists());
+    assert!(
+        old_own.exists(),
+        "the owner's old copies wait for the owner"
+    );
+    // The impostor's package refuses saves: its lock keeps the edits in its own folder.
     let mode = |m| std::fs::set_permissions(&impostor, std::fs::Permissions::from_mode(m)).unwrap();
     mode(0o500);
     state.update(cx, |s, cx| {
@@ -871,22 +905,61 @@ fn unsaved_fallback_of_a_foreign_session_is_a_separate_folder(cx: &mut TestAppCo
             .unwrap();
         s.lock(cx);
         let toast = s.toast.as_ref().expect("a lock toast").message.to_string();
-        assert!(toast.ends_with(LOCK_KEPT_LOCAL), "{toast}");
+        assert!(toast.ends_with(LOCK_KEPT), "{toast}");
     });
     mode(0o700);
-    assert!(
-        !base.join(id.to_string()).exists(),
-        "the owner's folder untouched"
-    );
-    let copies = std::fs::read_dir(base.join("other").join(id.to_string()))
+    assert_eq!(owner_files(id), before, "the owner's folder untouched");
+    let copies = std::fs::read_dir(foreign_root.join(id.to_string()))
         .unwrap()
         .count();
-    assert_eq!(copies, 1);
-    // The real vault again: back to its own folder.
+    assert_eq!(copies, 2, "the moved copy and the lock's");
+    // The real vault again: back to its own folder, its old copy moved and listed; the
+    // link is never followed or moved, so the old folder stays with it alone.
     open_and_unlock(&state, &real, PW, cx);
-    state.read_with(cx, |s, _| {
-        assert_eq!(s.session_fallback_dir(), Some(base.clone()))
+    state.update(cx, |s, _| {
+        assert_eq!(s.session_backups_root(), Some(owner_root.clone()));
+        assert_eq!(ours(s), Some(owner_root.join(id.to_string())));
+        s.refresh_backups();
+        let moved = owner_root
+            .join(id.to_string())
+            .join("t-2020-01-01T00-00-00Z-unsaved.vault.bin");
+        assert!(
+            s.sync
+                .backups
+                .iter()
+                .any(|b| b.path == moved && b.kind == vault_sync::BackupKind::Unsaved),
+            "{:?}",
+            s.sync.backups
+        );
     });
+    let left: Vec<_> = std::fs::read_dir(&old_own)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["t-2020-01-02T00-00-00Z-unsaved.vault.bin"]);
+    assert!(
+        !owner_root
+            .join(id.to_string())
+            .join("t-2020-01-02T00-00-00Z-unsaved.vault.bin")
+            .exists()
+    );
+}
+
+/// Nothing in the old folder is replaced: a name taken in the new folder stays behind.
+#[test]
+fn old_unsaved_copy_never_replaces_a_file() {
+    let base = tempfile::tempdir().unwrap();
+    let id = Uuid::new_v4();
+    let (old, root) = (base.path().join("unsaved"), base.path().join("backups"));
+    let name = "t-2020-01-01T00-00-00Z-unsaved.vault.bin";
+    for (d, body) in [(&old, "old"), (&root, "new")] {
+        std::fs::create_dir_all(d.join(id.to_string())).unwrap();
+        std::fs::write(d.join(id.to_string()).join(name), body).unwrap();
+    }
+    super::local_backups::move_old_unsaved(&old, &root, id, &old);
+    let read = |d: &std::path::Path| std::fs::read_to_string(d.join(id.to_string()).join(name));
+    assert_eq!(read(&root).unwrap(), "new");
+    assert_eq!(read(&old).unwrap(), "old", "left in place");
 }
 
 /// A vault id with another file's entries but no Touch ID setup: Touch ID is still refused
@@ -1121,4 +1194,94 @@ fn use_this_vault_confirm_obeys_the_guard(cx: &mut TestAppContext) {
         s.confirm_use_old_file(cx);
         assert!(s.security.use_confirmed);
     });
+}
+
+/// Re-entering the password after the file's key changed (key-mismatch prompt): the save on
+/// that thread takes no snapshot, and a lock made while it ran keeps the unsaved edits only
+/// after the new key is judged. The key rotated elsewhere: the owner's folder. vault-sync
+/// never adopts a lower key epoch here, so a foreign verdict is planted (another file's
+/// entry for this id, as a takeover elsewhere would leave): the edits go to
+/// `backups/other/<id>` and the owner's folder is untouched.
+#[gpui::test]
+fn key_mismatch_reentry_keeps_edits_in_the_judged_folder(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    for foreign in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().to_owned();
+        let real = make_real(dir.path());
+        let (state, _bio) = new_state(cx);
+        state.update(cx, |s, _| s.set_local_dir(base.clone()));
+        open_and_unlock(&state, &real, PW, cx);
+        let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+        let (owner, other) = (
+            base.join("backups").join(id.to_string()),
+            base.join("backups/other").join(id.to_string()),
+        );
+        let files = |d: &Path| {
+            let mut names: Vec<_> = std::fs::read_dir(d)
+                .map(|d| d.map(|e| e.unwrap().file_name()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        rotate_elsewhere(&real, PW);
+        state.update(cx, |s, cx| {
+            let vault = s.vault.as_mut().unwrap();
+            let device = vault.device_id();
+            vault
+                .edit(|v| v.insert(Item::new("Edit", device, 5), 5))
+                .unwrap();
+            s.vault_changed();
+            s.save_now(cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |s, cx| s.poll_sync(cx));
+        cx.run_until_parked();
+        if foreign {
+            state.update(cx, |s, _| {
+                let stranger = LocalSession {
+                    tag: LocalTag([0x5a; 32]),
+                    epoch: 0,
+                };
+                s.settings
+                    .stale_vaults
+                    .insert(id, Tagged::new(stranger, StaleMark {}));
+            });
+        }
+        let before = files(&owner);
+        let mode = |m| std::fs::set_permissions(&real, std::fs::Permissions::from_mode(m)).unwrap();
+        // The thread's save fails, so the lock made meanwhile has edits to keep.
+        mode(0o500);
+        state.update(cx, |s, cx| {
+            assert!(s.sync.key_mismatch, "{:?}", s.sync_status);
+            s.toast = None;
+            s.resolve_key_mismatch(secret(PW), cx);
+            s.lock(cx);
+        });
+        cx.run_until_parked();
+        mode(0o700);
+        state.read_with(cx, |s, _| {
+            assert!(s.locked);
+            let toast = s.toast.as_ref().map(|t| t.message.to_string());
+            assert!(
+                toast.as_deref().is_some_and(|t| t.ends_with(LOCK_KEPT)),
+                "{toast:?} (foreign: {foreign})"
+            );
+            assert_eq!(s.local_foreign(), foreign);
+        });
+        let kept = |d: &Path| {
+            files(d)
+                .iter()
+                .filter(|n| n.to_string_lossy().contains("-unsaved"))
+                .count()
+        };
+        if foreign {
+            assert_eq!(files(&owner), before, "the owner's folder untouched");
+            assert_eq!(kept(&other), 1, "{:?}", files(&other));
+        } else {
+            assert_eq!(kept(&owner), 1, "{:?}", files(&owner));
+            assert!(files(&other).is_empty());
+        }
+    }
 }

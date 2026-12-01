@@ -411,10 +411,12 @@ fn locked_with_failing_disk(
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let path = create(dir.path()).path().to_owned();
-    let backups = path.join("backups");
-    std::fs::create_dir_all(&backups).unwrap();
     let state = new_state(cx);
     open_and_unlock(&state, &path, cx);
+    let backups = state.read_with(cx, |s, _| {
+        s.vault.as_ref().unwrap().backups_vault_dir().unwrap()
+    });
+    std::fs::create_dir_all(&backups).unwrap();
     let read_only = |p: &Path, mode| {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).unwrap();
     };
@@ -494,45 +496,22 @@ fn lock_toast_never_claims_unpreserved_edits_were_kept(cx: &mut TestAppContext) 
 
 #[test]
 fn lock_toast_texts() {
-    let path = PathBuf::from("/v/b.vault/backups/u-1.vault.bin");
-    let unsaved = Path::new("/support/unsaved");
-    assert!(lock_toast(None, &LockOutcome::Clean, None).is_none());
-    let kept = lock_toast(None, &LockOutcome::Snapshotted(path.clone()), Some(unsaved)).unwrap();
+    let path = PathBuf::from("/support/backups/4e2c/u-1.vault.bin");
+    assert!(lock_toast(None, &LockOutcome::Clean).is_none());
+    // Every kept copy is in this Mac's backups folder (owner decision 2026-12-01).
+    let kept = lock_toast(None, &LockOutcome::Snapshotted(path.clone())).unwrap();
     assert_eq!((kept.message.as_ref(), kept.danger), (LOCK_KEPT, false));
     assert_eq!(
         LOCK_KEPT,
-        "Unsaved changes were kept in the backups folder."
-    );
-    // I-26: a copy in the local fallback folder says so.
-    let local = unsaved.join("4e2c/u-1.vault.bin");
-    let kept = lock_toast(
-        None,
-        &LockOutcome::Snapshotted(local.clone()),
-        Some(unsaved),
-    )
-    .unwrap();
-    assert_eq!(
-        (kept.message.as_ref(), kept.danger),
-        (LOCK_KEPT_LOCAL, false)
-    );
-    assert_eq!(
-        LOCK_KEPT_LOCAL,
         "Unsaved changes were kept on this Mac (Settings \u{25b8} Sync & Backup lists it as \
          Unsaved edits)."
     );
-    let kept = lock_toast(
-        Some("disk full"),
-        &LockOutcome::Snapshotted(local),
-        Some(unsaved),
-    );
+    let kept = lock_toast(Some("disk full"), &LockOutcome::Snapshotted(path));
     assert_eq!(
         kept.unwrap().message.as_ref(),
-        format!("Could not save before locking (disk full). {LOCK_KEPT_LOCAL}")
+        format!("Could not save before locking (disk full). {LOCK_KEPT}")
     );
-    // No fallback folder known: the package's backups folder.
-    let kept = lock_toast(None, &LockOutcome::Snapshotted(path), None).unwrap();
-    assert_eq!(kept.message.as_ref(), LOCK_KEPT);
-    let failed = lock_toast(Some("disk full"), &LockOutcome::Clean, None).unwrap();
+    let failed = lock_toast(Some("disk full"), &LockOutcome::Clean).unwrap();
     assert_eq!(
         failed.message.as_ref(),
         "Could not save before locking (disk full)."
@@ -1052,21 +1031,19 @@ fn kdf_changed_text() {
     );
 }
 
-/// L-05: every opened vault gets the fallback folder, so a lock whose save fails while the
-/// package's `backups` is a planted file keeps the edits there, listed as an Unsaved backup.
+/// Owner decision 2026-12-01: a lock whose save fails keeps the edits in this Mac's
+/// backups folder (`<support>/backups/<vault id>/`), listed as an Unsaved backup after the
+/// next unlock. A symlinked `<vault id>` folder there (L-05 now) is a plain listing error:
+/// no Repair strip, no toast when the snapshot after a save fails, the restore prompt
+/// shows the error.
 #[gpui::test]
-fn lock_with_planted_backups_keeps_edits_in_the_fallback_dir(cx: &mut TestAppContext) {
+fn lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let fallback = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
     let path = create(dir.path()).path().to_owned();
     let state = new_state(cx);
-    state.update(cx, |s, _| s.set_unsaved_dir(fallback.path().to_owned()));
+    state.update(cx, |s, _| s.set_local_dir(local.path().to_owned()));
     open_and_unlock(&state, &path, cx);
-    let planted = path.join("backups");
-    if planted.is_dir() {
-        std::fs::remove_dir_all(&planted).unwrap();
-    }
-    std::fs::write(&planted, b"x").unwrap();
     use std::os::unix::fs::PermissionsExt as _;
     let mode = |m| std::fs::set_permissions(&path, std::fs::Permissions::from_mode(m)).unwrap();
     // A read-only package: the save before the lock fails.
@@ -1078,41 +1055,51 @@ fn lock_with_planted_backups_keeps_edits_in_the_fallback_dir(cx: &mut TestAppCon
             .edit(|v| v.insert(Item::new("GitHub", device, 1), 1))
             .unwrap();
         s.lock(cx);
-        // I-26: the toast names this Mac, not the package's backups folder.
         let toast = s.toast.as_ref().expect("a lock toast").message.to_string();
-        assert!(toast.ends_with(LOCK_KEPT_LOCAL), "{toast}");
-        s.poll_sync(cx);
-        s.refresh_backups();
+        assert!(toast.ends_with(LOCK_KEPT), "{toast}");
     });
     mode(0o700);
     let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
-    let copies: Vec<_> = std::fs::read_dir(fallback.path().join(id.to_string()))
-        .expect("fallback folder for this vault")
+    let folder = local.path().join("backups").join(id.to_string());
+    let copies: Vec<_> = std::fs::read_dir(&folder)
+        .expect("this Mac's folder for this vault")
         .filter_map(Result::ok)
         .map(|e| e.path())
         .collect();
     assert_eq!(copies.len(), 1, "{copies:?}");
-    // Opening the list while `backups` is planted: the list errors and the strip offers
-    // Repair (L-05); the fallback copy shows only after Repair.
+    assert!(!path.join("backups").exists(), "nothing in the package");
     state.update(cx, |s, cx| s.unlock(SecretString::new(PW.into()), cx));
     cx.run_until_parked();
     state.update(cx, |s, cx| {
         assert!(!s.locked);
         s.toast = None;
         s.open_settings(true, cx);
-        // Owner decision B: a plain sentence, muted, not the raw vault-sync error.
+        let listed = s.sync.backups.iter().find(|b| b.path == copies[0]);
+        let listed = listed.expect("listed");
+        assert!(listed.validated && listed.kind == vault_sync::BackupKind::Unsaved);
+        assert!(s.listed_and_validated(&copies[0]), "Open and Restore apply");
+        // Asked for before the folder turns into a link.
+        s.request_restore(copies[0].clone(), cx);
+        s.confirm_restore(cx);
+    });
+
+    // The `<vault id>` folder replaced by a link to a look-alike elsewhere.
+    let moved = local.path().join("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    state.update(cx, |s, cx| {
+        s.refresh_backups();
+        assert!(s.sync.backups.is_empty());
         assert_eq!(
             s.sync.backups_error.as_deref(),
-            Some("Backups are unavailable until the package is repaired.")
+            Some("The backups folder on this Mac cannot be used.")
         );
-        assert_eq!(s.sync.backups_error.as_deref(), Some(BACKUPS_NEED_REPAIR));
-        assert!(s.sync.backups_unsafe && s.sync.backups.is_empty());
-        assert!(s.save_blocked().is_some_and(|n| n.offers_repair));
-    });
-    // The first save after the unlock wants a snapshot, which fails on the planted entry:
-    // the save itself succeeds, the typed `BackupFailed { unsafe_dir: true }` re-raises the
-    // strip, no toast.
-    state.update(cx, |s, cx| {
+        assert!(
+            s.save_blocked().is_none(),
+            "Repair cannot fix this Mac's folder"
+        );
+        // The first save after the unlock wants a snapshot, which fails on the link: the
+        // save succeeds, no toast, no strip.
         let vault = s.vault.as_mut().unwrap();
         let device = vault.device_id();
         vault
@@ -1125,65 +1112,28 @@ fn lock_with_planted_backups_keeps_edits_in_the_fallback_dir(cx: &mut TestAppCon
         assert_eq!(s.sync.last_event.map(|(l, _)| l), Some("backup failed"));
         let toast = s.toast.as_ref().map(|t| t.message.to_string());
         assert!(toast.is_none(), "no backup-failed toast: {toast:?}");
-        assert!(s.save_blocked().is_some_and(|n| n.offers_repair));
-        assert!(s.sync.backups_unsafe);
-        assert_eq!(s.sync.backups_error.as_deref(), Some(BACKUPS_NEED_REPAIR));
-        // 05 §2.2: other sync errors still toast while the strip is up, and do not
-        // replace the status line.
-        let strip_text = s.save_blocked().unwrap().message.clone();
-        s.handle_sync_event(SyncEvent::Error("watcher failed".into()), cx);
-        assert_eq!(
-            s.toast.as_ref().map(|t| t.message.as_ref()),
-            Some("watcher failed")
-        );
-        assert_eq!(s.sync_status, SyncStatus::Error(strip_text));
-        assert!(s.save_blocked().is_some_and(|n| n.offers_repair));
-        s.toast = None;
+        assert!(s.save_blocked().is_none());
+        assert!(s.sync.backups_error.is_some());
     });
+    // The restore asked for earlier: refused with the error in its prompt, no strip.
     state.update(cx, |s, cx| {
-        s.repair_vault_package(cx);
-        // Synchronous: the vault never leaves the state.
-        assert!(s.vault.is_some() && s.busy.is_none());
-        assert!(s.save_blocked().is_none() && s.sync.backups_error.is_none());
-        assert!(!s.sync.backups_unsafe);
-        let listed = s.sync.backups.iter().find(|b| b.path == copies[0]);
-        let listed = listed.expect("listed with the package's backups");
-        assert!(listed.validated && listed.kind == vault_sync::BackupKind::Unsaved);
-        assert!(s.listed_and_validated(&copies[0]), "Open and Restore apply");
-    });
-
-    // Planted again after the list loaded: restoring the copy is refused, strip and toast.
-    if planted.is_dir() {
-        std::fs::remove_dir_all(&planted).unwrap();
-    }
-    std::fs::write(&planted, b"x").unwrap();
-    state.update(cx, |s, cx| {
-        s.request_restore(copies[0].clone(), cx);
-        s.confirm_restore(cx);
+        assert!(s.sync.restore.as_ref().is_some_and(|r| r.asking_password));
         s.restore_backup(SecretString::new(PW.into()), cx);
     });
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
+        let error = s.sync.restore.as_ref().and_then(|r| r.error.clone());
         assert_eq!(
-            s.toast.as_ref().map(|t| t.message.as_ref()),
-            Some(REPAIR_FIRST)
+            error.as_deref(),
+            Some(sync::LOCAL_BACKUPS_UNUSABLE),
+            "the prompt shows why"
         );
-        assert_eq!(REPAIR_FIRST, "Repair the vault package first.");
-        assert!(s.save_blocked().is_some_and(|n| n.offers_repair));
-        assert!(s.sync.restore.is_none());
-    });
-
-    // Review note 8: the refusal set `save_failing`; the next save that works (none is due
-    // a snapshot, so `backups/` is not touched) clears the strip.
-    state.update(cx, |s, cx| {
-        let vault = s.vault.as_mut().unwrap();
-        let device = vault.device_id();
-        vault
-            .edit(|v| v.insert(Item::new("Later", device, 2), 2))
-            .unwrap();
-        let result = vault.save();
-        s.autosave_finished(result, cx);
-        assert!(s.save_blocked().is_none() && !s.sync.save_failing);
+        assert!(
+            s.toast
+                .as_ref()
+                .is_none_or(|t| t.message.as_ref() != REPAIR_FIRST)
+        );
+        assert!(s.save_blocked().is_none());
     });
 }
 
@@ -2049,7 +1999,9 @@ fn truncated_backups_listing_is_flagged(cx: &mut TestAppContext) {
     });
     // No FSEvents traffic for 10,001 creates: the watcher is not needed here.
     state.update(cx, |s, _| s.vault.as_mut().unwrap().stop_watching());
-    let backups = path.join("backups");
+    let backups = state.read_with(cx, |s, _| {
+        s.vault.as_ref().unwrap().backups_vault_dir().unwrap()
+    });
     std::fs::create_dir_all(&backups).unwrap();
     for n in 0..10_001 {
         std::fs::write(
@@ -2064,41 +2016,18 @@ fn truncated_backups_listing_is_flagged(cx: &mut TestAppContext) {
     });
 }
 
-/// L-34: a kept copy whose local twin could not be written is the danger toast.
-#[test]
-fn lock_toast_when_the_local_copy_was_missed() {
-    assert_eq!(
-        LOCK_LOCAL_MISSED,
-        "Unsaved changes were kept only inside the vault folder; the copy on this Mac could \
-         not be written."
-    );
-    let kept = |missed| VaultLock {
-        outcome: LockOutcome::Snapshotted(PathBuf::from("/v/t.vault/backups/u.vault.bin")),
-        local_missed: missed,
-    };
-    let t = vault_lock_toast(None, &kept(true), Some(Path::new("/support/unsaved"))).unwrap();
-    assert_eq!((t.message.as_ref(), t.danger), (LOCK_LOCAL_MISSED, true));
-    let t = vault_lock_toast(Some("disk full"), &kept(true), None).unwrap();
-    assert_eq!(
-        t.message.as_ref(),
-        format!("Could not save before locking (disk full). {LOCK_LOCAL_MISSED}")
-    );
-    let t = vault_lock_toast(None, &kept(false), None).unwrap();
-    assert_eq!((t.message.as_ref(), t.danger), (LOCK_KEPT, false));
-}
-
-/// L-34 end to end: a save refused by a newer-version file, the local fallback folder not
-/// writable: the lock reads the flag from the handle and shows the danger toast.
+/// A save refused by a newer-version file and this Mac's backups folder not writable: the
+/// edits are lost, and the lock says so (danger), never that they were kept.
 #[gpui::test]
 fn lock_with_an_unwritable_local_folder_warns(cx: &mut TestAppContext) {
     use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let fallback = tempfile::tempdir().unwrap();
-    let base = fallback.path().join("unsaved");
+    let local = tempfile::tempdir().unwrap();
+    let base = local.path().join("backups");
     std::fs::create_dir(&base).unwrap();
     let path = create(dir.path()).path().to_owned();
     let state = new_state(cx);
-    state.update(cx, |s, _| s.set_unsaved_dir(base.clone()));
+    state.update(cx, |s, _| s.set_local_dir(local.path().to_owned()));
     open_and_unlock(&state, &path, cx);
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
     // The file on disk now claims a newer format: every save is refused.
@@ -2115,11 +2044,7 @@ fn lock_with_an_unwritable_local_folder_warns(cx: &mut TestAppContext) {
         s.lock(cx);
         let toast = s.toast.as_ref().expect("a lock toast");
         assert!(toast.danger, "{}", toast.message);
-        assert!(
-            toast.message.ends_with(LOCK_LOCAL_MISSED),
-            "{}",
-            toast.message
-        );
+        assert_eq!(toast.message.as_ref(), LOCK_LOST);
     });
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

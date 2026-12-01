@@ -791,6 +791,7 @@ fn tr16_cli_rm_keeps_content() {
         let mut c = std::process::Command::new(&bin);
         c.arg("--vault")
             .arg(&pkg)
+            .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(&pkg))
             .args(["--password-env", "QA_MPW"]);
         // `--kdf-test-params` is gated behind VAULT_DEV_KDF=1 (security review 2026-11-26 L-20).
         c.args(args)

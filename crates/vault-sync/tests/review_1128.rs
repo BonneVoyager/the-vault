@@ -30,7 +30,7 @@ fn pw() -> SecretString {
 fn setup() -> (TempDir, PathBuf, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.vault");
-    let v = SyncedVault::create(
+    let mut v = SyncedVault::create(
         &path,
         &pw(),
         KdfParams::for_tests(),
@@ -38,7 +38,24 @@ fn setup() -> (TempDir, PathBuf, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(local_root(&path)));
     (dir, path, v)
+}
+
+/// The local backups root for the package at `path`: `<its parent>/local`.
+fn local_root(path: &Path) -> PathBuf {
+    path.parent().unwrap().join("local")
+}
+
+/// This vault's local backups folder `<root>/<vault id>` (created if missing), read from the
+/// package's `vault.bin` header.
+fn backups_of(path: &Path) -> PathBuf {
+    let id = LockedVault::parse(&fs::read(bin(path)).unwrap())
+        .unwrap()
+        .vault_id();
+    let dir = local_root(path).join(id.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 fn insert_at(v: &mut SyncedVault, title: &str, at: u64) -> Uuid {
@@ -90,14 +107,14 @@ fn setup_at(created_at: u64) -> (TempDir, PathBuf, SyncedVault) {
         UnlockedVault::create_with_created_at(&pw(), KdfParams::for_tests(), DEV, created_at);
     fs::write(bin(&path), vault.serialize()).unwrap();
     let mut v = SyncedVault::open(&path, DEV, Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(local_root(&path)));
     v.unlock(&pw()).unwrap();
     (dir, path, v)
 }
 
-/// `backups/test-<stamp of secs>.vault.bin`.
+/// `<local backups folder>/test-<stamp of secs>.vault.bin`.
 fn snap(path: &Path, secs: u64) -> PathBuf {
-    path.join("backups")
-        .join(format!("test-{}.vault.bin", stamp(secs)))
+    backups_of(path).join(format!("test-{}.vault.bin", stamp(secs)))
 }
 
 /// Copy the current `vault.bin` to `to`.
@@ -285,7 +302,7 @@ fn l30_pre_restore_snapshots_with_more_items_are_kept_and_bounded() {
     let all = [&one, &two, &pre, &post, &seven_a, &seven_b];
     let first: Vec<bool> = all.iter().map(|p| p.exists()).collect();
     assert_eq!(first, [false, true, true, true, false, true]);
-    let backups = || fs::read_dir(path.join("backups")).unwrap().count();
+    let backups = || fs::read_dir(backups_of(&path)).unwrap().count();
     let count = backups();
     v.backup_now().unwrap();
     let second: Vec<bool> = all.iter().map(|p| p.exists()).collect();
@@ -314,7 +331,7 @@ fn l27_oversized_header_does_not_snapshot_every_save() {
         insert_at(&mut v, &format!("item {n}"), NOW + n);
         v.save().unwrap();
     }
-    let snapshots = fs::read_dir(path.join("backups")).unwrap().count();
+    let snapshots = fs::read_dir(backups_of(&path)).unwrap().count();
     assert_eq!(snapshots, 1);
     // The listing counts it as ours for this session.
     assert!(v.backups().unwrap()[0].validated);
@@ -326,7 +343,7 @@ fn l27_oversized_header_does_not_snapshot_every_save() {
     assert!(!v.backups().unwrap().iter().any(|i| i.validated));
     insert_at(&mut v, "after", NOW + 10);
     v.save().unwrap();
-    assert_eq!(fs::read_dir(path.join("backups")).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(backups_of(&path)).unwrap().count(), 2);
 }
 
 // ---- L-31 ----
@@ -361,6 +378,7 @@ fn l31_evicted_quarantined_copy_stays_and_is_not_downloaded() {
     let path = dir.path().join("test.vault");
     let mut v =
         SyncedVault::create(&path, &pw(), KdfParams::for_tests(), DEV, hooks.clone()).unwrap();
+    v.set_backups_dir(Some(local_root(&path)));
     let item = insert_at(&mut v, "mail", NOW);
     let x = v
         .add_attachment(item, "file.bin", &b"payload"[..], 7, NOW + 1)
@@ -436,6 +454,7 @@ fn l31_quarantine_restore_authenticates_and_referenced_copies_never_expire() {
 
     // App restart on the rolled-back file: cleanup quarantines the real blob next to the junk.
     let mut v = SyncedVault::open(&path, DEV, Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(local_root(&path)));
     v.set_prune_clock_offset_for_tests(2 * DAY);
     v.unlock(&pw()).unwrap();
     assert!(real.exists() && !in_place.exists());

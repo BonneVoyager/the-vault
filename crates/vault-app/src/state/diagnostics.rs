@@ -278,6 +278,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         vault.backup_now().unwrap();
         let backups = vault.backups().unwrap().len();
 

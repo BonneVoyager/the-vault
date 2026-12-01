@@ -153,8 +153,8 @@ conflict_shape() { # conflict_shape sibling|inpackage|sibling-n|inpackage-n
     sibling | sibling-n) [ "$(ls "$LAB/B")" = main.vault ] || fail "sibling copy still in place after sync: $(ls "$LAB/B" | tr '\n' '|')" ;;
     *) ls "$LAB/B/main.vault" | grep -E '^vault .*\.bin$' >/dev/null && fail "in-package copy still in place after sync" ;;
   esac
-  n="$(ls "$LAB/B/main.vault/backups" 2>/dev/null | grep -c '^conflict-')"
-  [ "$n" -ge 1 ] || fail "conflict copy was not moved to backups/"
+  # Conflicted copies are deleted after the merge; nothing is kept inside the package.
+  [ -e "$LAB/B/main.vault/backups" ] && fail "backups/ was created inside the package: $(ls "$LAB/B/main.vault/backups" | tr '\n' '|')"
   expect_eq "$(titles B)" "Item OnlyA OnlyB " "B items after absorbing"
   expect_eq "$(fval B Item notes)" fromA "B notes"
   converged A B "after $shape conflict"

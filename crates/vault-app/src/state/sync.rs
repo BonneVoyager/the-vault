@@ -17,9 +17,7 @@ use std::time::SystemTime;
 
 use gpui::{Context, SharedString};
 use vault_core::{Item, SecretString};
-use vault_sync::{
-    BackupInfo, BackupState, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault,
-};
+use vault_sync::{BackupInfo, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault};
 
 use super::local::{self, LocalSession};
 use super::{
@@ -56,15 +54,10 @@ pub struct SyncUi {
     /// The prompt is for a key rotated elsewhere (`KeyRotatedOnDisk`): its own wording, and
     /// the Merged after re-verifying says the new key is in use.
     pub key_rotated: bool,
-    /// Newest first, as `SyncedVault::backups` returns them.
+    /// Newest first, as `SyncedVault::backups` returns them, validated entries only (an
+    /// unvalidated file in this Mac's own folder is not shown, owner decision 2026-12-01).
     pub backups: Vec<BackupInfo>,
-    /// `SyncedVault::backup_state` of each unvalidated entry of `backups` (I-19), by path,
-    /// taken when the list is refreshed (one provider query per entry), never per frame.
-    pub backup_states: std::collections::HashMap<PathBuf, BackupState>,
     pub backups_error: Option<SharedString>,
-    /// The list was refused with `UnsafePackageDir` (L-05): `backups_error` holds
-    /// [`BACKUPS_NEED_REPAIR`], shown muted rather than as an error.
-    pub backups_unsafe: bool,
     /// The last listing stopped at vault-sync's 10,000-entry cap (L-32): the muted
     /// [`BACKUPS_TRUNCATED`] line shows under the list.
     pub backups_truncated: bool,
@@ -175,12 +168,11 @@ impl AppState {
     /// Starts the watcher and applies the backup settings to a freshly installed vault.
     pub(super) fn attach_vault(&mut self) {
         self.apply_backup_settings();
+        // This Mac's backups folder for this session, if it is claimed yet (L-39).
+        self.apply_backups_root();
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        // L-05: Unsaved copies go here while the package's `backups` is unusable. Nothing
-        // is written there before an unlock, which re-points it (L-39, `claim_local`).
-        vault.set_fallback_dir(self.unsaved_dir.clone());
         if let Err(e) = vault.start_watching() {
             // Not fatal: the vault still works, it just won't see other devices' changes.
             eprintln!("vault: file watcher failed: {e}");
@@ -578,23 +570,17 @@ impl AppState {
     }
 
     /// `ConflictAbsorbed` / `WaitingForBlobs`: the copy's items are already in the open
-    /// vault. Refresh, autosave and re-check the slot either way; toast (file name only,
-    /// with `suffix`) only when this merge changed something (owner decision 2026-11-30).
-    fn conflict_merged(
-        &mut self,
-        path: &Path,
-        changed: bool,
-        suffix: &str,
-        cx: &mut Context<Self>,
-    ) {
+    /// vault. Refresh, autosave and re-check the slot either way; toast [`VAULT_UPDATED`],
+    /// as for `Merged`, only when this merge changed something (owner decisions
+    /// 2026-11-30, 2026-12-01: no file name, no word for the copy).
+    fn conflict_merged(&mut self, changed: bool, cx: &mut Context<Self>) {
         self.vault_changed();
         self.refresh_backups();
         if !self.locked && self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
             self.schedule_autosave(cx);
         }
         if changed {
-            let name = disk_name(path);
-            self.show_toast(format!("Merged a conflicted copy ({name}){suffix}"), cx);
+            self.show_toast(VAULT_UPDATED, cx);
         }
         if self.recheck_touch_slot() {
             self.show_toast(super::touch_id::SLOT_GONE, cx);
@@ -613,7 +599,7 @@ impl AppState {
                 if std::mem::take(&mut self.sync.key_rotated) {
                     self.show_toast(KEY_ROTATED_RESOLVED, cx);
                 } else if report.changed() {
-                    self.show_toast("Vault updated from another device", cx);
+                    self.show_toast(VAULT_UPDATED, cx);
                 }
                 if self.recheck_touch_slot() {
                     self.show_toast(super::touch_id::SLOT_GONE, cx);
@@ -639,8 +625,8 @@ impl AppState {
             }
             // vault-sync re-reads the file at the next unlock.
             SyncEvent::ChangedWhileLocked => {}
-            SyncEvent::ConflictAbsorbed { path, report } => {
-                self.conflict_merged(&path, report.changed(), "", cx);
+            SyncEvent::ConflictAbsorbed { report, .. } => {
+                self.conflict_merged(report.changed(), cx);
             }
             // 03 §6 step 4: merged, but the copy stays put until its blobs download;
             // `ConflictAbsorbed` follows once they do.
@@ -651,14 +637,7 @@ impl AppState {
             SyncEvent::UnreadableConflict(path) => {
                 self.show_toast(unreadable_conflict_message(&path), cx);
             }
-            SyncEvent::WaitingForBlobs { path, report } => {
-                self.conflict_merged(
-                    &path,
-                    report.changed(),
-                    "; waiting for its attachments to download",
-                    cx,
-                );
-            }
+            SyncEvent::WaitingForBlobs { report, .. } => self.conflict_merged(report.changed(), cx),
             SyncEvent::CorruptOnDisk => {
                 self.sync.corrupt = true;
                 if !self.locked {
@@ -714,10 +693,8 @@ impl AppState {
                     self.sync.key_rotated = event == SyncEvent::KeyRotatedOnDisk;
                 }
             }
-            // L-05, owner decision B: a snapshot refused by a planted `backups` entry is
-            // what the Repair strip explains. A save that needs a snapshot succeeds and
-            // clears the strip first, so re-read the list, which raises it again (and sets
-            // `backups_unsafe`); no toast.
+            // This Mac's `<vault id>` backups folder is a symlink: every save would retry
+            // and fail the same way, so no toast; the backups list shows the error.
             SyncEvent::BackupFailed {
                 unsafe_dir: true, ..
             } => self.refresh_backups(),
@@ -728,8 +705,9 @@ impl AppState {
     }
 
     /// [`SyncEvent::Error`] (errors without a typed event: watcher failures, merge
-    /// write-backs) and a [`SyncEvent::BackupFailed`] not caused by L-05. While the save-blocked strip is up, the status line keeps its text (the two always
-    /// agree); the error still toasts (05 §2.2).
+    /// write-backs) and a [`SyncEvent::BackupFailed`] other than an unsafe folder. While
+    /// the save-blocked strip is up, the status line keeps its text (the two always agree);
+    /// the error still toasts (05 §2.2).
     fn sync_error(&mut self, message: String, cx: &mut Context<Self>) {
         // Free text that can name attacker-chosen files, shown even on the unlock screen.
         let message = error_text(&message);
@@ -769,6 +747,11 @@ impl AppState {
         let Some(mut vault) = self.vault.take() else {
             return;
         };
+        // The file on disk may be another file with this vault id: its save on the thread
+        // takes no snapshot until the new key is judged (L-39); every arm below decides the
+        // root before it locks.
+        super::local_backups::unclaimed(&mut vault);
+        let (id, prev) = (self.vault_id, self.local);
         self.sync.key_mismatch_error = None;
         self.run_bg(
             Busy::Reverifying,
@@ -791,24 +774,38 @@ impl AppState {
                 };
                 (vault, result, saved, on_disk)
             },
-            |this, (mut vault, result, saved, on_disk), outcome| match (outcome, result) {
+            move |this, (mut vault, result, saved, on_disk), outcome| match (outcome, result) {
                 (Outcome::Closed, _) => {
                     let save_error = saved.and_then(Result::err).map(error_text);
                     if let Some(e) = &save_error {
                         eprintln!("vault: could not save after re-entering the password: {e}");
                     }
+                    // No longer the open vault: judged without writing settings; unknown
+                    // goes to the separate folder, never the owner's.
+                    let foreign = match (id, super::local_of(&vault)) {
+                        (Some(id), Some(mine)) => this.judged_foreign(id, mine, prev),
+                        _ => true,
+                    };
+                    vault.set_backups_dir(this.backups_root_for(foreign));
                     let lock = super::lock_vault(&mut vault);
                     this.report_lock(save_error.as_deref(), &lock);
                 }
                 (Outcome::Locked, result) => {
-                    // The key this session now holds, maybe rotated elsewhere (L-39).
-                    if result.is_ok() {
-                        this.claim_local(super::local_of(&vault), true);
+                    this.vault = Some(vault);
+                    // The key this session now holds, maybe rotated elsewhere (L-39);
+                    // claimed (or the old root put back) before the lock keeps edits.
+                    match result {
+                        Ok(()) => {
+                            let session = this.vault.as_ref().and_then(super::local_of);
+                            this.claim_local(session, true);
+                        }
+                        Err(_) => this.apply_backups_root(),
                     }
                     let save_error = saved.and_then(|r| this.record_save(r));
-                    let lock = super::lock_vault(&mut vault);
-                    this.vault = Some(vault);
-                    this.report_lock(save_error.as_deref(), &lock);
+                    if let Some(vault) = this.vault.as_mut() {
+                        let lock = super::lock_vault(vault);
+                        this.report_lock(save_error.as_deref(), &lock);
+                    }
                 }
                 (Outcome::Fresh, Ok(())) => {
                     let session = super::local_of(&vault);
@@ -824,6 +821,8 @@ impl AppState {
                 }
                 (Outcome::Fresh, Err(e)) => {
                     this.vault = Some(vault);
+                    // Still the session it was: its root back.
+                    this.apply_backups_root();
                     this.sync.key_mismatch_error =
                         Some(this.unlock_error_message(&e, on_disk).into());
                 }
@@ -835,36 +834,24 @@ impl AppState {
     pub fn refresh_backups(&mut self) {
         // Rows may have moved under the pointer: an armed "Delete this backup?" goes (I-21).
         self.sync.delete_confirm = None;
-        self.sync.backups_unsafe = false;
         self.sync.backups_truncated = false;
         let Some(vault) = self.vault.as_ref() else {
             self.sync.backups.clear();
             self.sync.backups_error = None;
             return;
         };
-        self.sync.backup_states.clear();
         match vault.backups() {
             Ok(list) => {
-                self.sync.backup_states = list
-                    .iter()
-                    .filter(|b| !b.validated)
-                    .map(|b| (b.path.clone(), vault.backup_state(b)))
-                    .collect();
-                self.sync.backups = list;
+                self.sync.backups = list.into_iter().filter(|b| b.validated).collect();
                 self.sync.backups_error = None;
                 self.sync.backups_truncated = vault.backups_truncated();
             }
-            // L-05: a planted `backups` hides every copy until Repair; the strip offers it,
-            // the list says why in plain words (owner decision B).
-            Err(SyncError::UnsafePackageDir(path)) => {
-                self.raise_unsafe_package_dir(&path);
-                self.sync.backups.clear();
-                self.sync.backups_error = Some(BACKUPS_NEED_REPAIR.into());
-                self.sync.backups_unsafe = true;
-            }
+            // E.g. `UnsafePackageDir` for a symlinked `<vault id>` folder on this Mac, which
+            // Repair (a package tool) cannot fix: one plain sentence, no path, no strip.
             Err(e) => {
+                eprintln!("vault: could not list backups: {}", error_text(&e));
                 self.sync.backups.clear();
-                self.sync.backups_error = Some(error_text(&e).into());
+                self.sync.backups_error = Some(LOCAL_BACKUPS_UNUSABLE.into());
             }
         }
     }
@@ -879,6 +866,7 @@ impl AppState {
                 let name = disk_name(&path);
                 self.show_toast(format!("Backed up to {name}"), cx);
             }
+            Err(SyncError::UnsafePackageDir(_)) => self.show_toast(LOCAL_BACKUPS_UNUSABLE, cx),
             Err(e) => self.show_toast(format!("Backup failed: {}", error_text(&e)), cx),
         }
         self.refresh_backups();
@@ -984,12 +972,21 @@ impl AppState {
                     this.vault = Some(vault);
                     this.restored(&backup);
                 }
-                // L-05: a planted `backups` entry refuses every restore until repaired.
-                (Outcome::Fresh, Err(SyncError::UnsafePackageDir(path))) => {
+                // L-05: a planted package entry refuses every restore until repaired. This
+                // Mac's own backups folder is not the package's: the prompt shows its error.
+                (Outcome::Fresh, Err(SyncError::UnsafePackageDir(path)))
+                    if !this.local_dir.as_ref().is_some_and(|d| path.starts_with(d)) =>
+                {
                     this.vault = Some(vault);
                     this.sync.restore = None;
                     this.raise_unsafe_package_dir(&path);
                     this.set_toast(Toast::window(REPAIR_FIRST));
+                }
+                (Outcome::Fresh, Err(SyncError::UnsafePackageDir(_))) => {
+                    this.vault = Some(vault);
+                    if let Some(r) = this.sync.restore.as_mut() {
+                        r.error = Some(LOCAL_BACKUPS_UNUSABLE.into());
+                    }
                 }
                 (Outcome::Fresh, Err(e)) => {
                     this.vault = Some(vault);
@@ -1009,7 +1006,8 @@ impl AppState {
     /// The trash button on a backup row: show the row's inline confirm. Works while
     /// locked (deleting a file needs no key); waits while the vault is in a task.
     pub fn request_delete_backup(&mut self, backup: PathBuf, cx: &mut Context<Self>) {
-        if self.busy.is_some() || self.vault.is_none() {
+        // Only a row of the list, like Open and Restore (L-04).
+        if self.busy.is_some() || self.vault.is_none() || !self.listed_and_validated(&backup) {
             return;
         }
         self.sync.restore = None;
@@ -1024,10 +1022,9 @@ impl AppState {
         }
     }
 
-    /// "Delete" in the confirm: removes the snapshot file or conflict package (03 §8).
-    /// No undo. Runs on the main thread with the vault in place: an unlink or a small
-    /// recursive remove, after vault-sync re-lists the directory (header reads only, no
-    /// download, no lock). Taking the vault into a task would blank the list and detail
+    /// "Delete" in the confirm: removes the backup file from this Mac's folder (03 §8).
+    /// No undo. Runs on the main thread with the vault in place: an unlink, after
+    /// vault-sync re-lists the folder (header reads only, no lock). Taking the vault into a task would blank the list and detail
     /// while it ran.
     pub fn confirm_delete_backup(&mut self, cx: &mut Context<Self>) {
         // Delete sits where the trash button was: the second click of a double-click, or
@@ -1118,7 +1115,7 @@ impl AppState {
 /// Longest disk-derived file name shown in a toast or title, in characters.
 pub const DISK_NAME_MAX: usize = 60;
 
-/// A file name from disk (conflict copy, backup, export target) made safe for a toast or a
+/// A file name from disk (backup, export target) made safe for a toast or a
 /// window title: the final path component only, never the full path, with control, bidi
 /// and invisible format characters replaced and cut to [`DISK_NAME_MAX`] (security review
 /// 2026-11-26 L-11). Every disk-derived name in UI text goes through this.
@@ -1266,9 +1263,12 @@ pub fn unsafe_package_dir_message(path: &Path) -> String {
     )
 }
 
-/// The Settings backups list while `backups` is a planted non-folder (L-05, owner
-/// decision B): muted, instead of the raw `UnsafePackageDir` text.
-pub const BACKUPS_NEED_REPAIR: &str = "Backups are unavailable until the package is repaired.";
+/// The Settings backups list (and a restore or Back up now refused for the same reason)
+/// when this Mac's backups folder cannot be listed or is a symlink.
+pub const LOCAL_BACKUPS_UNUSABLE: &str = "The backups folder on this Mac cannot be used.";
+
+/// Toast when another device's changes came in: a merge, or a merged conflicted copy.
+pub const VAULT_UPDATED: &str = "Vault updated from another device";
 
 /// Toast when Repair found nothing to move.
 pub const NOTHING_TO_REPAIR: &str = "Nothing to repair.";
@@ -1962,7 +1962,7 @@ mod tests {
         let bytes = cap + 5 * 1024 * 1024 + 1;
         let outcome = vault_sync::LockOutcome::Unpreserved(SyncError::VaultTooLarge { bytes, cap });
         let save_error = vault_too_large_message(bytes, cap);
-        let toast = super::super::lock_toast(Some(&save_error), &outcome, None).unwrap();
+        let toast = super::super::lock_toast(Some(&save_error), &outcome).unwrap();
         assert!(toast.danger);
         assert_eq!(
             toast.message.as_ref(),
@@ -1973,7 +1973,7 @@ mod tests {
         );
         // Any other unpreserved lock keeps the generic text.
         let other = vault_sync::LockOutcome::Unpreserved(SyncError::Locked);
-        let toast = super::super::lock_toast(None, &other, None).unwrap();
+        let toast = super::super::lock_toast(None, &other).unwrap();
         assert_eq!(toast.message.as_ref(), super::super::LOCK_LOST);
     }
 
@@ -2049,8 +2049,10 @@ mod tests {
         }
     }
 
+    /// Owner decision 2026-12-01: a merged conflicted copy toasts like any merge, with no
+    /// file name and no word for the copy.
     #[gpui::test]
-    fn waiting_for_blobs_refreshes_and_toasts_the_file_name_only(cx: &mut TestAppContext) {
+    fn waiting_for_blobs_refreshes_and_toasts_vault_updated(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, id) = two_devices(dir.path(), cx);
         let path = dir.path().join("t (conflict).vault");
@@ -2072,18 +2074,15 @@ mod tests {
             assert_eq!(s.counts.favorites, favorites + 1, "listing refreshed");
             assert!(s.autosave_pending);
             let message = s.toast.as_ref().unwrap().message.to_string();
-            assert_eq!(
-                message,
-                "Merged a conflicted copy (t (conflict).vault); \
-                 waiting for its attachments to download"
-            );
-            assert!(!message.contains(&dir.path().display().to_string()));
+            assert_eq!(message, "Vault updated from another device");
+            assert_eq!(message, VAULT_UPDATED);
         });
     }
 
     /// Owner decision 2026-11-30: a conflicted copy whose merge changed nothing gets no
     /// toast, but every other effect (listing refresh, backups reload, autosave, status
-    /// label) still happens; a changed merge toasts as before. Both events.
+    /// label) still happens; a changed merge toasts "Vault updated from another device"
+    /// (2026-12-01). Both events.
     #[gpui::test]
     fn unchanged_conflict_merge_refreshes_without_a_toast(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -2094,13 +2093,12 @@ mod tests {
             (
                 |path, report| SyncEvent::ConflictAbsorbed { path, report },
                 "conflict absorbed",
-                "Merged a conflicted copy (t (conflict).vault)",
+                VAULT_UPDATED,
             ),
             (
                 |path, report| SyncEvent::WaitingForBlobs { path, report },
                 "waiting for attachments",
-                "Merged a conflicted copy (t (conflict).vault); \
-                 waiting for its attachments to download",
+                VAULT_UPDATED,
             ),
         ];
         state.update(cx, |s, cx| {
@@ -2119,7 +2117,7 @@ mod tests {
                     s.autosave_pending = false;
                     s.toast = None;
                     s.sync.last_event = None;
-                    s.sync.backups_unsafe = true;
+                    s.sync.backups_error = Some("stale".into());
                     let report = if changed {
                         added_one()
                     } else {
@@ -2133,7 +2131,7 @@ mod tests {
                     };
                     assert_eq!(s.counts.favorites, expected, "listing refreshed");
                     assert!(s.autosave_pending, "autosave scheduled");
-                    assert!(!s.sync.backups_unsafe, "backups reloaded");
+                    assert!(s.sync.backups_error.is_none(), "backups reloaded");
                     assert_eq!(s.sync.last_event.as_ref().unwrap().0, label);
                     let message = s.toast.as_ref().map(|t| t.message.to_string());
                     assert_eq!(message.as_deref(), changed.then_some(toast), "{label}");
@@ -2153,38 +2151,17 @@ mod tests {
         let path = dir.path().join(hostile);
         let unsafe_char = |c: char| c.is_control() || ('\u{202a}'..='\u{202e}').contains(&c);
         state.update(cx, |s, cx| {
-            for (event, expected) in [
-                (
-                    SyncEvent::ConflictAbsorbed {
-                        path: path.clone(),
-                        report: added_one(),
-                    },
-                    format!("Merged a conflicted copy ({clean})"),
-                ),
-                (
-                    SyncEvent::WaitingForBlobs {
-                        path: path.clone(),
-                        report: added_one(),
-                    },
-                    format!(
-                        "Merged a conflicted copy ({clean}); \
-                         waiting for its attachments to download"
-                    ),
-                ),
-                (
-                    SyncEvent::UnreadableConflict(path.clone()),
-                    format!(
-                        "Could not read the conflict copy \u{201c}{clean}\u{201d}. \
-                         It was left in place."
-                    ),
-                ),
-            ] {
-                s.toast = None;
-                s.handle_sync_event(event, cx);
-                let message = s.toast.as_ref().unwrap().message.to_string();
-                assert_eq!(message, expected);
-                assert!(!message.chars().any(unsafe_char), "{message:?}");
-            }
+            s.toast = None;
+            s.handle_sync_event(SyncEvent::UnreadableConflict(path.clone()), cx);
+            let message = s.toast.as_ref().unwrap().message.to_string();
+            assert_eq!(
+                message,
+                format!(
+                    "Could not read the conflict copy \u{201c}{clean}\u{201d}. \
+                     It was left in place."
+                )
+            );
+            assert!(!message.chars().any(unsafe_char), "{message:?}");
             s.restored(&path);
             let message = s.toast.as_ref().unwrap().message.to_string();
             assert_eq!(message, format!("Restored from {clean}"));
@@ -2394,8 +2371,8 @@ mod tests {
         });
     }
 
-    /// Takes a snapshot and returns its path, plus a conflict package of the same vault.
-    fn backups_with_conflict(
+    /// Takes a snapshot and returns its path, plus an Unsaved copy of the same vault.
+    fn backups_with_unsaved(
         state: &Entity<AppState>,
         cx: &mut TestAppContext,
     ) -> (PathBuf, PathBuf) {
@@ -2403,14 +2380,13 @@ mod tests {
         let snapshot = state.read_with(cx, |s, _| s.sync.backups[0].path.clone());
         let file = text::file_name(&snapshot);
         let stamp = &file["t-".len().."t-".len() + 20];
-        let conflict = snapshot
+        let unsaved = snapshot
             .parent()
             .unwrap()
-            .join(format!("conflict-{stamp}-t (conflicted copy).vault"));
-        fs::create_dir(&conflict).unwrap();
-        fs::copy(&snapshot, conflict.join("vault.bin")).unwrap();
+            .join(format!("t-{stamp}-unsaved.vault.bin"));
+        fs::copy(&snapshot, &unsaved).unwrap();
         state.update(cx, |s, _| s.refresh_backups());
-        (snapshot, conflict)
+        (snapshot, unsaved)
     }
 
     fn listed(state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext) -> bool {
@@ -2418,12 +2394,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn delete_backup_removes_the_row_and_the_file_or_package(cx: &mut TestAppContext) {
+    fn delete_backup_removes_the_row_and_the_file(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, conflict) = backups_with_conflict(&state, cx);
-        assert!(listed(&state, &conflict, cx), "conflict package listed");
-        for path in [&snapshot, &conflict] {
+        let (snapshot, unsaved) = backups_with_unsaved(&state, cx);
+        assert!(listed(&state, &unsaved, cx), "Unsaved copy listed");
+        for path in [&snapshot, &unsaved] {
             state.update(cx, |s, cx| {
                 s.toast = None;
                 s.request_delete_backup(path.clone(), cx);
@@ -2447,7 +2423,7 @@ mod tests {
     fn backup_delete_confirm_is_guarded_and_never_left_armed(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
         let wait = |d: Duration, cx: &mut TestAppContext| {
             cx.executor().advance_clock(d);
             cx.run_until_parked();
@@ -2503,7 +2479,7 @@ mod tests {
     fn restore_replace_is_guarded(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
         let asking = |s: &AppState| s.sync.restore.as_ref().map(|r| r.asking_password);
         state.update(cx, |s, cx| {
             s.confirm_guard = super::super::CONFIRM_GUARD;
@@ -2529,7 +2505,7 @@ mod tests {
     fn cancel_keeps_the_backup(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
         state.update(cx, |s, cx| {
             s.request_delete_backup(snapshot.clone(), cx);
             s.cancel_delete_backup(cx);
@@ -2545,32 +2521,63 @@ mod tests {
 
     #[gpui::test]
     fn delete_failure_toasts_without_the_path(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        // vault-sync refuses anything outside backups/.
-        let outside = dir.path().join("t-elsewhere.vault.bin");
-        fs::write(&outside, b"x").unwrap();
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
+        // A listed backup whose folder refuses the unlink.
+        let folder = snapshot.parent().unwrap().to_owned();
+        let mode = |m| fs::set_permissions(&folder, fs::Permissions::from_mode(m)).unwrap();
+        mode(0o500);
         state.update(cx, |s, cx| {
             s.toast = None;
-            s.request_delete_backup(outside.clone(), cx);
+            s.request_delete_backup(snapshot.clone(), cx);
             s.confirm_delete_backup(cx);
         });
+        mode(0o700);
         let message = state.read_with(cx, |s, _| s.toast.as_ref().unwrap().message.to_string());
         assert!(
             message.starts_with("Could not delete backup: "),
             "{message}"
         );
-        let dir_text = dir.path().display().to_string();
+        let dir_text = folder.display().to_string();
         assert!(!message.contains(&dir_text), "path leaked: {message}");
-        assert!(outside.exists());
+        assert!(snapshot.exists());
         state.read_with(cx, |s, _| assert!(s.vault.is_some() && s.busy.is_none()));
+    }
+
+    /// Delete, like Open and Restore, takes only a row of the list: a path outside it or a
+    /// file vault-sync did not validate is never offered the confirm or deleted (L-04).
+    #[gpui::test]
+    fn delete_refuses_an_unlisted_path(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
+        let outside = dir.path().join("t-elsewhere.vault.bin");
+        fs::write(&outside, b"x").unwrap();
+        let unvalidated = snapshot
+            .parent()
+            .unwrap()
+            .join("t-2020-01-01T00-00-00Z.vault.bin");
+        fs::write(&unvalidated, b"not a vault").unwrap();
+        state.update(cx, |s, cx| {
+            s.refresh_backups();
+            for path in [&outside, &unvalidated] {
+                s.toast = None;
+                s.request_delete_backup(path.clone(), cx);
+                assert!(s.sync.delete_confirm.is_none(), "{path:?}");
+                s.confirm_delete_backup(cx);
+                assert!(s.toast.is_none());
+            }
+        });
+        assert!(outside.exists() && unvalidated.exists());
     }
 
     #[gpui::test]
     fn delete_while_locked_removes_the_backup(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
         state.update(cx, |s, cx| {
             s.lock(cx);
             s.toast = None;
@@ -2592,7 +2599,7 @@ mod tests {
     fn backup_deleted_event_refreshes_the_list(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
-        let (snapshot, _) = backups_with_conflict(&state, cx);
+        let (snapshot, _) = backups_with_unsaved(&state, cx);
         fs::remove_file(&snapshot).unwrap();
         assert!(listed(&state, &snapshot, cx), "stale until the event");
         state.update(cx, |s, cx| {

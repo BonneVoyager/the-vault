@@ -7,6 +7,7 @@ use spec_checks::*;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use vault_sync::SyncError;
 
 const DAY: u64 = 86_400;
 
@@ -102,19 +103,14 @@ fn opens_with(p: &Path, title: &str) -> bool {
         .is_some_and(|v| v.items().any(|i| i.title == title))
 }
 
-/// 03 §4 L-05: "When the Unsaved write at lock fails for any reason (a planted plain file ...
-/// named `backups` ...), the sealed copy is written instead to
-/// `<dir>/<vault_id>/<name>-<stamp>-unsaved.vault.bin` (folders 0700, ..., file 0600),
-/// `BackupTaken` is emitted and the outcome is `Snapshotted(path)`". Then: "While `backups` is a
-/// planted entry, `backups()` returns `UnsafePackageDir`"; `repair_package()` "renames a
-/// non-directory `backups` ... to `<name>.quarantined-<unix seconds>` ... It returns the new
-/// paths"; "`backups()` lists those copies with the package's (kind `Unsaved` ...)", "`restore_from`
-/// and `delete_backup` accept them".
+/// 03 §4 (owner decision 2026-12-01; replaces L-05 fallback): the Unsaved copy at lock goes to
+/// `<root>/<vault id>/<name>-<stamp>-unsaved.vault.bin` (folders 0700, file 0600), `BackupTaken` is
+/// emitted and the outcome is `Snapshotted(path)`; a planted `<pkg>/backups` entry is irrelevant:
+/// never read, written or quarantined (`repair_package` leaves it alone). `backups()` lists the
+/// copy (kind `Unsaved`), `restore_from` and `delete_backup` accept it.
 #[test]
-fn fb01_fallback_copy_repair_list_restore_delete() {
+fn fb01_local_copy_ignores_package_backups_list_restore_delete() {
     let (d, pkg, mut a) = setup("fb");
-    let fb = d.path().join("local-fallback");
-    a.s.set_fallback_dir(Some(fb.clone()));
     let vid = a.v().vault_id();
     plant_backups_file(&pkg);
     let primary_before = std::fs::read(primary(&pkg)).unwrap();
@@ -124,33 +120,30 @@ fn fb01_fallback_copy_repair_list_restore_delete() {
     let mut bad = vec![];
     let p = match &out {
         vault_sync::LockOutcome::Snapshotted(p) => p.clone(),
-        o => panic!("lock outcome {o:?}, want Snapshotted(fallback path)"),
+        o => panic!("lock outcome {o:?}, want Snapshotted(local path)"),
     };
-    let dir = fb.join(vid.to_string());
+    let root = backups_root(&pkg);
+    let dir = root.join(vid.to_string());
     if p.parent() != Some(dir.as_path()) {
         bad.push(format!(
-            "fallback copy not in <dir>/<vault_id>/: {}",
+            "copy not in <root>/<vault_id>/: {}",
             p.strip_prefix(d.path()).unwrap_or(&p).display()
         ));
     }
     let n = p.file_name().unwrap().to_string_lossy().into_owned();
     if !(n.starts_with("fb-") && n.ends_with("-unsaved.vault.bin")) {
-        bad.push(format!("fallback name {n}"));
+        bad.push(format!("name {n}"));
     }
     if mode(&p) != 0o600 {
-        bad.push(format!("fallback file mode {:o}", mode(&p)));
+        bad.push(format!("file mode {:o}", mode(&p)));
     }
-    for f in [&fb, &dir] {
+    for f in [&root, &dir] {
         if f.exists() && mode(f) != 0o700 {
-            bad.push(format!(
-                "fallback folder {} mode {:o}",
-                f.file_name().unwrap().to_string_lossy(),
-                mode(f)
-            ));
+            bad.push(format!("folder {} mode {:o}", f.display(), mode(f)));
         }
     }
     if !opens_with(&p, "unsaved edit") {
-        bad.push("fallback copy does not hold the unsaved edit".into());
+        bad.push("copy does not hold the unsaved edit".into());
     }
     let ev = events(&mut a);
     if !ev.iter().any(|e| e.starts_with("BackupTaken")) {
@@ -160,77 +153,87 @@ fn fb01_fallback_copy_repair_list_restore_delete() {
         bad.push("lock changed vault.bin".into());
     }
     a.s.unlock(&pw(PW)).unwrap();
-    let l = a.s.backups();
-    if !format!("{l:?}").contains("UnsafePackageDir") {
-        bad.push(format!("backups() with a planted file: {l:?}"));
-    }
-    let moved = a.s.repair_package().expect("repair_package");
-    if moved.len() != 1
-        || !moved[0]
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("backups.quarantined-")
-    {
-        bad.push(format!("repair returned {moved:?}"));
-    } else if std::fs::read(&moved[0]).ok().as_deref() != Some(&b"planted plain file"[..]) {
-        bad.push("repair did not keep the planted file's bytes".into());
-    }
-    if std::fs::read(primary(&pkg)).unwrap() != primary_before {
-        bad.push("repair touched vault.bin".into());
-    }
     match a.s.backups() {
-        Ok(list) => {
-            let e = list.iter().find(|b| b.path == p);
-            match e {
-                Some(b) if format!("{:?}", b.kind) == "Unsaved" => {}
-                other => bad.push(format!("fallback copy listed as {other:?}")),
-            }
-        }
-        Err(e) => bad.push(format!("backups() after repair: {e:?}")),
+        Ok(list) => match list.iter().find(|b| b.path == p) {
+            Some(b) if format!("{:?}", b.kind) == "Unsaved" => {}
+            other => bad.push(format!("copy listed as {other:?}")),
+        },
+        Err(e) => bad.push(format!("backups() with a planted package entry: {e:?}")),
+    }
+    match a.s.repair_package() {
+        Ok(m) if m.is_empty() => {}
+        r => bad.push(format!(
+            "repair_package moved the planted backups entry: {r:?}"
+        )),
+    }
+    if std::fs::read(pkg.join("backups")).ok().as_deref() != Some(&b"planted plain file"[..]) {
+        bad.push("planted <pkg>/backups entry changed".into());
     }
     match a.s.restore_from(&p, &pw(PW)) {
         Ok(()) => {
             if !a.v().items().any(|i| i.title == "unsaved edit") {
-                bad.push("restore from the fallback copy did not bring the edit back".into());
+                bad.push("restore did not bring the edit back".into());
             }
         }
-        Err(e) => bad.push(format!("restore_from(fallback copy): {e:?}")),
+        Err(e) => bad.push(format!("restore_from(local copy): {e:?}")),
     }
     match a.s.delete_backup(&p) {
         Ok(()) => {
             if p.exists() {
-                bad.push("delete_backup left the fallback copy".into());
+                bad.push("delete_backup left the copy".into());
             }
         }
-        Err(e) => bad.push(format!("delete_backup(fallback copy): {e:?}")),
+        Err(e) => bad.push(format!("delete_backup(local copy): {e:?}")),
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §4: "only when that also fails is it `Unpreserved`"; the CLI and any caller that sets no
-/// fallback get `Unpreserved` with a planted `backups`. "a symlinked vault-id folder refused".
+/// 03 §4 (2026-12-01): no backups root: lock with unsaved edits is `Unpreserved(NoBackupsDir)`,
+/// `backup_now` is `NoBackupsDir`, restore/delete are `NotABackup`, `backups()` is empty and
+/// nothing appears in `<pkg>/backups/`. "a symlinked vault-id folder refused": nothing is written
+/// through it, the outcome is `Unpreserved`.
 #[test]
-fn fb02_no_fallback_and_symlinked_vault_id_folder() {
+fn fb02_no_root_and_symlinked_vault_id_folder() {
     let mut bad = vec![];
     {
         let (_d, pkg, mut a) = setup("nf");
-        plant_backups_file(&pkg);
+        a.s.set_backups_dir(None);
+        let before = ls(&pkg);
+        let f = pkg.join("vault.bin");
+        let r = a.s.backup_now();
+        if !matches!(r, Err(SyncError::NoBackupsDir)) {
+            bad.push(format!("backup_now without a root: {r:?}"));
+        }
+        let r = a.s.restore_from(&f, &pw(PW));
+        if !matches!(r, Err(SyncError::NotABackup(_))) {
+            bad.push(format!("restore_from without a root: {r:?}"));
+        }
+        let r = a.s.delete_backup(&f);
+        if !matches!(r, Err(SyncError::NotABackup(_))) {
+            bad.push(format!("delete_backup without a root: {r:?}"));
+        }
+        if !matches!(a.s.backups(), Ok(v) if v.is_empty()) {
+            bad.push("backups() without a root not empty".into());
+        }
         a.add_login("lost?", now_ms());
         let out = a.s.lock();
-        if !matches!(out, vault_sync::LockOutcome::Unpreserved(_)) {
-            bad.push(format!("no fallback dir: {out:?}"));
+        if !matches!(
+            out,
+            vault_sync::LockOutcome::Unpreserved(SyncError::NoBackupsDir)
+        ) {
+            bad.push(format!("no root: {out:?}"));
+        }
+        if ls(&pkg) != before {
+            bad.push(format!("package entries changed: {:?}", ls(&pkg)));
         }
     }
     {
         let (d, pkg, mut a) = setup("sl");
-        let fb = d.path().join("fbdir");
+        let root = backups_root(&pkg);
         let elsewhere = d.path().join("elsewhere");
-        std::fs::create_dir_all(&fb).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, fb.join(a.v().vault_id().to_string())).unwrap();
-        a.s.set_fallback_dir(Some(fb.clone()));
-        plant_backups_file(&pkg);
+        std::fs::remove_dir_all(a.bk()).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join(a.v().vault_id().to_string())).unwrap();
         a.add_login("edit", now_ms());
         let out = a.s.lock();
         if !ls(&elsewhere).is_empty() {
@@ -246,38 +249,29 @@ fn fb02_no_fallback_and_symlinked_vault_id_folder() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §4: "the path's parent must be exactly `backups/` or `<dir>/<vault_id>/` with no symlink on
-/// the way; anything else is `NotABackup`" (for `restore_from` and `delete_backup`).
+/// 03 §4: "the path's parent must be exactly `<root>/<vault_id>/` with no symlink on the way;
+/// anything else is `NotABackup`" (for `restore_from` and `delete_backup`); `<pkg>/backups/` is
+/// no longer a backups folder.
 #[test]
-fn fb03_fallback_path_rules() {
+fn fb03_backup_path_rules() {
     let (d, pkg, mut a) = setup("pr");
-    let fb = d.path().join("fb");
-    a.s.set_fallback_dir(Some(fb.clone()));
+    let root = backups_root(&pkg);
     let vid = a.v().vault_id().to_string();
     let good = std::fs::read(primary(&pkg)).unwrap();
-    let other = fb.join(uuid::Uuid::new_v4().to_string());
-    let sub = fb.join(&vid).join("sub");
+    let other = root.join(uuid::Uuid::new_v4().to_string());
+    let sub = root.join(&vid).join("sub");
     let real = d.path().join("real");
-    std::fs::create_dir_all(&other).unwrap();
-    std::fs::create_dir_all(&sub).unwrap();
-    std::fs::create_dir_all(&real).unwrap();
+    let old = pkg.join("backups");
+    for x in [&other, &sub, &real, &old] {
+        std::fs::create_dir_all(x).unwrap();
+    }
+    let n = "pr-2026-01-01T00-00-00Z-unsaved.vault.bin";
     let cand = vec![
-        (
-            "other vault-id folder",
-            other.join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin"),
-        ),
-        (
-            "sub folder",
-            sub.join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin"),
-        ),
-        (
-            "fallback root",
-            fb.join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin"),
-        ),
-        (
-            "outside",
-            real.join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin"),
-        ),
+        ("other vault-id folder", other.join(n)),
+        ("sub folder", sub.join(n)),
+        ("backups root", root.join(n)),
+        ("outside", real.join(n)),
+        ("package backups/", old.join(n)),
     ];
     let mut bad = vec![];
     for (label, p) in &cand {
@@ -294,20 +288,14 @@ fn fb03_fallback_path_rules() {
             ));
         }
     }
-    // a symlink on the way: <fb>/<vault_id> is a link to `real`
-    std::fs::remove_dir_all(fb.join(&vid)).unwrap();
-    std::os::unix::fs::symlink(&real, fb.join(&vid)).unwrap();
-    let via = fb
-        .join(&vid)
-        .join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin");
+    // a symlink on the way: <root>/<vault_id> is a link to `real`
+    std::fs::remove_dir_all(root.join(&vid)).unwrap();
+    std::os::unix::fs::symlink(&real, root.join(&vid)).unwrap();
+    let via = root.join(&vid).join(n);
     let r = a.s.delete_backup(&via);
     // Refusal is the requirement; the spec names `NotABackup`, the variant is logged (Note).
     eprintln!("INFO delete_backup through a symlinked vault-id folder: {r:?}");
-    if r.is_ok()
-        || !real
-            .join("pr-2026-01-01T00-00-00Z-unsaved.vault.bin")
-            .exists()
-    {
+    if r.is_ok() || !real.join(n).exists() {
         bad.push(format!(
             "delete_backup through a symlinked vault-id folder: {r:?}"
         ));
@@ -315,11 +303,12 @@ fn fb03_fallback_path_rules() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §4 `repair_package`: "renames a non-directory `backups` or `attachments` entry (a plain file,
-/// or a symlink of any kind, moved as the link itself) to `<name>.quarantined-<unix seconds>`
+/// 03 §4 `repair_package` (2026-12-01): "renames a non-directory `attachments` entry (a plain
+/// file, or a symlink of any kind, moved as the link itself) to `<name>.quarantined-<unix seconds>`
 /// (`-2`, `-3` on collision) inside the package under the save lock, never deletes, never
 /// replaces an existing entry and never touches `vault.bin` or anything else ... It returns the
-/// new paths (empty when nothing needed moving)."
+/// new paths (empty when nothing needed moving)." A `backups` entry in the package (plain file,
+/// symlink, FIFO) is no longer special: it is left alone.
 #[test]
 fn rp01_repair_cases() {
     let mut bad = vec![];
@@ -332,11 +321,10 @@ fn rp01_repair_cases() {
             bad.push(format!("healthy package: {r:?}"));
         }
     }
-    // plain file attachments + symlinked backups (to a directory with a file) + collisions
+    // plain file attachments + collisions; a symlinked `backups` is left alone
     {
         let (d, pkg, mut a) = setup("r1");
         let primary_before = std::fs::read(primary(&pkg)).unwrap();
-        std::fs::remove_dir_all(pkg.join("backups")).unwrap();
         let target = d.path().join("target-dir");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("keep.txt"), b"keep").unwrap();
@@ -349,32 +337,16 @@ fn rp01_repair_cases() {
             .as_secs();
         let mut pre = BTreeSet::new();
         for s in now.saturating_sub(2)..now + 30 {
-            let n = format!("backups.quarantined-{s}");
+            let n = format!("attachments.quarantined-{s}");
             std::fs::write(pkg.join(&n), b"pre-existing").unwrap();
             pre.insert(n);
         }
         let r = a.s.repair_package();
         match &r {
-            Ok(v) if v.len() == 2 => {
-                for p in v {
-                    let n = p.file_name().unwrap().to_string_lossy().into_owned();
-                    if pre.contains(&n) {
-                        bad.push(format!("repair reused an existing name {n}"));
-                    }
-                }
-                let link = v.iter().find(|p| {
-                    p.file_name()
-                        .unwrap()
-                        .to_string_lossy()
-                        .starts_with("backups.")
-                });
-                match link {
-                    Some(l) => {
-                        if std::fs::read_link(l).ok().as_deref() != Some(target.as_path()) {
-                            bad.push("symlinked backups not moved as the link itself".into());
-                        }
-                    }
-                    None => bad.push(format!("no backups.* in {v:?}")),
+            Ok(v) if v.len() == 1 => {
+                let n = v[0].file_name().unwrap().to_string_lossy().into_owned();
+                if pre.contains(&n) || !n.starts_with("attachments.quarantined-") {
+                    bad.push(format!("repair moved to {n}"));
                 }
             }
             other => bad.push(format!("repair returned {other:?}")),
@@ -383,6 +355,9 @@ fn rp01_repair_cases() {
             if std::fs::read(pkg.join(n)).ok().as_deref() != Some(&b"pre-existing"[..]) {
                 bad.push(format!("pre-existing {n} replaced or removed"));
             }
+        }
+        if std::fs::read_link(pkg.join("backups")).ok().as_deref() != Some(target.as_path()) {
+            bad.push("symlinked backups entry was moved".into());
         }
         if ls(&target) != vec!["keep.txt".to_string()] {
             bad.push("repair touched the symlink target's contents".into());
@@ -396,10 +371,9 @@ fn rp01_repair_cases() {
             bad.push(format!("save after repair: {e:?}"));
         }
     }
-    // FIFO and dangling link
+    // FIFO `backups` (left alone, no hang) and dangling attachments link
     {
         let (_d, pkg, mut a) = setup("r2");
-        std::fs::remove_dir_all(pkg.join("backups")).unwrap();
         let st = std::process::Command::new("mkfifo")
             .arg(pkg.join("backups"))
             .status()
@@ -413,8 +387,8 @@ fn rp01_repair_cases() {
         });
         match r {
             None => bad.push("repair hung on a FIFO backups entry".into()),
-            Some((Ok(v), _)) if v.len() == 2 => {}
-            Some((r, _)) => bad.push(format!("FIFO + dangling link: {r:?}")),
+            Some((Ok(v), _)) if v.len() == 1 && pkg.join("backups").exists() => {}
+            Some((r, _)) => bad.push(format!("FIFO backups + dangling link: {r:?}")),
         }
     }
     // newer-version vault.bin stub left alone, saves keep refusing NewerVersion
@@ -424,7 +398,8 @@ fn rp01_repair_cases() {
         // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
         b[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
         std::fs::write(primary(&pkg), &b).unwrap();
-        plant_backups_file(&pkg);
+        std::fs::remove_dir_all(pkg.join("attachments")).ok();
+        std::fs::write(pkg.join("attachments"), b"x").unwrap();
         let r = a.s.repair_package();
         if std::fs::read(primary(&pkg)).unwrap() != b {
             bad.push("repair touched a newer-version vault.bin".into());
@@ -448,7 +423,7 @@ fn rp01_repair_cases() {
 #[test]
 fn ba01_unvalidated_entries_never_count_or_get_deleted() {
     let (d, pkg, mut a) = setup("ua");
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     let good = std::fs::read(primary(&pkg)).unwrap();
     // a foreign vault's file
     let fpkg = d.path().join("foreign.vault");
@@ -522,7 +497,7 @@ fn retention_with_forgeries(forge: bool) -> (BTreeSet<String>, usize, Vec<String
     // current file, which would be newer than their names and displace nothing.
     let ages: Vec<u64> = (0..12u64).map(|k| 35 * DAY + k * DAY).collect();
     let (_d, pkg, mut a, snaps) = past_setup("fg", 60, &ages);
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     let auth = std::fs::read(primary(&pkg)).unwrap();
     let hlen = u32::from_be_bytes([auth[6], auth[7], auth[8], auth[9]]) as usize;
     let mut forged = auth[..10 + hlen].to_vec();
@@ -593,7 +568,7 @@ fn ba03_rotated_key_snapshots_never_pruned() {
     let run = |rotate: bool| {
         let ages: Vec<u64> = (0..20u64).map(|k| 35 * DAY + k * DAY).collect();
         let (_d, pkg, mut a, snaps) = past_setup("rk", 60, &ages);
-        let bd = pkg.join("backups");
+        let bd = bk(&pkg);
         clear_dir(&bd);
         let mut names = BTreeSet::new();
         for (n, file) in &snaps {
@@ -632,7 +607,7 @@ fn ba04_more_than_10000_entries_skip_retention() {
     // snapshots as the vault was at their names, so only the 10,000-entry skip keeps them.
     let ages: Vec<u64> = (0..20u64).map(|k| 35 * DAY + k * DAY).collect();
     let (_d, pkg, mut a, snaps) = past_setup("tk", 60, &ages);
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     clear_dir(&bd);
     let mut names = vec![];
     for (n, file) in &snaps {
@@ -666,7 +641,7 @@ fn ba05_one_forged_file_and_pruning() {
     // snapshots as the vault was at their names (`past_setup`).
     let ages: Vec<u64> = (0..12u64).map(|k| 35 * DAY + k * DAY).collect();
     let (_d, pkg, mut a, snaps) = past_setup("of", 400, &ages);
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     let auth = std::fs::read(primary(&pkg)).unwrap();
     let hlen = u32::from_be_bytes([auth[6], auth[7], auth[8], auth[9]]) as usize;
     let mut forged = auth[..10 + hlen].to_vec();

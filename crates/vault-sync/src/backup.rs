@@ -1,10 +1,13 @@
 //! Snapshots and retention (03 §1, §4).
 //!
-//! Snapshots live in `<name>.vault/backups/` as `<name>-<YYYY-MM-DDTHH-MM-SSZ>.vault.bin`
-//! (UTC), copies of the package's `vault.bin`. Two snapshots in the same second get `-2`,
-//! `-3`, ... before `.vault.bin`. Conflict absorptions (03 §6) move the whole conflicted
-//! package into the same directory as `conflict-<timestamp>-<original name>/`, or a per-file
-//! copy as `conflict-<timestamp>-<original stem>.vault.bin`; they are listed but never rotated. Any other entry there is ignored and never deleted.
+//! Backups live on this Mac, outside the synced package (owner decision 2026-12-01): in
+//! `<backups root>/<vault id>/` as `<name>-<YYYY-MM-DDTHH-MM-SSZ>.vault.bin` (UTC), copies of
+//! the package's `vault.bin`. Two snapshots in the same second get `-2`, `-3`, ... before
+//! `.vault.bin`; Unsaved copies carry `-unsaved` after the stamp. The folder is keyed by vault
+//! id, so names are read from the end and any vault name is accepted (a renamed package keeps
+//! its backups). Any other entry there is ignored and never deleted.
+//!
+//! The package's old `backups/` directory (builds before 2026-12-01) is never read.
 //!
 //! Names are not trusted (security review 2026-11-26, L-04): a listed file counts as one of
 //! ours only after its fixed-size prefix and plaintext header read as a vault with this vault's
@@ -23,18 +26,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vault_core::format::{FORMAT_VERSION, Header, MAGIC, MIN_FORMAT_VERSION, PREFIX_LEN};
 use vault_core::{LockedVault, Uuid};
 
-use crate::atomic::{Mode, rename_no_replace, write_atomic_stat};
+use crate::atomic::{Mode, write_atomic_stat};
 use crate::attachments::MAX_DIR_ENTRIES;
-use crate::cloud::CloudHooks;
 use crate::error::SyncError;
 use crate::event::Freshness;
-use crate::package::{self, backups_dir, ensure_dir, file_name, vault_name};
+use crate::package::{self, ensure_dir};
 
 const HOUR: u64 = 3600;
 const DAY: u64 = 24 * HOUR;
 const WEEK: u64 = 7 * DAY;
 
-/// A snapshot is taken on save when the newest existing one is older than this (03 §4).
+/// An automatic snapshot is taken on save only when the newest existing one is at least this
+/// old, or none exists (03 §4, owner decision 2026-12-01: at most one per hour).
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(HOUR);
 
 /// Retention multiplier bounds and default (03 §4 "Settings").
@@ -44,7 +47,6 @@ pub const RETENTION_MULTIPLIER_DEFAULT: f32 = 1.0;
 
 /// Length of `YYYY-MM-DDTHH-MM-SSZ`.
 const STAMP_LEN: usize = 20;
-const CONFLICT_PREFIX: &str = "conflict-";
 /// Extension of a snapshot file (a copy of the package's `vault.bin`).
 const SNAPSHOT_EXT: &str = ".vault.bin";
 /// Most snapshots the hourly check validates per save before it takes a snapshot anyway.
@@ -64,22 +66,20 @@ pub(crate) const COVER_PROBES: usize = 8;
 /// One entry in the backups directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackupInfo {
-    /// A `.vault.bin` snapshot file, or the directory of an absorbed conflict package (pass
-    /// either to `restore_from`).
+    /// The `.vault.bin` file (pass it to `restore_from`).
     pub path: PathBuf,
     /// Parsed from the file name (second precision), not from filesystem metadata.
     pub taken_at: SystemTime,
-    /// File size; for a conflict package, the size of its `vault.bin` (0 if absent).
+    /// File size.
     pub size: u64,
     /// Orders files that share a `taken_at` second: the `-N` file-name suffix for snapshots
-    /// (1 when absent), 0 for conflict copies (03 §6).
+    /// (1 when absent).
     pub seq: u32,
     /// Parsed from the file name, like `taken_at`.
     pub kind: BackupKind,
-    /// The file (a conflict package's `vault.bin`) starts with a vault header of a supported
-    /// version carrying this vault's id (L-04). `false` for anything else, and for an evicted
-    /// (cloud-only) file, which is not downloaded to be checked. Such an
-    /// entry is shown as unknown, never deleted by retention, never counted as a snapshot.
+    /// The file starts with a vault header of a supported version carrying this vault's id
+    /// (L-04). `false` for anything else: such an entry is shown as unknown, never deleted by
+    /// retention, never counted as a snapshot.
     /// This checks provenance, not age: an authentic older copy under a newer name passes.
     pub validated: bool,
 }
@@ -94,32 +94,9 @@ pub enum BackupKind {
     /// impossible (opens with that session's password), or the raw bytes of an unparseable
     /// primary, kept before `restore_from` replaced it (may not open at all).
     Unsaved,
-    /// `conflict-<timestamp>-<original name>/`: an absorbed conflicted package, or
-    /// `conflict-<timestamp>-<original stem>.vault.bin`: an absorbed per-file copy (03 §6).
-    Conflict,
-}
-
-/// How a listed backup stands (security review 2026-11-28 I-19), from
-/// `SyncedVault::backup_state`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackupState {
-    /// [`BackupInfo::validated`]: a local file whose header names this vault.
-    Validated,
-    /// Named like one of ours but evicted by the cloud provider (a cloud-only placeholder):
-    /// not downloaded to be checked. Never pruned, never a retention holder, not counted by
-    /// the hourly rule; restoring it downloads it first.
-    NotDownloaded,
-    /// A local file that did not pass the header check.
-    Unknown,
 }
 
 impl BackupInfo {
-    /// An absorbed conflicted copy (`conflict-<timestamp>-<orig>`: a package directory, or a
-    /// per-file copy's `.vault.bin` file) rather than one of our own snapshots.
-    pub fn is_conflict(&self) -> bool {
-        self.kind == BackupKind::Conflict
-    }
-
     /// Validated entries first, then newest first.
     pub(crate) fn order_key(&self) -> Reverse<(bool, SystemTime, u32)> {
         Reverse((self.validated, self.taken_at, self.seq))
@@ -242,55 +219,30 @@ fn snapshot_file_name(name: &str, stamp: &str, kind: BackupKind, seq: u32) -> St
     }
 }
 
-/// `(taken_at, same-second sequence, kind)` for a file we manage, `None` for anything else.
-/// `file` and `name` are compared in NFC: a provider may deliver either in NFD.
-///
-/// A name that reads both as one of our snapshots and as a conflict copy (possible only for a
-/// vault named `conflict`, or `conflict-<stamp>`) is the snapshot: that reading is the more
-/// specific match, and a vault whose snapshots read as conflicts would never see a snapshot
-/// (one per save) nor prune one.
-fn parse_file_name(file: &str, name: &str) -> Option<(SystemTime, u32, BackupKind)> {
-    let (file, name) = (package::nfc(file), package::nfc(name));
-    let (file, name) = (file.as_ref(), name.as_ref());
-    parse_snapshot_name(file, name).or_else(|| parse_conflict_name(file))
-}
-
-/// `<name>-<stamp>[-unsaved][-N].vault.bin`.
-fn parse_snapshot_name(file: &str, name: &str) -> Option<(SystemTime, u32, BackupKind)> {
-    let rest = file
-        .strip_prefix(name)?
-        .strip_prefix('-')?
-        .strip_suffix(SNAPSHOT_EXT)?;
-    let t = parse_stamp(rest.get(..STAMP_LEN)?)?;
-    let tail = rest.get(STAMP_LEN..)?;
-    let (kind, tail) = match tail.strip_prefix(UNSAVED_TAG) {
-        Some(t) => (BackupKind::Unsaved, t),
-        None => (BackupKind::Snapshot, tail),
-    };
-    let (t, seq) = parse_seq(t, tail)?;
-    Some((t, seq, kind))
-}
-
-/// `conflict-<stamp>-<original name>` (03 §6), with a non-empty original name.
-fn parse_conflict_name(file: &str) -> Option<(SystemTime, u32, BackupKind)> {
-    let rest = file.strip_prefix(CONFLICT_PREFIX)?;
-    let t = parse_stamp(rest.get(..STAMP_LEN)?)?;
-    let orig = rest.get(STAMP_LEN..)?.strip_prefix('-')?;
-    (!orig.is_empty()).then_some((t, 0, BackupKind::Conflict))
-}
-
-/// `""` is sequence 1; `-N` is N.
-fn parse_seq(t: SystemTime, tail: &str) -> Option<(SystemTime, u32)> {
-    match tail {
-        "" => Some((t, 1)),
-        tail => {
-            let digits = tail.strip_prefix('-')?;
-            if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            Some((t, digits.parse().ok()?))
+/// `(taken_at, same-second sequence, kind)` of a backup named
+/// `<any name>-<stamp>[-unsaved][-N].vault.bin`, `None` for anything else. Read from the end:
+/// the folder is keyed by vault id, so a copy written under an earlier package name still
+/// lists. Compared in NFC.
+fn parse_backup_name(file: &str) -> Option<(SystemTime, u32, BackupKind)> {
+    let file = package::nfc(file);
+    let rest = file.strip_suffix(SNAPSHOT_EXT)?;
+    // A stamp ends in `Z`, so a trailing all-digit segment can only be the `-N` suffix.
+    let (rest, seq) = match rest.rsplit_once('-') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+            (head, n.parse().ok()?)
         }
+        _ => (rest, 1),
+    };
+    let (rest, kind) = match rest.strip_suffix(UNSAVED_TAG) {
+        Some(r) => (r, BackupKind::Unsaved),
+        None => (rest, BackupKind::Snapshot),
+    };
+    let split = rest.len().checked_sub(STAMP_LEN)?;
+    let name = rest.get(..split)?.strip_suffix('-')?;
+    if name.is_empty() {
+        return None;
     }
+    Some((parse_stamp(rest.get(split..)?)?, seq, kind))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -307,9 +259,8 @@ fn parse_seq(t: SystemTime, tail: &str) -> Option<(SystemTime, u32)> {
 /// as age zero.
 ///
 /// Only validated [`BackupKind::Snapshot`] files rotate. [`BackupKind::Unsaved`] files
-/// (possibly the only copy of edits that could not be saved) and [`BackupKind::Conflict`]
-/// copies (03 §6: never delete a conflict copy) are always kept; they are user-managed, with
-/// no automatic pruning or cap. Unvalidated files are kept too and take no slot, so a planted
+/// (possibly the only copy of edits that could not be saved) are always kept; they are
+/// user-managed, with no automatic pruning or cap. Unvalidated files are kept too and take no slot, so a planted
 /// name can never displace a validated snapshot (L-04).
 pub fn retain(
     infos: &[BackupInfo],
@@ -534,24 +485,10 @@ pub(crate) fn not_older(holder: &Freshness, loser: &Freshness) -> bool {
 /// it is local.
 pub(crate) struct Expect<'a> {
     pub vault_id: Uuid,
-    pub hooks: &'a dyn CloudHooks,
     pub checks: &'a Mutex<Checks>,
     /// Full authentication of a file's bytes under the unlocked vault key; `None` while
     /// locked, when retention deletes nothing.
     pub authenticate: Option<Authenticate<'a>>,
-}
-
-/// The file a check reads: a conflict package's `vault.bin`, else the entry itself. A
-/// conflict entry is either shape on disk (03 §6 step 4): a whole package moved in as a
-/// directory, or a per-file copy moved in as `conflict-<stamp>-<stem>.vault.bin`; decided by
-/// an `lstat` (a symlinked entry is the entry itself, which no check follows).
-pub(crate) fn checked_path(info: &BackupInfo) -> PathBuf {
-    let is_dir = || fs::symlink_metadata(&info.path).is_ok_and(|m| m.is_dir());
-    if info.kind == BackupKind::Conflict && is_dir() {
-        package::vault_file(&info.path)
-    } else {
-        info.path.clone()
-    }
 }
 
 impl Expect<'_> {
@@ -560,11 +497,8 @@ impl Expect<'_> {
     }
 
     /// The cached verdict for `path` if its stamp is unchanged, and the current stamp.
-    /// `None` stamp: not a local regular file.
+    /// `None` stamp: not a regular file. The folder is local: no cloud hooks are asked.
     fn cached(&self, path: &Path) -> (Option<FileStamp>, Option<Seen>) {
-        if self.hooks.is_evicted(path) {
-            return (None, None);
-        }
         let stamp = FileStamp::of(path);
         let seen = stamp.and_then(|st| {
             self.checks()
@@ -594,7 +528,7 @@ impl Expect<'_> {
     /// Whether `info` passes the header check (cached): its 10-byte prefix and plaintext
     /// header read as a supported vault with our id. No decryption, no download.
     fn admits(&self, info: &BackupInfo) -> bool {
-        let path = checked_path(info);
+        let path = info.path.clone();
         let (Some(stamp), cached) = self.cached(&path) else {
             return false;
         };
@@ -616,7 +550,7 @@ impl Expect<'_> {
     /// does not authenticate or cannot be checked now (locked, or the pass's byte `budget`
     /// would be exceeded).
     fn authentic(&self, info: &BackupInfo, budget: &mut u64) -> Option<Freshness> {
-        let path = checked_path(info);
+        let path = info.path.clone();
         let (Some(stamp), cached) = self.cached(&path) else {
             return None;
         };
@@ -644,7 +578,7 @@ impl Expect<'_> {
     /// would be exceeded). Used only for a snapshot about to be deleted (L-30): a forged
     /// value can only make it look newer, and so kept.
     fn plain_freshness(&self, info: &BackupInfo, budget: &mut u64) -> Option<Freshness> {
-        let path = checked_path(info);
+        let path = info.path.clone();
         let (Some(stamp), cached) = self.cached(&path) else {
             return None;
         };
@@ -757,39 +691,33 @@ fn header_matches(path: &Path, vault_id: Uuid) -> bool {
         && Header::from_bytes(&header, version).is_ok_and(|h| h.vault_id == vault_id)
 }
 
-/// Every snapshot and conflict package of the vault package at `package`: validated entries
-/// newest first, then the unvalidated ones newest first. Checks every listed entry, or with
-/// `snapshots_only` only `Snapshot` names (the rest stay unvalidated; retention never deletes
-/// them anyway). A missing backups directory is an empty list; a symlinked one is
-/// [`SyncError::UnsafePackageDir`].
+/// Every snapshot and Unsaved copy in this vault's backups folder `dir`
+/// (`<backups root>/<vault id>`): validated entries newest first, then the unvalidated ones
+/// newest first. Checks every listed entry, or with `snapshots_only` only `Snapshot` names
+/// (the rest stay unvalidated; retention never deletes them anyway). A missing folder is an
+/// empty list; a symlinked one is [`SyncError::UnsafePackageDir`].
 pub(crate) fn list_backups(
-    package: &Path,
+    dir: &Path,
     expect: &Expect,
     snapshots_only: bool,
 ) -> Result<Vec<BackupInfo>, SyncError> {
-    list_checked(package, expect, snapshots_only).map(|(list, _)| list)
+    list_checked(dir, expect, snapshots_only).map(|(list, _)| list)
 }
 
 /// [`list_backups`], and whether the directory listing was truncated at the cap.
 fn list_checked(
-    package: &Path,
+    dir: &Path,
     expect: &Expect,
     snapshots_only: bool,
 ) -> Result<(Vec<BackupInfo>, bool), SyncError> {
-    let (mut out, truncated) = scan(package)?;
+    let (mut out, truncated) = scan(dir)?;
     expect.checks().truncated = truncated;
     if truncated && snapshots_only {
         // Retention skips a truncated listing; reading headers for it would be wasted.
         return Ok((out, true));
     }
-    let listed: HashSet<PathBuf> = out.iter().map(checked_path).collect();
-    // Entries outside `backups/` (local fallback copies, L-34) keep their memo; that folder
-    // is capped too.
-    let home = backups_dir(package);
-    expect
-        .checks()
-        .seen
-        .retain(|p, _| listed.contains(p) || !p.starts_with(&home));
+    let listed: HashSet<PathBuf> = out.iter().map(|i| i.path.clone()).collect();
+    expect.checks().seen.retain(|p, _| listed.contains(p));
     for info in &mut out {
         if !snapshots_only || info.kind == BackupKind::Snapshot {
             info.validated = expect.admits(info);
@@ -802,37 +730,39 @@ fn list_checked(
 /// `taken_at` of the newest validated snapshot not dated after `now` (03 §4 hourly rule).
 /// Checks at most [`NEWEST_PROBES`] candidates, newest by name first; past that only the
 /// newest snapshot this session wrote counts (L-27: it counts whenever it still has the stamp
-/// it was written with, whatever its header and wherever it falls in the listing).
-pub(crate) fn newest_snapshot(
-    package: &Path,
-    expect: &Expect,
-    now: SystemTime,
-) -> Result<Option<SystemTime>, SyncError> {
-    let listed = scan(package)?
-        .0
-        .iter()
-        // Only past snapshots: a future-dated name from a skewed clock must not shadow the real
-        // newest. Conflict and unsaved copies are not backups of the disk.
-        .filter(|b| b.kind == BackupKind::Snapshot && b.taken_at <= now)
-        .take(NEWEST_PROBES)
-        .find(|b| expect.admits(b))
-        .map(|b| b.taken_at);
-    Ok(listed.max(expect.own_newest(now)))
+/// it was written with, whatever its header and wherever it falls in the listing). A folder
+/// that cannot be listed counts only that own snapshot, so a listing error never makes every
+/// save take another one.
+pub(crate) fn newest_snapshot(dir: &Path, expect: &Expect, now: SystemTime) -> Option<SystemTime> {
+    let listed = match scan(dir) {
+        Ok((list, _)) => list
+            .iter()
+            // Only past snapshots: a future-dated name (the clock was set back) must not
+            // shadow the real newest. Unsaved copies are not backups of the disk.
+            .filter(|b| b.kind == BackupKind::Snapshot && b.taken_at <= now)
+            .take(NEWEST_PROBES)
+            .find(|b| expect.admits(b))
+            .map(|b| b.taken_at),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list backups");
+            None
+        }
+    };
+    listed.max(expect.own_newest(now))
 }
 
-/// The managed names in `backups/`, all unvalidated, newest first, and whether the directory
-/// held more than the [`MAX_DIR_ENTRIES`] entries read (L-06).
-fn scan(package: &Path) -> Result<(Vec<BackupInfo>, bool), SyncError> {
-    let dir = backups_dir(package);
-    let name = vault_name(package);
-    // Never list (and so never let retention delete in) a symlinked `backups/`.
-    if !package::check_dir(&dir)? {
+/// The backup names in `dir`, all unvalidated, newest first, and whether the directory held
+/// more than the [`MAX_DIR_ENTRIES`] entries read (L-06). Only regular files: symlinks and
+/// directories are skipped, never followed.
+fn scan(dir: &Path) -> Result<(Vec<BackupInfo>, bool), SyncError> {
+    // Never list (and so never let retention delete in) a symlinked folder.
+    if !package::check_dir(dir)? {
         return Ok((Vec::new(), false));
     }
-    let entries = match fs::read_dir(&dir) {
+    let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Vec::new(), false)),
-        Err(e) => return Err(SyncError::io(&dir, e)),
+        Err(e) => return Err(SyncError::io(dir, e)),
     };
     let mut out = Vec::new();
     let mut truncated = false;
@@ -841,37 +771,25 @@ fn scan(package: &Path) -> Result<(Vec<BackupInfo>, bool), SyncError> {
             truncated = true;
             break;
         }
-        let entry = entry.map_err(|e| SyncError::io(&dir, e))?;
+        let entry = entry.map_err(|e| SyncError::io(dir, e))?;
         let file = entry.file_name();
-        let Some(file) = file.to_str() else { continue };
-        let Some((taken_at, seq, kind)) = parse_file_name(file, &name) else {
+        let Some((taken_at, seq, kind)) = file.to_str().and_then(parse_backup_name) else {
             continue;
         };
-        // `DirEntry::metadata` is an `lstat` on unix: a symlinked entry is neither a file
-        // nor a directory here and is skipped, never followed.
+        // `DirEntry::metadata` is an `lstat` on unix.
         let meta = match entry.metadata() {
             Ok(m) => m,
-            // Raced with a deletion (another device's retention, say).
+            // Raced with a deletion.
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(SyncError::io(entry.path(), e)),
         };
-        let size = if meta.is_file() {
-            meta.len()
-        } else if meta.is_dir() && kind == BackupKind::Conflict {
-            match fs::symlink_metadata(package::vault_file(&entry.path())) {
-                // A conflict package whose vault.bin is a link (D-1): never listed, so never
-                // opened, restored or deleted through it. Move it away to recover.
-                Ok(m) if m.file_type().is_symlink() => continue,
-                Ok(m) if m.is_file() => m.len(),
-                _ => 0,
-            }
-        } else {
+        if !meta.is_file() {
             continue;
-        };
+        }
         out.push(BackupInfo {
             path: entry.path(),
             taken_at,
-            size,
+            size: meta.len(),
             seq,
             kind,
             validated: false,
@@ -881,32 +799,48 @@ fn scan(package: &Path) -> Result<(Vec<BackupInfo>, bool), SyncError> {
     Ok((out, truncated))
 }
 
-/// Atomically write `bytes` as a new snapshot taken at `now`; never overwrites an existing
-/// file (same-second collisions get the next `-N`). Returns the path and the directory fsync
-/// outcome: an inner `Err` means the file IS there but not confirmed durable.
-pub(crate) fn write_snapshot(
-    package: &Path,
-    bytes: &[u8],
-    now: SystemTime,
-    kind: BackupKind,
-) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
-    // A snapshot nothing could read back is not a backup (03 §2 read cap).
-    crate::synced::check_vault_size(bytes)?;
-    let dir = backups_dir(package);
-    ensure_dir(&dir)?;
-    write_snapshot_in(&dir, &vault_name(package), bytes, now, kind)
+/// Create this vault's backups folder `dir` (`<root>/<vault id>`) if needed: the root
+/// recursively (missing components 0700; an existing root is the caller's and is left as it
+/// is), then `dir` itself 0700, tightened to 0700 if it already exists with looser bits; a
+/// symlink or non-directory at `dir` is [`SyncError::UnsafePackageDir`].
+fn ensure_backups_dir(dir: &Path) -> Result<(), SyncError> {
+    use rustix::fs::{Mode, OFlags, fchmod, fstat, open};
+    use std::os::unix::fs::DirBuilderExt;
+    if let Some(root) = dir.parent() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(root)
+            .map_err(|e| SyncError::io(root, e))?;
+    }
+    ensure_dir(dir)?;
+    // Through a no-follow handle, so a link swapped in after the check is never chmodded.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = open(dir, flags, Mode::empty()).map_err(|e| SyncError::io(dir, e.into()))?;
+    let mode = fstat(&fd)
+        .map_err(|e| SyncError::io(dir, e.into()))?
+        .st_mode
+        & 0o777;
+    if u32::from(mode) & 0o077 != 0 {
+        fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|e| SyncError::io(dir, e.into()))?;
+    }
+    Ok(())
 }
 
-/// [`write_snapshot`] into the existing directory `dir`, for the vault named `name`. Also
-/// writes the local fallback copies (L-05), which follow the same naming.
-pub(crate) fn write_snapshot_in(
+/// Atomically write `bytes` as a new backup of the vault named `name`, taken at `now`, into
+/// this vault's backups folder `dir` (created on demand); never overwrites an existing file
+/// (same-second collisions get the next `-N`). Returns the path and the directory fsync
+/// outcome: an inner `Err` means the file IS there but not confirmed durable.
+pub(crate) fn write_snapshot(
     dir: &Path,
     name: &str,
     bytes: &[u8],
     now: SystemTime,
     kind: BackupKind,
 ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
+    // A snapshot nothing could read back is not a backup (03 §2 read cap).
     crate::synced::check_vault_size(bytes)?;
+    ensure_backups_dir(dir)?;
     let stamp = format_stamp(now);
     for seq in 1..=1000 {
         let path = dir.join(snapshot_file_name(name, &stamp, kind, seq));
@@ -924,66 +858,7 @@ pub(crate) fn write_snapshot_in(
     ))
 }
 
-/// `(taken_at, seq)` of an Unsaved copy named `<any name>-<stamp>-unsaved[-N].vault.bin`. The
-/// local fallback directory is keyed by vault id, so a copy written before the package was
-/// renamed still lists.
-fn parse_fallback_name(file: &str) -> Option<(SystemTime, u32)> {
-    let file = package::nfc(file);
-    let rest = file.strip_suffix(SNAPSHOT_EXT)?;
-    let before = rest.get(..rest.rfind(UNSAVED_TAG)?)?;
-    let name = before.get(..before.len().checked_sub(STAMP_LEN + 1)?)?;
-    if name.is_empty() {
-        return None;
-    }
-    match parse_snapshot_name(&file, name)? {
-        (t, seq, BackupKind::Unsaved) => Some((t, seq)),
-        _ => None,
-    }
-}
-
-/// The Unsaved copies in the local fallback directory `dir` (L-05), unvalidated. Only regular
-/// files with a matching name; a missing directory is an empty list, a symlinked one is
-/// [`SyncError::UnsafePackageDir`]. Capped at [`MAX_DIR_ENTRIES`] like `backups/`.
-fn scan_fallback(dir: &Path) -> Result<Vec<BackupInfo>, SyncError> {
-    if !package::check_dir(dir)? {
-        return Ok(Vec::new());
-    }
-    let entries = fs::read_dir(dir).map_err(|e| SyncError::io(dir, e))?;
-    let mut out = Vec::new();
-    for entry in entries.take(MAX_DIR_ENTRIES) {
-        let entry = entry.map_err(|e| SyncError::io(dir, e))?;
-        let file = entry.file_name();
-        let Some((taken_at, seq)) = file.to_str().and_then(parse_fallback_name) else {
-            continue;
-        };
-        // An lstat: symlinks are skipped, never followed.
-        match entry.metadata() {
-            Ok(m) if m.is_file() => out.push(BackupInfo {
-                path: entry.path(),
-                taken_at,
-                size: m.len(),
-                seq,
-                kind: BackupKind::Unsaved,
-                validated: false,
-            }),
-            _ => continue,
-        }
-    }
-    Ok(out)
-}
-
-/// The Unsaved copies in the local fallback directory `dir`, validated like the package's
-/// backups, in listing order.
-pub(crate) fn list_fallback(dir: &Path, expect: &Expect) -> Result<Vec<BackupInfo>, SyncError> {
-    let mut out = scan_fallback(dir)?;
-    for info in &mut out {
-        info.validated = expect.admits(info);
-    }
-    out.sort_by_key(BackupInfo::order_key);
-    Ok(out)
-}
-
-/// Run [`retain`] over the backups directory and delete what it rejects, except `protect`
+/// Run [`retain`] over this vault's backups folder `dir` and delete what it rejects, except `protect`
 /// (the snapshot just written). Individual delete failures are logged and skipped.
 ///
 /// Buckets are chosen on the header check ([`BackupInfo::validated`]), but a snapshot is
@@ -1000,13 +875,13 @@ pub(crate) fn list_fallback(dir: &Path, expect: &Expect) -> Result<Vec<BackupInf
 /// [`AUTH_BUDGET`] bytes (authentications and freshness reads together), or while locked.
 /// Nothing about the listing changes.
 pub(crate) fn apply_retention(
-    package: &Path,
+    dir: &Path,
     expect: &Expect,
     now: SystemTime,
     multiplier: f32,
     protect: &Path,
 ) -> Result<usize, SyncError> {
-    let (infos, truncated) = list_checked(package, expect, true)?;
+    let (infos, truncated) = list_checked(dir, expect, true)?;
     // A partial listing could hide the snapshot that should hold a bucket: delete nothing. The
     // caller reports the truncation once per session (L-32).
     if truncated {
@@ -1069,81 +944,17 @@ pub(crate) fn apply_retention(
     Ok(deleted)
 }
 
-/// Move a whole conflicted package into the backups directory as `conflict-<timestamp>-<original
-/// name>/` (03 §6 step 4); never deletes it. Returns the new path.
-pub(crate) fn absorb_conflict_package(
-    package: &Path,
-    src: &Path,
-    now: SystemTime,
-) -> Result<PathBuf, SyncError> {
-    move_conflict(package, src, &file_name(src), now)
-}
-
-/// Move a per-file conflicted copy of `vault.bin` (`<pkg>/vault 2.bin`, ...) into the backups
-/// directory as `conflict-<timestamp>-<original stem>.vault.bin` (03 §6 step 4), so it lists
-/// and restores like a snapshot file. Returns the new path.
-pub(crate) fn absorb_conflict_file(
-    package: &Path,
-    src: &Path,
-    now: SystemTime,
-) -> Result<PathBuf, SyncError> {
-    let orig = file_name(src);
-    let stem = match orig.len().checked_sub(".bin".len()) {
-        Some(i) if i > 0 && orig.is_char_boundary(i) && orig[i..].eq_ignore_ascii_case(".bin") => {
-            &orig[..i]
-        }
-        _ => orig.as_str(),
-    };
-    move_conflict(package, src, &format!("{stem}{SNAPSHOT_EXT}"), now)
-}
-
-/// Rename `src` to `backups/conflict-<stamp>-<target>`; never deletes it. A name clash in the
-/// same second inserts `-N-` after the timestamp.
-fn move_conflict(
-    package: &Path,
-    src: &Path,
-    target: &str,
-    now: SystemTime,
-) -> Result<PathBuf, SyncError> {
-    let dir = backups_dir(package);
-    ensure_dir(&dir)?;
-    let stamp = format_stamp(now);
-    for n in 1..=1000 {
-        let dst = if n == 1 {
-            dir.join(format!("{CONFLICT_PREFIX}{stamp}-{target}"))
-        } else {
-            dir.join(format!("{CONFLICT_PREFIX}{stamp}-{n}-{target}"))
-        };
-        // Same filesystem (a sibling of our package, or a file inside it). Atomic and never
-        // replacing: a name taken meanwhile (another device absorbing too) moves on to `-N-`.
-        match rename_no_replace(src, &dst) {
-            Ok(()) => {}
-            Err(SyncError::AlreadyExists(_)) => continue,
-            Err(e) => return Err(e),
-        }
-        tracing::info!(from = %src.display(), to = %dst.display(), "absorbed conflicted copy");
-        return Ok(dst);
-    }
-    Err(SyncError::AlreadyExists(
-        dir.join(format!("{CONFLICT_PREFIX}{stamp}-{target}")),
-    ))
-}
-
-/// 03 §4 snapshot policy.
-pub(crate) fn should_snapshot(
-    newest: Option<SystemTime>,
-    now: SystemTime,
-    item_count_decreased: bool,
-    first_save_after_unlock: bool,
-) -> bool {
-    let stale = match newest {
+/// 03 §4 snapshot policy (owner decision 2026-12-01): an automatic snapshot only when none
+/// exists or the newest is at least [`SNAPSHOT_INTERVAL`] old. Nothing else triggers one.
+pub(crate) fn should_snapshot(newest: Option<SystemTime>, now: SystemTime) -> bool {
+    match newest {
         None => true,
-        // A future-dated newest snapshot (clock skew across devices) does not suppress ours.
+        // `newest` is never after `now` (see `newest_snapshot`); a later one would not
+        // suppress ours.
         Some(t) => now
             .duration_since(t)
             .map_or(true, |age| age >= SNAPSHOT_INTERVAL),
-    };
-    stale || item_count_decreased || first_save_after_unlock
+    }
 }
 
 #[cfg(test)]
@@ -1254,65 +1065,42 @@ mod tests {
     #[test]
     fn file_names_parse_in_either_normalisation_form() {
         let t = at(1_793_196_191);
-        let (nfc, nfd) = ("\u{c4}rzte", "A\u{308}rzte");
-        for (file_name, vault) in [(nfc, nfd), (nfd, nfc), (nfd, nfd)] {
-            let f = format!("{file_name}-2026-10-28T14-03-11Z-unsaved-2.vault.bin");
+        for name in ["\u{c4}rzte", "A\u{308}rzte"] {
+            let f = format!("{name}-2026-10-28T14-03-11Z-unsaved-2.vault.bin");
             assert_eq!(
-                parse_file_name(&f, vault),
+                parse_backup_name(&f),
                 Some((t, 2, BackupKind::Unsaved)),
                 "{f}"
             );
         }
-        let conflict = format!("conflict-2026-10-28T14-03-11Z-{nfd} 2.vault");
-        assert_eq!(
-            parse_file_name(&conflict, nfc),
-            Some((t, 0, BackupKind::Conflict))
-        );
-        // More than a normalisation difference: not ours.
-        assert_eq!(
-            parse_file_name("Arzte-2026-10-28T14-03-11Z.vault.bin", nfc),
-            None
-        );
     }
 
+    /// Names are read from the end: any vault name lists (the folder is keyed by vault id).
     #[test]
     fn file_names_parse() {
         let t = at(1_793_196_191);
-        assert_eq!(
-            parse_file_name("test-2026-10-28T14-03-11Z.vault.bin", "test"),
-            Some((t, 1, BackupKind::Snapshot))
-        );
-        assert_eq!(
-            parse_file_name("test-2026-10-28T14-03-11Z-3.vault.bin", "test"),
-            Some((t, 3, BackupKind::Snapshot))
-        );
-        assert_eq!(
-            parse_file_name("test-2026-10-28T14-03-11Z-unsaved.vault.bin", "test"),
-            Some((t, 1, BackupKind::Unsaved))
-        );
-        assert_eq!(
-            parse_file_name("test-2026-10-28T14-03-11Z-unsaved-2.vault.bin", "test"),
-            Some((t, 2, BackupKind::Unsaved))
-        );
-        for kind in [BackupKind::Snapshot, BackupKind::Unsaved] {
-            for seq in [1, 2, 13] {
-                let f = snapshot_file_name("test", "2026-10-28T14-03-11Z", kind, seq);
-                assert_eq!(parse_file_name(&f, "test"), Some((t, seq, kind)), "{f}");
+        let stamp = "2026-10-28T14-03-11Z";
+        for name in [
+            "test",
+            "my-vault",
+            "conflict",
+            "x-2026-01-01T00-00-00Z",
+            "a-1",
+        ] {
+            for kind in [BackupKind::Snapshot, BackupKind::Unsaved] {
+                for seq in [1, 2, 13] {
+                    let f = snapshot_file_name(name, stamp, kind, seq);
+                    assert_eq!(parse_backup_name(&f), Some((t, seq, kind)), "{f}");
+                }
             }
         }
         assert_eq!(
-            parse_file_name(
-                "conflict-2026-10-28T14-03-11Z-test (Mac's conflicted copy).vault",
-                "test"
-            ),
-            Some((t, 0, BackupKind::Conflict))
-        );
-        assert_eq!(
-            parse_file_name("my-vault-2026-10-28T14-03-11Z.vault.bin", "my-vault"),
-            Some((t, 1, BackupKind::Snapshot))
+            parse_backup_name("test-2026-10-28T14-03-11Z-unsaved-2.vault.bin"),
+            Some((t, 2, BackupKind::Unsaved))
         );
         for bad in [
-            "other-2026-10-28T14-03-11Z.vault.bin",
+            "-2026-10-28T14-03-11Z.vault.bin",
+            "2026-10-28T14-03-11Z.vault.bin",
             "test-2026-10-28T14-03-11Z.vault.bak",
             "test-2026-10-28T14-03-11Z.vault",
             "test-2026-10-28T14-03-11Z.vault.bin.bak",
@@ -1320,70 +1108,31 @@ mod tests {
             "test-2026-10-28T14-03-11Z-x.vault.bin",
             "test-2026-10-28T14-03-11Z-unsaved-.vault.bin",
             "test-2026-10-28T14-03-11Z-unsavedx.vault.bin",
+            "test-2026-10-28T14-03-11Z-2-unsaved.vault.bin",
+            "test-2026-13-28T14-03-11Z.vault.bin",
             ".test-2026-10-28T14-03-11Z.vault.bin.tmp-0011aabb",
-            "conflict-2026-10-28T14-03-11Z-",
-            "conflict-garbage-test.vault",
+            "conflict-2026-10-28T14-03-11Z-vault 2.vault.bin",
+            "conflict-2026-10-28T14-03-11Z-Test 2.vault",
             "notes.txt",
         ] {
-            assert_eq!(parse_file_name(bad, "test"), None, "{bad}");
+            assert_eq!(parse_backup_name(bad), None, "{bad}");
         }
     }
 
-    /// Bug hunt 2026-11-22 L1: for a vault named `conflict` (or `conflict-<stamp>`) every
-    /// snapshot name also starts with `conflict-<stamp>-`; it must still read as ours.
-    #[test]
-    fn a_vault_named_conflict_reads_its_own_snapshots() {
-        let t = at(1_793_196_191);
-        let stamp = "2026-10-28T14-03-11Z";
-        for kind in [BackupKind::Snapshot, BackupKind::Unsaved] {
-            for seq in [1, 2, 13] {
-                let f = snapshot_file_name("conflict", stamp, kind, seq);
-                assert_eq!(parse_file_name(&f, "conflict"), Some((t, seq, kind)), "{f}");
-            }
-        }
-        // Real conflict copies of the `conflict.vault` package still read as conflicts: a
-        // whole package, its `-N-` same-second form, and an absorbed per-file copy.
-        for f in [
-            format!("conflict-{stamp}-conflict.vault"),
-            format!("conflict-{stamp}-conflict 2.vault"),
-            format!("conflict-{stamp}-2-conflict.vault"),
-            format!("conflict-{stamp}-vault 2.vault.bin"),
-            format!("conflict-{stamp}-2-vault 2.vault.bin"),
-        ] {
-            assert_eq!(
-                parse_file_name(&f, "conflict"),
-                Some((t, 0, BackupKind::Conflict)),
-                "{f}"
-            );
-        }
-        // A vault named like a conflict prefix plus a stamp.
-        let name = format!("conflict-{stamp}");
-        let f = snapshot_file_name(&name, stamp, BackupKind::Snapshot, 1);
-        assert_eq!(
-            parse_file_name(&f, &name),
-            Some((t, 1, BackupKind::Snapshot))
-        );
-        // For any other vault those names are conflicts (never snapshots of `test`).
-        assert_eq!(
-            parse_file_name(&format!("conflict-{stamp}.vault.bin"), "test"),
-            None
-        );
-        assert_eq!(
-            parse_file_name(&format!("conflict-{stamp}-2.vault.bin"), "test"),
-            Some((t, 0, BackupKind::Conflict))
-        );
-    }
-
+    /// Owner decision 2026-12-01: once an hour, nothing else.
     #[test]
     fn snapshot_policy() {
         let now = at(1_793_275_200);
         let hour = Duration::from_secs(HOUR);
-        assert!(should_snapshot(None, now, false, false));
-        assert!(!should_snapshot(Some(now - hour / 2), now, false, false));
-        assert!(should_snapshot(Some(now - hour), now, false, false));
-        assert!(should_snapshot(Some(now - hour / 2), now, true, false));
-        assert!(should_snapshot(Some(now - hour / 2), now, false, true));
-        assert!(should_snapshot(Some(now + hour), now, false, false));
+        assert!(should_snapshot(None, now));
+        assert!(!should_snapshot(Some(now), now));
+        assert!(!should_snapshot(Some(now - hour / 2), now));
+        assert!(!should_snapshot(
+            Some(now - hour + Duration::from_secs(1)),
+            now
+        ));
+        assert!(should_snapshot(Some(now - hour), now));
+        assert!(should_snapshot(Some(now - 30 * hour), now));
     }
 
     // ---- retention ----
@@ -1396,10 +1145,7 @@ mod tests {
     fn info(age_secs: i64, kind: BackupKind) -> BackupInfo {
         let taken_at = at(NOW - age_secs);
         let stamp = format_stamp(taken_at);
-        let (file, seq) = match kind {
-            BackupKind::Conflict => (format!("conflict-{stamp}-test (conflicted copy).vault"), 0),
-            _ => (snapshot_file_name("test", &stamp, kind, 1), 1),
-        };
+        let (file, seq) = (snapshot_file_name("test", &stamp, kind, 1), 1);
         BackupInfo {
             path: PathBuf::from("/b").join(file),
             taken_at,
@@ -1470,14 +1216,14 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_and_conflict_files_are_never_rotated() {
+    fn unsaved_files_are_never_rotated() {
         let mut infos = year_of_snapshots();
         // Each shares a bucket with a newer snapshot, or lies beyond the monthly cap.
         let extras = [
             info(40 * D + 2 * H, BackupKind::Unsaved),
-            info(40 * D + 3 * H, BackupKind::Conflict),
+            info(40 * D + 3 * H, BackupKind::Unsaved),
             info(2_000 * D, BackupKind::Unsaved),
-            info(2_000 * D + H, BackupKind::Conflict),
+            info(2_000 * D + H, BackupKind::Unsaved),
             info(5 * D + 3 * H, BackupKind::Unsaved),
             info(5 * D + 4 * H, BackupKind::Unsaved),
         ];

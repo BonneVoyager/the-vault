@@ -45,6 +45,7 @@ fn raw_names(dir: &Path) -> Vec<Vec<u8>> {
     let mut v: Vec<Vec<u8>> = std::fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().as_bytes().to_vec())
+        .filter(|n| !n.starts_with(b".backups-root-"))
         .collect();
     v.sort();
     v
@@ -106,9 +107,10 @@ fn sn01_primary_events_across_spellings() {
             "nothing is renamed on disk"
         );
         assert!(
-            ls(&pkg_disk.join("backups"))
+            ls(&bk(&pkg_disk))
                 .iter()
-                .all(|n| !n.starts_with("conflict-")),
+                .all(|n| !n.starts_with("conflict-"))
+                && !pkg_disk.join("backups").exists(),
             "no conflict backups from our own writes"
         );
     }
@@ -116,7 +118,7 @@ fn sn01_primary_events_across_spellings() {
 
 /// 03 §3/§6: an in-package per-file conflict copy (`vault 2.bin`, and a Dropbox-style name with a
 /// decomposed host name) inside a package whose stored name differs in normalisation from the
-/// handle's path is absorbed and moved into backups/.
+/// handle's path is absorbed and deleted (2026-12-01: nothing moves to backups/).
 #[test]
 fn sn02_in_package_copy_across_spellings() {
     let d = tempdir();
@@ -155,10 +157,14 @@ fn sn02_in_package_copy_across_spellings() {
         "copies not moved: {:?}",
         ls(&pkg_nfc)
     );
-    let bk = ls(&pkg_nfc.join("backups"));
     assert!(
-        bk.iter().filter(|n| n.starts_with("conflict-")).count() >= 2,
-        "moved into backups/: {bk:?}"
+        !pkg_nfc.join("backups").exists()
+            && ls(&bk(&pkg_nfd))
+                .iter()
+                .all(|n| !n.starts_with("conflict-")),
+        "conflicted copies must be deleted, not kept: {:?} {:?}",
+        ls(&pkg_nfc),
+        ls(&bk(&pkg_nfd))
     );
 }
 
@@ -215,8 +221,8 @@ fn sn03_sibling_packages_case_and_normalisation() {
     );
 }
 
-/// 03 §8 delete_backup: "path must be inside backups/ (file or conflict package); refuses the
-/// primary; any kind incl. Unsaved/Conflict; name match is NFC-insensitive". Hostile spellings of
+/// 03 §8 delete_backup: "path must be inside the local backups folder; refuses the
+/// primary; any kind (Snapshot/Unsaved); name match is NFC-insensitive". Hostile spellings of
 /// the primary, `..`, the backups dir itself, a symlink to the primary, and another package's
 /// backups/ must all leave every non-backup file intact.
 #[test]
@@ -244,27 +250,24 @@ fn sn04_delete_backup_paths() {
     std::fs::create_dir_all(&other).unwrap();
     std::fs::write(other.join("x.vault.bin"), b"keep").unwrap();
     std::fs::write(d.path().join("loose.vault.bin"), b"keep").unwrap();
-    std::os::unix::fs::symlink("../vault.bin", pkg.join("backups").join("link.vault.bin")).unwrap();
+    std::os::unix::fs::symlink("../vault.bin", bk(&pkg).join("link.vault.bin")).unwrap();
     let hostile: Vec<(&str, PathBuf)> = vec![
         ("primary NFC", primary(&pkg)),
         ("primary NFD", path_nfd(&primary(&pkg))),
         (
             "backups/../vault.bin",
-            pkg.join("backups").join("..").join("vault.bin"),
+            bk(&pkg).join("..").join("vault.bin"),
         ),
         (
             "NFD backups/../vault.bin",
-            path_nfd(&pkg.join("backups").join("..").join("vault.bin")),
+            path_nfd(&bk(&pkg).join("..").join("vault.bin")),
         ),
-        ("the backups dir itself", pkg.join("backups")),
+        ("the backups dir itself", bk(&pkg)),
         ("the package dir", pkg.clone()),
         ("another package's backups", other.join("x.vault.bin")),
         (
             "backups/../../loose",
-            pkg.join("backups")
-                .join("..")
-                .join("..")
-                .join("loose.vault.bin"),
+            bk(&pkg).join("..").join("..").join("loose.vault.bin"),
         ),
     ];
     let mut bad = vec![];
@@ -274,42 +277,34 @@ fn sn04_delete_backup_paths() {
             bad.push(format!("{name}: accepted"));
         }
     }
-    let _ =
-        a.s.delete_backup(&pkg.join("backups").join("link.vault.bin"));
+    let _ = a.s.delete_backup(&bk(&pkg).join("link.vault.bin"));
     if std::fs::read(primary(&pkg)).ok().as_deref() != Some(&primary_bytes[..]) {
         bad.push("primary changed or deleted".into());
     }
-    if !pkg.join("backups").is_dir() {
+    if !bk(&pkg).is_dir() {
         bad.push("backups dir deleted".into());
     }
     if !other.join("x.vault.bin").exists() || !d.path().join("loose.vault.bin").exists() {
         bad.push("a file outside our backups/ was deleted".into());
     }
-    // a conflict package in backups/ (absorbed sibling) is deletable by an NFD path too
+    // 2026-12-01: an absorbed sibling package (iCloud numbered copy, NFD spelling) is deleted
+    // after the merge; nothing is kept in the backups folder to delete by a path
     let st = tempdir();
     let staging = st.path().join("staging.vault");
     copy_dir(&pkg, &staging);
     a.s.start_watching().unwrap();
     settle();
-    std::fs::rename(&staging, d.path().join(format!("{NFD} 2.vault"))).unwrap();
+    let sib = d.path().join(format!("{NFD} 2.vault"));
+    std::fs::rename(&staging, &sib).unwrap();
     a.wait_for(8, |e| has(e, "ConflictAbsorbed"));
-    let conflict_pkg = ls(&pkg.join("backups"))
-        .into_iter()
-        .find(|n| n.starts_with("conflict-") && !n.ends_with(".bin"));
-    match conflict_pkg {
-        None => bad.push(format!(
-            "no conflict package in backups/ after absorb; events {:?}",
-            a.seen
-        )),
-        Some(n) => {
-            let p = path_nfd(&pkg.join("backups").join(&n));
-            if let Err(e) = a.s.delete_backup(&p) {
-                bad.push(format!("conflict package (NFD path) refused: {e:?}"));
-            }
-            if pkg.join("backups").join(&n).exists() {
-                bad.push("conflict package still present".into());
-            }
-        }
+    if !has(&a.seen, "ConflictAbsorbed") {
+        bad.push(format!("sibling not absorbed; events {:?}", a.seen));
+    }
+    if sib.exists() {
+        bad.push("absorbed sibling package still present".into());
+    }
+    if ls(&bk(&pkg)).iter().any(|n| n.starts_with("conflict-")) {
+        bad.push("a conflict-* entry appeared in the backups folder".into());
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
@@ -631,16 +626,16 @@ fn sn05_delete_unsaved_backup_nfd_while_locked() {
     std::fs::write(primary(&pkg), &b).unwrap();
     let out = a.s.lock();
     eprintln!("INFO lock outcome {out:?}");
-    let unsaved: Vec<String> = ls(&pkg.join("backups"))
+    let unsaved: Vec<String> = ls(&bk(&pkg))
         .into_iter()
         .filter(|n| n.contains("unsaved"))
         .collect();
     assert_eq!(unsaved.len(), 1, "one Unsaved backup: {unsaved:?}");
-    let p = path_nfd(&pkg.join("backups").join(&unsaved[0]));
+    let p = path_nfd(&bk(&pkg).join(&unsaved[0]));
     let r = a.s.delete_backup(&p);
     a.drain();
     assert!(r.is_ok(), "Unsaved backup refused: {:?}", r.err());
-    assert!(!pkg.join("backups").join(&unsaved[0]).exists());
+    assert!(!bk(&pkg).join(&unsaved[0]).exists());
     assert!(has(&a.seen, "BackupDeleted"), "events {:?}", a.seen);
     assert_eq!(
         std::fs::read(primary(&pkg)).unwrap(),

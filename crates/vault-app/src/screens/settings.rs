@@ -16,15 +16,14 @@ use gpui_component::menu::DropdownMenu as _;
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::tag::Tag;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
-use vault_sync::{BackupInfo, BackupKind, BackupState};
+use vault_sync::{BackupInfo, BackupKind};
 
 use super::security::SecurityView;
 use crate::state::{
-    AppState, Appearance, Busy, LoginRow, NOT_THIS_VAULT, RestorePrompt, SECURITY_TAB, SYNC_TAB,
-    Settings, SyncStatus, TRANSFER_TAB, TextSize,
+    AppState, Appearance, Busy, LoginRow, RestorePrompt, SECURITY_TAB, SYNC_TAB, Settings,
+    SyncStatus, TRANSFER_TAB, TextSize,
 };
 use crate::ui::Clickable as _;
 use crate::{cloud, text, ui};
@@ -44,17 +43,6 @@ pub const EXPORT_WARNING: &str = "The CSV file contains every password in plain 
      Anyone who can read the file can read your passwords. The file holds titles, \
      usernames, passwords, one-time-code secrets, URLs and notes only: other fields, tags, \
      history, attachments and Recently Deleted are not exported.";
-
-/// Tag shown instead of the kind on a backups-list row vault-sync could not validate
-/// (L-04).
-pub const UNKNOWN_FILE: &str = "Unknown file";
-
-/// Tag instead of "Unknown file" for an entry the cloud provider holds evicted (I-19).
-pub const NOT_DOWNLOADED: &str = "Not downloaded";
-
-/// Tooltip over a [`NOT_DOWNLOADED`] row.
-pub const NOT_DOWNLOADED_TIP: &str =
-    "Stored in the cloud only; open its folder in Finder to download it";
 
 pub struct SettingsView {
     state: Entity<AppState>,
@@ -122,7 +110,10 @@ fn auto_lock_label(minutes: Option<u32>) -> SharedString {
     }
 }
 
-const BACKUP_HINT: &str = "Copies the vault into the package after changes, about once an hour.";
+/// Tag on an Unsaved row of the backups list.
+const UNSAVED_TAG: &str = "Unsaved edits";
+
+const BACKUP_HINT: &str = "Keeps a copy on this Mac after changes, at most once an hour.";
 
 /// A retention tab: the daily tier's length, `round(30 × m)` days (03 §4, vault-sync `retain`).
 fn retention_label(m: f32) -> String {
@@ -562,10 +553,6 @@ impl SettingsView {
 
     fn backups(&self, s: &AppState, cx: &App) -> gpui::AnyElement {
         if let Some(e) = s.sync.backups_error.clone() {
-            // L-05: the state already reworded it; the Repair strip carries the action.
-            if s.sync.backups_unsafe {
-                return ui::muted(e, cx).into_any_element();
-            }
             return div()
                 .text_sm()
                 .text_color(cx.theme().danger)
@@ -593,22 +580,16 @@ impl SettingsView {
         let restore = s.sync.restore.as_ref().filter(|r| r.backup == b.path);
         let confirming = s.sync.delete_confirm.as_ref() == Some(&b.path);
         let date = text::date_time(b.taken_at);
-        if !b.validated {
-            // Taken at the last refresh (I-19); an entry missing there is unknown.
-            let evicted = s.sync.backup_states.get(&b.path) == Some(&BackupState::NotDownloaded);
-            return self.unknown_backup_row(ix, b, date, confirming, evicted, s, cx);
-        }
+        // The only tag a row carries (owner decision 2026-12-01).
+        let tag = (b.kind == BackupKind::Unsaved).then_some(UNSAVED_TAG);
         let line = ui::h_flex()
             .w_full()
             .min_w_0()
             .py(px(6.))
             .gap(px(8.))
+            .debug_selector(move || format!("backup-row {ix}: {}", tag.unwrap_or("")))
             .child(div().text_sm().child(date.clone()))
-            .map(|row| match b.kind {
-                BackupKind::Snapshot => row,
-                BackupKind::Conflict => row.child(Tag::warning().small().child("Conflict copy")),
-                BackupKind::Unsaved => row.child(Tag::info().small().child("Unsaved edits")),
-            })
+            .children(tag.map(|t| Tag::info().small().child(t)))
             .child(div().flex_1());
         // While confirming, the size gives way to the question so the buttons fit.
         let line = if confirming {
@@ -620,49 +601,6 @@ impl SettingsView {
         ui::v_flex()
             .child(line)
             .children(restore.map(|r| self.restore_prompt(r, s, cx)))
-    }
-
-    /// A file in `backups/` that vault-sync could not tie to this vault (L-04): a muted
-    /// "Unknown file" tag instead of the kind, no Open or Restore, the tooltip
-    /// [`NOT_THIS_VAULT`] over the row. It can still be deleted. `evicted` (I-19): the
-    /// provider holds it in the cloud only, so the tag is [`NOT_DOWNLOADED`] and the
-    /// tooltip [`NOT_DOWNLOADED_TIP`].
-    #[allow(clippy::too_many_arguments)]
-    fn unknown_backup_row(
-        &self,
-        ix: usize,
-        b: &BackupInfo,
-        date: String,
-        confirming: bool,
-        evicted: bool,
-        s: &AppState,
-        cx: &App,
-    ) -> gpui::Div {
-        let (tag, tip, kind) = if evicted {
-            (NOT_DOWNLOADED, NOT_DOWNLOADED_TIP, "not-downloaded")
-        } else {
-            (UNKNOWN_FILE, NOT_THIS_VAULT, "unknown")
-        };
-        let info = ui::h_flex()
-            .id(("backup-unknown", ix))
-            .debug_selector(move || format!("backup-{kind} {ix}"))
-            .gap(px(8.))
-            .child(div().text_sm().child(date.clone()))
-            .child(Tag::secondary().small().child(tag))
-            .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx));
-        let line = ui::h_flex()
-            .w_full()
-            .min_w_0()
-            .py(px(6.))
-            .gap(px(8.))
-            .child(info)
-            .child(div().flex_1());
-        if confirming {
-            self.delete_confirm(line, cx)
-        } else {
-            line.child(ui::muted(text::file_size(b.size), cx))
-                .child(self.delete_backup_button(ix, b, date, s.busy.is_some()))
-        }
     }
 
     /// The trash button at the right of a backup row.
@@ -1046,6 +984,7 @@ mod tests {
                 .edit(|v| v.insert(Item::new(title, device, at), at))
                 .unwrap();
             vault.save().unwrap();
+            crate::state::test_backups_root(&mut vault);
             vault.backup_now().unwrap();
         }
 
@@ -1381,8 +1320,8 @@ mod tests {
 
         assert!(
             vcx.debug_bounds(
-                "settings-backup-enabled-hint: Copies the vault into the package \
-                 after changes, about once an hour."
+                "settings-backup-enabled-hint: Keeps a copy on this Mac after changes, \
+                 at most once an hour."
             )
             .is_some()
         );
@@ -1420,132 +1359,13 @@ mod tests {
         assert!(!hint(&mut vcx, THREE_YEARS));
     }
 
-    /// Cloud hooks whose provider reports files with `evicted` in their name as
-    /// cloud-only placeholders; counts the queries.
-    struct EvictedHooks {
-        evicted: &'static str,
-        queries: std::sync::atomic::AtomicUsize,
-    }
-
-    impl vault_sync::CloudHooks for EvictedHooks {
-        fn is_evicted(&self, path: &std::path::Path) -> bool {
-            self.queries
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            path.to_string_lossy().contains(self.evicted)
-        }
-        fn ensure_downloaded(
-            &self,
-            _: &std::path::Path,
-            _: std::time::Duration,
-        ) -> Result<(), vault_sync::CloudError> {
-            Ok(())
-        }
-        fn pin(&self, _: &std::path::Path) {}
-    }
-
-    /// I-19: the backups list tags each state, taken at refresh: a validated snapshot gets
-    /// no tag, an evicted entry "Not downloaded" (no Open or Restore, still deletable), an
-    /// unreadable one "Unknown file". A plain re-render asks the provider nothing.
+    /// Owner decision 2026-12-01: the list is this Mac's folder as vault-sync lists it,
+    /// with "Unsaved edits" the only tag; an entry vault-sync could not validate is not
+    /// shown, and neither it nor an unlisted path opens or restores.
     #[gpui::test]
-    fn backup_states_tag_rows_and_are_taken_at_refresh(cx: &mut TestAppContext) {
+    fn backups_list_tags_only_unsaved_and_hides_unvalidated(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let hooks = Arc::new(EvictedHooks {
-            evicted: "01-02T",
-            queries: 0.into(),
-        });
-        let mut vault = SyncedVault::create(
-            &dir.path().join("t.vault"),
-            &SecretString::new("pw".into()),
-            KdfParams::for_tests(),
-            Uuid::new_v4(),
-            hooks.clone(),
-        )
-        .unwrap();
-        let snapshot = vault.backup_now().unwrap();
-        let backups = snapshot.parent().unwrap().to_owned();
-        // Older than the snapshot, so the list is snapshot, cloud-only, unknown.
-        let cloud = backups.join("t-2020-01-02T00-00-00Z.vault.bin");
-        let unknown = backups.join("t-2020-01-01T00-00-00Z.vault.bin");
-        std::fs::write(&cloud, b"placeholder").unwrap();
-        std::fs::write(&unknown, b"not a vault").unwrap();
-        cx.update(gpui_component::init);
-        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
-        let window = cx.add_window(|window, cx| {
-            theme::apply(window, cx);
-            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
-            Root::new(view, window, cx)
-        });
-        let mut vcx = VisualTestContext::from_window(window.into(), cx);
-        state.update(&mut vcx, |s, cx| {
-            s.install_unlocked_for_tests(vault);
-            s.refresh_backups();
-            s.open_settings(true, cx);
-        });
-        show_tab(SYNC_TAB, &state, &mut vcx);
-        let paths: Vec<_> = state.read_with(&vcx, |s, _| {
-            s.sync.backups.iter().map(|b| b.path.clone()).collect()
-        });
-        assert_eq!(paths.len(), 3, "{paths:?}");
-        let ix = |p: &std::path::Path| {
-            paths
-                .iter()
-                .position(|q| q.file_name() == p.file_name())
-                .unwrap()
-        };
-        let key = |kind: &str, ix: usize| -> &'static str {
-            Box::leak(format!("backup-{kind} {ix}").into_boxed_str())
-        };
-        state.read_with(&vcx, |s, _| {
-            let states = &s.sync.backup_states;
-            assert_eq!(states.len(), 2, "unvalidated entries only: {states:?}");
-            assert_eq!(states[&paths[ix(&cloud)]], BackupState::NotDownloaded);
-            assert_eq!(states[&paths[ix(&unknown)]], BackupState::Unknown);
-        });
-        let (snap, cloud_ix, unknown_ix) = (ix(&snapshot), ix(&cloud), ix(&unknown));
-        assert!(vcx.debug_bounds(key("unknown", snap)).is_none());
-        assert!(vcx.debug_bounds(key("not-downloaded", snap)).is_none());
-        assert!(vcx.debug_bounds(key("not-downloaded", cloud_ix)).is_some());
-        assert!(vcx.debug_bounds(key("unknown", cloud_ix)).is_none());
-        assert!(vcx.debug_bounds(key("unknown", unknown_ix)).is_some());
-        assert_eq!(NOT_DOWNLOADED, "Not downloaded");
-        assert_eq!(
-            NOT_DOWNLOADED_TIP,
-            "Stored in the cloud only; open its folder in Finder to download it"
-        );
-        // Like an unknown entry: no Open or Restore, but deletable.
-        let cloud_path = paths[cloud_ix].clone();
-        state.update(&mut vcx, |s, cx| {
-            assert!(!s.listed_and_validated(&cloud_path));
-            s.request_restore(cloud_path.clone(), cx);
-            assert!(s.sync.restore.is_none(), "no restore prompt");
-            s.request_delete_backup(cloud_path.clone(), cx);
-            assert_eq!(s.sync.delete_confirm.as_ref(), Some(&cloud_path));
-            s.cancel_delete_backup(cx);
-        });
-
-        // Re-renders ask the provider nothing; a refresh asks again.
-        let asked = hooks.queries.load(std::sync::atomic::Ordering::Relaxed);
-        for _ in 0..3 {
-            state.update(&mut vcx, |_, cx| cx.notify());
-            vcx.update(|window, _| window.refresh());
-            vcx.run_until_parked();
-        }
-        assert!(vcx.debug_bounds(key("not-downloaded", cloud_ix)).is_some());
-        assert_eq!(
-            hooks.queries.load(std::sync::atomic::Ordering::Relaxed),
-            asked,
-            "no provider query per frame"
-        );
-        state.update(&mut vcx, |s, _| s.refresh_backups());
-        assert!(hooks.queries.load(std::sync::atomic::Ordering::Relaxed) > asked);
-    }
-
-    /// A backups-list entry vault-sync could not validate (L-04) shows the "Unknown
-    /// file" tag, and neither a click on its row nor a direct request opens or restores it.
-    #[gpui::test]
-    fn unvalidated_backup_shows_unknown_and_does_not_open(cx: &mut TestAppContext) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut vault = SyncedVault::create(
+        let vault = SyncedVault::create(
             &dir.path().join("t.vault"),
             &SecretString::new("pw".into()),
             KdfParams::for_tests(),
@@ -1553,7 +1373,6 @@ mod tests {
             Arc::new(NoopHooks),
         )
         .unwrap();
-        vault.backup_now().unwrap();
         cx.update(gpui_component::init);
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         let window = cx.add_window(|window, cx| {
@@ -1562,58 +1381,61 @@ mod tests {
             Root::new(view, window, cx)
         });
         let mut vcx = VisualTestContext::from_window(window.into(), cx);
-        state.update(&mut vcx, |s, cx| {
+        let folder = state.update(&mut vcx, |s, cx| {
             s.install_unlocked_for_tests(vault);
+            s.backup_now(cx);
+            s.vault.as_ref().unwrap().backups_vault_dir().unwrap()
+        });
+        let snapshot = state.read_with(&vcx, |s, _| s.sync.backups[0].path.clone());
+        // Older than the snapshot: the list is snapshot, then the Unsaved copy.
+        let unsaved = folder.join("t-2020-01-02T00-00-00Z-unsaved.vault.bin");
+        let unknown = folder.join("t-2020-01-01T00-00-00Z.vault.bin");
+        std::fs::copy(&snapshot, &unsaved).unwrap();
+        std::fs::write(&unknown, b"not a vault").unwrap();
+        state.update(&mut vcx, |s, cx| {
             s.refresh_backups();
-            assert_eq!(s.sync.backups.len(), 1);
-            assert!(s.sync.backups[0].validated, "a real snapshot validates");
             s.open_settings(true, cx);
         });
         show_tab(SYNC_TAB, &state, &mut vcx);
-        assert!(
-            vcx.debug_bounds("backup-unknown 0").is_none(),
-            "validated row"
+        let listed: Vec<_> = state.read_with(&vcx, |s, _| {
+            s.sync
+                .backups
+                .iter()
+                .map(|b| (b.path.clone(), b.kind))
+                .collect()
+        });
+        assert_eq!(
+            listed,
+            [
+                (snapshot.clone(), BackupKind::Snapshot),
+                (unsaved.clone(), BackupKind::Unsaved)
+            ],
+            "the unvalidated file is not listed"
+        );
+        assert!(vcx.debug_bounds("backup-row 0: ").is_some());
+        assert!(vcx.debug_bounds("backup-row 1: Unsaved edits").is_some());
+        assert!(vcx.debug_bounds("backup-row 2: ").is_none());
+        // Every listed row opens and restores (L-04 still holds for what is listed).
+        state.read_with(&vcx, |s, _| {
+            assert!(s.listed_and_validated(&snapshot) && s.listed_and_validated(&unsaved));
+        });
+        assert_eq!(
+            BACKUP_HINT,
+            "Keeps a copy on this Mac after changes, at most once an hour."
         );
 
-        let path = state.update(&mut vcx, |s, cx| {
-            s.sync.backups[0].validated = false;
-            cx.notify();
-            s.sync.backups[0].path.clone()
-        });
-        vcx.run_until_parked();
-        let row = vcx.debug_bounds("backup-unknown 0").expect("unknown row");
         let windows = vcx.update(|_, cx| cx.windows().len());
-        vcx.simulate_click(row.center(), gpui::Modifiers::none());
-        vcx.run_until_parked();
-        assert_eq!(vcx.update(|_, cx| cx.windows().len()), windows, "no viewer");
-        state.update(&mut vcx, |s, cx| {
-            assert!(s.sync.restore.is_none());
-            s.request_restore(path.clone(), cx);
-            assert!(s.sync.restore.is_none(), "no restore prompt");
-            s.open_backup(path.clone(), cx);
-            assert_eq!(
-                s.toast.as_ref().map(|t| t.message.as_ref()),
-                Some(crate::state::NOT_THIS_VAULT)
-            );
-        });
-        vcx.run_until_parked();
-        assert_eq!(vcx.update(|_, cx| cx.windows().len()), windows, "no viewer");
-
-        // A path that is not in the list at all is refused the same way.
-        let unlisted = dir.path().join("elsewhere.vault.bin");
-        std::fs::copy(&path, &unlisted).unwrap();
-        state.update(&mut vcx, |s, cx| {
-            s.toast = None;
-            s.request_restore(unlisted.clone(), cx);
-            assert!(s.sync.restore.is_none(), "no restore prompt");
-            s.open_backup(unlisted.clone(), cx);
-            assert_eq!(
-                s.toast.as_ref().map(|t| t.message.as_ref()),
-                Some(crate::state::NOT_THIS_VAULT)
-            );
-        });
-        vcx.run_until_parked();
-        assert_eq!(vcx.update(|_, cx| cx.windows().len()), windows, "no viewer");
+        for path in [unknown.clone(), dir.path().join("elsewhere.vault.bin")] {
+            state.update(&mut vcx, |s, cx| {
+                s.toast = None;
+                s.request_restore(path.clone(), cx);
+                assert!(s.sync.restore.is_none(), "no restore prompt");
+                s.open_backup(path.clone(), cx);
+                assert!(s.toast.is_none(), "nothing to say about a file not shown");
+            });
+            vcx.run_until_parked();
+            assert_eq!(vcx.update(|_, cx| cx.windows().len()), windows, "no viewer");
+        }
     }
 
     #[test]

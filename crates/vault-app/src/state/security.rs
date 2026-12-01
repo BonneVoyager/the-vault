@@ -700,7 +700,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let (state, path) = setup(dir.path(), cx);
-        let backups = path.join("backups");
+        let backups = state.read_with(cx, |s, _| {
+            s.vault.as_ref().unwrap().backups_vault_dir().unwrap()
+        });
         std::fs::create_dir_all(&backups).unwrap();
         let mode = |p: &Path, m| {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();

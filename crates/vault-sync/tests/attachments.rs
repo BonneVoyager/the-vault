@@ -36,11 +36,30 @@ fn setup() -> (TempDir, PathBuf, SyncedVault, Uuid) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(dir.path().join("local")));
     let item = v
         .edit(|vault| vault.insert(Item::new("mail", Uuid::nil(), NOW), NOW))
         .unwrap();
     v.save().unwrap();
     (dir, path, v, item)
+}
+
+/// The absorbed conflict packages in the package's old `backups/` (where absorption still
+/// moves them; not listed as backups since 2026-12-01).
+fn absorbed_conflicts(package: &Path) -> Vec<PathBuf> {
+    fs::read_dir(package.join("backups"))
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().path())
+                .filter(|p| {
+                    p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("conflict-")
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn data(len: usize) -> Vec<u8> {
@@ -755,9 +774,10 @@ fn removal_survives_merge_on_both_devices_and_blob_is_pruned() {
 }
 
 /// A conflicted package (03 §6) holding a blob we lack: the merge brings its reference, the
-/// blob is copied into our `attachments/`, and the whole package moves into `backups/`.
+/// blob is copied into our `attachments/`, and then the whole package is deleted (owner
+/// decision 2026-12-01): its vault file, its blobs, its `.lock`; nothing goes to `backups/`.
 #[test]
-fn conflict_package_with_extra_blob_is_absorbed_whole() {
+fn conflict_package_with_extra_blob_is_merged_and_deleted() {
     let (dir, path, mut a, item) = setup();
     a.start_watching().unwrap();
     let events = a.subscribe();
@@ -788,35 +808,13 @@ fn conflict_package_with_extra_blob_is_absorbed_whole() {
     assert_eq!(mode(&blob(&a, id)), 0o600);
     assert_eq!(read_all(&a, item, id).unwrap(), big);
     assert!(tmp_leftovers(&a.attachments_dir()).is_empty());
-    let absorbed = a
-        .backups()
-        .unwrap()
-        .into_iter()
-        .find(|b| b.is_conflict())
-        .expect("conflict package listed");
-    assert!(absorbed.path.starts_with(path.join("backups")));
-    assert!(
-        absorbed
-            .path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .ends_with("-test 2.vault")
-    );
-    // Moved whole: its vault file and its own copy of the blob are still inside.
-    assert!(absorbed.path.join(file).is_file());
-    assert!(
-        absorbed
-            .path
-            .join("attachments")
-            .join(blob_file_name(id))
-            .is_file()
-    );
+    assert!(fs::symlink_metadata(&conflict).is_err(), "deleted whole");
+    assert!(absorbed_conflicts(&path).is_empty());
+    assert!(!path.join("backups").exists());
     let seen: Vec<SyncEvent> = events.try_iter().collect();
     assert!(
-        seen.iter().any(
-            |e| matches!(e, SyncEvent::ConflictAbsorbed { path, .. } if *path == absorbed.path)
-        )
+        seen.iter()
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { path, .. } if *path == conflict))
     );
     // Its blob was there all along: nothing to wait for.
     assert!(
@@ -831,9 +829,50 @@ fn conflict_package_with_extra_blob_is_absorbed_whole() {
     assert!(has_ref(&c, item, id));
 }
 
+/// A sibling package with our vault id that is not a provider's conflict pattern (a copy the
+/// user made, "Generic"): its blob is copied into ours and its items merged, but nothing in it
+/// is deleted (code review 2026-12-01).
+#[test]
+fn generic_package_contributes_its_blob_and_is_kept_whole() {
+    let (dir, path, mut a, item) = setup();
+    a.start_watching().unwrap();
+    let events = a.subscribe();
+    let staging = dir.path().join("staging");
+    fs::create_dir(&staging).unwrap();
+    let file = vault_sync::VAULT_FILE_NAME;
+    fs::copy(path.join(file), staging.join(file)).unwrap();
+    let mut b = SyncedVault::open(&staging, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.unlock(&pw()).unwrap();
+    let id = add(&mut b, item, b"user copy blob");
+    b.save().unwrap();
+    drop(b);
+    let copy = dir.path().join("Test copy.vault");
+    fs::rename(&staging, &copy).unwrap();
+    let before: Vec<(PathBuf, Vec<u8>)> = files_under(&copy)
+        .into_iter()
+        .map(|p| {
+            let b = fs::read(&p).unwrap();
+            (p, b)
+        })
+        .collect();
+    assert!(wait_until(|| {
+        a.poll();
+        events
+            .try_iter()
+            .any(|e| matches!(e, SyncEvent::ConflictAbsorbed { path, .. } if path == copy))
+    }));
+    assert!(has_ref(&a, item, id));
+    assert_eq!(read_all(&a, item, id).unwrap(), b"user copy blob");
+    for (p, bytes) in &before {
+        assert_eq!(&fs::read(p).unwrap(), bytes, "{} changed", p.display());
+    }
+    assert_eq!(files_under(&copy).len(), before.len());
+}
+
 /// I-18: a conflicted package whose `attachments/` holds more than 10,000 planted names is
 /// absorbed in bounded time (its referenced blob is looked up by name, the folder is not
-/// listed) and loses nothing: the blob is copied and every planted name moves with it.
+/// listed) and loses nothing: the blob is copied. Deleting it reads at most 10,000 entries
+/// per folder, so past the cap the remnant (without `vault.bin`, no longer a candidate) stays.
 #[test]
 fn conflict_package_with_many_planted_names_is_absorbed_and_loses_nothing() {
     let (dir, path, mut a, item) = setup();
@@ -864,7 +903,7 @@ fn conflict_package_with_many_planted_names_is_absorbed_and_loses_nothing() {
     assert!(wait_until(|| {
         polls += 1;
         a.poll();
-        !conflict.exists()
+        !conflict.join(file).exists()
     }));
     // The cost follows the referenced blobs (one here, per pass that examined the package),
     // never the planted names: a listing walk would examine all 10,501 entries.
@@ -875,19 +914,10 @@ fn conflict_package_with_many_planted_names_is_absorbed_and_loses_nothing() {
     );
     assert!(has_ref(&a, item, id));
     assert_eq!(read_all(&a, item, id).unwrap(), b"peer blob");
-    let absorbed = a
-        .backups()
-        .unwrap()
-        .into_iter()
-        .find(|b| b.is_conflict())
-        .unwrap();
-    // Everything that was in its attachments/ moved with it: the planted names and its blob.
-    assert_eq!(
-        fs::read_dir(absorbed.path.join("attachments"))
-            .unwrap()
-            .count(),
-        planted + 1
-    );
+    // Planted names past the listing cap remain; nothing was moved into `backups/`.
+    let left = fs::read_dir(conflict.join("attachments")).unwrap().count();
+    assert!(left > 0 && left <= planted + 1 - 10_000 + 1, "{left} left");
+    assert!(absorbed_conflicts(&path).is_empty());
 }
 
 /// Reports one path as evicted and claims every download succeeded.
@@ -952,10 +982,7 @@ fn conflict_package_with_a_phantom_evicted_blob_stays_in_place() {
     );
     assert!(conflict.join(file).is_file(), "the package stays in place");
     assert!(conflict.join("attachments").is_dir());
-    assert!(
-        !a.backups().unwrap().iter().any(|b| b.is_conflict()),
-        "nothing moved"
-    );
+    assert!(absorbed_conflicts(&path).is_empty(), "nothing moved");
     assert_eq!(a.attachment_state(id), AttachmentState::Missing);
     assert_eq!(
         fs::read(path.join(file)).unwrap(),
@@ -1073,8 +1100,13 @@ fn conflict_package_waits_for_a_late_blob() {
     .unwrap();
     assert!(wait_until(|| {
         a.poll();
-        !conflict.exists()
+        !conflict.join(vault_sync::VAULT_FILE_NAME).exists()
     }));
+    // Merged and deleted, except the file we do not recognise, which keeps its folders.
+    assert_eq!(
+        files_under(&conflict),
+        [conflict.join("attachments").join("unrelated.bin")]
+    );
     assert_eq!(read_all(&a, item, id).unwrap(), b"late");
     seen.extend(events.try_iter());
     let absorbed_at = seen
@@ -1168,8 +1200,13 @@ fn waiting_package_reports_each_change_once() {
     .unwrap();
     assert!(wait_until(|| {
         a.poll();
-        !conflict.exists()
+        !conflict.join(vault_sync::VAULT_FILE_NAME).exists()
     }));
+    // Merged and deleted, except the file we do not recognise, which keeps its folders.
+    assert_eq!(
+        files_under(&conflict),
+        [conflict.join("attachments").join("unrelated.bin")]
+    );
     seen.extend(events.try_iter());
     let last = seen
         .iter()
@@ -1465,7 +1502,7 @@ fn files_under(dir: &Path) -> Vec<PathBuf> {
 /// 03 §1.1 (owner decision 2026-10-29): snapshots copy only the vault file, never blobs.
 #[test]
 fn backups_contain_no_attachment_blobs() {
-    let (_dir, path, mut v, item) = setup();
+    let (_dir, _path, mut v, item) = setup();
     let id = add(&mut v, item, &three_chunks());
     v.save().unwrap();
     let snap = v.backup_now().unwrap();
@@ -1473,7 +1510,7 @@ fn backups_contain_no_attachment_blobs() {
     // Skip the blob header; the ciphertext body is what a copied blob would contain.
     let probe = &blob_bytes[blob_bytes.len() / 2..blob_bytes.len() / 2 + 64];
 
-    let backups = path.join("backups");
+    let backups = v.backups_vault_dir().unwrap();
     let files = files_under(&backups);
     assert!(files.contains(&snap), "{files:?}");
     assert!(files.len() >= 2, "first-save snapshot missing: {files:?}");
@@ -1520,6 +1557,7 @@ fn rolled_back_vault_quarantines_blob_and_restore_brings_it_back() {
 
     // App restart: a fresh process has verified nothing, so the unlock-time pass runs.
     let mut v = SyncedVault::open(&path, DEV_A, Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(path.parent().unwrap().join("local")));
     v.set_prune_clock_offset_for_tests(2 * DAY);
     let events = v.subscribe();
     v.unlock(&pw()).unwrap();
@@ -1554,6 +1592,7 @@ fn reference_coming_back_restores_the_blob_from_quarantine() {
     drop(v);
     fs::write(path.join(vault_sync::VAULT_FILE_NAME), &old).unwrap();
     v = SyncedVault::open(&path, DEV_A, Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(path.parent().unwrap().join("local")));
     v.set_prune_clock_offset_for_tests(2 * DAY);
     v.unlock(&pw()).unwrap();
     assert!(quarantined(&v, x).exists());

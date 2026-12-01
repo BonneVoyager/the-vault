@@ -97,6 +97,7 @@ fn two_devices() -> (TempDir, PathBuf, SyncedVault, SyncedVault, Uuid) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    a.set_backups_dir(Some(dir.path().join("local-a")));
     let id = a
         .edit(|v| {
             let mut item = Item::new("mail", Uuid::nil(), T0);
@@ -113,8 +114,20 @@ fn two_devices() -> (TempDir, PathBuf, SyncedVault, SyncedVault, Uuid) {
         .unwrap();
     a.save().unwrap();
     let mut b = SyncedVault::open(&package, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.set_backups_dir(Some(dir.path().join("local-b")));
     b.unlock(&pw()).unwrap();
     (dir, package.join(VAULT_FILE_NAME), a, b, id)
+}
+
+/// Nothing of an absorbed copy is kept in `package` (owner decision 2026-12-01): no
+/// `backups/` is created, and no per-file conflicted copy is left beside `vault.bin`.
+fn no_conflicts_kept(package: &Path) -> bool {
+    !package.join("backups").exists()
+        && fs::read_dir(package).unwrap().all(|e| {
+            let name = e.unwrap().file_name();
+            let name = name.to_str().unwrap();
+            !(name.starts_with("vault ") && name.ends_with(".bin"))
+        })
 }
 
 /// The id of item `id`'s field labelled `name`, resolved once; every comparison after that
@@ -530,21 +543,10 @@ fn absorb_sibling(name: &str) {
             _ => None,
         })
         .unwrap();
-    let moved_name = moved.file_name().unwrap().to_str().unwrap();
-    assert!(moved_name.starts_with("conflict-"), "{moved_name}");
-    assert!(moved_name.ends_with(&format!("-{name}")), "{moved_name}");
-    assert_eq!(
-        moved.parent().unwrap(),
-        dir.path().join("test.vault").join("backups")
-    );
-    // The whole package moved.
-    assert!(moved.join(VAULT_FILE_NAME).is_file());
-    assert!(
-        a.backups()
-            .unwrap()
-            .iter()
-            .any(|i| i.path == moved && i.is_conflict())
-    );
+    // Merged, then deleted (2026-12-01): the event names where the copy was; nothing is kept.
+    assert_eq!(moved, copy);
+    assert!(fs::symlink_metadata(&copy).is_err());
+    assert!(no_conflicts_kept(&dir.path().join("test.vault")));
     // The merged result is on disk.
     let disk = on_disk(&path).unlock(&pw()).unwrap();
     assert_eq!(disk.items().count(), 2);
@@ -698,9 +700,92 @@ fn conflict_seen_while_locked_is_absorbed_on_unlock() {
     );
 }
 
+/// Code review 2026-12-01: a candidate that is not a provider's conflict pattern (any other
+/// `*.vault` sibling or `vault*.bin` with our vault id: a copy the user made) is merged but
+/// kept, byte-identical; the same bytes are never merged or reported again (re-delivered,
+/// rescanned after a watching restart, after lock + unlock); new bytes are merged and
+/// reported once more.
+fn generic_copy_is_merged_and_kept(per_file: bool) {
+    let (dir, path, mut a, mut b, _id) = two_devices();
+    let package = path.parent().unwrap().to_owned();
+    let copy = if per_file {
+        package.join("vault-before-import.bin")
+    } else {
+        dir.path().join("laptop export.vault")
+    };
+    let deliver = |bytes: &[u8]| {
+        if per_file {
+            plant(&copy, bytes)
+        } else {
+            plant_package(&copy, bytes)
+        }
+    };
+    let file = if per_file {
+        copy.clone()
+    } else {
+        copy.join(VAULT_FILE_NAME)
+    };
+    b.edit(|v| v.insert(Item::new("from b", Uuid::nil(), T0), T0))
+        .unwrap();
+    let first = b.vault().unwrap().serialize();
+    deliver(&first);
+    a.start_watching().unwrap();
+    let mut ea = Events::new(&a);
+    let absorbed = |ea: &Events| {
+        ea.seen
+            .iter()
+            .filter(|e| matches!(e, SyncEvent::ConflictAbsorbed { path, .. } if *path == copy))
+            .count()
+    };
+    assert!(wait_until(|| {
+        a.poll();
+        ea.pump();
+        absorbed(&ea) == 1
+    }));
+    assert_eq!(titles(&a), ["from b", "mail"]);
+    assert_eq!(fs::read(&file).unwrap(), first, "kept byte-identical");
+
+    // Same bytes again, a watching restart (rescan), lock + unlock: silent.
+    deliver(&first);
+    drain_for(&mut a, 3);
+    a.stop_watching();
+    a.start_watching().unwrap();
+    drain_for(&mut a, 3);
+    let _ = a.lock();
+    a.unlock(&pw()).unwrap();
+    drain_for(&mut a, 3);
+    ea.pump();
+    assert_eq!(absorbed(&ea), 1, "{:?}", ea.seen);
+    assert!(
+        !ea.any(|e| matches!(e, SyncEvent::Error(_))),
+        "{:?}",
+        ea.seen
+    );
+    assert_eq!(fs::read(&file).unwrap(), first);
+
+    // New bytes in the kept copy: merged and reported once more, still kept.
+    b.edit(|v| v.insert(Item::new("later", Uuid::nil(), T0), T0))
+        .unwrap();
+    let second = b.vault().unwrap().serialize();
+    deliver(&second);
+    assert!(wait_until(|| {
+        a.poll();
+        ea.pump();
+        absorbed(&ea) == 2
+    }));
+    assert_eq!(titles(&a), ["from b", "later", "mail"]);
+    assert_eq!(fs::read(&file).unwrap(), second);
+    assert!(!package.join("backups").exists());
+}
+
 #[test]
-fn generic_name_sibling_of_our_vault_is_absorbed() {
-    absorb_sibling("laptop export.vault");
+fn generic_sibling_package_is_merged_and_kept() {
+    generic_copy_is_merged_and_kept(false);
+}
+
+#[test]
+fn generic_per_file_copy_is_merged_and_kept() {
+    generic_copy_is_merged_and_kept(true);
 }
 
 #[test]
@@ -919,7 +1004,9 @@ fn watcher_ignores_attachments_backups_and_non_package_siblings() {
     let package = path.parent().unwrap().to_owned();
     let attachments = package.join("attachments");
     fs::create_dir_all(&attachments).unwrap();
+    // Saves no longer create the package's old `backups/`; it may still exist (2026-12-01).
     let backups = package.join("backups");
+    fs::create_dir_all(&backups).unwrap();
     a.start_watching().unwrap();
     // Let anything from setup settle.
     drain_for(&mut a, 3);
@@ -943,6 +1030,14 @@ fn watcher_ignores_attachments_backups_and_non_package_siblings() {
         b"snap",
     );
     fs::create_dir(backups.join("conflict-2020-01-01T00-00-00Z-test 2.vault")).unwrap();
+    plant(
+        &backups.join("vault 2.bin"),
+        &b.vault().unwrap().serialize(),
+    );
+    plant(
+        &backups.join("conflict-2020-01-01T00-00-00Z-vault 2.vault.bin"),
+        &b.vault().unwrap().serialize(),
+    );
     fs::write(package.join(".vault.bin.tmp-0011aabb"), b"tmp").unwrap();
     assert_eq!(
         drain_for(&mut a, 5),
@@ -1024,21 +1119,10 @@ fn absorb_inner_file(name: &str) {
             _ => None,
         })
         .unwrap();
-    assert_eq!(moved.parent().unwrap(), package.join("backups"));
-    let stem = name.strip_suffix(".bin").unwrap();
-    let moved_name = moved.file_name().unwrap().to_str().unwrap();
-    assert!(moved_name.starts_with("conflict-"), "{moved_name}");
-    assert!(
-        moved_name.ends_with(&format!("-{stem}.vault.bin")),
-        "{moved_name}"
-    );
-    assert!(moved.is_file());
-    let listed = a.backups().unwrap();
-    assert!(listed.iter().any(|i| i.path == moved && i.is_conflict()));
+    // Merged, then deleted (2026-12-01): the event names where the copy was.
+    assert_eq!(moved, copy);
+    assert!(no_conflicts_kept(&package));
     assert_eq!(on_disk(&path).unlock(&pw()).unwrap().items().count(), 2);
-    // The moved copy restores like a snapshot.
-    a.restore_from(&moved, &pw()).unwrap();
-    assert_eq!(titles(&a), ["from b", "mail"]);
 }
 
 #[test]
@@ -1123,8 +1207,8 @@ fn absorbed_report(shape: Shape, copy: Held) -> vault_core::MergeReport {
         }),
         "copy not absorbed"
     );
-    assert!(!planted.exists(), "copy moved even when nothing changed");
-    assert!(a.backups().unwrap().iter().any(|i| i.is_conflict()));
+    assert!(!planted.exists(), "copy deleted even when nothing changed");
+    assert!(no_conflicts_kept(path.parent().unwrap()));
     found(&ea).unwrap()
 }
 
@@ -1168,8 +1252,9 @@ fn absorbed_copy_with_header_only_change_reports_changed() {
 enum Fail {
     /// The save after the merge (the package directory is read-only).
     Save,
-    /// The move into `backups/` (`backups/` is read-only).
-    Move,
+    /// Deleting the merged conflicted package (its directory is read-only). A per-file
+    /// copy's delete cannot fail without its save failing too (same directory).
+    Delete,
 }
 
 /// A absorbs a copy of B holding a new item, but the first attempt fails at `fail`; the copy
@@ -1179,8 +1264,6 @@ fn absorbed_after_failure(shape: Shape, fail: Fail) {
     use std::os::unix::fs::PermissionsExt;
     let (dir, path, mut a, mut b, _id) = two_devices();
     let package = path.parent().unwrap().to_owned();
-    let backups = package.join("backups");
-    fs::create_dir_all(&backups).unwrap();
     b.edit(|v| v.insert(Item::new("from b", Uuid::nil(), T0), T0))
         .unwrap();
     let bytes = b.vault().unwrap().serialize();
@@ -1196,7 +1279,7 @@ fn absorbed_after_failure(shape: Shape, fail: Fail) {
     deliver();
     let locked_dir = match fail {
         Fail::Save => &package,
-        Fail::Move => &backups,
+        Fail::Delete => &planted,
     };
     fs::set_permissions(locked_dir, fs::Permissions::from_mode(0o500)).unwrap();
     a.start_watching().unwrap();
@@ -1242,9 +1325,8 @@ fn save_failure_then_retry_reports_the_change() {
 }
 
 #[test]
-fn move_failure_then_retry_reports_the_change() {
-    absorbed_after_failure(Shape::PerFile, Fail::Move);
-    absorbed_after_failure(Shape::Package, Fail::Move);
+fn delete_failure_then_retry_reports_the_change() {
+    absorbed_after_failure(Shape::Package, Fail::Delete);
 }
 
 #[test]
@@ -1409,6 +1491,7 @@ fn nfc_package_opened_as_nfd() -> (TempDir, PathBuf, SyncedVault, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    a.set_backups_dir(Some(dir.path().join("local-a")));
     a.edit(|v| v.insert(Item::new("mail", Uuid::nil(), T0), T0))
         .unwrap();
     a.save().unwrap();
@@ -1445,6 +1528,7 @@ fn package_named_in_another_normalisation_form_is_still_primary() {
     let names: Vec<String> = fs::read_dir(dir.path())
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| !n.starts_with("local-"))
         .collect();
     assert_eq!(names, [NFC_NAME]);
 }
@@ -1483,13 +1567,7 @@ fn sibling_in_another_normalisation_form_is_absorbed() {
     }));
     assert_eq!(titles(&a), ["from b", "mail"]);
     assert!(!copy.exists());
-    let moved = a
-        .backups()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.is_conflict())
-        .unwrap();
-    assert!(moved.path.starts_with(package.join("backups")));
+    assert!(no_conflicts_kept(&package));
     drain_for(&mut a, 2);
     ea.pump();
     assert!(
@@ -1548,13 +1626,7 @@ fn many_candidates_are_capped_and_absorbed_in_batches() {
     for i in 0..COPIES {
         assert!(!dir.path().join(format!("test {}.vault", i + 2)).exists());
     }
-    let conflicts = a
-        .backups()
-        .unwrap()
-        .into_iter()
-        .filter(|b| b.kind == BackupKind::Conflict)
-        .count();
-    assert_eq!(conflicts, COPIES);
+    assert!(no_conflicts_kept(&dir.path().join("test.vault")));
     assert_eq!(ea.count(is_error), 0, "{:?}", ea.seen);
 }
 
@@ -2053,7 +2125,7 @@ fn unsafe_candidate_is_reported_once(create: impl FnOnce(&Path, &Path, &[u8]) ->
     assert!(fs::symlink_metadata(&candidate).is_ok(), "{name} was moved");
     assert!(!ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. } | SyncEvent::Error(_))));
     assert_eq!(titles(&a), ["mail"]);
-    assert!(!a.backups().unwrap().iter().any(|i| i.is_conflict()));
+    assert!(!path.parent().unwrap().join("backups").exists());
     assert_eq!(on_disk(&path).unlock(&pw()).unwrap().items().count(), 1);
 }
 

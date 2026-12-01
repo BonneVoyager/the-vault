@@ -12,7 +12,6 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -133,10 +132,9 @@ pub struct SyncedVault {
     /// 03 §4 settings. Not persisted here; the app owns persistence.
     backup_enabled: bool,
     retention_multiplier: f32,
-    /// Set when an unlocked vault is installed; cleared by the next `save`.
-    first_save_after_unlock: bool,
-    /// Live item count at the last save (or unlock), for the "count decreased" trigger.
-    last_item_count: Option<usize>,
+    /// Local folder holding the backups of every vault this Mac opens, one `<vault id>/`
+    /// subfolder each (owner decision 2026-12-01). `None` (the default): no backups.
+    backups_root: Option<PathBuf>,
     /// `Some` between `start_watching` and `stop_watching`.
     watcher: Option<Watcher>,
     /// Conflicted copies seen while locked (03 §6 step 2), absorbed at the next unlock.
@@ -145,8 +143,6 @@ pub struct SyncedVault {
     pending_conflicts: Vec<PathBuf>,
     /// The primary was found corrupt while locked: mark dirty at unlock so it is rewritten.
     rewrite_on_unlock: bool,
-    /// The last triggered snapshot failed; the next save takes one regardless of policy.
-    snapshot_retry: bool,
     /// `dirty` is (also) owed to a corrupt primary seen while unlocked; `lock` turns it into
     /// `rewrite_on_unlock`. Cleared by a successful write.
     dirty_from_corrupt: bool,
@@ -174,7 +170,7 @@ pub struct SyncedVault {
     /// unlock), so a package still waiting after any of those is reported once more.
     waiting_for_blobs: HashMap<PathBuf, PathBuf>,
     /// What merging a conflicted copy changed in ours that no event has reported yet (the save
-    /// or the move into `backups/` failed, so the copy stays and is retried):
+    /// or the delete failed, or the copy changed after its merge, so it stays and is retried):
     /// [`package::path_key`] -> accumulated report, only ever holding changed reports. Folded
     /// into the next `WaitingForBlobs` / `ConflictAbsorbed` for that copy; an entry goes when
     /// that event is emitted or the copy disappears. In memory only, kept across `lock`, and
@@ -190,6 +186,12 @@ pub struct SyncedVault {
     /// at the next unlock), so a candidate still unreadable after any of those is reported
     /// once more.
     unreadable_conflicts: HashMap<PathBuf, (PathBuf, [u8; 32])>,
+    /// Merged candidates that are not a provider's conflict pattern (03 §6 "Generic": a copy
+    /// the user made), left in place: [`package::path_key`] -> (path, blake3 of the vault file
+    /// merged). The same bytes are neither merged nor reported again; other bytes are. An
+    /// entry goes when the copy disappears ([`reconcile`]'s `forget_sibling`). In memory only:
+    /// after a restart a kept copy is merged once more (an unchanged report).
+    kept_copies: HashMap<PathBuf, (PathBuf, [u8; 32])>,
     /// The primary was found missing while unlocked ([`SyncEvent::PrimaryMissing`] emitted,
     /// vault marked dirty). Cleared when the primary is read or written again, and on lock.
     primary_missing: bool,
@@ -212,12 +214,6 @@ pub struct SyncedVault {
     blob_checks: Mutex<crate::attachments::BlobChecks>,
     /// App policy run on the in-memory vault right before it is serialised for a write.
     before_write: Option<BeforeWrite>,
-    /// Local folder for Unsaved copies when `backups/` is unusable (L-05); copies go into
-    /// its `<vault_id>/` subdirectory. `None` (the default): no fallback.
-    fallback_dir: Option<PathBuf>,
-    /// The last Unsaved preservation needed a local copy (L-34) and only the package copy was
-    /// written. Reset by the next preservation that writes.
-    local_copy_missed: AtomicBool,
 }
 
 impl fmt::Debug for SyncedVault {
@@ -269,13 +265,11 @@ impl SyncedVault {
             subscribers: Mutex::default(),
             backup_enabled: true,
             retention_multiplier: backup::RETENTION_MULTIPLIER_DEFAULT,
-            first_save_after_unlock: true,
-            last_item_count: Some(0),
+            backups_root: None,
             watcher: None,
             pending_conflicts: Vec::new(),
             rewrite_on_unlock: false,
             dirty_from_corrupt: false,
-            snapshot_retry: false,
             key_mismatch: false,
             save_blocked: None,
             needs_password_unlock: false,
@@ -284,6 +278,7 @@ impl SyncedVault {
             waiting_for_blobs: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
+            kept_copies: HashMap::new(),
             primary_missing: false,
             primary_seen: None,
             prune_clock_offset: Duration::ZERO,
@@ -291,8 +286,6 @@ impl SyncedVault {
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
             before_write: None,
-            fallback_dir: None,
-            local_copy_missed: AtomicBool::new(false),
         };
         let written = match this.write(&bytes, Mode::NoReplace) {
             Ok(durable) => durable.map_err(|e| (e, true)),
@@ -386,13 +379,11 @@ impl SyncedVault {
             subscribers: Mutex::default(),
             backup_enabled: true,
             retention_multiplier: backup::RETENTION_MULTIPLIER_DEFAULT,
-            first_save_after_unlock: false,
-            last_item_count: None,
+            backups_root: None,
             watcher: None,
             pending_conflicts: Vec::new(),
             rewrite_on_unlock: false,
             dirty_from_corrupt: false,
-            snapshot_retry: false,
             key_mismatch: false,
             save_blocked: None,
             needs_password_unlock: false,
@@ -401,6 +392,7 @@ impl SyncedVault {
             waiting_for_blobs: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
+            kept_copies: HashMap::new(),
             primary_missing: false,
             primary_seen: None,
             prune_clock_offset: Duration::ZERO,
@@ -408,8 +400,6 @@ impl SyncedVault {
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
             before_write: None,
-            fallback_dir: None,
-            local_copy_missed: AtomicBool::new(false),
         })
     }
 
@@ -565,8 +555,6 @@ impl SyncedVault {
 
     fn install(&mut self, mut vault: UnlockedVault) {
         vault.set_device_id(self.device_id);
-        self.last_item_count = Some(vault.items().count());
-        self.first_save_after_unlock = true;
         self.unlocked = Some(vault);
         self.locked_verified = true;
         self.dirty = false;
@@ -574,7 +562,6 @@ impl SyncedVault {
         self.key_mismatch = false;
         self.orphan_pass = None;
         self.reset_truncation_note();
-        self.local_copy_missed.store(false, Ordering::Relaxed);
     }
 
     /// Drop the unlocked vault (zeroizing its keys and items). The app is expected to `save`
@@ -585,15 +572,14 @@ impl SyncedVault {
     /// without a watcher), or saving is
     /// impossible (a [`SyncEvent::KeyMismatch`] stands, or [`SyncError::SaveBlocked`] applies,
     /// dirty or not: our last saved state is then no longer on disk either), the in-memory
-    /// vault is first written, encrypted, to the backups directory as
+    /// vault is first written, encrypted, to this vault's local backups folder
+    /// ([`set_backups_dir`](SyncedVault::set_backups_dir)) as
     /// `<name>-<timestamp>-unsaved.vault.bin` ([`BackupKind::Unsaved`], never pruned;
     /// [`SyncEvent::BackupTaken`]), unless one of the newest Unsaved files that authenticate
     /// under the session's key already holds all of it (L-34). It opens with the password that
-    /// unlocked this session. With a fallback folder set, the copy also goes there when saving
-    /// is blocked, a key mismatch stands or the primary is missing, and
-    /// [`LockOutcome::Snapshotted`] then names the local copy (see
-    /// [`set_fallback_dir`](SyncedVault::set_fallback_dir)). A clean vault that can be saved
-    /// (the usual save-then-lock) writes nothing.
+    /// unlocked this session. Without a backups folder nothing can be kept
+    /// ([`LockOutcome::Unpreserved`] with [`SyncError::NoBackupsDir`]). A clean vault that can
+    /// be saved (the usual save-then-lock) writes nothing.
     ///
     /// Always locks. The returned [`LockOutcome`] says whether anything needed preserving and
     /// whether that worked; on [`LockOutcome::Unpreserved`] the unsaved state is lost.
@@ -614,10 +600,7 @@ impl SyncedVault {
                     LockOutcome::Unpreserved(e)
                 }
             },
-            _ => {
-                self.local_copy_missed.store(false, Ordering::Relaxed);
-                LockOutcome::Clean
-            }
+            _ => LockOutcome::Clean,
         };
         // A corrupt primary seen while unlocked was scheduled for rewrite only through `dirty`,
         // which locking discards; carry it over so the next unlock still rewrites the file.
@@ -665,20 +648,12 @@ impl SyncedVault {
         self.dirty || self.key_mismatch || self.save_blocked.is_some() || self.primary_missing
     }
 
-    /// Write `vault`, encrypted, as a [`BackupKind::Unsaved`] backup unless an existing one
-    /// already holds all of it (then that one's path). A file written but not confirmed
-    /// durable counts as kept (it is there) and is reported as [`SyncEvent::Error`].
-    ///
-    /// Where (L-05, L-34): normally into `backups/`, and into the local fallback folder only
-    /// when that write fails. When the reason to preserve is hostile to the package (saving is
-    /// blocked, a key mismatch stands, or the primary is missing) and a fallback folder is set,
-    /// the copy goes to both, so whoever blocks saving cannot also remove the only copy from
-    /// the sync folder; the local path is returned then. Each location is covered separately
-    /// ([`backup::Expect::find_covering`]): no new copy where one already holds the state.
+    /// Write `vault`, encrypted, as a [`BackupKind::Unsaved`] backup into the local backups
+    /// folder unless an existing one already holds all of it (then that one's path:
+    /// [`backup::Expect::find_covering`], L-34). A file written but not confirmed durable
+    /// counts as kept (it is there) and is reported as [`SyncEvent::Error`].
     fn preserve_unsaved(&self, vault: &UnlockedVault) -> Result<PathBuf, SyncError> {
-        let fallback = self.fallback_vault_dir();
-        let hostile = self.key_mismatch || self.save_blocked().is_some() || self.primary_missing;
-        let both = hostile && fallback.is_some();
+        let dir = self.backups_vault_dir().ok_or(SyncError::NoBackupsDir)?;
         let expect = self.expect(None);
         let key = vault.export_vault_key();
         let vault_id = self.locked.vault_id();
@@ -694,76 +669,18 @@ impl SyncedVault {
                 && copy.merge_from(vault).is_ok_and(|r| !r.changed());
             Some((Freshness::of(&locked), covered))
         };
-        // The local folder first, each location with its own budget: big forged copies in
-        // the sync folder must not use up the check of the folder they cannot reach.
-        let (mut local_budget, mut package_budget) = (backup::AUTH_BUDGET, backup::AUTH_BUDGET);
-        let in_fallback = fallback
-            .as_ref()
-            .and_then(|dir| backup::list_fallback(dir, &expect).ok())
-            .and_then(|list| expect.find_covering(&list, &mut local_budget, &covers));
-        let in_package = backup::list_backups(&self.path, &expect, false)
+        let mut budget = backup::AUTH_BUDGET;
+        let covering = backup::list_backups(&dir, &expect, false)
             .ok()
-            .and_then(|list| expect.find_covering(&list, &mut package_budget, &covers));
+            .and_then(|list| expect.find_covering(&list, &mut budget, &covers));
         self.note_backups_truncated();
-        // Set again below only if this preservation misses its local copy.
-        self.local_copy_missed.store(false, Ordering::Relaxed);
-        if !both && let Some(path) = in_package.clone().or_else(|| in_fallback.clone()) {
+        if let Some(path) = covering {
             return Ok(path);
         }
-        let bytes = vault.serialize();
-        let now = SystemTime::now();
-        let mut package_err = None;
-        let mut package_copy = in_package;
-        if package_copy.is_none() {
-            match self.snapshot_unconfirmed(&bytes, now, BackupKind::Unsaved) {
-                Ok((path, durable)) => {
-                    self.report_undurable(&path, durable);
-                    package_copy = Some(path);
-                }
-                Err(e) => package_err = Some(e),
-            }
-        }
-        let mut local_copy = in_fallback;
-        if let Some(dir) = fallback.filter(|_| local_copy.is_none())
-            && (both || package_copy.is_none())
-        {
-            if let Some(e) = &package_err {
-                // L-05: a planted `backups` entry (or any other failure there) must not cost
-                // the session's edits; keep them in the local fallback folder instead.
-                tracing::warn!(error = %e, "unsaved backup in the package failed; writing the local fallback copy");
-            }
-            match self.write_fallback(&dir, &bytes, now) {
-                Ok((path, durable)) => {
-                    self.report_undurable(&path, durable);
-                    local_copy = Some(path);
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "local fallback copy of unsaved changes failed")
-                }
-            }
-        }
-        if both
-            && local_copy.is_none()
-            && let Some(path) = &package_copy
-        {
-            // L-34: the only copy is where whoever blocked saving can remove it.
-            self.local_copy_missed.store(true, Ordering::Relaxed);
-            self.emit(SyncEvent::Error(format!(
-                    "unsaved changes were kept only in the vault folder ({}); the copy in the local folder could not be written",
-                    path.display()
-                )));
-        }
-        let kept = if both {
-            local_copy.or(package_copy)
-        } else {
-            package_copy.or(local_copy)
-        };
-        match (kept, package_err) {
-            (Some(path), _) => Ok(path),
-            (None, Some(e)) => Err(e),
-            // Unreachable: no package copy means its write was tried and failed.
-            (None, None) => Err(SyncError::io(&self.path, ErrorKind::Other.into())),
-        }
+        let (path, durable) =
+            self.snapshot_unconfirmed(&vault.serialize(), SystemTime::now(), BackupKind::Unsaved)?;
+        self.report_undurable(&path, durable);
+        Ok(path)
     }
 
     /// Report an Unsaved copy that was written but whose directory entry is not confirmed
@@ -872,7 +789,6 @@ impl SyncedVault {
         // Never write what a read would refuse (03 §2, finding M1): checked before the
         // re-parse and before any temp file; `dirty` stays set.
         check_vault_size(&bytes)?;
-        let item_count = vault.items().count();
         let locked = LockedVault::parse(&bytes)?;
         // A primary that went missing is recreated without replacing: if a peer's file lands
         // meanwhile, `AlreadyExists` leaves us dirty and the next save merges it instead.
@@ -895,8 +811,7 @@ impl SyncedVault {
         durable?;
         self.dirty = false;
         self.dirty_from_corrupt = false;
-        let first = std::mem::take(&mut self.first_save_after_unlock);
-        self.maybe_backup(&bytes, item_count, first);
+        self.maybe_backup(&bytes);
         self.orphan_cleanup(false);
         self.prune_stale_tmp(SystemTime::now() + self.prune_clock_offset);
         Ok(())
@@ -966,7 +881,6 @@ impl SyncedVault {
     fn expect<'a>(&'a self, authenticate: Option<backup::Authenticate<'a>>) -> backup::Expect<'a> {
         backup::Expect {
             vault_id: self.locked.vault_id(),
-            hooks: &*self.hooks,
             checks: &self.backup_checks,
             authenticate,
         }
@@ -1003,33 +917,27 @@ impl SyncedVault {
         Ok(written.dir_sync)
     }
 
-    /// 03 §2 step 7 / §4: snapshot `bytes` (just written) if the newest snapshot is an hour
-    /// old, the item count dropped since the last save, or this is the first save after
-    /// unlock. The save has already succeeded, so a failure here is logged and emitted as
-    /// [`SyncEvent::BackupFailed`], never returned.
-    fn maybe_backup(&mut self, bytes: &[u8], item_count: usize, first_save_after_unlock: bool) {
-        // A trigger whose snapshot failed last time (any of the three) fires again now.
-        let decreased = self.last_item_count.is_some_and(|prev| item_count < prev)
-            | std::mem::take(&mut self.snapshot_retry);
-        self.last_item_count = Some(item_count);
+    /// 03 §2 step 7 / §4 (owner decision 2026-12-01): snapshot `bytes` (just written) when
+    /// automatic backups are on, a backups folder is set, and this vault's newest snapshot
+    /// there is at least an hour old or none exists. Every save counts alike (edits, merge
+    /// write-backs, conflict absorption). A failed snapshot leaves the newest one as it was,
+    /// so the next save tries again; a success makes it the newest. The save has already
+    /// succeeded, so a failure here is logged and emitted as [`SyncEvent::BackupFailed`],
+    /// never returned.
+    fn maybe_backup(&mut self, bytes: &[u8]) {
         if !self.backup_enabled {
             return;
         }
+        let Some(dir) = self.backups_vault_dir() else {
+            return;
+        };
         let now = SystemTime::now();
         // Only validated, past snapshots of our own count (L-04).
-        let newest = match backup::newest_snapshot(&self.path, &self.expect(None), now) {
-            Ok(newest) => newest,
-            Err(e) => {
-                tracing::warn!(error = %e, "could not list backups; taking one");
-                None
-            }
-        };
-        if !backup::should_snapshot(newest, now, decreased, first_save_after_unlock) {
+        let newest = backup::newest_snapshot(&dir, &self.expect(None), now);
+        if !backup::should_snapshot(newest, now) {
             return;
         }
         if let Err(e) = self.snapshot(bytes, now, BackupKind::Snapshot) {
-            // Retry on the next save rather than losing the triggered snapshot.
-            self.snapshot_retry = true;
             tracing::warn!(error = %e, "backup after save failed");
             self.emit(SyncEvent::BackupFailed {
                 unsafe_dir: matches!(e, SyncError::UnsafePackageDir(_)),
@@ -1060,7 +968,9 @@ impl SyncedVault {
         now: SystemTime,
         kind: BackupKind,
     ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
-        let (path, durable) = backup::write_snapshot(&self.path, bytes, now, kind)?;
+        let dir = self.backups_vault_dir().ok_or(SyncError::NoBackupsDir)?;
+        let name = package::vault_name(&self.path);
+        let (path, durable) = backup::write_snapshot(&dir, &name, bytes, now, kind)?;
         // L-27: our own file counts as validated (and for the hourly rule), whatever its header.
         self.backup_checks
             .lock()
@@ -1079,7 +989,7 @@ impl SyncedVault {
         let auth: Option<backup::Authenticate<'_>> = key.is_some().then_some(&authenticate);
         let expect = self.expect(auth);
         if let Err(e) =
-            backup::apply_retention(&self.path, &expect, now, self.retention_multiplier, &path)
+            backup::apply_retention(&dir, &expect, now, self.retention_multiplier, &path)
         {
             tracing::warn!(error = %e, "backup retention failed");
         }
@@ -1087,61 +997,22 @@ impl SyncedVault {
         Ok((path, durable))
     }
 
-    /// Snapshots, unsaved copies and absorbed conflict packages in `<name>.vault/backups/`:
+    /// Snapshots and Unsaved copies of this vault in the local backups folder
+    /// (`<backups root>/<vault id>/`, [`set_backups_dir`](SyncedVault::set_backups_dir)):
     /// validated entries newest first, then unvalidated ones ([`BackupInfo::validated`])
-    /// newest first. Names alone never make an entry look current (L-04).
-    ///
-    /// With a fallback folder set ([`SyncedVault::set_fallback_dir`]), its Unsaved copies of
-    /// this vault are listed too, sorted in with the rest; they are validated the same way and
-    /// never pruned (a fallback folder that cannot be listed, a symlinked `<vault_id>/` included,
-    /// is logged and contributes nothing). If `backups/` itself cannot be listed (a planted
-    /// file or symlink there: [`SyncError::UnsafePackageDir`]), that error is returned and no
-    /// fallback copy is listed; the app raises its Repair strip on it
-    /// ([`SyncedVault::repair_package`]), after which the listing works again.
+    /// newest first. Names alone never make an entry look current (L-04). Empty when no
+    /// backups folder is set; [`SyncError::UnsafePackageDir`] when `<vault id>` is a symlink
+    /// or not a directory. The package's old `backups/` directory is never listed.
     pub fn backups(&self) -> Result<Vec<BackupInfo>, SyncError> {
-        let expect = self.expect(None);
-        let in_package = backup::list_backups(&self.path, &expect, false);
-        self.note_backups_truncated();
-        let mut list = in_package?;
-        let Some(dir) = self.fallback_vault_dir() else {
-            return Ok(list);
+        let Some(dir) = self.backups_vault_dir() else {
+            return Ok(Vec::new());
         };
-        let fallback = backup::list_fallback(&dir, &expect).unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "could not list the local fallback copies");
-            Vec::new()
-        });
-        list.extend(fallback);
-        list.sort_by_key(BackupInfo::order_key);
-        Ok(list)
+        let list = backup::list_backups(&dir, &self.expect(None), false);
+        self.note_backups_truncated();
+        list
     }
 
-    /// Whether the last `lock` (or `restore_from`) that preserved unsaved changes for a
-    /// reason hostile to the package (blocked save, key mismatch, missing primary) with a
-    /// fallback folder set could write only the copy inside the package, not the local one
-    /// (L-34). [`LockOutcome::Snapshotted`] then names the package copy and a
-    /// [`SyncEvent::Error`] was emitted; the app should warn that the only copy is in the
-    /// sync folder. Reset by every later preservation that has its local copy (written or
-    /// already there), by a lock that needed none, and by a successful unlock.
-    pub fn local_copy_missed(&self) -> bool {
-        self.local_copy_missed.load(Ordering::Relaxed)
-    }
-
-    /// How `info` (an entry of [`backups`](SyncedVault::backups)) stands (I-19):
-    /// [`BackupState::Validated`] when [`BackupInfo::validated`], else
-    /// [`BackupState::NotDownloaded`] when the provider reports its file (a conflict package's
-    /// `vault.bin`) evicted, else [`BackupState::Unknown`]. One `is_evicted` hook call for an
-    /// unvalidated entry, nothing for a validated one; never downloads.
-    pub fn backup_state(&self, info: &BackupInfo) -> backup::BackupState {
-        if info.validated {
-            backup::BackupState::Validated
-        } else if self.hooks.is_evicted(&backup::checked_path(info)) {
-            backup::BackupState::NotDownloaded
-        } else {
-            backup::BackupState::Unknown
-        }
-    }
-
-    /// Whether the latest listing of `backups/` stopped at the 10,000-entry cap (L-32): then
+    /// Whether the latest listing of the local backups folder stopped at the 10,000-entry cap (L-32): then
     /// the list [`backups`](SyncedVault::backups) returned is partial (entries past the cap in
     /// directory order are missing) and retention is skipped. Valid after a `backups()` call;
     /// also updated by every save that ran a retention pass, by `lock`'s Unsaved check and by
@@ -1153,7 +1024,7 @@ impl SyncedVault {
             .truncated
     }
 
-    /// Log a truncated `backups/` listing once per session (L-32; reset by lock and unlock).
+    /// Log a truncated backups listing once per session (L-32; reset by lock and unlock).
     fn note_backups_truncated(&self) {
         let mut checks = self
             .backup_checks
@@ -1178,7 +1049,7 @@ impl SyncedVault {
             .truncation_noted = false;
     }
 
-    /// Tests only: how many times a truncated `backups/` listing was reported (L-32).
+    /// Tests only: how many times a truncated backups listing was reported (L-32).
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn backups_truncation_notices_for_tests(&self) -> usize {
@@ -1188,60 +1059,33 @@ impl SyncedVault {
             .truncation_notices
     }
 
-    /// Where Unsaved copies go when the package's `backups/` is unusable (security review
-    /// 2026-11-26, L-05): a local folder outside the sync location, chosen by the app. Copies
-    /// are written to `<dir>/<vault_id>/` (created 0700; `dir` itself is created if missing)
-    /// with the same names as in `backups/`, files 0600, never pruned. Any failure of the
-    /// package snapshot (a planted entry, a full disk, an I/O error) falls back here. When the
-    /// reason to preserve is a blocked save (any [`SaveBlocked`]), a key mismatch or a missing
-    /// primary, the copy is written here as well as to `backups/` (L-34: whoever blocks saving
-    /// could otherwise delete the only copy from the sync folder), and the local path is the
-    /// one reported. Growth is bounded by the covering check: no new copy is written to a
-    /// location where one of its newest Unsaved copies that authenticate already holds the
-    /// edits (a copy that does not authenticate is skipped, never trusted or deleted). `None` (the default)
-    /// turns the fallback off. Listed by [`backups`](SyncedVault::backups), and accepted by
-    /// [`restore_from`](SyncedVault::restore_from) and
-    /// [`delete_backup`](SyncedVault::delete_backup).
-    pub fn set_fallback_dir(&mut self, dir: Option<PathBuf>) {
-        self.fallback_dir = dir;
+    /// The local folder holding this Mac's backups (owner decision 2026-12-01): every
+    /// snapshot, Unsaved copy and pre-restore copy of this vault goes to `<root>/<vault id>/`
+    /// (the id's hyphenated lowercase form; created on demand, the root recursively, folders
+    /// 0700, files 0600; a symlinked `<vault id>` is refused as
+    /// [`SyncError::UnsafePackageDir`]). `None` (the default): no automatic snapshots,
+    /// [`backup_now`](SyncedVault::backup_now), `restore_from` and keeping unsaved edits at
+    /// `lock` fail with [`SyncError::NoBackupsDir`], and [`backups`](SyncedVault::backups) is
+    /// empty.
+    pub fn set_backups_dir(&mut self, root: Option<PathBuf>) {
+        self.backups_root = root;
     }
 
-    /// `<fallback dir>/<vault_id>` if a fallback folder is set.
-    fn fallback_vault_dir(&self) -> Option<PathBuf> {
+    /// `<backups root>/<vault id>`, if a backups folder is set.
+    pub fn backups_vault_dir(&self) -> Option<PathBuf> {
         let id = self.locked.vault_id().to_string();
-        self.fallback_dir.as_ref().map(|d| d.join(id))
+        self.backups_root.as_ref().map(|d| d.join(id))
     }
 
-    /// Write `bytes` as an Unsaved copy into the fallback folder `dir` (from
-    /// [`SyncedVault::fallback_vault_dir`]) and announce it. No retention.
-    fn write_fallback(
-        &self,
-        dir: &Path,
-        bytes: &[u8],
-        now: SystemTime,
-    ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Some(base) = dir.parent() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(base)
-                .map_err(|e| SyncError::io(base, e))?;
-        }
-        package::ensure_dir(dir)?;
-        let name = package::vault_name(&self.path);
-        let written = backup::write_snapshot_in(dir, &name, bytes, now, BackupKind::Unsaved)?;
-        self.emit(SyncEvent::BackupTaken(written.0.clone()));
-        Ok(written)
-    }
-
-    /// The canonical directory holding `backup` if that is `backups/` or the fallback folder
-    /// (`true` for the latter), resolving only the parent: the entry itself is never
-    /// followed. [`SyncError::NotABackup`] for anything else. A fallback `<vault_id>/` that is
-    /// itself a symlink or not a directory is [`SyncError::UnsafePackageDir`].
-    fn backup_home(&self, backup: &Path) -> Result<(PathBuf, bool), SyncError> {
+    /// The canonical directory holding `backup` if that is this vault's local backups folder,
+    /// resolving only the parent: the entry itself is never followed.
+    /// [`SyncError::NotABackup`] for anything else (and with no backups folder set). A
+    /// `<vault id>/` that is itself a symlink or not a directory is
+    /// [`SyncError::UnsafePackageDir`].
+    fn backup_home(&self, backup: &Path) -> Result<PathBuf, SyncError> {
         let refuse = || SyncError::NotABackup(backup.to_owned());
         backup.file_name().ok_or_else(refuse)?;
+        let home = self.backups_vault_dir().ok_or_else(refuse)?;
         let parent = match backup.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -1250,21 +1094,12 @@ impl SyncedVault {
             ErrorKind::NotFound => refuse(),
             _ => SyncError::io(parent, e),
         })?;
-        let homes = [
-            Some(package::backups_dir(&self.path)),
-            self.fallback_vault_dir(),
-        ];
-        for (i, home) in homes.iter().enumerate() {
-            let Some(home) = home else { continue };
-            if fs::canonicalize(home).ok().as_ref() == Some(&canonical_parent) {
-                if i == 1 {
-                    // Like `backups/` (03 §1): never act through a linked vault-id folder.
-                    package::check_dir(home)?;
-                }
-                return Ok((canonical_parent, i == 1));
-            }
+        if fs::canonicalize(&home).ok().as_ref() != Some(&canonical_parent) {
+            return Err(refuse());
         }
-        Err(refuse())
+        // Never act through a linked vault-id folder.
+        package::check_dir(&home)?;
+        Ok(canonical_parent)
     }
 
     /// Move planted package entries out of the way, quarantine-only (security review
@@ -1340,7 +1175,6 @@ fn repair_in(package: &Path) -> Result<Vec<PathBuf>, SyncError> {
     let _lock = PackageLock::exclusive(package)?;
     let entries = [
         (package::VAULT_FILE_NAME, false),
-        (package::BACKUPS_DIR, true),
         (package::ATTACHMENTS_DIR, true),
     ];
     for (name, dir) in entries {
@@ -1360,16 +1194,15 @@ fn repair_in(package: &Path) -> Result<Vec<PathBuf>, SyncError> {
 }
 
 impl SyncedVault {
-    /// Delete one backup (user-initiated, 03 §8): a snapshot or unsaved file, or an absorbed
-    /// conflict package directory (removed recursively; symlinks inside are removed, not
-    /// followed). Any [`BackupKind`] may be deleted, including `Unsaved` and `Conflict`, which
-    /// retention never prunes. Works while locked.
+    /// Delete one backup (user-initiated, 03 §8): a snapshot or Unsaved file. Any
+    /// [`BackupKind`] may be deleted, including `Unsaved`, which retention never prunes.
+    /// Works while locked.
     ///
-    /// `backup`'s parent directory is resolved through symlinks and must be
-    /// `<name>.vault/backups/` or the fallback folder's `<vault_id>/` (L-05); the entry itself
-    /// must be one of [`backups`] and must not be a
+    /// `backup`'s parent directory is resolved through symlinks and must be this vault's local
+    /// backups folder `<backups root>/<vault id>/`; the entry itself must be one of
+    /// [`backups`] and must not be a
     /// symlink (never followed, so it cannot redirect the delete to another file). Anything
-    /// else (the primary, the package, a file outside `backups/`, any symlink, an unrecognised
+    /// else (the primary, the package and its old `backups/`, any symlink, an unrecognised
     /// name, a missing path) is refused with [`SyncError::NotABackup`] and nothing is
     /// deleted. If the entry vanishes between that check and the removal (retention in another
     /// process), the delete still succeeds. Emits
@@ -1390,7 +1223,7 @@ impl SyncedVault {
         let refuse = || SyncError::NotABackup(backup.to_owned());
         // Resolve only the directory: the entry itself is never followed, so a symlink named
         // like a backup cannot redirect the delete to another file (another backup included).
-        let (canonical_dir, in_fallback) = self.backup_home(backup)?;
+        let canonical_dir = self.backup_home(backup)?;
         let name = backup.file_name().ok_or_else(refuse)?;
         let target = canonical_dir.join(name);
         let meta = match fs::symlink_metadata(&target) {
@@ -1398,13 +1231,12 @@ impl SyncedVault {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(refuse()),
             Err(e) => return Err(SyncError::io(&target, e)),
         };
-        if meta.file_type().is_symlink() {
+        if !meta.file_type().is_file() {
             return Err(refuse());
         }
-        let listed = match self.fallback_vault_dir() {
-            Some(dir) if in_fallback => backup::list_fallback(&dir, &self.expect(None))?,
-            _ => backup::list_backups(&self.path, &self.expect(None), false)?,
-        };
+        // Listed under the path `backups()` uses (the memo and the event key on it).
+        let dir = self.backups_vault_dir().ok_or_else(refuse)?;
+        let listed = backup::list_backups(&dir, &self.expect(None), false)?;
         let info = listed
             .into_iter()
             .find(|b| {
@@ -1414,12 +1246,7 @@ impl SyncedVault {
             })
             .ok_or_else(refuse)?;
         between();
-        let removed = if meta.is_dir() {
-            fs::remove_dir_all(&target)
-        } else {
-            fs::remove_file(&target)
-        };
-        match removed {
+        match fs::remove_file(&target) {
             Ok(()) => {}
             // Already gone (retention or the user in another process): the outcome asked for.
             Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -1435,6 +1262,7 @@ impl SyncedVault {
     /// Snapshot `vault.bin` as it is on disk now, regardless of policy or the enabled
     /// setting ("Back up now"). Works while locked. Unsaved edits are not included; the
     /// bytes must parse as a vault so every snapshot stays independently openable.
+    /// [`SyncError::NoBackupsDir`] when no backups folder is set.
     pub fn backup_now(&mut self) -> Result<PathBuf, SyncError> {
         let read = self
             .read_parsed(&self.file)?
@@ -1443,12 +1271,10 @@ impl SyncedVault {
         self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot)
     }
 
-    /// Replace the vault with the backup at `backup` (03 §4 "Restore"): a `.vault.bin`
-    /// snapshot file, or a package directory (an absorbed `conflict-…` package), whose
-    /// `vault.bin` is used. The entry must sit directly in `backups/` or in the fallback
-    /// folder's `<vault_id>/` (parent resolved, entry never followed; L-05), else
-    /// [`SyncError::NotABackup`]. A `backups` entry that is not a real directory refuses the
-    /// restore ([`SyncError::UnsafePackageDir`]) until [`SyncedVault::repair_package`].
+    /// Replace the vault with the backup at `backup` (03 §4 "Restore"): a `.vault.bin` file
+    /// directly in this vault's local backups folder `<backups root>/<vault id>/` (parent
+    /// resolved, entry never followed), else [`SyncError::NotABackup`] (also when no backups
+    /// folder is set).
     ///
     /// `password` must unlock the backup (it may differ from the current password if that has
     /// since changed); the backup must be of this vault (same `vault_id`). The current primary
@@ -1476,30 +1302,25 @@ impl SyncedVault {
     /// same state memory still does.
     ///
     /// The pre-restore snapshot runs retention, which may prune the very backup being restored
-    /// from. That is harmless: its bytes are already in memory and written to the primary, and
-    /// the next save snapshots again (it counts as the first save after unlock).
+    /// from. That is harmless: its bytes are already in memory and written to the primary. The
+    /// pre-restore snapshot counts for the hourly rule like any other.
     pub fn restore_from(
         &mut self,
         backup: &Path,
         password: &SecretString,
     ) -> Result<(), SyncError> {
-        // Our own `backups/` must not be a link (03 §1): a backup read through it, and the
-        // pre-restore snapshot written into it, would live outside the package.
-        package::check_dir(&package::backups_dir(&self.path))?;
-        // Only entries of `backups/` or the local fallback folder (L-05).
+        // Only entries of this vault's local backups folder.
         self.backup_home(backup)?;
-        // Never through a symlink: neither the entry itself nor (by `read_parsed`) the file.
-        let source = match fs::symlink_metadata(backup) {
+        // A regular file only, never through a symlink (the folder is local: no download).
+        match fs::symlink_metadata(backup) {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(SyncError::UnsafePackageEntry(backup.to_owned()));
             }
-            Ok(m) if m.is_dir() => package::vault_file(backup),
-            _ => backup.to_owned(),
-        };
-        let ReadParsed { bytes, parsed, .. } = self
-            .read_parsed(&source)?
-            .ok_or_else(|| not_found(&source))?;
-        let locked = parsed?;
+            Ok(m) if m.is_dir() => return Err(SyncError::NotABackup(backup.to_owned())),
+            _ => {}
+        }
+        let bytes = read_package_entry_capped(backup)?;
+        let locked = LockedVault::parse(&bytes)?;
         let (expected, found) = (self.locked.vault_id(), locked.vault_id());
         if found != expected {
             return Err(SyncError::ForeignVault { expected, found });
@@ -1943,8 +1764,8 @@ fn read_with_stat_hooked(
     Ok((bytes, meta))
 }
 
-/// Read a vault file inside a package (a backup snapshot, the `vault.bin` of an absorbed
-/// conflict package) the way the package itself reads it (03 §2 D-1): opened with
+/// Read a vault file (a local backup, a package's `vault.bin`) the way the package itself
+/// reads it (03 §2 D-1): opened with
 /// `O_NOFOLLOW`, required to be a regular file after `fstat`, and capped at
 /// [`MAX_VAULT_FILE_SIZE`]. A symlink, FIFO, device or directory is
 /// [`SyncError::UnsafePackageEntry`]; a larger file is [`SyncError::PrimaryTooLarge`]; any
@@ -2085,8 +1906,9 @@ mod tests {
         let path = dir.path().join("legacy.vault");
         fs::create_dir(&path).unwrap();
         fs::write(package::vault_file(&path), UNSTAMPED).unwrap();
-        let v =
+        let mut v =
             SyncedVault::open(&path, Uuid::from_u128(0xD1), Arc::new(crate::NoopHooks)).unwrap();
+        v.set_backups_dir(Some(dir.path().join("backups")));
         (dir, v)
     }
 
@@ -2217,6 +2039,7 @@ mod tests {
             Arc::new(NoopHooks),
         )
         .unwrap();
+        v.set_backups_dir(Some(dir.path().join("backups")));
         let snap = v.backup_now().unwrap();
         let rx = v.subscribe();
         v.delete_backup_hooked(&snap, || fs::remove_file(&snap).unwrap())

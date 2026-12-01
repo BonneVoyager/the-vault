@@ -5,8 +5,26 @@ use std::process::{Command, Output};
 const PW: &str = "correct horse battery staple";
 const TOTP_URI: &str = "otpauth://totp/Example:me?secret=JBSWY3DPEHPK3PXP&issuer=Example";
 
+/// Backups root for the vault at `file`: a sibling folder, so a test never writes into the real
+/// user's Application Support.
+fn backups_root(file: &Path) -> std::path::PathBuf {
+    file.parent().unwrap().join("backups-root")
+}
+
+/// The CLI binary with `VAULT_BACKUPS_DIR` pointing into the build's scratch dir; callers that
+/// know their vault override it with [`backups_root`].
+fn bin() -> Command {
+    let mut c = Command::new(env!("CARGO_BIN_EXE_vault"));
+    c.env(
+        "VAULT_BACKUPS_DIR",
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join("backups-default"),
+    );
+    c
+}
+
 fn vault(file: &Path, pw: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vault"))
+    bin()
+        .env("VAULT_BACKUPS_DIR", backups_root(file))
         .args([
             "--vault",
             file.to_str().unwrap(),
@@ -145,10 +163,7 @@ fn full_flow() {
 
 #[test]
 fn gen_default_length() {
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
-        .arg("gen")
-        .output()
-        .unwrap();
+    let o = bin().arg("gen").output().unwrap();
     assert_eq!(ok(&o).trim().chars().count(), 20);
 }
 
@@ -166,7 +181,7 @@ fn totp_field_via_env() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.vault");
     ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let o = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -195,7 +210,7 @@ fn totp_field_via_env() {
 fn unparsable_device_id_errors() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.vault");
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let o = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -480,9 +495,15 @@ fn attach_get_removed_reports_not_found() {
     assert!(!out.exists());
 }
 
+/// Files under `<root>/<vault id>/` for the vault at `pkg` (one level of vault-id folders).
 fn snapshot_count(pkg: &Path) -> usize {
-    std::fs::read_dir(pkg.join("backups"))
-        .map(|d| d.filter_map(Result::ok).count())
+    std::fs::read_dir(backups_root(pkg))
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .filter_map(|e| std::fs::read_dir(e.path()).ok())
+                .map(|r| r.filter_map(Result::ok).count())
+                .sum()
+        })
         .unwrap_or(0)
 }
 
@@ -518,7 +539,7 @@ fn concurrent_adds_lose_nothing() {
     for run in 0..3 {
         for r in 0..10 {
             let spawn = |t: String| {
-                Command::new(env!("CARGO_BIN_EXE_vault"))
+                bin()
                     .args([
                         "--vault",
                         f.to_str().unwrap(),
@@ -626,7 +647,7 @@ fn revealed_secret_escapes_backslash_and_tab() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("r.vault");
     ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
-    let add = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let add = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -853,7 +874,7 @@ fn edit_flags_end_to_end() {
         PW,
         &["edit", "Site2", "--set", &format!("{id}=two")],
     ));
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let o = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -890,15 +911,12 @@ fn edit_flags_end_to_end() {
 
 #[test]
 fn help_documents_device_id() {
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
-        .arg("--help")
-        .output()
-        .unwrap();
+    let o = bin().arg("--help").output().unwrap();
     assert!(String::from_utf8_lossy(&o.stdout).contains("VAULT_DEVICE_ID"));
 }
 
 fn vault_dev(file: &Path, device: &str, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vault"))
+    bin()
         .args([
             "--vault",
             file.to_str().unwrap(),
@@ -963,18 +981,8 @@ fn assert_synced(f: &Path) {
     assert!(out.contains("1 conflict copies absorbed"), "{out}");
     let list = ok(&vault(f, PW, &["list"]));
     assert!(list.contains("Local") && list.contains("Remote"), "{list}");
-    let backups: Vec<String> = std::fs::read_dir(f.join("backups"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(
-        backups
-            .iter()
-            .filter(|n| n.starts_with("conflict-"))
-            .count(),
-        1,
-        "{backups:?}"
-    );
+    // Conflicted copies are deleted after the merge, not kept under `backups/`.
+    assert!(!f.join("backups").exists(), "nothing inside the package");
     let again = ok(&vault(f, PW, &["sync"]));
     assert!(again.contains("0 conflict copies absorbed"), "{again}");
 }
@@ -986,10 +994,7 @@ fn sync_absorbs_sibling_package() {
     let sibling = dir.path().join("s 2.vault");
     std::fs::rename(&remote, &sibling).unwrap();
     assert_synced(&f);
-    assert!(
-        !sibling.exists(),
-        "sibling package must be moved to backups"
-    );
+    assert!(!sibling.exists(), "sibling package must be deleted");
 }
 
 #[test]
@@ -1001,7 +1006,7 @@ fn sync_absorbs_in_package_copy() {
     // The helper's package would itself be a sibling candidate; only the in-package copy stays.
     std::fs::remove_dir_all(&remote).unwrap();
     assert_synced(&f);
-    assert!(!copy.exists(), "copy must be moved to backups");
+    assert!(!copy.exists(), "copy must be deleted");
 }
 
 /// More conflict copies than one `poll` processes (8): one `vault sync` absorbs them all.
@@ -1018,10 +1023,7 @@ fn sync_absorbs_more_copies_than_one_poll_batch() {
     std::fs::remove_dir_all(&remote).unwrap();
     let out = ok(&vault(&f, PW, &["sync"]));
     assert!(out.contains("10 conflict copies absorbed"), "{out}");
-    assert!(
-        copies.iter().all(|c| !c.exists()),
-        "every copy moved to backups"
-    );
+    assert!(copies.iter().all(|c| !c.exists()), "every copy deleted");
     let list = ok(&vault(&f, PW, &["list"]));
     assert!(list.contains("Local") && list.contains("Remote"), "{list}");
     let again = ok(&vault(&f, PW, &["sync"]));
@@ -1095,7 +1097,7 @@ fn closed_stdout_exits_quietly() {
         PW,
         &["add", "--template", "note", "--title", "Pipe"],
     ));
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let mut child = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -1132,7 +1134,7 @@ fn export_survives_closed_stderr() {
         &["add", "--template", "note", "--title", "Exp"],
     ));
     let csv = dir.path().join("out.csv");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vault"))
+    let mut child = bin()
         .args([
             "--vault",
             f.to_str().unwrap(),
@@ -1182,13 +1184,12 @@ fn add_warns_when_backup_fails() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.vault");
     ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
-    let backups = f.join("backups");
-    if backups.exists() {
+    // The backups root is a regular file, so no snapshot folder can be created under it.
+    let backups = backups_root(&f);
+    if backups.is_dir() {
         std::fs::remove_dir_all(&backups).unwrap();
     }
-    let elsewhere = dir.path().join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    std::os::unix::fs::symlink(&elsewhere, &backups).unwrap();
+    std::fs::write(&backups, b"not a folder").unwrap();
 
     let o = vault(&f, PW, &["add", "--title", "Linked"]);
     let id = ok(&o);
@@ -1203,7 +1204,6 @@ fn add_warns_when_backup_fails() {
             .any(|l| l.starts_with("warning: ") && l.contains("backups")),
         "{err}"
     );
-    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     assert!(ok(&vault(&f, PW, &["list"])).contains("Linked"));
 }
 
@@ -1297,10 +1297,7 @@ fn notes_cannot_forge_labelled_lines() {
 /// Security review 2026-11-26 L-20: `--kdf-test-params` is not in the help text.
 #[test]
 fn kdf_test_params_is_hidden_from_help() {
-    let o = Command::new(env!("CARGO_BIN_EXE_vault"))
-        .args(["init", "--help"])
-        .output()
-        .unwrap();
+    let o = bin().args(["init", "--help"]).output().unwrap();
     let help = ok(&o);
     assert!(help.contains("--allow-weak"), "{help}");
     assert!(!help.contains("kdf-test-params"), "{help}");
@@ -1313,7 +1310,7 @@ fn kdf_test_params_requires_the_dev_variable() {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.vault");
     for value in [None, Some("0")] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_vault"));
+        let mut cmd = bin();
         cmd.args([
             "--vault",
             f.to_str().unwrap(),
@@ -1369,6 +1366,7 @@ fn exit_code_with_closed_stderr(file: &Path, pw: &str, args: &[&str]) -> i32 {
         .env("VAULT_TEST_PW", pw)
         .env("VAULT_DEV_KDF", "1")
         .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111")
+        .env("VAULT_BACKUPS_DIR", backups_root(file))
         .env("RC_FILE", &rc_file)
         .status()
         .unwrap();
@@ -1474,14 +1472,8 @@ fn export_sweeps_only_stale_own_temps() {
         3,
         "only the planted survivors: {leftovers:?}"
     );
-    let help = String::from_utf8(
-        Command::new(env!("CARGO_BIN_EXE_vault"))
-            .args(["export", "--help"])
-            .output()
-            .unwrap()
-            .stdout,
-    )
-    .unwrap();
+    let help =
+        String::from_utf8(bin().args(["export", "--help"]).output().unwrap().stdout).unwrap();
     assert!(help.contains("next export removes it"));
 }
 

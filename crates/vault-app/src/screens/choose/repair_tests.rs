@@ -148,8 +148,9 @@ fn repair_of_a_vault_bin_folder_reports_the_missing_vault(cx: &mut TestAppContex
     assert_eq!(error(&state, &mut vcx).as_deref(), Some(REPAIRED_NO_VAULT));
     assert_eq!(
         REPAIRED_NO_VAULT,
-        "The damaged entry was moved aside, but this package has no vault file. Restore one \
-         from its backups folder in Finder, or open another vault."
+        "The damaged entry was moved aside, but this package has no vault file. Restore a \
+         backup from ~/Library/Application Support/dev.vault.app/backups in Finder, or open \
+         another vault."
     );
     assert!(!shown(READY, &mut vcx) && !shown(BUSY, &mut vcx));
     state.read_with(&vcx, |s, _| assert_eq!(s.screen, Screen::Choose));

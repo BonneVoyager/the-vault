@@ -49,11 +49,16 @@ pub enum SyncError {
     /// file of this vault in a supported format is next seen on disk.
     #[error("{0}")]
     SaveBlocked(SaveBlocked),
-    /// `delete_backup` was given a path that is not one of this vault's backups (an entry of
-    /// `backups()`, resolved through symlinks, directly inside `<name>.vault/backups/`). The
-    /// primary, the package itself and anything outside `backups/` are always refused.
+    /// `delete_backup` or `restore_from` was given a path that is not one of this vault's
+    /// backups (an entry of `backups()`, resolved through symlinks, directly inside the local
+    /// `<backups root>/<vault id>/`). The primary, the package and its old `backups/` are
+    /// always refused.
     #[error("{} is not a backup of this vault", .0.display())]
     NotABackup(PathBuf),
+    /// A backup had to be written (`backup_now`, the pre-restore copy, unsaved edits at
+    /// `lock`) but no local backups folder is set (`SyncedVault::set_backups_dir`).
+    #[error("no backups folder is set on this Mac")]
+    NoBackupsDir,
     /// Another process (or another `SyncedVault` on the same package) held the package's
     /// advisory lock (`<name>.vault/.lock`, 03 §2) for longer than 10 s. Nothing was written;
     /// retry.
@@ -75,9 +80,10 @@ pub enum SyncError {
     /// exists but its blob does not.
     #[error("attachment {id} not found on this item")]
     AttachmentNotFound { item: Uuid, id: Uuid },
-    /// A package subdirectory (`attachments/` or `backups/`) is a symlink or not a directory.
-    /// Refused rather than followed: it could redirect blob and backup writes, listing and
-    /// retention deletes outside the package. Move the entry away to recover.
+    /// The package's `attachments/`, or this vault's `<vault id>/` folder in the local backups
+    /// folder, is a symlink or not a directory. Refused rather
+    /// than followed: it could redirect blob and backup writes, listing and retention deletes.
+    /// Move the entry away to recover.
     #[error("{} is a symlink or not a directory; refusing to use it", .0.display())]
     UnsafePackageDir(PathBuf),
     /// A file inside the package (`.lock`, `vault.bin`, a backup, a blob, a tmp file) is a

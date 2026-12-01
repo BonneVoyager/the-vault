@@ -109,9 +109,8 @@ pub struct BackupWindow {
     _subscriptions: Vec<Subscription>,
 }
 
-/// The vault file to read for a backup entry: a snapshot is a `.vault.bin` file, an
-/// absorbed conflict copy is a whole package directory (03 §6). Decided without following a
-/// link: a symlinked entry is passed on as itself, and [`read_backup`] refuses it.
+/// The vault file to read for a backup entry: a listed backup is a `.vault.bin` file; a
+/// directory is read as a package (its `vault.bin`). Decided without following a link: a symlinked entry is passed on as itself, and [`read_backup`] refuses it.
 fn backup_file(path: &Path) -> PathBuf {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => path.join(vault_sync::VAULT_FILE_NAME),
@@ -157,7 +156,6 @@ fn backup_subtitle(info: Option<&BackupInfo>, path: &Path) -> String {
     };
     let kind = match info.kind {
         BackupKind::Snapshot => "Backup",
-        BackupKind::Conflict => "Conflict copy",
         BackupKind::Unsaved => "Unsaved copy",
     };
     format!(
@@ -1052,6 +1050,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| {
@@ -1139,9 +1138,9 @@ mod tests {
         (view.unwrap(), vcx)
     }
 
-    /// 03 §2 D-1 (bug hunt 2026-11-06 L3): a symlink planted in `backups/` that points at a
-    /// valid vault file (here, a real snapshot moved outside) is refused with a readable
-    /// message and never parsed or unlocked; so is a conflict package that is itself a link.
+    /// 03 §2 D-1 (bug hunt 2026-11-06 L3): a symlink planted in the backups folder that
+    /// points at a valid vault file (here, a real snapshot moved outside) is refused with a
+    /// readable message and never parsed or unlocked; so is a package that is itself a link.
     #[gpui::test]
     fn symlinked_backup_is_refused_not_followed(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1226,6 +1225,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -1366,6 +1366,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         // The open vault moves on: distinct passwords, plus an unrelated item.
         let unrelated = vault
@@ -1439,6 +1440,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -1598,16 +1600,16 @@ mod tests {
         );
     }
 
-    /// An absorbed iCloud conflict copy is a whole package directory: the viewer reads its
-    /// vault.bin. `open_backup` opens only listed, validated entries, and this one (another
-    /// vault, outside `backups/`) is not listed.
+    /// A package directory handed to the viewer is read through its vault.bin.
+    /// `open_backup` opens only listed, validated entries, and this one (another vault,
+    /// outside this Mac's backups folder) is not listed.
     #[gpui::test]
-    fn opens_a_conflict_package_dir(cx: &mut TestAppContext) {
+    fn opens_a_package_dir(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _) = setup(dir.path(), cx);
-        let conflict = dir.path().join("conflict-x.vault");
+        let other_pkg = dir.path().join("other_pkg-x.vault");
         let mut other = SyncedVault::create(
-            &conflict,
+            &other_pkg,
             &SecretString::new(PW.into()),
             KdfParams::for_tests(),
             Uuid::new_v4(),
@@ -1620,9 +1622,9 @@ mod tests {
             .unwrap();
         other.save().unwrap();
         drop(other);
-        assert!(conflict.is_dir());
+        assert!(other_pkg.is_dir());
 
-        let (view, mut vcx) = window(&state, &conflict, cx);
+        let (view, mut vcx) = window(&state, &other_pkg, cx);
         view.update(&mut vcx, |w, cx| w.unlock(SecretString::new(PW.into()), cx));
         vcx.run_until_parked();
         view.read_with(&vcx, |w, _| {
@@ -1632,7 +1634,7 @@ mod tests {
 
         // From the app it is refused: not in this vault's backups list (L-04).
         let before = vcx.update(|_, cx| cx.windows().len());
-        state.update(&mut vcx, |s, cx| s.open_backup(conflict.clone(), cx));
+        state.update(&mut vcx, |s, cx| s.open_backup(other_pkg.clone(), cx));
         vcx.run_until_parked();
         assert_eq!(vcx.update(|_, cx| cx.windows().len()), before);
     }
@@ -1893,6 +1895,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -2080,6 +2083,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -2145,6 +2149,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -2277,6 +2282,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
@@ -2402,11 +2408,11 @@ mod tests {
         assert_eq!(bounds("backup-card", &mut vcx).size.width, px(360.));
     }
 
-    /// The kind and time line: "Conflict copy from …" / "Unsaved copy from …" for those
-    /// kinds, the bare file name when no timestamp parsed (not in the backups list).
+    /// The kind and time line: "Backup from …" / "Unsaved copy from …", the bare file name
+    /// when no timestamp parsed (not in the backups list).
     #[gpui::test]
     fn prompt_line_names_the_kind_or_falls_back_to_the_file_name(cx: &mut TestAppContext) {
-        let path = std::path::Path::new("/x/backups/conflict-2023-11-14T22-13-20Z-t 2.vault");
+        let path = std::path::Path::new("/x/backups/t-2023-11-14T22-13-20Z-unsaved.vault.bin");
         let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let info = |kind| BackupInfo {
             path: path.to_owned(),
@@ -2417,10 +2423,6 @@ mod tests {
             validated: true,
         };
         assert_eq!(
-            backup_subtitle(Some(&info(BackupKind::Conflict)), path),
-            "Conflict copy from 2023-11-14 22:13 UTC \u{b7} read-only"
-        );
-        assert_eq!(
             backup_subtitle(Some(&info(BackupKind::Unsaved)), path),
             "Unsaved copy from 2023-11-14 22:13 UTC \u{b7} read-only"
         );
@@ -2429,7 +2431,7 @@ mod tests {
             "Backup from 2023-11-14 22:13 UTC \u{b7} read-only"
         );
 
-        // Not in the list (a file outside `backups/`): its name, drawn on the card.
+        // Not in the list (a file outside the backups folder): its name, drawn on the card.
         let dir = tempfile::tempdir().unwrap();
         let (state, _) = setup(dir.path(), cx);
         let odd = dir.path().join("odd name.vault.bin");
@@ -2444,10 +2446,10 @@ mod tests {
             vcx.debug_bounds("backup-subtitle odd name.vault.bin")
                 .is_some()
         );
-        // A conflict entry passed in from the list words it as a conflict copy.
-        let (view, vcx) = window_with(&state, &odd, Some(info(BackupKind::Conflict)), cx);
+        // An Unsaved entry passed in from the list words it as an Unsaved copy.
+        let (view, vcx) = window_with(&state, &odd, Some(info(BackupKind::Unsaved)), cx);
         vcx.run_until_parked();
-        assert!(view.read_with(&vcx, |w, _| w.subtitle.starts_with("Conflict copy from ")));
+        assert!(view.read_with(&vcx, |w, _| w.subtitle.starts_with("Unsaved copy from ")));
     }
 
     /// L-11: a file named with a bidi override and an ESC is drawn sanitised in the strip
@@ -2590,6 +2592,7 @@ mod tests {
             })
             .unwrap();
         vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
         let backup = vault.backup_now().unwrap();
         let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
         state.update(cx, |s, _| s.install_unlocked_for_tests(vault));

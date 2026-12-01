@@ -23,7 +23,6 @@
 //! diagnostics; its `Debug` output is redacted.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 
 use gpui::Context;
 use serde::{Deserialize, Serialize};
@@ -61,10 +60,6 @@ pub const TOUCH_ID_AGAIN: &str = "Touch ID needs to be enabled again.";
 /// Status text of "Use Touch ID" in a foreign session.
 pub const TOUCH_ID_FOREIGN: &str = "This Mac's saved settings are for a different version of \
      this vault. Choose Use this vault on this Mac first.";
-
-/// Subfolder of the local Unsaved folder for sessions that do not own their vault id's
-/// local state: the owner's `<unsaved>/<vault_id>/` is never written or listed by them.
-const FOREIGN_UNSAVED: &str = "other";
 
 /// `UnlockedVault::local_state_tag` of a vault. Stored as 64 hex digits; `Debug` is redacted.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -398,7 +393,7 @@ impl AppState {
     /// After every successful unlock (password, Touch ID, create, the re-entered password,
     /// restore) and after a security operation that re-checked the password: judges each
     /// stored entry of this vault id against `session` (see [`claim`]), records `session`
-    /// as this open vault's, and points the Unsaved fallback at the owner's folder only if
+    /// as this open vault's, and points the local backups root at the owner's folder only if
     /// no entry is another file's. `password`: a master-password unlock (may re-claim).
     /// Writes settings.json only when an entry changed owner.
     pub(super) fn claim_local(&mut self, session: Option<LocalSession>, password: bool) {
@@ -415,7 +410,7 @@ impl AppState {
         if changed {
             self.save_policy();
         }
-        self.apply_fallback_dir();
+        self.apply_backups_root();
     }
 
     /// This Mac replaced the vault key of the open vault (`rotation.rs`): its entries move
@@ -441,8 +436,33 @@ impl AppState {
         }
         if self.vault_id == Some(id) {
             self.local = Some(new);
-            self.apply_fallback_dir();
+            self.apply_backups_root();
         }
+    }
+
+    /// Whether [`Self::claim_local`] would leave some entry of `id` another file's for a
+    /// vault unlocked as `mine` (a password unlock), `prev` being the session it held before.
+    /// Judges without writing: for a vault that is no longer the open one.
+    pub(super) fn judged_foreign(
+        &self,
+        id: Uuid,
+        mine: LocalSession,
+        prev: Option<LocalSession>,
+    ) -> bool {
+        fn foreign<T>(
+            map: &BTreeMap<Uuid, Tagged<T>>,
+            id: Uuid,
+            mine: LocalSession,
+            prev: Option<LocalSession>,
+        ) -> bool {
+            map.get(&id)
+                .is_some_and(|e| !claim(e.tag, mine, prev, true).owns())
+        }
+        let s = &self.settings;
+        foreign(&s.touch_id, id, mine, prev)
+            || foreign(&s.kdf_seen, id, mine, prev)
+            || foreign(&s.freshness_seen, id, mine, prev)
+            || foreign(&s.stale_vaults, id, mine, prev)
     }
 
     /// Some stored entry of the open vault's id is another file's.
@@ -486,24 +506,6 @@ impl AppState {
         Some(ForeignStrip {
             rollback: stored.is_some_and(|e| mine.epoch < e),
         })
-    }
-
-    /// The Unsaved fallback folder for the current session: the owner's, or, while some
-    /// entry of this vault id is another file's, a separate subfolder.
-    pub(super) fn session_fallback_dir(&self) -> Option<PathBuf> {
-        let dir = self.unsaved_dir.clone()?;
-        Some(if self.local_foreign() {
-            dir.join(FOREIGN_UNSAVED)
-        } else {
-            dir
-        })
-    }
-
-    pub(super) fn apply_fallback_dir(&mut self) {
-        let dir = self.session_fallback_dir();
-        if let Some(vault) = self.vault.as_mut() {
-            vault.set_fallback_dir(dir);
-        }
     }
 
     /// "Use this vault on this Mac" on the foreign-vault strip (or the Security tab's row):
@@ -587,7 +589,7 @@ impl AppState {
             }
             self.save_policy();
             self.raise_freshness();
-            self.apply_fallback_dir();
+            self.apply_backups_root();
             self.touch.enrolled = false;
             self.touch.suspect = false;
             self.touch.biometry_changed = false;

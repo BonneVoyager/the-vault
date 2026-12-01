@@ -149,6 +149,7 @@ fn lh07_cli_waits_10s_and_has_no_env_override() {
         let mut c = Command::new(vault_bin());
         c.arg("--vault")
             .arg(&p)
+            .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(&p))
             .args(["--password-env", "QA_MPW", "add", "--title", "blocked"])
             .env("QA_MPW", PW)
             .env_remove("VAULT_FILE")

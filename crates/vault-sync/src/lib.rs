@@ -2,9 +2,10 @@
 //! `vault-sync`: atomic writes, file watching, backup rotation and conflict handling
 //! (`specs/03-sync.md`).
 //!
-//! A vault is a package directory `<name>.vault/` holding `vault.bin` (the vault file),
-//! `attachments/` and `backups/` (§1). [`SyncedVault`] opens, unlocks, edits and atomically
-//! saves `vault.bin` (§1, §2, §7, §8), takes snapshots with retention (§4), and reconciles
+//! A vault is a package directory `<name>.vault/` holding `vault.bin` (the vault file) and
+//! `attachments/` (§1; a `backups/` left by builds before 2026-12-01 is ignored). [`SyncedVault`] opens, unlocks, edits and atomically
+//! saves `vault.bin` (§1, §2, §7, §8), takes snapshots with retention (§4) into a local
+//! folder outside the package (`SyncedVault::set_backups_dir`), and reconciles
 //! external changes and conflicted packages (§3, §6). Attachment blobs (§1.1, v1.1) live in
 //! the package's `attachments/`:
 //! [`SyncedVault::add_attachment`] writes them atomically, [`AttachmentReader`] streams them
@@ -24,6 +25,7 @@ mod atomic;
 mod attachments;
 mod backup;
 mod cloud;
+mod discard;
 mod error;
 mod event;
 mod lock;
@@ -39,10 +41,13 @@ pub use attachments::{
 #[doc(hidden)]
 pub use attachments::{conflict_blob_probes_for_tests, quarantine_listings_for_tests};
 pub use backup::{
-    BackupInfo, BackupKind, BackupState, RETENTION_MULTIPLIER_DEFAULT, RETENTION_MULTIPLIER_MAX,
+    BackupInfo, BackupKind, RETENTION_MULTIPLIER_DEFAULT, RETENTION_MULTIPLIER_MAX,
     RETENTION_MULTIPLIER_MIN, retain,
 };
 pub use cloud::{CloudError, CloudHooks, NoopHooks, SyncLocation, classify_location};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use discard::after_next_conflict_vault_discard_for_tests;
 pub use error::{SaveBlocked, SyncError};
 pub use event::{Freshness, MergeEvent, SyncEvent};
 #[cfg(feature = "test-support")]

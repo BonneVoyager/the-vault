@@ -172,10 +172,8 @@ fn e04_forged_conflict_header_rejected() {
         "primary still opens with the real password; events {:?}",
         a.seen
     );
-    let kept = pkg.join("vault 2.bin").exists()
-        || ls(&pkg.join("backups"))
-            .iter()
-            .any(|n| n.contains("vault 2"));
+    let kept =
+        pkg.join("vault 2.bin").exists() || ls(&bk(&pkg)).iter().any(|n| n.contains("vault 2"));
     assert!(kept, "never delete a conflict copy");
 }
 

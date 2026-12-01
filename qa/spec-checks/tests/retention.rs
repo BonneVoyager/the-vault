@@ -60,7 +60,7 @@ fn r01_retention_buckets() {
     a.add_login("x", now_ms());
     a.s.save().unwrap();
     let bytes = std::fs::read(pkg.join("vault.bin")).unwrap();
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     for f in ls(&bd) {
         std::fs::remove_file(bd.join(f)).unwrap();
     }
@@ -74,12 +74,8 @@ fn r01_retention_buckets() {
         )
         .unwrap();
     }
-    // never-pruned kinds: an absorbed conflict copy and an unsaved snapshot from long ago
-    std::fs::write(
-        bd.join("conflict-2025-01-01T00-00-00Z-rt 2.vault.bin"),
-        &bytes,
-    )
-    .unwrap();
+    // never-pruned kind: an Unsaved copy from long ago (2026-12-01: no Conflict kind any more)
+    std::fs::write(bd.join("rt-2025-01-01T00-00-00Z-unsaved.vault.bin"), &bytes).unwrap();
     let before = ls(&bd).len();
     a.s.backup_now().unwrap();
     let after = ls(&bd);
@@ -120,8 +116,8 @@ fn r01_retention_buckets() {
         }
     }
     assert!(
-        after.iter().any(|n| n.starts_with("conflict-")),
-        "Conflict backups never pruned"
+        after.iter().any(|n| n.ends_with("-unsaved.vault.bin")),
+        "Unsaved copies never pruned"
     );
     assert!(
         after.len() < before,
@@ -164,7 +160,7 @@ fn daily_plants(plant: Plant) -> (Vec<bool>, Vec<bool>) {
     }
     let current = past.at(now_s);
     let mut a = past.install(&pkg);
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     for f in ls(&bd) {
         std::fs::remove_file(bd.join(f)).unwrap();
     }
@@ -238,7 +234,7 @@ fn rt03_own_snapshot_with_large_header_counts_for_the_hourly_rule() {
     })
     .unwrap();
     a.s.save().unwrap();
-    let bd = pkg.join("backups");
+    let bd = bk(&pkg);
     for f in ls(&bd) {
         std::fs::remove_file(bd.join(f)).unwrap();
     }

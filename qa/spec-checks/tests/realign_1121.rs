@@ -980,33 +980,12 @@ fn ra19_foreign_vault_event_once_per_sibling() {
     );
 }
 
-fn civil(secs: u64) -> String {
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let dd = doy - (153 * mp + 2) / 5 + 1;
-    let mm = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mm <= 2 { y + 1 } else { y };
-    format!(
-        "{y:04}-{mm:02}-{dd:02}T{:02}-{:02}-{:02}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60
-    )
-}
-
-/// 03 §6 step 4 (aligned 2026-11-19): per-file copies move to
-/// `backups/conflict-<timestamp>-<original name without .bin>.vault.bin` (`vault 2.bin` →
-/// `conflict-…-vault 2.vault.bin`; "a same-second clash inserts `-N-` after the timestamp"); "Never
-/// delete a conflict copy". 03 §1: every file in backups/ is independently openable.
+/// 03 §6 step 4 (2026-12-01, replaces the `backups/conflict-*` naming and same-second clash
+/// rules): a per-file copy is deleted after a successful saved merge; nothing appears under
+/// `<pkg>/backups/` or as a `conflict-*` entry in the local backups folder, however often the
+/// same name returns within one second.
 #[test]
-fn ra20_per_file_conflict_names_and_same_second_clash() {
+fn ra20_per_file_conflict_deleted_and_nothing_kept() {
     let d = tempdir();
     let pkg = d.path().join("c.vault");
     let mut a = Dev::create(&pkg);
@@ -1023,98 +1002,59 @@ fn ra20_per_file_conflict_names_and_same_second_clash() {
     let cbytes = std::fs::read(copy.join("vault.bin")).unwrap();
     a.s.start_watching().unwrap();
     std::thread::sleep(Duration::from_millis(700));
-    std::fs::write(pkg.join("vault 2.bin"), &cbytes).unwrap();
-    assert!(a.wait_for(10, |e| e.iter().any(|x| x.starts_with("ConflictAbsorbed"))));
-    let first: Vec<String> = ls(&pkg.join("backups"))
-        .into_iter()
-        .filter(|n| n.starts_with("conflict-"))
-        .collect();
-    assert_eq!(first.len(), 1, "{first:?}");
-    let ts = first[0]
-        .strip_prefix("conflict-")
-        .and_then(|r| r.strip_suffix("-vault 2.vault.bin"))
-        .unwrap_or_else(|| panic!("03 §6 naming `conflict-<ts>-vault 2.vault.bin`: {first:?}"))
-        .to_string();
-    // the spec timestamp shape (03 §4) is UTC ISO 8601 with '-' for ':'
-    let now_s = now_ms() / 1000;
-    let shape_ok = ts.len() == civil(now_s).len() && ts.ends_with('Z') && ts.contains('T');
-    eprintln!("conflict timestamp {ts:?} (shape ok: {shape_ok})");
-    // pre-seed the next 20 seconds' names so the next absorption must clash
-    let seed = std::fs::read(pkg.join("vault.bin")).unwrap();
-    let mut seeded = vec![];
-    for s in now_s..now_s + 20 {
-        let n = format!("conflict-{}-vault 2.vault.bin", civil(s));
-        let p = pkg.join("backups").join(&n);
-        if !p.exists() {
-            std::fs::write(&p, &seed).unwrap();
-            seeded.push(p);
-        }
-    }
-    let before = a
-        .seen
-        .iter()
-        .filter(|x| x.starts_with("ConflictAbsorbed"))
-        .count();
-    std::fs::write(pkg.join("vault 2.bin"), &cbytes).unwrap();
-    let got = a.wait_for(10, move |e| {
-        e.iter()
-            .filter(|x| x.starts_with("ConflictAbsorbed"))
-            .count()
-            > before
-    });
-    let names: Vec<String> = ls(&pkg.join("backups"))
-        .into_iter()
-        .filter(|n| n.starts_with("conflict-"))
-        .collect();
     let mut bad = vec![];
-    if !got {
-        bad.push(format!("clash: not absorbed; events {:?}", a.seen));
-    }
-    for p in &seeded {
-        if std::fs::read(p).ok().as_deref() != Some(&seed[..]) {
-            bad.push(format!("seeded clash target overwritten: {}", p.display()));
+    for round in 0..2 {
+        let before = a
+            .seen
+            .iter()
+            .filter(|x| x.starts_with("ConflictAbsorbed"))
+            .count();
+        std::fs::write(pkg.join("vault 2.bin"), &cbytes).unwrap();
+        let got = a.wait_for(10, move |e| {
+            e.iter()
+                .filter(|x| x.starts_with("ConflictAbsorbed"))
+                .count()
+                > before
+        });
+        if !got {
+            bad.push(format!("round {round}: not absorbed; events {:?}", a.seen));
+            break;
+        }
+        // deletion follows the saved merge; give the watcher a moment
+        for _ in 0..50 {
+            if !pkg.join("vault 2.bin").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if pkg.join("vault 2.bin").exists() {
+            bad.push(format!("round {round}: absorbed copy still in the package"));
+        }
+        if pkg.join("backups").exists() {
+            bad.push(format!("round {round}: <pkg>/backups/ appeared"));
+        }
+        let kept: Vec<String> = ls(&bk(&pkg))
+            .into_iter()
+            .filter(|n| n.starts_with("conflict-"))
+            .collect();
+        if !kept.is_empty() {
+            bad.push(format!("round {round}: conflict entries kept: {kept:?}"));
         }
     }
-    let clash: Vec<&String> = names
-        .iter()
-        .filter(|n| {
-            n.ends_with("-vault 2.vault.bin")
-                && n.strip_prefix("conflict-")
-                    .map(|r| {
-                        let parts: Vec<&str> = r.splitn(2, "Z-").collect();
-                        parts.len() == 2
-                            && parts[1]
-                                .split('-')
-                                .next()
-                                .map(|x| x.chars().all(|c| c.is_ascii_digit()) && !x.is_empty())
-                                .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-        })
-        .collect();
-    if got && clash.is_empty() {
-        bad.push(format!(
-            "no `conflict-<ts>-N-vault 2.vault.bin` among {names:?}"
-        ));
+    if !a.v().items().any(|i| i.title == "from-copy") {
+        bad.push("copy's item not merged".into());
     }
-    if pkg.join("vault 2.bin").exists() && got {
-        bad.push("absorbed copy still in the package".into());
-    }
-    // 03 §1: every file in backups/ opens; conflict packages are directories with vault.bin
-    for n in ls(&pkg.join("backups")) {
-        let p = pkg.join("backups").join(&n);
-        let f = if p.is_dir() {
-            p.join("vault.bin")
-        } else {
-            p.clone()
-        };
-        let r = std::fs::read(&f).map_err(|e| e.to_string()).and_then(|b| {
-            LockedVault::parse(&b)
-                .and_then(|l| l.unlock(&pw(PW)))
-                .map_err(|e| format!("{e:?}"))
-        });
+    // 03 §1: every file in the backups folder opens
+    for n in ls(&bk(&pkg)) {
+        let r = std::fs::read(bk(&pkg).join(&n))
+            .map_err(|e| e.to_string())
+            .and_then(|b| {
+                LockedVault::parse(&b)
+                    .and_then(|l| l.unlock(&pw(PW)))
+                    .map_err(|e| format!("{e:?}"))
+            });
         if let Err(e) = r {
-            bad.push(format!("backups/{n} does not open: {e}"));
+            bad.push(format!("backups folder entry {n} does not open: {e}"));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

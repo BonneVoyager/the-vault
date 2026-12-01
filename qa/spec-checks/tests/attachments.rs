@@ -335,7 +335,7 @@ fn a07_unopenable_conflict_copy_never_deleted() {
     a.wait_for(4, |_| false);
     for n in ["vault 2.bin", "vault 3.bin"] {
         let in_place = pkg.join(n).exists();
-        let in_backups = ls(&pkg.join("backups"))
+        let in_backups = ls(&bk(&pkg))
             .iter()
             .any(|x| x.contains(n.trim_end_matches(".bin")));
         assert!(in_place || in_backups, "{n} deleted; events {:?}", a.seen);

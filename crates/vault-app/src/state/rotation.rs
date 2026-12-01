@@ -518,8 +518,8 @@ impl AppState {
         self.forget_touch_id(id, old);
         let new = local_of(vault);
         self.rekey_local(id, old.map(|o| o.tag), new);
-        // `rekey_local` re-pointed the fallback of `self.vault`; this one is in hand.
-        vault.set_fallback_dir(self.session_fallback_dir());
+        // `rekey_local` re-pointed the backups root of `self.vault`; this one is in hand.
+        vault.set_backups_dir(self.session_backups_root());
         // Not after a rotation run by a session that owned nothing (another file's id).
         let Some(owner) = new.filter(|_| self.write_owner().is_some()) else {
             return;

@@ -28,7 +28,7 @@ fn setup() -> (TempDir, PathBuf, SyncedVault) {
 fn setup_named(name: &str) -> (TempDir, PathBuf, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{name}.vault"));
-    let v = SyncedVault::create(
+    let mut v = SyncedVault::create(
         &path,
         &pw(),
         KdfParams::for_tests(),
@@ -36,7 +36,13 @@ fn setup_named(name: &str) -> (TempDir, PathBuf, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(local_root(dir.path())));
     (dir, path, v)
+}
+
+/// The local backups root the tests use: `<temp dir>/local`, outside the package.
+fn local_root(dir: &Path) -> PathBuf {
+    dir.join("local")
 }
 
 /// [`setup_named`], but the vault is created (header and slot stamps) on 2019-01-01, so a
@@ -51,6 +57,7 @@ fn setup_past(name: &str) -> (TempDir, PathBuf, SyncedVault) {
         UnlockedVault::create_with_created_at(&pw(), KdfParams::for_tests(), device, 1_546_300_800);
     fs::write(bin(&path), vault.serialize()).unwrap();
     let mut v = SyncedVault::open(&path, device, Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(local_root(dir.path())));
     v.unlock(&pw()).unwrap();
     (dir, path, v)
 }
@@ -80,9 +87,9 @@ fn backups_taken(rx: &Receiver<SyncEvent>) -> Vec<PathBuf> {
         .collect()
 }
 
-/// `<package>/backups` for the `test.vault` package in `dir`.
-fn backups_dir(dir: &Path) -> PathBuf {
-    dir.join("test.vault").join("backups")
+/// This vault's local backups folder, `<root>/<vault id>`.
+fn backups_dir(v: &SyncedVault) -> PathBuf {
+    v.backups_vault_dir().unwrap()
 }
 
 /// `<package>/vault.bin`.
@@ -114,47 +121,36 @@ fn two_saves_in_a_second_take_one_snapshot() {
         "{name}"
     );
     let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&backups_dir(dir.path())), 0o700);
+    assert_eq!(mode(&local_root(dir.path())), 0o700);
+    assert_eq!(mode(&backups_dir(&v)), 0o700);
     assert_eq!(mode(&taken[0]), 0o600);
-    // No tmp files left in the backups directory.
-    assert_eq!(fs::read_dir(backups_dir(dir.path())).unwrap().count(), 1);
+    // No tmp files left in the backups directory, and nothing in the package's old one.
+    assert_eq!(fs::read_dir(backups_dir(&v)).unwrap().count(), 1);
+    assert!(!path.join("backups").exists());
 }
 
+/// Owner decision 2026-12-01: an item count that drops within the hour takes no snapshot,
+/// and neither does the first save after an unlock.
 #[test]
-fn deleting_an_item_takes_an_extra_snapshot() {
-    let (_dir, path, mut v) = setup();
+fn deleting_an_item_or_unlocking_takes_no_extra_snapshot() {
+    let (_dir, _path, mut v) = setup();
     let rx = v.subscribe();
     let a = insert_item(&mut v, "a");
     insert_item(&mut v, "b");
     v.save().unwrap();
+    assert_eq!(backups_taken(&rx).len(), 1);
     v.edit(|vault| vault.delete(a, NOW + 1)).unwrap().unwrap();
     v.save().unwrap();
-
-    let taken = backups_taken(&rx);
-    assert_eq!(taken.len(), 2);
-    // Same second as the first: the second gets a `-2` suffix and lists as newest.
-    let list = v.backups().unwrap();
-    assert_eq!(list.len(), 2);
-    assert_eq!(list[0].path, taken[1]);
-    assert_eq!(fs::read(&taken[1]).unwrap(), fs::read(bin(&path)).unwrap());
-
-    // An edit that does not reduce the count does not trigger another one.
-    insert_item(&mut v, "c");
-    v.save().unwrap();
     assert!(backups_taken(&rx).is_empty());
-}
 
-#[test]
-fn first_save_after_unlock_snapshots() {
-    let (_dir, _path, mut v) = setup();
-    insert_item(&mut v, "a");
-    v.save().unwrap();
-    assert_eq!(v.backups().unwrap().len(), 1);
     let _ = v.lock();
     v.unlock(&pw()).unwrap();
-    insert_item(&mut v, "b");
+    insert_item(&mut v, "c");
     v.save().unwrap();
-    assert_eq!(v.backups().unwrap().len(), 2);
+    insert_item(&mut v, "d");
+    v.save().unwrap();
+    assert!(backups_taken(&rx).is_empty());
+    assert_eq!(v.backups().unwrap().len(), 1);
 }
 
 #[test]
@@ -181,7 +177,7 @@ fn backup_now_ignores_disabled_setting_and_policy() {
 
 #[test]
 fn disabled_backups_skip_save_snapshots() {
-    let (dir, _path, mut v) = setup();
+    let (_dir, _path, mut v) = setup();
     v.set_backup_enabled(false);
     let rx = v.subscribe();
     let a = insert_item(&mut v, "a");
@@ -190,7 +186,7 @@ fn disabled_backups_skip_save_snapshots() {
     v.save().unwrap();
     assert!(backups_taken(&rx).is_empty());
     assert!(v.backups().unwrap().is_empty());
-    assert!(!backups_dir(dir.path()).exists());
+    assert!(!backups_dir(&v).exists());
 }
 
 #[test]
@@ -272,13 +268,13 @@ fn restore_rejects_a_different_vault() {
     // Only entries of backups/ are restorable (L-05): a path elsewhere is not a backup.
     let err = v.restore_from(&other_path, &pw()).unwrap_err();
     assert!(matches!(err, SyncError::NotABackup(_)), "{err:?}");
-    let planted = path.join("backups").join("other.vault.bin");
-    fs::create_dir(path.join("backups")).unwrap();
+    let planted = backups_dir(&v).join("other-2026-10-28T14-03-11Z.vault.bin");
+    fs::create_dir_all(backups_dir(&v)).unwrap();
     fs::copy(bin(&other_path), &planted).unwrap();
     let err = v.restore_from(&planted, &pw()).unwrap_err();
     assert!(matches!(err, SyncError::ForeignVault { .. }), "{err:?}");
     assert_eq!(fs::read(bin(&path)).unwrap(), before);
-    assert!(v.backups().unwrap().is_empty());
+    assert!(v.backups().unwrap().iter().all(|b| !b.validated));
 }
 
 #[test]
@@ -303,35 +299,31 @@ fn restore_works_from_locked_and_over_a_corrupt_primary() {
     assert_eq!(fs::read(&raw.path).unwrap(), b"garbage");
 }
 
+/// The local folder lists only backup-named regular files: a conflict package, a directory
+/// with a snapshot name and a stray file are ignored (and left alone).
 #[test]
-fn conflict_files_are_listed_and_unknown_files_ignored() {
-    let (dir, _path, mut v) = setup();
+fn unknown_entries_in_the_local_folder_are_ignored() {
+    let (_dir, _path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
-    // An absorbed conflict is a whole package directory.
+    let b = backups_dir(&v);
     let conflict = b.join("conflict-2026-10-28T14-03-11Z-test (Mac's conflicted copy).vault");
     fs::create_dir(&conflict).unwrap();
     fs::write(bin(&conflict), b"x").unwrap();
     fs::write(b.join("notes.txt"), b"x").unwrap();
-    // Directories that are not conflict packages are ignored, even with a snapshot-like name.
     fs::create_dir(b.join("test-2026-10-28T14-03-11Z.vault.bin")).unwrap();
 
     let list = v.backups().unwrap();
-    assert_eq!(list.len(), 2);
-    let c = list.iter().find(|i| i.path == conflict).unwrap();
-    assert_eq!(c.size, 1);
-    assert_eq!(
-        c.taken_at,
-        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_196_191)
-    );
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].kind, BackupKind::Snapshot);
+    assert!(conflict.exists() && b.join("notes.txt").exists());
 }
 
 #[test]
 fn retention_runs_after_a_snapshot() {
-    let (dir, path, mut v) = setup_past("test");
-    let b = backups_dir(dir.path());
-    fs::create_dir(&b).unwrap();
+    let (_dir, path, mut v) = setup_past("test");
+    let b = backups_dir(&v);
+    fs::create_dir_all(&b).unwrap();
     // Two old snapshots in the same month beyond the weekly window: only the newer survives.
     // Retention only touches validated files, so they hold this vault's real bytes.
     let old_a = b.join("test-2020-01-05T00-00-00Z.vault.bin");
@@ -378,7 +370,7 @@ impl CloudHooks for EvictedPath {
 }
 
 #[test]
-fn backup_and_restore_wait_for_cloud_download() {
+fn backup_and_restore_wait_for_the_primary_download_only() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.vault");
     let hooks = Arc::new(EvictedPath::default());
@@ -390,6 +382,7 @@ fn backup_and_restore_wait_for_cloud_download() {
         hooks.clone(),
     )
     .unwrap();
+    v.set_backups_dir(Some(local_root(dir.path())));
     insert_item(&mut v, "a");
     v.save().unwrap();
     let snap = v.backups().unwrap()[0].path.clone();
@@ -402,51 +395,26 @@ fn backup_and_restore_wait_for_cloud_download() {
     *hooks.0.lock().unwrap() = Some(bin(&path));
     assert!(is_timeout(v.backup_now().unwrap_err()));
     assert!(is_timeout(v.restore_from(&snap, &pw()).unwrap_err()));
-    // Backup evicted: restore_from fails too.
-    *hooks.0.lock().unwrap() = Some(snap.clone());
-    assert!(is_timeout(v.restore_from(&snap, &pw()).unwrap_err()));
-
     assert_eq!(fs::read(bin(&path)).unwrap(), before);
     assert_eq!(titles(&v), ["a", "b"]);
     assert_eq!(v.backups().unwrap().len(), 1);
+    // The backup itself is local: restore never asks the provider for it.
+    *hooks.0.lock().unwrap() = Some(snap.clone());
+    v.restore_from(&snap, &pw()).unwrap();
+    assert_eq!(titles(&v), ["a"]);
 }
 
+/// A snapshot that failed is tried again by the next save (nothing newer exists), and once
+/// one succeeds the hourly rule holds again.
 #[test]
-fn fresh_conflict_file_does_not_suppress_hourly_snapshot() {
+fn failed_snapshot_is_retried_on_next_save() {
     let (dir, _path, mut v) = setup();
-    insert_item(&mut v, "a");
-    v.save().unwrap();
-    // Turn our seconds-old snapshot into a just-absorbed conflict package, leaving no snapshot
-    // of our own (as if the last one were over an hour old and pruned).
-    let ours = v.backups().unwrap()[0].path.clone();
-    let name = ours.file_name().unwrap().to_str().unwrap();
-    let stamp = &name["test-".len()..name.len() - ".vault.bin".len()];
-    let conflict =
-        backups_dir(dir.path()).join(format!("conflict-{stamp}-test (conflicted copy).vault"));
-    fs::create_dir(&conflict).unwrap();
-    fs::rename(&ours, bin(&conflict)).unwrap();
-    assert!(v.backups().unwrap()[0].is_conflict());
-
-    let rx = v.subscribe();
-    insert_item(&mut v, "b");
-    v.save().unwrap();
-    assert_eq!(backups_taken(&rx).len(), 1);
-    assert!(conflict.exists());
-}
-
-#[test]
-fn failed_first_snapshot_is_retried_on_next_save() {
-    let (dir, _path, mut v) = setup();
-    insert_item(&mut v, "a");
-    v.save().unwrap();
-    // A fresh snapshot exists, so only the first-save-after-unlock flag can trigger the next.
-    let _ = v.lock();
-    v.unlock(&pw()).unwrap();
-    let b = backups_dir(dir.path());
-    let set_mode = |m| fs::set_permissions(&b, fs::Permissions::from_mode(m)).unwrap();
+    let root = local_root(dir.path());
+    fs::create_dir(&root).unwrap();
+    let set_mode = |m| fs::set_permissions(&root, fs::Permissions::from_mode(m)).unwrap();
     set_mode(0o500);
     let rx = v.subscribe();
-    insert_item(&mut v, "b");
+    insert_item(&mut v, "a");
     v.save().unwrap();
     set_mode(0o700);
     assert!(
@@ -457,41 +425,16 @@ fn failed_first_snapshot_is_retried_on_next_save() {
         )),
         "snapshot failure is reported"
     );
+    assert!(v.backups().unwrap().is_empty());
+
+    insert_item(&mut v, "b");
+    v.save().unwrap();
+    assert_eq!(backups_taken(&rx).len(), 1);
     assert_eq!(v.backups().unwrap().len(), 1);
 
     insert_item(&mut v, "c");
     v.save().unwrap();
-    assert_eq!(backups_taken(&rx).len(), 1);
-    assert_eq!(v.backups().unwrap().len(), 2);
-
-    // Consumed once it succeeds.
-    insert_item(&mut v, "d");
-    v.save().unwrap();
     assert!(backups_taken(&rx).is_empty());
-}
-
-#[test]
-fn restore_from_an_absorbed_conflict_package() {
-    let (dir, path, mut v) = setup();
-    insert_item(&mut v, "a");
-    v.save().unwrap();
-    let snap = v.backups().unwrap()[0].path.clone();
-    let conflict = backups_dir(dir.path()).join("conflict-2026-10-28T14-03-11Z-test 2.vault");
-    fs::create_dir(&conflict).unwrap();
-    fs::copy(&snap, bin(&conflict)).unwrap();
-    insert_item(&mut v, "b");
-    v.save().unwrap();
-
-    let listed = v.backups().unwrap();
-    let c = listed.iter().find(|b| b.is_conflict()).unwrap();
-    assert_eq!(c.path, conflict);
-    assert_eq!(c.size, fs::metadata(&snap).unwrap().len());
-
-    v.restore_from(&conflict, &pw()).unwrap();
-    assert_eq!(titles(&v), ["a"]);
-    assert_eq!(fs::read(bin(&path)).unwrap(), fs::read(&snap).unwrap());
-    // The package itself is left in the backups directory.
-    assert!(bin(&conflict).exists());
 }
 
 fn deleted(rx: &Receiver<SyncEvent>) -> Vec<PathBuf> {
@@ -524,20 +467,11 @@ fn delete_backup_removes_a_snapshot() {
 }
 
 #[test]
-fn delete_backup_removes_unsaved_and_conflict_packages_while_locked() {
-    let (dir, _path, mut v) = setup();
+fn delete_backup_removes_unsaved_while_locked() {
+    let (_dir, _path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
     let snap = v.backups().unwrap()[0].path.clone();
-    let conflict = backups_dir(dir.path()).join("conflict-2026-10-28T14-03-11Z-test 2.vault");
-    fs::create_dir(&conflict).unwrap();
-    fs::copy(&snap, bin(&conflict)).unwrap();
-    fs::create_dir(conflict.join("attachments")).unwrap();
-    fs::write(conflict.join("attachments").join("x.bin"), b"blob").unwrap();
-    // A symlink inside the package is removed, never followed.
-    let outside = dir.path().join("keep.txt");
-    fs::write(&outside, b"keep").unwrap();
-    std::os::unix::fs::symlink(&outside, conflict.join("link")).unwrap();
     insert_item(&mut v, "unsaved");
     let _ = v.lock();
     let unsaved = v
@@ -549,12 +483,9 @@ fn delete_backup_removes_unsaved_and_conflict_packages_while_locked() {
         .path;
     let rx = v.subscribe();
 
-    v.delete_backup(&conflict).unwrap();
     v.delete_backup(&unsaved).unwrap();
-    assert!(!conflict.exists());
     assert!(!unsaved.exists());
-    assert_eq!(fs::read(&outside).unwrap(), b"keep");
-    assert_eq!(deleted(&rx), [conflict, unsaved]);
+    assert_eq!(deleted(&rx), [unsaved]);
     let left = v.backups().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].path, snap);
@@ -566,7 +497,7 @@ fn delete_backup_refuses_anything_that_is_not_a_backup() {
     insert_item(&mut v, "a");
     v.save().unwrap();
     let snap = v.backups().unwrap()[0].path.clone();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let rx = v.subscribe();
     let refused = |v: &mut SyncedVault, p: &Path| {
         assert!(
@@ -603,6 +534,13 @@ fn delete_backup_refuses_anything_that_is_not_a_backup() {
     refused(&mut v, &bin(&conflict));
     // A missing path.
     refused(&mut v, &b.join("test-2020-01-01T00-00-00Z.vault.bin"));
+    // A snapshot in the package's old `backups/`.
+    let old = path.join("backups");
+    fs::create_dir(&old).unwrap();
+    let old_snap = old.join(snap.file_name().unwrap());
+    fs::copy(&snap, &old_snap).unwrap();
+    refused(&mut v, &old_snap);
+    assert!(old_snap.exists());
 
     assert!(outside.exists() && stray.exists() && bin(&conflict).exists());
     assert!(bin(&path).exists() && snap.exists());
@@ -620,7 +558,7 @@ fn delete_backup_refuses_a_symlink_to_another_backup() {
     insert_item(&mut v, "a");
     v.save().unwrap();
     let snap = v.backups().unwrap()[0].path.clone();
-    let link = backups_dir(dir.path()).join("test-2026-10-27T14-03-11Z.vault.bin");
+    let link = backups_dir(&v).join("test-2026-10-27T14-03-11Z.vault.bin");
     std::os::unix::fs::symlink(&snap, &link).unwrap();
     let rx = v.subscribe();
 
@@ -638,7 +576,7 @@ fn delete_backup_refuses_a_symlink_to_another_backup() {
     assert!(deleted(&rx).is_empty());
     // A path through a symlinked directory to the real backups/ is still accepted.
     let alias = dir.path().join("alias");
-    std::os::unix::fs::symlink(backups_dir(dir.path()), &alias).unwrap();
+    std::os::unix::fs::symlink(backups_dir(&v), &alias).unwrap();
     v.delete_backup(&alias.join(snap.file_name().unwrap()))
         .unwrap();
     assert!(!snap.exists());
@@ -736,7 +674,7 @@ fn restore_refuses_when_unsaved_edits_cannot_be_kept() {
     let snap = v.backups().unwrap()[0].path.clone();
     insert_item(&mut v, "unsaved");
     let primary = fs::read(bin(&path)).unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let names = |d: &Path| {
         let mut n: Vec<_> = fs::read_dir(d)
             .unwrap()
@@ -762,19 +700,28 @@ fn restore_refuses_when_unsaved_edits_cannot_be_kept() {
     assert_eq!(names(&b), listed);
     assert!(backups_taken(&rx).is_empty());
 
-    // A symlinked backups directory (03 §1) is refused too, before anything is written.
+    // A symlinked `<vault id>` folder is refused too, before anything is written.
     let outside = tempfile::tempdir().unwrap();
     let real = dir.path().join("real-backups");
     fs::rename(&b, &real).unwrap();
     std::os::unix::fs::symlink(outside.path(), &b).unwrap();
+    fs::copy(
+        real.join(snap.file_name().unwrap()),
+        outside.path().join(snap.file_name().unwrap()),
+    )
+    .unwrap();
+    let err = v
+        .restore_from(&b.join(snap.file_name().unwrap()), &pw())
+        .unwrap_err();
+    assert!(matches!(err, SyncError::UnsafePackageDir(_)), "{err:?}");
     let err = v
         .restore_from(&real.join(snap.file_name().unwrap()), &pw())
         .unwrap_err();
-    assert!(matches!(err, SyncError::UnsafePackageDir(_)), "{err:?}");
+    assert!(matches!(err, SyncError::NotABackup(_)), "{err:?}");
     assert_eq!(fs::read(bin(&path)).unwrap(), primary);
     assert_eq!(titles(&v), ["a", "unsaved"]);
     assert!(v.is_dirty());
-    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 1);
 }
 
 /// A clean vault writes no Unsaved backup on restore.
@@ -794,12 +741,11 @@ fn restore_of_a_clean_vault_writes_no_unsaved_backup() {
 }
 
 /// Bug hunt 2026-11-22 L1: a package named `conflict` (every backup name starts with
-/// `conflict-`) still lists its own snapshots, takes one per hour (not per save), prunes
-/// them, and still lists a real conflict copy as a conflict.
+/// `conflict-`) still lists its own snapshots, takes one per hour (not per save) and prunes
+/// them. Since 2026-12-01 names are read from the end, so the prefix plays no part.
 #[test]
 fn a_vault_named_conflict_manages_its_snapshots() {
-    let (dir, path, mut v) = setup_past("conflict");
-    let b = dir.path().join("conflict.vault").join("backups");
+    let (_dir, path, mut v) = setup_past("conflict");
     let rx = v.subscribe();
     insert_item(&mut v, "a");
     v.save().unwrap();
@@ -810,6 +756,7 @@ fn a_vault_named_conflict_manages_its_snapshots() {
     // The 1 h rule holds: one snapshot from three saves.
     assert_eq!(backups_taken(&rx).len(), 1);
     assert_eq!(kinds(&v), [BackupKind::Snapshot]);
+    let b = backups_dir(&v);
 
     // An Unsaved copy lists as Unsaved.
     insert_item(&mut v, "d");
@@ -819,8 +766,8 @@ fn a_vault_named_conflict_manages_its_snapshots() {
     assert_eq!(k, [BackupKind::Snapshot, BackupKind::Unsaved]);
     let _ = backups_taken(&rx);
 
-    // Retention: two old snapshots in one month beyond the weekly window, a real conflict
-    // copy of this package, and a same-second `-2` snapshot.
+    // Retention: two old snapshots in one month beyond the weekly window, and a same-second
+    // `-2` snapshot.
     let old_a = b.join("conflict-2024-01-05T00-00-00Z.vault.bin");
     let old_b = b.join("conflict-2024-01-20T00-00-00Z.vault.bin");
     let old_b2 = b.join("conflict-2024-01-20T00-00-00Z-2.vault.bin");
@@ -828,24 +775,18 @@ fn a_vault_named_conflict_manages_its_snapshots() {
     for p in [&old_a, &old_b, &old_b2] {
         fs::write(p, &bytes).unwrap();
     }
-    let conflict = b.join("conflict-2020-01-05T00-00-00Z-conflict.vault");
-    fs::create_dir(&conflict).unwrap();
-    fs::write(bin(&conflict), b"x").unwrap();
     let listed = v.backups().unwrap();
     let kind = |p: &Path| listed.iter().find(|i| i.path == p).map(|i| i.kind);
     assert_eq!(kind(&old_a), Some(BackupKind::Snapshot));
     assert_eq!(kind(&old_b2), Some(BackupKind::Snapshot));
-    assert_eq!(kind(&conflict), Some(BackupKind::Conflict));
 
-    // First save after unlock snapshots and runs retention.
+    // A snapshot (here "Back up now") runs retention.
     v.unlock(&pw()).unwrap();
-    insert_item(&mut v, "e");
-    v.save().unwrap();
+    v.backup_now().unwrap();
     assert_eq!(backups_taken(&rx).len(), 1);
     assert!(!old_a.exists());
     assert!(!old_b.exists(), "older of the same second");
     assert!(old_b2.exists(), "newest of its month");
-    assert!(conflict.exists(), "conflict copies are never pruned");
 }
 
 // ---- L-04: planted names (security review 2026-11-26, Appendix B F2) ----
@@ -858,9 +799,9 @@ fn foreign_vault_bytes() -> Vec<u8> {
 
 #[test]
 fn planted_name_does_not_evict_a_genuine_snapshot() {
-    let (dir, path, mut v) = setup();
-    let b = backups_dir(dir.path());
-    fs::create_dir(&b).unwrap();
+    let (_dir, path, mut v) = setup();
+    let b = backups_dir(&v);
+    fs::create_dir_all(&b).unwrap();
     // A genuine snapshot and, later in the same month (which would win the monthly slot), an
     // empty file and another vault's file.
     let genuine = b.join("test-2020-01-05T00-00-00Z.vault.bin");
@@ -904,11 +845,11 @@ fn planted_fresh_name_does_not_suppress_the_hourly_snapshot() {
 
 #[test]
 fn planted_newer_name_does_not_list_first() {
-    let (dir, _path, mut v) = setup();
+    let (_dir, _path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
     let genuine = v.backups().unwrap()[0].path.clone();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let empty = b.join("test-2099-01-01T00-00-00Z.vault.bin");
     fs::write(&empty, b"").unwrap();
     let foreign = b.join("test-2098-01-01T00-00-00Z.vault.bin");
@@ -924,9 +865,9 @@ fn planted_newer_name_does_not_list_first() {
 
 #[test]
 fn copied_header_plant_does_not_evict_a_genuine_snapshot() {
-    let (dir, path, mut v) = setup();
-    let b = backups_dir(dir.path());
-    fs::create_dir(&b).unwrap();
+    let (_dir, path, mut v) = setup();
+    let b = backups_dir(&v);
+    fs::create_dir_all(&b).unwrap();
     let bytes = fs::read(bin(&path)).unwrap();
     let genuine = b.join("test-2020-01-05T00-00-00Z.vault.bin");
     fs::write(&genuine, &bytes).unwrap();
@@ -957,10 +898,10 @@ fn copied_header_plant_does_not_evict_a_genuine_snapshot() {
 
 #[test]
 fn locked_retention_deletes_nothing() {
-    let (dir, path, mut v) = setup_past("test");
+    let (_dir, path, mut v) = setup_past("test");
     insert_item(&mut v, "a");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let bytes = fs::read(bin(&path)).unwrap();
     // Named after the item's stamp (NOW, 2023-11-14): a holder may not be newer than its name.
     let older = b.join("test-2024-01-05T00-00-00Z.vault.bin");
@@ -982,11 +923,11 @@ fn locked_retention_deletes_nothing() {
 
 #[test]
 fn backup_checks_are_cached_across_saves() {
-    let (dir, _path, mut v) = setup();
+    let (_dir, _path, mut v) = setup();
     let a = insert_item(&mut v, "a");
     insert_item(&mut v, "b");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     // Just under the listing cap, so every name is listed on every pass.
     for n in 2..=9_990 {
         fs::write(
@@ -998,10 +939,11 @@ fn backup_checks_are_cached_across_saves() {
     v.backups().unwrap();
     let (reads, _) = v.backup_checks_for_tests();
     assert!(reads >= 9_989);
-    // A deletion forces a snapshot and a retention pass.
+    // A snapshot and its retention pass.
     v.edit(|vault| vault.delete(a, NOW + 1)).unwrap().unwrap();
-    let rx = v.subscribe();
     v.save().unwrap();
+    let rx = v.subscribe();
+    v.backup_now().unwrap();
     assert_eq!(backups_taken(&rx).len(), 1);
     let (again, _) = v.backup_checks_for_tests();
     assert!(
@@ -1013,10 +955,10 @@ fn backup_checks_are_cached_across_saves() {
 
 #[test]
 fn save_succeeds_with_more_backup_entries_than_the_listing_cap() {
-    let (dir, _path, mut v) = setup();
+    let (_dir, _path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     // 10,001 planted snapshot-shaped names (the cap is 10,000 entries per listing).
     for n in 2..=10_002 {
         fs::write(
@@ -1036,10 +978,10 @@ fn save_succeeds_with_more_backup_entries_than_the_listing_cap() {
 
 #[test]
 fn genuine_snapshots_beyond_the_listing_cap_are_not_deleted() {
-    let (dir, path, mut v) = setup();
+    let (_dir, path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let bytes = fs::read(bin(&path)).unwrap();
     // Genuine copies sharing one monthly bucket: a full listing would prune all but one.
     for n in 2..=10_002 {
@@ -1052,7 +994,8 @@ fn genuine_snapshots_beyond_the_listing_cap_are_not_deleted() {
     let total = fs::read_dir(&b).unwrap().count();
     let id = v.vault().unwrap().items().next().unwrap().id;
     v.edit(|vault| vault.delete(id, NOW + 1)).unwrap().unwrap();
-    v.save().unwrap(); // deletion: snapshot, then retention over a truncated listing
+    v.save().unwrap();
+    v.backup_now().unwrap(); // snapshot, then retention over a truncated listing
     assert!(
         fs::read_dir(&b).unwrap().count() > total,
         "nothing deleted, one snapshot added"
@@ -1064,10 +1007,10 @@ fn genuine_snapshots_beyond_the_listing_cap_are_not_deleted() {
 /// the current key.
 #[test]
 fn pre_rotation_snapshots_stay_listed_and_are_not_pruned() {
-    let (dir, path, mut v) = setup();
+    let (_dir, path, mut v) = setup();
     insert_item(&mut v, "a");
     v.save().unwrap();
-    let b = backups_dir(dir.path());
+    let b = backups_dir(&v);
     let old_key_bytes = fs::read(bin(&path)).unwrap();
     let older = b.join("test-2020-01-05T00-00-00Z.vault.bin");
     let newer = b.join("test-2020-01-20T00-00-00Z.vault.bin");

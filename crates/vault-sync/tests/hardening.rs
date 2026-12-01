@@ -51,11 +51,18 @@ fn two_devices() -> (TempDir, PathBuf, SyncedVault, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    a.set_backups_dir(Some(local(&package, "a")));
     insert(&mut a, "mail");
     a.save().unwrap();
     let mut b = SyncedVault::open(&package, DEV_B, Arc::new(NoopHooks)).unwrap();
+    b.set_backups_dir(Some(local(&package, "b")));
     b.unlock(&pw()).unwrap();
     (dir, package.join(VAULT_FILE_NAME), a, b)
+}
+
+/// Device `who`'s local backups root, next to the package (each Mac has its own).
+fn local(package: &Path, who: &str) -> PathBuf {
+    package.parent().unwrap().join(format!("local-{who}"))
 }
 
 /// The package directory holding the vault file `file`.
@@ -230,11 +237,7 @@ fn foreign_vault_on_disk_blocks_save_and_lock_preserves_edits() {
         .find(|b| b.kind == BackupKind::Unsaved)
         .expect("unsaved snapshot");
     assert!(events(&rx).contains(&SyncEvent::BackupTaken(unsaved.path.clone())));
-    assert!(
-        unsaved
-            .path
-            .starts_with(dir.path().join("test.vault").join("backups"))
-    );
+    assert!(unsaved.path.starts_with(dir.path().join("local-a")));
     let preserved = LockedVault::parse(&fs::read(&unsaved.path).unwrap())
         .unwrap()
         .unlock(&pw())
@@ -265,6 +268,7 @@ fn newer_format_seen_while_locked_still_blocks_after_unlock() {
 fn key_mismatch_refuses_clean_save_kek_unlock_and_preserves_on_lock() {
     let (_dir, path, mut a, mut b) = two_devices();
     let mut c = SyncedVault::open(pkg(&path), Uuid::from_u128(0xC), Arc::new(NoopHooks)).unwrap();
+    c.set_backups_dir(Some(local(pkg(&path), "c")));
     c.unlock(&pw()).unwrap();
     c.start_watching().unwrap();
     let rx_c = c.subscribe();
@@ -422,7 +426,8 @@ fn unsaved_files(v: &SyncedVault) -> Vec<PathBuf> {
 }
 
 fn latest_snapshot(path: &Path) -> PathBuf {
-    let v = SyncedVault::open(pkg(path), Uuid::nil(), Arc::new(NoopHooks)).unwrap();
+    let mut v = SyncedVault::open(pkg(path), Uuid::nil(), Arc::new(NoopHooks)).unwrap();
+    v.set_backups_dir(Some(local(pkg(path), "a")));
     v.backups()
         .unwrap()
         .into_iter()
@@ -551,74 +556,14 @@ fn repeated_locks_while_blocked_keep_one_unsaved_file_per_change() {
 
 #[test]
 fn future_dated_snapshot_does_not_force_a_snapshot_every_save() {
-    let (dir, _path, mut a, _b) = two_devices();
+    let (_dir, _path, mut a, _b) = two_devices();
     // The first save already took a fresh snapshot.
-    let backups = dir.path().join("test.vault").join("backups");
+    let backups = a.backups_vault_dir().unwrap();
     fs::write(backups.join("test-2099-01-01T00-00-00Z.vault.bin"), b"x").unwrap();
     let before = a.backups().unwrap().len();
     insert(&mut a, "more");
     a.save().unwrap();
     assert_eq!(a.backups().unwrap().len(), before);
-}
-
-#[test]
-fn failed_snapshot_for_a_deletion_is_retried() {
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, _path, mut a, _b) = two_devices();
-    let backups = dir.path().join("test.vault").join("backups");
-    let count = |a: &SyncedVault| a.backups().unwrap().len();
-    let before = count(&a);
-    let id = a.vault().unwrap().items().next().unwrap().id;
-    a.edit(|v| v.delete(id, T0 + 1)).unwrap().unwrap();
-    fs::set_permissions(&backups, fs::Permissions::from_mode(0o500)).unwrap();
-    a.save().unwrap();
-    fs::set_permissions(&backups, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(count(&a), before, "snapshot unexpectedly succeeded");
-
-    // No deletion and a fresh snapshot exist, yet the failed one is retried.
-    insert(&mut a, "next");
-    a.save().unwrap();
-    assert_eq!(count(&a), before + 1);
-}
-
-/// Reports every backups-directory file as evicted and counts download requests for them.
-#[derive(Default)]
-struct EvictedBackups(std::sync::atomic::AtomicUsize);
-
-fn in_backups(path: &Path) -> bool {
-    path.parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "backups")
-}
-
-impl CloudHooks for EvictedBackups {
-    fn is_evicted(&self, path: &Path) -> bool {
-        in_backups(path)
-    }
-    fn ensure_downloaded(&self, path: &Path, _timeout: Duration) -> Result<(), CloudError> {
-        if in_backups(path) {
-            self.0.fetch_add(1, Ordering::SeqCst);
-        }
-        Ok(())
-    }
-    fn pin(&self, _path: &Path) {}
-}
-
-#[test]
-fn lock_does_not_download_an_evicted_unsaved_copy() {
-    let (_dir, path, _a, _b) = two_devices();
-    let hooks = Arc::new(EvictedBackups::default());
-    let mut c = SyncedVault::open(pkg(&path), Uuid::from_u128(0xC), hooks.clone()).unwrap();
-    c.unlock(&pw()).unwrap();
-    plant(&path, &foreign_vault_bytes());
-    insert(&mut c, "from c");
-    assert!(matches!(c.save(), Err(SyncError::SaveBlocked(_))));
-    let _ = c.lock();
-    c.unlock(&pw()).unwrap();
-    let _ = c.lock();
-    // The evicted copy was not checked, so a fresh one was written instead of waiting.
-    assert_eq!(unsaved_files(&c).len(), 2);
-    assert_eq!(hooks.0.load(Ordering::SeqCst), 0);
 }
 
 /// 03 §3/§8: a block detected while unlocked outlives `lock` + `unlock` (the unlock opens the

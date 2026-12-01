@@ -210,9 +210,9 @@ fn save_blocked_event_shows_the_strip_without_the_link(cx: &mut TestAppContext) 
 
 const REPAIR: &str = "save-blocked-repair";
 
-/// The strip for a planted `backups` entry in the package (L-05).
-const NOT_A_FOLDER: &str = "Not saving: \u{201c}backups\u{201d} inside the vault package is not \
-                            a folder. Repair moves it aside.";
+/// The strip for a planted `attachments` entry in the package (L-05).
+const NOT_A_FOLDER: &str = "Not saving: \u{201c}attachments\u{201d} inside the vault package is \
+                            not a folder. Repair moves it aside.";
 
 fn package(state: &gpui::Entity<AppState>, vcx: &mut VisualTestContext) -> std::path::PathBuf {
     state.read_with(vcx, |s, _| s.vault.as_ref().unwrap().path().to_owned())
@@ -239,7 +239,7 @@ fn unsafe_package_dir_offers_repair(cx: &mut TestAppContext) {
     let pkg = package(&state, &mut vcx);
     state.update(&mut vcx, |s, cx| {
         s.toggle_favorite(cx);
-        let err = SyncError::UnsafePackageDir(pkg.join("backups"));
+        let err = SyncError::UnsafePackageDir(pkg.join("attachments"));
         s.finish_autosave_for_test(Err(err), cx);
     });
     frame(&mut vcx);
@@ -253,15 +253,15 @@ fn unsafe_package_dir_offers_repair(cx: &mut TestAppContext) {
     assert!(vcx.debug_bounds(LINK).is_none());
 }
 
-/// L-05: with a plain file planted as `backups`, a save that writes a snapshot there fails
-/// (a save with no snapshot due never touches `backups/`, so the error is fed in); Repair
+/// L-05: with a plain file planted as `attachments`, a save that writes a blob there fails
+/// (the error is fed in); Repair
 /// moves the file aside, clears the strip, toasts and saves the dirty vault.
 #[gpui::test]
-fn repair_moves_a_planted_backups_file_and_saves(cx: &mut TestAppContext) {
+fn repair_moves_a_planted_attachments_file_and_saves(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _, mut vcx) = open(true, dir.path(), cx);
     let pkg = package(&state, &mut vcx);
-    let planted = pkg.join("backups");
+    let planted = pkg.join("attachments");
     if planted.is_dir() {
         std::fs::remove_dir_all(&planted).unwrap();
     }
@@ -291,7 +291,7 @@ fn repair_moves_a_planted_backups_file_and_saves(cx: &mut TestAppContext) {
         .any(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("backups.quarantined-")
+                .starts_with("attachments.quarantined-")
         });
     assert!(quarantined, "renamed, never deleted");
     // The next save works too.
@@ -309,7 +309,7 @@ fn repair_with_nothing_planted_keeps_the_strip(cx: &mut TestAppContext) {
     let pkg = package(&state, &mut vcx);
     state.update(&mut vcx, |s, cx| {
         s.toggle_favorite(cx);
-        let err = SyncError::UnsafePackageDir(pkg.join("backups"));
+        let err = SyncError::UnsafePackageDir(pkg.join("attachments"));
         s.finish_autosave_for_test(Err(err), cx);
     });
     frame(&mut vcx);
@@ -377,7 +377,7 @@ fn broken_lock_or_vault_file_offers_repair_and_saves(cx: &mut TestAppContext) {
             assert_eq!(notice.message.as_ref(), expected, "{name}");
             assert!(notice.offers_repair && !notice.offers_trash);
         });
-        // Toasted once, like a planted `backups`.
+        // Toasted once, like a planted `attachments`.
         assert_eq!(toast(&state, &mut vcx), Some(expected.clone()));
         assert!(vcx.debug_bounds(LINK).is_none());
 
@@ -429,7 +429,7 @@ fn in_session_repair_lock_timeout_keeps_the_friendly_text(cx: &mut TestAppContex
 }
 
 /// L-33: a restore refused because `.lock` is a directory raises the same strip and the
-/// "Repair the vault package first." toast, as a planted `backups` does.
+/// "Repair the vault package first." toast, as a planted `attachments` does.
 #[gpui::test]
 fn restore_refused_by_a_broken_lock_offers_repair(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

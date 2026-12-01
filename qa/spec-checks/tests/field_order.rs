@@ -673,6 +673,7 @@ fn cli_cmd(pkg: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut c = Command::new(vault_bin());
     c.arg("--vault")
         .arg(pkg)
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(pkg))
         .args(["--password-env", "QA_MPW"])
         .args(args)
         .env("QA_MPW", PW)
@@ -709,7 +710,7 @@ fn peer_copy(pkg: &Path, f: impl FnOnce(&mut UnlockedVault, u64)) -> Vec<u8> {
 }
 
 /// 03 §6 both shapes + F2: a newer reorder arriving in an in-package `vault 2.bin` and then in a
-/// sibling `fo 2.vault/` is adopted by `vault sync`, and both copies move into `backups/`.
+/// sibling `fo 2.vault/` is adopted by `vault sync`, and both copies are deleted after the merge.
 #[test]
 fn fo11_conflict_copies_both_shapes_carry_reorder() {
     let d = tempdir();
@@ -741,7 +742,7 @@ fn fo11_conflict_copies_both_shapes_carry_reorder() {
     let (rc, o) = cli(&p, &["sync"]);
     assert_eq!(rc, 0, "{o}");
     assert_eq!(order(&read_vault(&p), id), w1, "per-file copy reorder");
-    assert!(!p.join("vault 2.bin").exists(), "per-file copy not moved");
+    assert!(!p.join("vault 2.bin").exists(), "per-file copy not deleted");
     // sibling package
     std::thread::sleep(std::time::Duration::from_millis(5));
     let w2 = vec![o0[1], o0[2], o0[0]];
@@ -755,10 +756,11 @@ fn fo11_conflict_copies_both_shapes_carry_reorder() {
     let (rc, o) = cli(&p, &["sync"]);
     assert_eq!(rc, 0, "{o}");
     assert_eq!(order(&read_vault(&p), id), w2, "sibling package reorder");
-    assert!(!sib.exists(), "sibling package not moved");
-    let bk: Vec<String> = dev::ls(&p.join("backups"));
+    assert!(!sib.exists(), "sibling package not deleted");
+    // 2026-12-01: absorbed copies are deleted, nothing is kept as `conflict-*`
+    let bk: Vec<String> = dev::ls(&dev::bk(&p));
     assert!(
-        bk.iter().filter(|x| x.starts_with("conflict-")).count() >= 2,
+        bk.iter().all(|x| !x.starts_with("conflict-")) && !p.join("backups").exists(),
         "{bk:?}"
     );
 }

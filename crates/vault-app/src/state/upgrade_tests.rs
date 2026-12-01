@@ -284,3 +284,50 @@ fn save_error_after_the_rename_still_counts_as_upgraded(cx: &mut TestAppContext)
     });
     assert!(bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
 }
+
+/// Owner decision 2026-12-01 with L-39: a same-id file that is not this Mac's (another
+/// file's `kdf_seen` entry) gets the separate `backups/other` root, also when the upgrade
+/// re-opened the vault (`Upgrade::DoneReopened` re-attaches it), and nothing the unlock
+/// thread wrote (the upgrade save) lands in the owner's folder.
+#[gpui::test]
+fn foreign_upgrade_reopen_keeps_the_foreign_backups_root(cx: &mut TestAppContext) {
+    for fail_dir_sync in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package(dir.path(), V1_BASIC);
+        let (state, _bio) = opened(pkg.clone(), cx);
+        let (id, local) = state.update(cx, |s, _| {
+            let id = s.vault_id.unwrap();
+            let other = LocalSession {
+                tag: LocalTag([0x5a; 32]),
+                epoch: 0,
+            };
+            let seen = KdfSeen {
+                m_cost_kib: 8,
+                t_cost: 1,
+                p_cost: 1,
+            };
+            s.settings.kdf_seen.insert(id, Tagged::new(other, seen));
+            // Nothing is claimed before the unlock: no root at all.
+            assert_eq!(s.vault.as_ref().unwrap().backups_vault_dir(), None);
+            (id, s.local_dir.clone().unwrap())
+        });
+        if fail_dir_sync {
+            // The file is replaced but the directory fsync fails: the vault is re-opened.
+            vault_sync::fail_next_dir_syncs_for_tests(1_000);
+        }
+        state.update(cx, |s, cx| s.unlock(pw(), cx));
+        cx.run_until_parked();
+        vault_sync::fail_next_dir_syncs_for_tests(0);
+        assert_eq!(version_on_disk(&pkg), vault_core::FORMAT_VERSION);
+        let foreign = local.join("backups").join("other").join(id.to_string());
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked && s.local_foreign());
+            let root = s.vault.as_ref().unwrap().backups_vault_dir();
+            assert_eq!(root, Some(foreign.clone()), "reopened: {fail_dir_sync}");
+        });
+        assert!(
+            !local.join("backups").join(id.to_string()).exists(),
+            "the owner's folder untouched (reopened: {fail_dir_sync})"
+        );
+    }
+}

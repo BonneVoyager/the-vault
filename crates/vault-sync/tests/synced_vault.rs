@@ -367,6 +367,7 @@ fn non_ascii_package_name_with_spaces() {
     let path = dir.path().join("Ärzte Tresor 2026.vault");
     let mut v =
         SyncedVault::create(&path, &pw(), KdfParams::for_tests(), device(), hooks()).unwrap();
+    v.set_backups_dir(Some(dir.path().join("local")));
     insert_item(&mut v, "a");
     v.save().unwrap();
     let snap = &v.backups().unwrap()[0];

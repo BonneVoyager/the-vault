@@ -33,7 +33,7 @@ fn pw() -> SecretString {
 fn create() -> (TempDir, PathBuf, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
     let package = dir.path().join("test.vault");
-    let v = SyncedVault::create(
+    let mut v = SyncedVault::create(
         &package,
         &pw(),
         KdfParams::for_tests(),
@@ -41,6 +41,7 @@ fn create() -> (TempDir, PathBuf, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(dir.path().join("local")));
     (dir, package, v)
 }
 

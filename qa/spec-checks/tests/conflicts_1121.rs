@@ -284,14 +284,9 @@ fn cf04_unreadable_then_readable_absorbed_then_again() {
     if p.exists() {
         bad.push("absorbed copy still in place".into());
     }
-    let in_backups = ls(&pkg.join("backups"))
-        .iter()
-        .any(|n| n.contains("vault 2.vault.bin"));
-    if !in_backups {
-        bad.push(format!(
-            "absorbed copy not in backups: {:?}",
-            ls(&pkg.join("backups"))
-        ));
+    // 2026-12-01: deleted after the merge, nothing kept anywhere
+    if ls(&bk(&pkg)).iter().any(|n| n.contains("vault 2")) || pkg.join("backups").exists() {
+        bad.push(format!("absorbed copy kept: {:?}", ls(&bk(&pkg))));
     }
     if unread(&a.seen, "vault 2.bin") != 1 {
         bad.push("the readable copy was reported unreadable".into());
@@ -478,6 +473,8 @@ fn cf09_non_candidates_silent() {
     let g = garbage(12, 700);
     std::fs::create_dir_all(pkg.join("attachments")).unwrap();
     std::fs::create_dir_all(pkg.join("deeper")).unwrap();
+    // an old package-internal backups/ folder is never read (2026-12-01)
+    std::fs::create_dir_all(pkg.join("backups")).unwrap();
     for rel in [
         "notes.bin",
         "backups/n-2026-01-01T00-00-00Z.vault.bin",
@@ -888,10 +885,10 @@ fn cf16_restore_over_version0_and_newer_primary() {
         let altered = with_version(&ours, ver);
         deliver(st.path(), &primary(&pkg), &altered);
         a.wait_for(3, |_| false);
-        let before: Vec<String> = ls(&pkg.join("backups"));
+        let before: Vec<String> = ls(&bk(&pkg));
         let r = a.s.restore_from(&backup, &pw(PW));
         let disk = std::fs::read(primary(&pkg)).unwrap();
-        let new_backups: Vec<String> = ls(&pkg.join("backups"))
+        let new_backups: Vec<String> = ls(&bk(&pkg))
             .into_iter()
             .filter(|n| !before.contains(n))
             .collect();
@@ -904,8 +901,7 @@ fn cf16_restore_over_version0_and_newer_primary() {
             }
             let kept = new_backups.iter().any(|n| {
                 n.contains("unsaved")
-                    && std::fs::read(pkg.join("backups").join(n)).ok().as_deref()
-                        == Some(&altered[..])
+                    && std::fs::read(bk(&pkg).join(n)).ok().as_deref() == Some(&altered[..])
             });
             if !kept {
                 bad.push(format!(

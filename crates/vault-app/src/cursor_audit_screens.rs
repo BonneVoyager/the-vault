@@ -793,6 +793,7 @@ fn settings_about(cx: &mut TestAppContext) {
 fn backup_viewer(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (mut v, _) = vault(dir.path());
+    crate::state::test_backups_root(&mut v);
     let backup = v.backup_now().unwrap();
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
     state.update(cx, |s, _| s.install_unlocked_for_tests(v));

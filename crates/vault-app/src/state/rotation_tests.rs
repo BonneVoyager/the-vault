@@ -273,6 +273,12 @@ fn ticked_change_replaces_key_and_password(cx: &mut TestAppContext) {
         );
         assert!(s.settings.kdf_seen.contains_key(&vault_id));
         assert!(s.settings.freshness_seen.contains_key(&vault_id));
+        // The rotated vault keeps this Mac's backups folder (owner decision 2026-12-01).
+        let root = s.session_backups_root().expect("a backups root");
+        assert_eq!(
+            s.vault.as_ref().unwrap().backups_vault_dir(),
+            Some(root.join(vault_id.to_string()))
+        );
     });
     assert!(opens(&path, "new pw"));
     assert!(!opens(&path, PW), "old password no longer opens the file");

@@ -206,7 +206,7 @@ fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
         bad.push("item from a header-tampered copy reached vault.bin".into());
     }
     let still = d.path().join("s 2.vault/vault.bin").exists()
-        || ls(&pkg.join("backups")).iter().any(|n| n.contains("s 2"));
+        || ls(&bk(&pkg)).iter().any(|n| n.contains("s 2"));
     if !still {
         bad.push("tampered copy deleted".into());
     }

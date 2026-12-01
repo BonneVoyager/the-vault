@@ -16,6 +16,18 @@ What this checklist does not repeat: `scripts/sync-lab.sh` already proves, throu
 
 ## 2. Scenarios
 
+## Changes 2026-12-01 (read first; these override the steps below)
+
+Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/backups/<vault id>/`), not inside the package, and a provider's conflicted copy is deleted after it is merged. Where a step below says otherwise, expect this instead:
+
+- **Toasts (2.4, 9.3, 10.3, 12.6):** a merged conflicted copy shows "Vault updated from another device", or nothing when it held nothing new. "Merged a conflicted copy (…)" no longer exists.
+- **S9, S10 (9.4, 9.5, 10.4):** the conflicted copy is gone from the folder after the merge and there is no "Conflict copy" row and no `backups/conflict-*` anywhere. Both edits are in the item. A copy you made yourself under another name (for example `Test copy.vault`) is merged and left untouched.
+- **S13 (13.5, 13.6, 13.7), S25:** each Mac lists only its own backups; B does not see A's snapshots, deleting a row on A changes nothing on B, and there is no "Not downloaded" or "Unknown file" tag. Different "Keep daily backups for" settings no longer interact.
+- **Backup count:** with automatic backups on, at most one automatic backup per hour per Mac; unlocking, deleting items or receiving the other Mac's change within the hour adds none. "Back up now" always adds one.
+- **S15 (15.3, 15.4):** the lock toast ends "Unsaved changes were kept on this Mac (Settings ▸ Sync & Backup lists it as Unsaved edits)."; the `-unsaved` file is in the local folder.
+- **1.1 and the "what to collect" list:** a new package has no `backups/` folder. A `backups/` folder left by an earlier build is ignored; delete it in Finder once on either Mac. For a problem report also copy the local backups folder of each Mac.
+- **New check S26:** edit on A, wait for B to merge, then look at Settings ▸ Sync & Backup on both: no row tagged anything except "Unsaved edits", and no row on B that A created.
+
 ### S1 First sync of a new vault
 
 | # | Dev | Action | Expected | Pass |

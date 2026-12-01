@@ -479,7 +479,7 @@ fn u08_diagnose_version_slot_mismatch() {
     let key_ok = l
         .unlock_with_key(&b.v().export_vault_key(), Uuid::new_v4())
         .is_ok();
-    let backups = ls(&pkg.join("backups"));
+    let backups = ls(&bk(&pkg));
     eprintln!(
         "INFO file version {}; slot opens with v1 AAD: {}; with v2 AAD: {}; password unlock ok: {pw_ok}; cached-key unlock ok: {key_ok}; backups {backups:?}",
         raw.version,

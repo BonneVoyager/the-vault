@@ -177,7 +177,7 @@ fn quarantined_name(id: Uuid, n: u32) -> String {
 }
 
 /// The `(id, n)` of a name [`quarantined_name`] produces; anything else is `None`.
-fn parse_quarantined_name(name: &str) -> Option<(Uuid, u32)> {
+pub(crate) fn parse_quarantined_name(name: &str) -> Option<(Uuid, u32)> {
     if let Some(id) = parse_blob_name(name) {
         return Some((id, 0));
     }
@@ -254,7 +254,7 @@ pub(crate) fn remove_blob_copies(attachments_dir: &Path, id: Uuid) -> bool {
 }
 
 /// `.<32 hex>.bin.tmp-<8 hex>`, the tmp name `write_atomic_stream` uses for a blob.
-fn is_blob_tmp(name: &str) -> bool {
+pub(crate) fn is_blob_tmp(name: &str) -> bool {
     name.strip_prefix('.')
         .and_then(|rest| rest.split_once(".tmp-"))
         .is_some_and(|(blob, _)| parse_blob_name(blob).is_some())
@@ -286,7 +286,7 @@ fn older_than(path: &Path, grace: Duration, now: SystemTime) -> bool {
 }
 
 /// `.vault.bin.tmp-<8 hex>`, the tmp name `write_atomic` uses for the primary.
-fn is_vault_tmp(name: &str) -> bool {
+pub(crate) fn is_vault_tmp(name: &str) -> bool {
     name.strip_prefix(&format!(".{}.tmp-", package::VAULT_FILE_NAME))
         .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
 }

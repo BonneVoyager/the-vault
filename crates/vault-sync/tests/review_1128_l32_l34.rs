@@ -1,7 +1,7 @@
 //! Security review 2026-11-28, vault-sync findings L-32 (a `backups/` listing past the
 //! 10,000-entry cap is flagged), L-33 (Repair covers a non-regular `.lock` and `vault.bin`) and
-//! L-34 (a blocked session's Unsaved copy also goes to the local folder; the covering check
-//! resists a planted newest name).
+//! L-34 (the covering check resists a planted newest name). Since 2026-12-01 every backup is
+//! in the local folder `<root>/<vault id>/`, so the L-34 "copy in both places" rule is gone.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -33,9 +33,15 @@ fn setup() -> (TempDir, PathBuf, SyncedVault) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(dir.path().join("local")));
     insert(&mut v, "a");
     v.save().unwrap();
     (dir, path, v)
+}
+
+/// This vault's local backups folder.
+fn home(v: &SyncedVault) -> PathBuf {
+    v.backups_vault_dir().unwrap()
 }
 
 fn insert(v: &mut SyncedVault, title: &str) {
@@ -266,58 +272,27 @@ fn preserved(outcome: LockOutcome) -> PathBuf {
     }
 }
 
-/// The reviewer's reproduction: a newer-version stub blocks saving; the Unsaved copy goes to
-/// the package AND the local folder, and the local one is reported. Deleting the package copy
-/// leaves the edits recoverable; locking again with nothing new writes nothing.
+/// A newer-version stub blocks saving: the Unsaved copy goes to the local folder (nothing into
+/// the package), and locking again with nothing new writes nothing.
 #[test]
-fn l34_blocked_save_copy_also_goes_to_the_local_folder() {
+fn l34_blocked_save_copy_goes_to_the_local_folder_once() {
     let (_dir, path, mut v) = setup();
-    let fb = tempfile::tempdir().unwrap();
-    v.set_fallback_dir(Some(fb.path().to_owned()));
-    let home = fb.path().join(v.locked_summary().vault_id.to_string());
+    let home = home(&v);
     let stub = with_version(&fs::read(bin(&path)).unwrap(), u16::MAX);
     fs::write(bin(&path), &stub).unwrap();
     insert(&mut v, "b");
     assert!(matches!(v.save(), Err(SyncError::SaveBlocked(_))));
 
     let reported = preserved(v.lock());
-    assert_eq!(
-        reported.parent().unwrap(),
-        home,
-        "the local copy is reported"
-    );
+    assert_eq!(reported.parent().unwrap(), home);
     let local = unsaved_in(&home);
-    let package = unsaved_in(&path.join("backups"));
-    assert_eq!((local.len(), package.len()), (1, 1));
+    assert_eq!(local, std::slice::from_ref(&reported));
+    assert!(!path.join("backups").exists());
 
-    // Whoever blocked saving removes the package copy: the local one restores the edits.
-    fs::remove_file(&package[0]).unwrap();
     v.unlock(&pw()).unwrap();
     assert_eq!(fs::read(bin(&path)).unwrap(), stub);
-
-    // Still blocked, nothing new: the local copy covers; the package copy is written again.
-    let again = preserved(v.lock());
-    assert_eq!(again, local[0]);
+    assert_eq!(preserved(v.lock()), reported);
     assert_eq!(unsaved_in(&home).len(), 1);
-    assert_eq!(unsaved_in(&path.join("backups")).len(), 1);
-    // And once more: both locations cover now.
-    v.unlock(&pw()).unwrap();
-    assert_eq!(preserved(v.lock()), local[0]);
-    assert_eq!(unsaved_in(&home).len(), 1);
-    assert_eq!(unsaved_in(&path.join("backups")).len(), 1);
-}
-
-/// A merely dirty vault (saving possible) keeps the old rule: package only.
-#[test]
-fn l34_dirty_but_saveable_writes_only_the_package_copy() {
-    let (_dir, path, mut v) = setup();
-    let fb = tempfile::tempdir().unwrap();
-    v.set_fallback_dir(Some(fb.path().to_owned()));
-    let home = fb.path().join(v.locked_summary().vault_id.to_string());
-    insert(&mut v, "b");
-    let reported = preserved(v.lock());
-    assert_eq!(reported.parent().unwrap(), path.join("backups"));
-    assert!(unsaved_in(&home).is_empty());
 }
 
 /// The reviewer's reproduction: a planted `<name>-2099-...-unsaved.vault.bin` (our header on a
@@ -332,13 +307,9 @@ fn l34_planted_newest_unsaved_name_does_not_defeat_covering() {
     for b in &mut forged[n - 64..] {
         *b ^= 0x5A;
     }
-    let plant = path
-        .join("backups")
-        .join("test-2099-01-01T00-00-00Z-unsaved.vault.bin");
+    let plant = home(&v).join("other-2099-01-01T00-00-00Z-unsaved.vault.bin");
     fs::write(&plant, &forged).unwrap();
-    let junk = path
-        .join("backups")
-        .join("test-2098-01-01T00-00-00Z-unsaved.vault.bin");
+    let junk = home(&v).join("test-2098-01-01T00-00-00Z-unsaved.vault.bin");
     fs::write(&junk, b"not a vault").unwrap();
     fs::write(bin(&path), with_version(&real, u16::MAX)).unwrap();
     insert(&mut v, "b");
@@ -353,7 +324,7 @@ fn l34_planted_newest_unsaved_name_does_not_defeat_covering() {
         let _ = preserved(v.lock());
         v.unlock(&pw()).unwrap();
     }
-    let unsaved = unsaved_in(&path.join("backups"));
+    let unsaved = unsaved_in(&home(&v));
     assert_eq!(
         unsaved.len(),
         3,
@@ -368,32 +339,7 @@ fn l34_planted_newest_unsaved_name_does_not_defeat_covering() {
     // A real change still gets its own copy.
     insert(&mut v, "c");
     let _ = preserved(v.lock());
-    assert_eq!(unsaved_in(&path.join("backups")).len(), 4);
-}
-
-/// The same planted name in the local folder does not defeat covering there either.
-#[test]
-fn l34_planted_name_in_the_local_folder_does_not_defeat_covering() {
-    let (_dir, path, mut v) = setup();
-    let fb = tempfile::tempdir().unwrap();
-    v.set_fallback_dir(Some(fb.path().to_owned()));
-    let home = fb.path().join(v.locked_summary().vault_id.to_string());
-    fs::create_dir_all(&home).unwrap();
-    let real = fs::read(bin(&path)).unwrap();
-    let mut forged = real.clone();
-    let n = forged.len();
-    forged[n - 1] ^= 1;
-    let plant = home.join("other-2099-01-01T00-00-00Z-unsaved.vault.bin");
-    fs::write(&plant, &forged).unwrap();
-    fs::write(bin(&path), with_version(&real, u16::MAX)).unwrap();
-    insert(&mut v, "b");
-    let _ = v.save();
-    for _ in 0..5 {
-        let _ = preserved(v.lock());
-        v.unlock(&pw()).unwrap();
-    }
-    assert_eq!(unsaved_in(&home).len(), 2, "plant and one real copy");
-    assert_eq!(unsaved_in(&path.join("backups")).len(), 1);
+    assert_eq!(unsaved_in(&home(&v)).len(), 4);
 }
 
 // ---- L-32 ----
@@ -403,8 +349,8 @@ fn l34_planted_name_in_the_local_folder_does_not_defeat_covering() {
 /// flagged as truncated, and the truncation is reported once per session (lock/unlock resets).
 #[test]
 fn l32_truncated_listing_is_flagged_once_per_session_and_snapshots_stay_hourly() {
-    let (_dir, path, mut v) = setup();
-    let b = path.join("backups");
+    let (_dir, _path, mut v) = setup();
+    let b = home(&v);
     assert!(!v.backups_truncated());
     v.backups().unwrap();
     assert!(!v.backups_truncated());
@@ -633,52 +579,6 @@ fn l33_repair_accepts_a_package_reached_through_a_vault_link_or_session() {
     s.save().unwrap();
 }
 
-/// L-34: when the local copy cannot be written (fallback folder not writable) the lock
-/// reports the package copy, says so through `local_copy_missed`, and emits an Error.
-#[test]
-fn l34_failed_local_copy_is_reported() {
-    use std::os::unix::fs::PermissionsExt;
-    let (_dir, path, mut v) = setup();
-    let fb = tempfile::tempdir().unwrap();
-    let base = fb.path().join("unsaved");
-    fs::create_dir(&base).unwrap();
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o500)).unwrap();
-    v.set_fallback_dir(Some(base.clone()));
-    fs::write(
-        bin(&path),
-        with_version(&fs::read(bin(&path)).unwrap(), u16::MAX),
-    )
-    .unwrap();
-    insert(&mut v, "b");
-    assert!(v.save().is_err());
-    let rx = v.subscribe();
-    let kept = preserved(v.lock());
-    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(kept.parent().unwrap(), path.join("backups"));
-    assert!(v.local_copy_missed());
-    let errors: Vec<String> = rx
-        .try_iter()
-        .filter_map(|e| match e {
-            SyncEvent::Error(m) => Some(m),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(
-        errors[0].contains("kept only in the vault folder"),
-        "{}",
-        errors[0]
-    );
-    assert!(errors[0].contains(kept.to_str().unwrap()));
-
-    // A successful unlock clears the flag; writable again, the next lock writes the local copy.
-    v.unlock(&pw()).unwrap();
-    assert!(!v.local_copy_missed());
-    let local = preserved(v.lock());
-    assert!(local.starts_with(&base));
-    assert!(!v.local_copy_missed());
-}
-
 /// L-34: a genuine older Unsaved copy replayed under a newer name never covers newer state.
 #[test]
 fn l34_replayed_old_unsaved_copy_does_not_cover() {
@@ -693,48 +593,9 @@ fn l34_replayed_old_unsaved_copy_does_not_cover() {
     let old = preserved(v.lock());
     v.unlock(&pw()).unwrap();
     insert(&mut v, "c");
-    let replay = path
-        .join("backups")
-        .join("test-2099-01-01T00-00-00Z-unsaved.vault.bin");
+    let replay = home(&v).join("test-2099-01-01T00-00-00Z-unsaved.vault.bin");
     fs::rename(&old, &replay).unwrap();
     let new = preserved(v.lock());
     assert_ne!(new, replay);
-    assert_eq!(unsaved_in(&path.join("backups")).len(), 2);
-}
-
-/// L-34: big forged copies in `backups/`, rewritten before every lock, cannot use up the
-/// local folder's covering check: the local folder keeps one copy across 5 locks.
-#[test]
-fn l34_large_fakes_in_backups_do_not_grow_the_local_folder() {
-    let (_dir, path, mut v) = setup();
-    let fb = tempfile::tempdir().unwrap();
-    v.set_fallback_dir(Some(fb.path().to_owned()));
-    let home = fb.path().join(v.locked_summary().vault_id.to_string());
-    let real = fs::read(bin(&path)).unwrap();
-    let fakes: Vec<PathBuf> = (0..8)
-        .map(|n| {
-            let p = path
-                .join("backups")
-                .join(format!("test-2099-01-01T00-00-0{n}Z-unsaved.vault.bin"));
-            let f = fs::File::create(&p).unwrap();
-            std::io::Write::write_all(&mut &f, &real).unwrap();
-            f.set_len(vault_sync::MAX_VAULT_FILE_SIZE).unwrap();
-            p
-        })
-        .collect();
-    fs::write(bin(&path), with_version(&real, u16::MAX)).unwrap();
-    insert(&mut v, "b");
-    let _ = v.save();
-    for round in 0..5u64 {
-        for p in &fakes {
-            let f = fs::OpenOptions::new().write(true).open(p).unwrap();
-            f.set_modified(
-                std::time::SystemTime::now() - std::time::Duration::from_secs(round + 1),
-            )
-            .unwrap();
-        }
-        let _ = preserved(v.lock());
-        v.unlock(&pw()).unwrap();
-    }
-    assert_eq!(unsaved_in(&home).len(), 1);
+    assert_eq!(unsaved_in(&home(&v)).len(), 2);
 }

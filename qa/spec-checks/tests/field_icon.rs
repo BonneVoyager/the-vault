@@ -720,6 +720,7 @@ fn cli(pkg: &std::path::Path, password: &str, args: &[&str]) -> (i32, String) {
     let out = Command::new(vault_bin())
         .arg("--vault")
         .arg(pkg)
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(pkg))
         .args(["--password-env", "QA_MPW"])
         .args(args)
         .env("QA_MPW", password)

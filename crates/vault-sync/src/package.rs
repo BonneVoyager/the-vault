@@ -1,11 +1,12 @@
 //! The vault package layout (03 §1): a `<name>.vault/` directory holding the vault file, the
-//! attachment blobs and the backups.
+//! attachment blobs.
 //!
 //! ```text
 //! <name>.vault/
 //!   vault.bin                       the vault file (01)
 //!   attachments/<id hex>.bin        immutable blobs (03 §1.1)
-//!   backups/<name>-<stamp>.vault.bin snapshots, unsaved copies, absorbed conflict packages
+//!   backups/                        from builds before 2026-12-01; ignored (backups are local:
+//!                                   `<backups root>/<vault id>/`)
 //!   .vault.bin.tmp-<8 hex>          transient
 //!   .lock                           advisory save lock (03 §2), empty
 //! ```
@@ -25,7 +26,8 @@ use crate::error::SyncError;
 pub const VAULT_FILE_NAME: &str = "vault.bin";
 /// Attachment blobs directory inside a package.
 pub(crate) const ATTACHMENTS_DIR: &str = "attachments";
-/// Backups directory inside a package.
+/// Backups directory inside a package, from builds before 2026-12-01: never read or written
+/// (backups are local now); it only still marks a folder as a package for `repair_package_at`.
 pub(crate) const BACKUPS_DIR: &str = "backups";
 /// Extension of a package directory.
 pub(crate) const PACKAGE_EXT: &str = ".vault";
@@ -46,11 +48,6 @@ pub(crate) fn lock_file(package: &Path) -> PathBuf {
 /// `<package>/attachments`.
 pub(crate) fn attachments_dir(package: &Path) -> PathBuf {
     package.join(ATTACHMENTS_DIR)
-}
-
-/// `<package>/backups`.
-pub(crate) fn backups_dir(package: &Path) -> PathBuf {
-    package.join(BACKUPS_DIR)
 }
 
 /// The last path component (`test.vault`); `vault` if there is none.
@@ -240,7 +237,6 @@ mod tests {
         let p = Path::new("/x/My.vault");
         assert_eq!(vault_file(p), Path::new("/x/My.vault/vault.bin"));
         assert_eq!(attachments_dir(p), Path::new("/x/My.vault/attachments"));
-        assert_eq!(backups_dir(p), Path::new("/x/My.vault/backups"));
         assert_eq!(vault_name(p), "My");
         assert_eq!(vault_name(Path::new("/x/plain")), "plain");
         assert_eq!(vault_name(Path::new("/x/.vault")), ".vault");

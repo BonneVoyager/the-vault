@@ -28,7 +28,7 @@ fn has(seen: &[String], prefix: &str) -> bool {
     count(seen, prefix) > 0
 }
 fn backups_dir(pkg: &Path) -> PathBuf {
-    pkg.join("backups")
+    bk(pkg)
 }
 fn mkfifo(p: &Path) {
     let st = std::process::Command::new("mkfifo")
@@ -140,15 +140,8 @@ fn retention_run(now: SystemTime, ages: &[u64], mult: Option<f32>) -> RetRun {
         by_name.insert(n, age);
     }
     let old = now - Duration::from_secs((12.0 * YEAR) as u64);
-    let extras = vec![
-        format!("rt-{}-unsaved.vault.bin", stamp(old)),
-        format!("conflict-{}-rt 2.vault.bin", stamp(old)),
-        format!("conflict-{}-rt 3.vault", stamp(old)),
-    ];
+    let extras = vec![format!("rt-{}-unsaved.vault.bin", stamp(old))];
     std::fs::write(bd.join(&extras[0]), &bytes).unwrap();
-    std::fs::write(bd.join(&extras[1]), &bytes).unwrap();
-    std::fs::create_dir_all(bd.join(&extras[2])).unwrap();
-    std::fs::write(bd.join(&extras[2]).join("vault.bin"), &bytes).unwrap();
     if let Some(m) = mult {
         a.s.set_retention_multiplier(m);
     }
@@ -240,7 +233,7 @@ fn check_multiplier(m: f32) -> Vec<String> {
     }
     if !r.extras_gone.is_empty() {
         bad.push(format!(
-            "m={m}: 03 §8 'Unsaved and Conflict are never pruned', pruned {:?}",
+            "m={m}: 03 §8 'Unsaved is never pruned', pruned {:?}",
             r.extras_gone
         ));
     }
@@ -554,34 +547,16 @@ fn bk08_backup_now_names_and_modes() {
 // ---------------------------------------------------------------------------------------------
 
 /// 05 Settings: the backups list offers "Open / Restore… / Delete" on every row; 03 §8 kinds
-/// Snapshot, Unsaved, Conflict (file and absorbed package). Every listed entry restores.
+/// Snapshot, Unsaved (2026-12-01: no Conflict kind any more). Every listed entry restores.
 #[test]
 fn rs01_every_listed_kind_restores() {
     let d = tempdir();
-    let st = tempdir();
     let pkg = d.path().join("rk.vault");
     let mut a = Dev::create(&pkg);
     let base = a.add_login("base", now_ms());
     a.s.save().unwrap();
     a.s.start_watching().unwrap();
     settle();
-    // per-file conflict copy
-    let staging = st.path().join("s.vault");
-    copy_dir(&pkg, &staging);
-    let mut c = Dev::open(&staging);
-    let from_file = c.add_login("from per-file copy", now_ms());
-    c.s.save().unwrap();
-    drop(c);
-    std::fs::copy(primary(&staging), pkg.join("vault 2.bin")).unwrap();
-    // whole-package conflict copy
-    let staging2 = st.path().join("s2.vault");
-    copy_dir(&pkg, &staging2);
-    let mut c2 = Dev::open(&staging2);
-    let from_pkg = c2.add_login("from sibling package", now_ms());
-    c2.s.save().unwrap();
-    drop(c2);
-    std::fs::rename(&staging2, d.path().join("rk 2.vault")).unwrap();
-    a.wait_for(10, |e| count(e, "ConflictAbsorbed") >= 2);
     // Unsaved copy
     let mut b = std::fs::read(primary(&pkg)).unwrap();
     // 2026-11-30, format 4 (01 §1: 4 is current now): a newer build's file is FORMAT_VERSION + 1.
@@ -597,7 +572,7 @@ fn rs01_every_listed_kind_restores() {
     let dbg: Vec<String> = list.iter().map(|b| format!("{b:?}")).collect();
     eprintln!("INFO backups(): {dbg:#?}");
     let mut bad = vec![];
-    for kind in ["Snapshot", "Unsaved", "Conflict"] {
+    for kind in ["Snapshot", "Unsaved"] {
         if !dbg.iter().any(|s| s.contains(kind)) {
             bad.push(format!("no {kind} entry listed"));
         }
@@ -620,7 +595,7 @@ fn rs01_every_listed_kind_restores() {
             }
         }
     }
-    let _ = (from_file, from_pkg, unsaved_item);
+    let _ = unsaved_item;
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -1141,8 +1116,9 @@ fn sb02_foreign_primary_then_lock_unlock() {
         bad.push(format!("a save then gives {r:?}"));
     }
     let mut found = false;
-    for n in ls(&backups_dir(&pkg)) {
-        if let Ok(b) = std::fs::read(backups_dir(&pkg).join(&n))
+    let ours_dir = a.bk();
+    for n in ls(&ours_dir) {
+        if let Ok(b) = std::fs::read(ours_dir.join(&n))
             && let Some(u) = bytes_ok(&b, PW)
         {
             found |= u.get(unsaved).is_some();
@@ -1605,8 +1581,8 @@ fn bl01_backups_listing_with_special_entries() {
 }
 
 /// 03 §2 D-1 "`backups/` and `attachments/` must not be symlinks … a symlink or special file is
-/// `UnsafePackageEntry`, never a silent fallback"; 03 §8 `UnsafePackageDir`; 03 §4 "first save
-/// after unlock" snapshots. With `backups/` a symlink, the policy snapshot cannot be taken: the save
+/// `UnsafePackageEntry`, never a silent fallback"; 03 §8 `UnsafePackageDir`. With the local
+/// `<root>/<vault id>/` folder a symlink (2026-12-01), the policy snapshot cannot be taken: the save
 /// may succeed, but the refusal must be reported (an event or an error), not skipped silently.
 #[test]
 fn bk09_symlinked_backups_dir_is_reported_on_policy_snapshot() {
@@ -1617,10 +1593,10 @@ fn bk09_symlinked_backups_dir_is_reported_on_policy_snapshot() {
     a.add_login("x", now_ms());
     a.s.save().unwrap();
     let _ = a.s.lock();
-    std::fs::rename(backups_dir(&pkg), o.path().join("real")).unwrap();
+    std::fs::rename(bk_peek(&pkg), o.path().join("real")).unwrap();
     let ext = o.path().join("elsewhere");
     std::fs::create_dir_all(&ext).unwrap();
-    std::os::unix::fs::symlink(&ext, backups_dir(&pkg)).unwrap();
+    std::os::unix::fs::symlink(&ext, bk_peek(&pkg)).unwrap();
     a.s.unlock(&pw(PW)).unwrap();
     a.drain();
     a.seen.clear();

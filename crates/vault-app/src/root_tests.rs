@@ -420,6 +420,7 @@ fn sync_settings_tabs_and_banners_render(cx: &mut TestAppContext) {
         .edit(|v| v.insert(Item::new("GitHub", device, 1), 1))
         .unwrap();
     vault.save().unwrap();
+    crate::state::test_backups_root(&mut vault);
     vault.backup_now().unwrap();
 
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
@@ -813,6 +814,7 @@ fn item_shortcuts_are_scoped_to_the_main_window(cx: &mut TestAppContext) {
         .edit(|v| v.insert(Item::new("GitHub", device, 1), 1))
         .unwrap();
     vault.save().unwrap();
+    crate::state::test_backups_root(&mut vault);
     let backup = vault.backup_now().unwrap();
 
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));

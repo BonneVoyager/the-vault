@@ -1,25 +1,18 @@
 //! Security review 2026-11-28 informational findings: I-15 (a changed file that the password
-//! no longer opens is told apart from a wrong password), I-18 (bounded attachment checks),
-//! I-19 (evicted snapshots have their own listing state).
+//! no longer opens is told apart from a wrong password) and I-18 (bounded attachment checks).
+//! I-19 (evicted backups) is gone with the local backups folder (2026-12-01).
 
-use std::collections::HashSet;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use vault_core::format::Slot;
-use vault_core::{Item, KdfParams, LockedVault, SecretString, UnlockedVault, Uuid, VaultError};
-use vault_sync::{
-    BackupState, CloudError, CloudHooks, LockOutcome, NoopHooks, SyncError, SyncedVault,
-    VAULT_FILE_NAME,
-};
+use vault_core::{Item, KdfParams, LockedVault, SecretString, Uuid, VaultError};
+use vault_sync::{LockOutcome, NoopHooks, SyncError, SyncedVault, VAULT_FILE_NAME};
 
 const DEV: Uuid = Uuid::from_u128(0x15);
-const DAY_SECS: u64 = 24 * 60 * 60;
 
 fn pw() -> SecretString {
     SecretString::new("correct horse battery staple".to_owned())
@@ -188,140 +181,6 @@ fn i15_a_password_changed_elsewhere_is_also_a_changed_file() {
         Err(SyncError::FileChangedSinceVerified(_))
     ));
     a.unlock(&new).unwrap();
-}
-
-// ---- I-19 ----
-
-/// Evicts every path in the set; counts downloads asked for them.
-#[derive(Default)]
-struct Evict {
-    paths: Mutex<HashSet<PathBuf>>,
-    downloads: AtomicUsize,
-}
-
-impl CloudHooks for Evict {
-    fn is_evicted(&self, path: &Path) -> bool {
-        self.paths.lock().unwrap().contains(path)
-    }
-    fn ensure_downloaded(&self, path: &Path, _t: Duration) -> Result<(), CloudError> {
-        if self.is_evicted(path) {
-            self.downloads.fetch_add(1, Ordering::SeqCst);
-            return Err(CloudError::Timeout);
-        }
-        Ok(())
-    }
-    fn pin(&self, _path: &Path) {}
-}
-
-/// `YYYY-MM-DDTHH-MM-SSZ` for unix seconds.
-fn stamp(secs: u64) -> String {
-    let z = (secs / DAY_SECS) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    let sod = secs % DAY_SECS;
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}-{:02}-{:02}Z",
-        sod / 3600,
-        sod % 3600 / 60,
-        sod % 60
-    )
-}
-
-/// Two genuine snapshots on each of four past days (06:00 and 12:00); the two older days'
-/// snapshots are evicted. Listing: the evicted ones read `NotDownloaded`, nothing downloaded.
-/// Retention: the local days prune as before (12:00 holds, 06:00 goes); evicted ones stay.
-#[test]
-fn i19_evicted_snapshots_have_their_own_state_and_local_retention_is_unchanged() {
-    let hooks = Arc::new(Evict::default());
-    let today = now_secs() / DAY_SECS * DAY_SECS;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("test.vault");
-    fs::create_dir(&path).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let vault = UnlockedVault::create_with_created_at(
-        &pw(),
-        KdfParams::for_tests(),
-        DEV,
-        today - 10 * DAY_SECS,
-    );
-    fs::write(bin(&path), vault.serialize()).unwrap();
-    let mut v = SyncedVault::open(&path, DEV, hooks.clone()).unwrap();
-    v.unlock(&pw()).unwrap();
-    let mut genuine = Vec::new();
-    for days_ago in [5u64, 4, 3, 2] {
-        for hour in [6u64, 12] {
-            let at = today - days_ago * DAY_SECS + hour * 3600;
-            v.edit(|vault| {
-                vault.insert(
-                    Item::new(format!("{days_ago}-{hour}"), Uuid::nil(), at * 1000),
-                    at * 1000,
-                )
-            })
-            .unwrap();
-            v.save().unwrap();
-            let p = path
-                .join("backups")
-                .join(format!("test-{}.vault.bin", stamp(at)));
-            fs::write(&p, fs::read(bin(&path)).unwrap()).unwrap();
-            genuine.push(p);
-        }
-    }
-    let evicted: Vec<PathBuf> = genuine[..4].to_vec();
-    hooks.paths.lock().unwrap().extend(evicted.iter().cloned());
-
-    let listed = v.backups().unwrap();
-    for p in &genuine {
-        let info = listed.iter().find(|b| &b.path == p).unwrap();
-        let want = if evicted.contains(p) {
-            BackupState::NotDownloaded
-        } else {
-            BackupState::Validated
-        };
-        assert_eq!(v.backup_state(info), want, "{}", p.display());
-        assert_eq!(info.validated, want == BackupState::Validated);
-    }
-    assert_eq!(
-        hooks.downloads.load(Ordering::SeqCst),
-        0,
-        "listing downloads nothing"
-    );
-
-    let now = now_secs() * 1000;
-    v.edit(|vault| vault.insert(Item::new("today", Uuid::nil(), now), now))
-        .unwrap();
-    v.save().unwrap();
-    v.backup_now().unwrap(); // a snapshot, then retention
-    let kept: Vec<bool> = genuine.iter().map(|p| p.exists()).collect();
-    assert_eq!(kept, [true, true, true, true, false, true, false, true]);
-    assert_eq!(
-        hooks.downloads.load(Ordering::SeqCst),
-        0,
-        "retention downloads nothing"
-    );
-
-    // An entry that is neither validated nor evicted is Unknown.
-    let junk = path
-        .join("backups")
-        .join("test-2020-01-01T00-00-00Z.vault.bin");
-    fs::write(&junk, b"junk").unwrap();
-    let info = v
-        .backups()
-        .unwrap()
-        .into_iter()
-        .find(|b| b.path == junk)
-        .unwrap();
-    assert_eq!(v.backup_state(&info), BackupState::Unknown);
-
-    // A restore of an evicted snapshot asks the provider for it like any read.
-    let r = v.restore_from(&evicted[0], &pw());
-    assert!(r.is_err());
-    assert!(hooks.downloads.load(Ordering::SeqCst) >= 1);
 }
 
 // ---- I-18 ----

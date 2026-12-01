@@ -13,9 +13,6 @@ fn val(v: &UnlockedVault, id: uuid::Uuid, name: &str) -> Option<String> {
         .find(|f| f.name == name)
         .map(|f| f.value.expose_secret().clone())
 }
-fn backups_dir(pkg: &Path) -> std::path::PathBuf {
-    pkg.join("backups")
-}
 
 /// 03 §1 layout + §2 save: package dir, vault.bin parseable, tmp gone, mode 0600.
 #[test]
@@ -50,25 +47,29 @@ fn s01_save_layout() {
     );
 }
 
-/// 03 §4 policy: first save after unlock snapshots; two saves within 1 s -> one backup;
-/// item-count decrease -> extra backup; snapshot = exact bytes just written; name pattern.
+/// 03 §4 policy (2026-12-01): a snapshot only when none exists in the local backups folder or the
+/// newest is >= 1 h old; snapshot = exact bytes just written; name pattern. The "item count
+/// decreased" and "first save after unlock" triggers are gone: neither takes a snapshot within
+/// the hour. `backup_now` always takes one and counts towards the hour.
 #[test]
 fn s02_backup_policy() {
     let d = tempdir();
     let pkg = d.path().join("p.vault");
     let mut a = Dev::create(&pkg);
+    let snaps_of = |pkg: &Path| -> Vec<String> {
+        ls(&bk(pkg))
+            .into_iter()
+            .filter(|n| n.starts_with("p-"))
+            .collect()
+    };
     let id = a.add_login("one", now_ms());
     a.s.save().unwrap();
-    a.add_login("two", now_ms());
-    a.s.save().unwrap();
-    let snaps: Vec<String> = ls(&backups_dir(&pkg))
-        .into_iter()
-        .filter(|n| n.starts_with("p-"))
-        .collect();
+    let written = std::fs::read(primary(&pkg)).unwrap();
+    let snaps = snaps_of(&pkg);
     assert_eq!(
         snaps.len(),
         1,
-        "two saves within an hour -> one snapshot: {snaps:?}"
+        "first save with none -> one snapshot: {snaps:?}"
     );
     let name = &snaps[0];
     // p-YYYY-MM-DDTHH-MM-SSZ.vault[.bin]
@@ -77,55 +78,40 @@ fn s02_backup_policy() {
         && name.contains('Z')
         && !name.contains(':');
     assert!(ok, "snapshot name {name}");
-    // exact bytes: the newest snapshot equals the bytes written at that save -> must open
-    let sb = std::fs::read(backups_dir(&pkg).join(name)).unwrap();
+    let sb = std::fs::read(bk(&pkg).join(name)).unwrap();
     LockedVault::parse(&sb).unwrap().unlock(&pw(PW)).unwrap();
-    // item count decreased -> extra snapshot
+    assert_eq!(sb, written, "snapshot = exact bytes just written");
+    a.add_login("two", now_ms());
+    a.s.save().unwrap();
+    assert_eq!(snaps_of(&pkg).len(), 1, "second save within the hour");
+    // item count decreased: no extra snapshot any more
     a.s.edit(|v| v.delete(id, now_ms())).unwrap().unwrap();
     a.s.save().unwrap();
-    let snaps2: Vec<String> = ls(&backups_dir(&pkg))
-        .into_iter()
-        .filter(|n| n.starts_with("p-"))
-        .collect();
-    assert!(
-        snaps2.len() >= 2,
-        "item count decreased -> extra backup: {snaps2:?}"
-    );
-    // same-second names get a -N suffix; pick the newest by mtime
-    let newest = snaps2
-        .iter()
-        .max_by_key(|n| {
-            std::fs::metadata(backups_dir(&pkg).join(n))
-                .unwrap()
-                .modified()
-                .unwrap()
-        })
-        .unwrap();
-    let latest = std::fs::read(backups_dir(&pkg).join(newest)).unwrap();
     assert_eq!(
-        latest,
-        std::fs::read(primary(&pkg)).unwrap(),
-        "snapshot = exact bytes just written"
+        snaps_of(&pkg).len(),
+        1,
+        "item count decreased must not take a snapshot: {:?}",
+        snaps_of(&pkg)
     );
-    // first save after unlock -> snapshot
+    // first save after unlock: no snapshot either
     let _ = a.s.lock();
     a.s.unlock(&pw(PW)).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     a.add_login("three", now_ms());
     a.s.save().unwrap();
-    let snaps3: Vec<String> = ls(&backups_dir(&pkg))
-        .into_iter()
-        .filter(|n| n.starts_with("p-"))
-        .collect();
-    assert!(
-        snaps3.len() > snaps2.len(),
-        "first save after unlock -> snapshot: {snaps3:?}"
+    assert_eq!(
+        snaps_of(&pkg).len(),
+        1,
+        "first save after unlock must not take a snapshot: {:?}",
+        snaps_of(&pkg)
     );
     let infos = a.s.backups().unwrap();
-    assert!(infos.len() >= snaps3.len());
-    // backup_now
+    assert!(!infos.is_empty());
+    // backup_now always takes one
     let p = a.s.backup_now().unwrap();
     assert!(p.exists());
+    assert_eq!(snaps_of(&pkg).len(), 2, "backup_now adds a snapshot");
+    assert!(p.starts_with(bk(&pkg)));
 }
 
 /// 03 §9: two SyncedVaults on the same path edit different fields of one item; both converge.
@@ -221,7 +207,8 @@ fn conflict_copy_with_extra_item(
     (copy, id)
 }
 
-/// 03 §6 whole-package conflict copy (iCloud): absorbed, merged, moved to backups/conflict-*.
+/// 03 §6 whole-package conflict copy (iCloud / Dropbox): absorbed, merged, then deleted
+/// (2026-12-01); nothing moves to a backups folder.
 #[test]
 fn s05_sibling_package_conflict_absorbed() {
     for name in [
@@ -247,19 +234,17 @@ fn s05_sibling_package_conflict_absorbed() {
             read_vault(&pkg).get(cid).is_some(),
             "{name}: merged result saved"
         );
-        assert!(!target.exists(), "{name}: conflict package moved away");
-        let moved: Vec<String> = ls(&backups_dir(&pkg))
-            .into_iter()
-            .filter(|n| n.starts_with("conflict-"))
-            .collect();
-        assert_eq!(moved.len(), 1, "{name}: {moved:?}");
         assert!(
-            moved[0].ends_with(name),
-            "{name}: moved name keeps original: {moved:?}"
+            !target.exists(),
+            "{name}: conflict package deleted after the merge"
         );
         assert!(
-            backups_dir(&pkg).join(&moved[0]).join("vault.bin").exists(),
-            "never delete a conflict copy"
+            !pkg.join("backups").exists(),
+            "{name}: <pkg>/backups appeared"
+        );
+        assert!(
+            ls(&bk(&pkg)).iter().all(|n| !n.starts_with("conflict-")),
+            "{name}: conflict entry kept in the backups folder"
         );
     }
 }
@@ -286,27 +271,26 @@ fn s06_in_package_conflict_absorbed() {
         std::fs::copy(made.join("vault.bin"), &target).unwrap();
         let got = a.wait_for(10, |e| e.iter().any(|x| x.starts_with("ConflictAbsorbed")));
         if name == "vault (1).bin" {
-            // not one of the spec'd patterns; whatever happens, the file must not be deleted
+            // not a provider pattern (Generic candidate): merged at most, but the file is left
+            // in place byte-identical, never deleted
             assert!(
                 target.exists()
-                    || ls(&backups_dir(&pkg))
-                        .iter()
-                        .any(|n| n.contains("vault (1)")),
-                "{name} vanished"
+                    && std::fs::read(&target).unwrap()
+                        == std::fs::read(made.join("vault.bin")).unwrap(),
+                "{name}: Generic copy must stay in place unchanged"
             );
             continue;
         }
         assert!(got, "{name}: no ConflictAbsorbed; events {:?}", a.seen);
         assert!(a.v().get(cid).is_some(), "{name}: merged");
-        assert!(!target.exists(), "{name}: moved");
-        let moved: Vec<String> = ls(&backups_dir(&pkg))
-            .into_iter()
-            .filter(|n| n.starts_with("conflict-"))
-            .collect();
-        assert_eq!(moved.len(), 1, "{name}: {moved:?}");
+        assert!(!target.exists(), "{name}: deleted after the merge");
         assert!(
-            moved[0].ends_with(".vault.bin"),
-            "per-file -> conflict-<ts>-<orig>.vault.bin: {moved:?}"
+            !pkg.join("backups").exists(),
+            "{name}: <pkg>/backups appeared"
+        );
+        assert!(
+            ls(&bk(&pkg)).iter().all(|n| !n.starts_with("conflict-")),
+            "{name}: conflict entry kept in the backups folder"
         );
     }
 }
@@ -448,7 +432,7 @@ fn s10_lock_with_unsaved_edits() {
     let _ = a.s.lock();
     assert!(a.s.vault().is_none());
     let mut found = false;
-    for e in std::fs::read_dir(backups_dir(&pkg)).unwrap() {
+    for e in std::fs::read_dir(bk(&pkg)).unwrap() {
         let p = e.unwrap().path();
         if let Ok(bytes) = std::fs::read(&p)
             && let Ok(u) = LockedVault::parse(&bytes).and_then(|l| l.unlock(&pw(PW)))
@@ -459,7 +443,7 @@ fn s10_lock_with_unsaved_edits() {
     assert!(
         found,
         "unsaved edit preserved in a backup on lock; backups {:?}",
-        ls(&backups_dir(&pkg))
+        ls(&bk(&pkg))
     );
 }
 
@@ -475,10 +459,10 @@ fn s11_restore_from() {
     a.s.edit(|v| v.delete(id, now_ms())).unwrap().unwrap();
     a.s.save().unwrap();
     std::fs::write(primary(&pkg), b"not a vault").unwrap();
-    let before: Vec<String> = ls(&backups_dir(&pkg));
+    let before: Vec<String> = ls(&bk(&pkg));
     a.s.restore_from(&snap, &pw(PW))
         .expect("restore works when primary does not parse");
-    let after: Vec<String> = ls(&backups_dir(&pkg));
+    let after: Vec<String> = ls(&bk(&pkg));
     assert!(
         after.len() > before.len(),
         "current snapshotted first: {before:?} -> {after:?}"
@@ -489,7 +473,7 @@ fn s11_restore_from() {
     );
     // the snapshot of the unparsable current file must preserve its bytes
     let preserved = after.iter().filter(|n| !before.contains(n)).any(|n| {
-        std::fs::read(backups_dir(&pkg).join(n))
+        std::fs::read(bk(&pkg).join(n))
             .map(|b| b == b"not a vault")
             .unwrap_or(false)
     });

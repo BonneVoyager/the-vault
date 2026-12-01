@@ -54,7 +54,7 @@ macro_rules! eprintln {
 #[command(
     name = "vault",
     about = "Dev/debug CLI for the vault password manager",
-    after_help = "Environment:\n  VAULT_FILE        vault package path (same as --vault)\n  VAULT_DEVICE_ID   use this UUID as the device id instead of the stored one"
+    after_help = "Environment:\n  VAULT_FILE        vault package path (same as --vault)\n  VAULT_DEVICE_ID   use this UUID as the device id instead of the stored one\n  VAULT_BACKUPS_DIR backups root instead of ~/Library/Application Support/dev.vault.app/backups"
 )]
 struct Cli {
     /// Path to the vault package directory (`<name>.vault`).
@@ -244,6 +244,24 @@ fn now_millis() -> u64 {
 
 fn device_id() -> Result<Uuid> {
     vault_macos::try_device_id().context("resolving device id")
+}
+
+/// Environment variable that replaces the backups root (tests and scripts).
+const BACKUPS_DIR_VAR: &str = "VAULT_BACKUPS_DIR";
+
+/// Where snapshots and unsaved-edit copies go: `VAULT_BACKUPS_DIR`, else the same folder the
+/// app uses, `<Application Support>/dev.vault.app/backups`. `None` (no `HOME`) means no backups.
+fn backups_root() -> Option<PathBuf> {
+    if let Some(v) = std::env::var_os(BACKUPS_DIR_VAR).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(v));
+    }
+    let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
+    Some(
+        PathBuf::from(home)
+            .join("Library/Application Support")
+            .join(vault_macos::BUNDLE_ID)
+            .join("backups"),
+    )
 }
 
 /// Create a new file readable only by the owner; fails if it already exists.
@@ -714,6 +732,7 @@ fn sync_err(e: SyncError) -> anyhow::Error {
 
 fn open_synced(path: &Path, password: &SecretString) -> Result<SyncedVault> {
     let mut sv = SyncedVault::open(path, device_id()?, Arc::new(NoopHooks)).map_err(sync_err)?;
+    sv.set_backups_dir(backups_root());
     sv.unlock(password).map_err(sync_err)?;
     if sv
         .vault()
@@ -990,8 +1009,9 @@ fn run(cli: Cli) -> Result<()> {
                 );
                 k
             };
-            SyncedVault::create(&path, &pw, kdf, device_id()?, Arc::new(NoopHooks))
+            let mut sv = SyncedVault::create(&path, &pw, kdf, device_id()?, Arc::new(NoopHooks))
                 .map_err(sync_err)?;
+            sv.set_backups_dir(backups_root());
             println!("created {}", path.display());
         }
         Cmd::Add(a) => {

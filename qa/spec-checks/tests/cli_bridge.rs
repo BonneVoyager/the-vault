@@ -22,6 +22,7 @@ fn b01_cli_init_header_created_at() {
             "--kdf-test-params",
         ])
         .env("QA_MPW", "tidy-Walrus-orbit-Velvet-42")
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(&p))
         .env("VAULT_DEV_KDF", "1")
         .output()
         .unwrap();
@@ -59,6 +60,7 @@ fn cli(pkg: &std::path::Path, password: &str, args: &[&str]) -> (i32, String) {
     let out = Command::new(vault_bin())
         .arg("--vault")
         .arg(pkg)
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(pkg))
         .args(["--password-env", "QA_MPW"])
         .args(args)
         .env("QA_MPW", password)
@@ -372,6 +374,7 @@ fn b09_concurrent_upgrade_and_adds() {
             Command::new(vault_bin())
                 .arg("--vault")
                 .arg(&p)
+                .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(&p))
                 .args([
                     "--password-env",
                     "QA_MPW",
@@ -393,6 +396,7 @@ fn b09_concurrent_upgrade_and_adds() {
                 Command::new(vault_bin())
                     .arg("--vault")
                     .arg(&p)
+                    .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(&p))
                     .args(["--password-env", "QA_MPW", "upgrade", "--allow-weak"])
                     .env("QA_MPW", FIXTURE_PW)
                     .env_remove("VAULT_FILE")
@@ -437,6 +441,7 @@ fn cli_env(pkg: &std::path::Path, env: &[(&str, &str)], args: &[&str]) -> (i32, 
     let mut c = Command::new(vault_bin());
     c.arg("--vault")
         .arg(pkg)
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(pkg))
         .args(["--password-env", "QA_MPW"])
         .args(args)
         .env("QA_MPW", "tidy-Walrus-orbit-Velvet-42")

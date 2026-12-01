@@ -40,11 +40,17 @@ fn setup() -> (TempDir, PathBuf, SyncedVault, Uuid) {
         Arc::new(NoopHooks),
     )
     .unwrap();
+    v.set_backups_dir(Some(dir.path().join("local")));
     let item = v
         .edit(|vault| vault.insert(Item::new("mail", Uuid::nil(), NOW), NOW))
         .unwrap();
     v.save().unwrap();
     (dir, path, v, item)
+}
+
+/// This vault's local backups folder `<root>/<vault id>`.
+fn home(v: &SyncedVault) -> PathBuf {
+    v.backups_vault_dir().unwrap()
 }
 
 fn touch(v: &mut SyncedVault, title: &str) {
@@ -127,11 +133,12 @@ fn symlinked_attachments_dir_is_refused_not_followed() {
 
 #[test]
 fn symlinked_backups_dir_is_refused_and_lock_reports_unpreserved() {
-    let (_dir, path, mut v, _item) = setup();
+    let (_dir, _path, mut v, _item) = setup();
     let outside = tempfile::tempdir().unwrap();
-    // The first save already took a snapshot; swap the real directory for a link.
-    fs::remove_dir_all(path.join("backups")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), path.join("backups")).unwrap();
+    // The first save already took a snapshot; swap the real `<vault id>` folder for a link.
+    let home = home(&v);
+    fs::remove_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &home).unwrap();
     let rx = v.subscribe();
 
     assert!(matches!(v.backups(), Err(SyncError::UnsafePackageDir(_))));
@@ -143,7 +150,7 @@ fn symlinked_backups_dir_is_refused_and_lock_reports_unpreserved() {
     touch(&mut v, "unsaved");
     match v.lock() {
         LockOutcome::Unpreserved(SyncError::UnsafePackageDir(p)) => {
-            assert_eq!(p, path.join("backups"));
+            assert_eq!(p, home);
         }
         other => panic!("{other:?}"),
     }
@@ -161,9 +168,9 @@ fn symlinked_backups_dir_is_refused_and_lock_reports_unpreserved() {
 
 #[test]
 fn backups_dir_that_is_a_file_is_refused() {
-    let (_dir, path, mut v, _item) = setup();
-    fs::remove_dir_all(path.join("backups")).unwrap();
-    fs::write(path.join("backups"), b"x").unwrap();
+    let (_dir, _path, mut v, _item) = setup();
+    fs::remove_dir_all(home(&v)).unwrap();
+    fs::write(home(&v), b"x").unwrap();
     assert!(matches!(
         v.backup_now(),
         Err(SyncError::UnsafePackageDir(_))
@@ -174,7 +181,7 @@ fn backups_dir_that_is_a_file_is_refused() {
 
 #[test]
 fn lock_outcome_clean_and_snapshotted() {
-    let (_dir, path, mut v, _item) = setup();
+    let (_dir, _path, mut v, _item) = setup();
     assert!(matches!(v.lock(), LockOutcome::Clean));
     // Already locked.
     assert!(matches!(v.lock(), LockOutcome::Clean));
@@ -184,7 +191,7 @@ fn lock_outcome_clean_and_snapshotted() {
     let LockOutcome::Snapshotted(p) = v.lock() else {
         panic!("dirty lock must snapshot");
     };
-    assert!(p.starts_with(path.join("backups")));
+    assert!(p.starts_with(home(&v)));
     let listed = v.backups().unwrap();
     assert!(
         listed
@@ -513,7 +520,7 @@ fn symlinked_lock_file_fails_save_and_creates_nothing() {
 }
 
 /// [1] A backup entry with a valid name that is a symlink (to a real snapshot outside) is not
-/// listed, not restored and not deleted; nor is a conflict package whose `vault.bin` is a link.
+/// listed, not restored and not deleted; a directory is refused as not a backup.
 #[test]
 fn symlinked_backup_entry_is_not_listed_restored_or_deleted() {
     let (_dir, path, mut v, _item) = setup();
@@ -530,12 +537,13 @@ fn symlinked_backup_entry_is_not_listed_restored_or_deleted() {
     assert!(matches!(err, SyncError::NotABackup(_)), "{err:?}");
     assert!(moved.is_file());
 
-    let conflict = path.join("backups").join("conflict-x.vault");
+    let conflict = home(&v).join("conflict-x.vault");
     fs::create_dir(&conflict).unwrap();
     std::os::unix::fs::symlink(&moved, conflict.join(VAULT_FILE_NAME)).unwrap();
+    // Directories are never backups (2026-12-01).
     let err = v.restore_from(&conflict, &pw()).unwrap_err();
-    assert!(matches!(err, SyncError::UnsafePackageEntry(_)), "{err:?}");
-    let linked_pkg = path.join("backups").join("conflict-y.vault");
+    assert!(matches!(err, SyncError::NotABackup(_)), "{err:?}");
+    let linked_pkg = home(&v).join("conflict-y.vault");
     std::os::unix::fs::symlink(outside.path(), &linked_pkg).unwrap();
     let err = v.restore_from(&linked_pkg, &pw()).unwrap_err();
     assert!(matches!(err, SyncError::UnsafePackageEntry(_)), "{err:?}");
@@ -661,7 +669,12 @@ fn failed_save_attempts_write_no_backup() {
     let theirs = Rc::new(peer_bytes(dir.path(), &file, "peer"));
     let _ = v.lock();
     v.unlock(&pw()).unwrap();
+    // No snapshot left, so the next successful save takes one (03 §4 hourly rule).
+    for b in backup_paths(&v) {
+        v.delete_backup(&b).unwrap();
+    }
     let before = backup_paths(&v);
+    assert!(before.is_empty());
     touch(&mut v, "ours");
     let left = Rc::new(Cell::new(3));
     land_on_every_attempt(file.clone(), Rc::clone(&theirs), Rc::clone(&left));
@@ -716,31 +729,6 @@ fn restore_refuses_a_primary_replaced_after_its_snapshot() {
     assert!(tmp_files(&path).is_empty());
     // The in-memory vault is the one before the restore.
     assert!(v.vault().unwrap().items().any(|i| i.title == "later"));
-}
-
-/// `restore_from` refuses when the package's `backups/` is a symlink, even for a backup that
-/// the link makes reachable, and touches nothing.
-#[test]
-fn restore_refuses_a_symlinked_backups_dir() {
-    let (_dir, path, mut v, _item) = setup();
-    let file = path.join(VAULT_FILE_NAME);
-    let backup = v.backup_now().unwrap();
-    let name = backup.file_name().unwrap().to_owned();
-    let outside = tempfile::tempdir().unwrap();
-    fs::rename(&backup, outside.path().join(&name)).unwrap();
-    fs::remove_dir_all(path.join("backups")).unwrap();
-    std::os::unix::fs::symlink(outside.path(), path.join("backups")).unwrap();
-    let primary = fs::read(&file).unwrap();
-
-    let err = v
-        .restore_from(&path.join("backups").join(&name), &pw())
-        .unwrap_err();
-    assert!(matches!(err, SyncError::UnsafePackageDir(_)), "{err:?}");
-    assert_eq!(fs::read(&file).unwrap(), primary);
-    assert_eq!(
-        names(outside.path()),
-        vec![name.to_string_lossy().into_owned()]
-    );
 }
 
 /// Item 1 of the patch review: the primary is renumbered (new inode, same bytes, size and
@@ -892,7 +880,7 @@ fn save_over_the_read_cap_is_refused_and_leaves_the_disk_unchanged() {
     let file = path.join(VAULT_FILE_NAME);
     let before = fs::read(&file).unwrap();
     let pkg_before = names(&path);
-    let backups_before = names(&path.join("backups"));
+    let backups_before = names(&home(&v));
     let rx = v.subscribe();
     let huge = v.edit(|vault| vault.insert(huge_item(), NOW)).unwrap();
     let err = v.save().unwrap_err();
@@ -901,7 +889,7 @@ fn save_over_the_read_cap_is_refused_and_leaves_the_disk_unchanged() {
     // Nothing on disk changed: no temp file, no snapshot, same primary.
     assert_eq!(fs::read(&file).unwrap(), before);
     assert_eq!(names(&path), pkg_before);
-    assert_eq!(names(&path.join("backups")), backups_before);
+    assert_eq!(names(&home(&v)), backups_before);
     assert!(!events(&rx).contains(&SyncEvent::CorruptOnDisk));
     // Still dirty and intact; a second attempt fails the same way.
     assert!(v.is_dirty());
@@ -922,14 +910,15 @@ fn save_over_the_read_cap_is_refused_and_leaves_the_disk_unchanged() {
 
 #[test]
 fn lock_does_not_write_an_unsaved_copy_over_the_read_cap() {
-    let (_dir, path, mut v, _item) = setup();
-    let backups_before = names(&path.join("backups"));
+    let (_dir, _path, mut v, _item) = setup();
+    let home = home(&v);
+    let backups_before = names(&home);
     v.edit(|vault| vault.insert(huge_item(), NOW)).unwrap();
     match v.lock() {
         LockOutcome::Unpreserved(e) => assert_too_large(&e),
         other => panic!("{other:?}"),
     }
-    assert_eq!(names(&path.join("backups")), backups_before);
+    assert_eq!(names(&home), backups_before);
 }
 
 /// The merge write-back (03 §3 step 6) of a merged vault over the cap: a peer's readable file
@@ -978,7 +967,8 @@ fn merge_write_back_over_the_cap_overwrites_nothing() {
 
 #[test]
 fn read_package_entry_capped_refuses_links_and_oversize_files() {
-    let (_dir, path, mut v, _item) = setup();
+    let (_dir, _path, mut v, _item) = setup();
+    let path = home(&v);
     let snap = v.backup_now().unwrap();
     let bytes = vault_sync::read_package_entry_capped(&snap).unwrap();
     assert!(LockedVault::parse(&bytes).is_ok());
@@ -986,7 +976,7 @@ fn read_package_entry_capped_refuses_links_and_oversize_files() {
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("elsewhere.vault.bin");
     fs::copy(&snap, &target).unwrap();
-    let link = path.join("backups").join("test-2020-01-01T00-00-00Z.vault");
+    let link = path.join("test-2020-01-01T00-00-00Z.vault");
     std::os::unix::fs::symlink(&target, &link).unwrap();
     let err = vault_sync::read_package_entry_capped(&link).unwrap_err();
     assert!(
@@ -994,29 +984,31 @@ fn read_package_entry_capped_refuses_links_and_oversize_files() {
         "{err:?}"
     );
     // A directory is not a regular file either.
-    let err = vault_sync::read_package_entry_capped(&path.join("backups")).unwrap_err();
+    let err = vault_sync::read_package_entry_capped(&path).unwrap_err();
     assert!(matches!(err, SyncError::UnsafePackageEntry(_)), "{err:?}");
     plant_sized(&snap, MAX_VAULT_FILE_SIZE + 1);
     let err = vault_sync::read_package_entry_capped(&snap).unwrap_err();
     assert!(matches!(err, SyncError::PrimaryTooLarge(_)), "{err:?}");
-    let err = vault_sync::read_package_entry_capped(&path.join("backups/none")).unwrap_err();
+    let err = vault_sync::read_package_entry_capped(&path.join("none")).unwrap_err();
     assert!(matches!(err, SyncError::Io { .. }), "{err:?}");
 }
 
+/// Directories in the local folder are never listed, whatever their name or contents
+/// (absorbed conflict packages live in the package's old `backups/`, which is never listed).
 #[test]
-fn conflict_package_with_a_linked_vault_bin_is_not_listed() {
+fn directories_in_the_local_folder_are_not_listed() {
     let (_dir, path, v, _item) = setup();
     let outside = tempfile::tempdir().unwrap();
     let target = outside.path().join("vault.bin");
     fs::copy(path.join(VAULT_FILE_NAME), &target).unwrap();
-    let backups = path.join("backups");
+    let backups = home(&v);
     let linked = backups.join("conflict-2026-10-28T14-03-11Z-test 2.vault");
     fs::create_dir_all(&linked).unwrap();
     std::os::unix::fs::symlink(&target, linked.join(VAULT_FILE_NAME)).unwrap();
-    // A conflict package without vault.bin is still listed (size 0), as before.
-    let empty = backups.join("conflict-2026-10-28T14-03-12Z-test 3.vault");
-    fs::create_dir_all(&empty).unwrap();
+    let named = backups.join("test-2026-10-28T14-03-12Z.vault.bin");
+    fs::create_dir_all(&named).unwrap();
+    fs::copy(path.join(VAULT_FILE_NAME), named.join(VAULT_FILE_NAME)).unwrap();
     let listed = v.backups().unwrap();
-    assert!(!listed.iter().any(|b| b.path == linked), "{listed:?}");
-    assert!(listed.iter().any(|b| b.path == empty && b.size == 0));
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(listed.iter().all(|b| b.path != linked && b.path != named));
 }

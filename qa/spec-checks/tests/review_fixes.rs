@@ -21,6 +21,7 @@ fn cli_t(pkg: &Path, args: &[&str], secs: u64) -> (Option<i32>, String) {
     let mut c = Command::new(vault_bin())
         .arg("--vault")
         .arg(pkg)
+        .env("VAULT_BACKUPS_DIR", spec_checks::dev::backups_root(pkg))
         .args(["--password-env", "QA_MPW"])
         .args(args)
         .env("QA_MPW", PW)
@@ -167,7 +168,7 @@ fn rf03_fifos_do_not_hang() {
         if rc.is_none() || rc == Some(101) {
             bad.push(format!("conflict-copy FIFOs: rc={rc:?} {out}"));
         }
-        if !pkg.join("vault 2.bin").exists() && !pkg.join("backups").exists() {
+        if !pkg.join("vault 2.bin").exists() {
             bad.push("FIFO conflict copy vanished".into());
         }
     }
@@ -206,8 +207,8 @@ fn rf03_fifos_do_not_hang() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §2 D-1: "`backups/` and `attachments/` must not be symlinks." Nothing may be written through
-/// them.
+/// 03 §2 D-1 (2026-12-01): `attachments/` and the local `<root>/<vault id>/` folder must not be
+/// symlinks, and a symlinked `<pkg>/backups` is never used. Nothing may be written through them.
 #[test]
 fn rf04_symlinked_backups_and_attachments_dirs() {
     let d = tempdir();
@@ -216,9 +217,12 @@ fn rf04_symlinked_backups_and_attachments_dirs() {
     let oa = d.path().join("outside-attachments");
     std::fs::create_dir(&ob).unwrap();
     std::fs::create_dir(&oa).unwrap();
-    let _ = std::fs::remove_dir_all(pkg.join("backups"));
+    let ob2 = d.path().join("outside-pkg-backups");
+    std::fs::create_dir(&ob2).unwrap();
+    let _ = std::fs::remove_dir_all(bk_peek(&pkg));
     let _ = std::fs::remove_dir_all(pkg.join("attachments"));
-    symlink(&ob, pkg.join("backups")).unwrap();
+    symlink(&ob, bk_peek(&pkg)).unwrap();
+    symlink(&ob2, pkg.join("backups")).unwrap();
     symlink(&oa, pkg.join("attachments")).unwrap();
     a.add_login("More", now_ms());
     let r1 = a.s.save().map(|_| ());
@@ -237,6 +241,11 @@ fn rf04_symlinked_backups_and_attachments_dirs() {
         ls(&ob).is_empty(),
         "snapshot written through backups symlink: {:?}",
         ls(&ob)
+    );
+    assert!(
+        ls(&ob2).is_empty(),
+        "anything written through the package backups symlink: {:?}",
+        ls(&ob2)
     );
     assert!(
         ls(&oa).is_empty(),
@@ -294,11 +303,10 @@ fn rf06_oversized_primary_and_copy() {
         "sync with 65 MiB copy: rc={rc:?} {out}"
     );
     assert_eq!(std::fs::read(primary(&pkg)).unwrap().len(), good.len());
-    let still = pkg.join("vault 2.bin").exists()
-        || ls(&pkg.join("backups"))
-            .iter()
-            .any(|n| n.starts_with("conflict-"));
-    assert!(still, "03 §6 never delete a conflict copy");
+    assert!(
+        pkg.join("vault 2.bin").exists(),
+        "03 §6 an unreadable (oversized) copy stays in place"
+    );
     std::fs::write(primary(&pkg), &big).unwrap();
     let mut s = SyncedVault::open(&pkg, Uuid::new_v4(), hooks());
     let r = match &mut s {
@@ -768,7 +776,6 @@ fn rf16_cli_sync_with_many_waiting_packages() {
     for k in 0..10 {
         let st = d.path().join(format!("stage{k}.vault"));
         copy_dir(&pkg, &st);
-        let _ = std::fs::remove_dir_all(st.join("backups"));
         let mut c = Dev::open(&st);
         let aid =
             c.s.add_attachment(id, "late.txt", &b"late"[..], 4, now_ms())

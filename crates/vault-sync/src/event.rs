@@ -15,10 +15,15 @@ pub enum SyncEvent {
     /// or adopted after a re-verified key mismatch.
     Merged(MergeEvent),
     ChangedWhileLocked,
-    /// A conflicted copy (03 §6) was merged and saved, and moved to `path` in `backups/`.
-    /// `report` is everything this copy changed in the unlocked vault since it was last
-    /// reported (by a `WaitingForBlobs`), with the same meaning as [`SyncEvent::Merged`]'s:
-    /// this merge folded with earlier attempts whose save or move failed. `report.changed()`
+    /// The conflict candidate (03 §6) at `path` was merged and the result durably saved. A
+    /// provider's conflicted copy (Dropbox "conflicted copy", iCloud numbered) is then deleted
+    /// (owner decision 2026-12-01; for a package, entries the app does not recognise may
+    /// remain in the directory, which is no longer a candidate without its `vault.bin`). Any
+    /// other copy with our vault id (one the user made) is kept untouched, and reported again
+    /// only when its bytes change. `report` is everything this copy changed in
+    /// the unlocked vault since it was last reported (by a `WaitingForBlobs`), with the same
+    /// meaning as [`SyncEvent::Merged`]'s: this merge folded with earlier attempts whose save
+    /// or delete failed. `report.changed()`
     /// is false when the copy held nothing ours lacked (identical, or already contained), and
     /// the app shows no toast then (owner decision 2026-11-30). The event is emitted either way.
     ConflictAbsorbed {
@@ -33,8 +38,8 @@ pub enum SyncEvent {
     /// A snapshot triggered by a save failed (the save itself succeeded; the next save
     /// retries the snapshot). `message` is `backup failed: <error>`, as [`SyncEvent::Error`]
     /// carried it before. `unsafe_dir` is true when the error was
-    /// [`crate::SyncError::UnsafePackageDir`] (a planted non-folder `backups` entry, L-05):
-    /// `repair_package` fixes it.
+    /// [`crate::SyncError::UnsafePackageDir`]: this vault's `<vault id>` folder in the local
+    /// backups folder is a symlink or not a directory.
     BackupFailed {
         unsafe_dir: bool,
         message: String,
@@ -61,7 +66,7 @@ pub enum SyncEvent {
     /// Emitted when the watcher (or the pre-write read of a `save`) first sees such a file,
     /// and on every refused `save` after that.
     SaveBlocked(SaveBlocked),
-    /// `delete_backup` removed this backup (a snapshot file or a conflict package directory).
+    /// `delete_backup` removed this backup file.
     BackupDeleted(PathBuf),
     /// Orphan cleanup (03 §1.1) moved this many attachment blobs that no item references any
     /// more and that were older than the 24 h grace period into quarantine
@@ -74,11 +79,11 @@ pub enum SyncEvent {
     /// writes an Unsaved backup if that has not happened. Emitted once until the primary is
     /// seen or written again.
     PrimaryMissing,
-    /// A whole-package conflicted copy (03 §6) at this path was merged and saved, but moving
-    /// it into `backups/` is deferred: blobs that its items reference (and the merged vault
+    /// A whole-package conflicted copy (03 §6) at this path was merged and saved, but deleting
+    /// it is deferred: blobs that its items reference (and the merged vault
     /// still references) are missing both from our `attachments/` and from the copy's, so the
     /// provider is presumably still delivering them. The package stays where it is; when the
-    /// blobs arrive they are copied and the package is moved
+    /// blobs arrive they are copied and the package is deleted
     /// ([`SyncEvent::ConflictAbsorbed`] follows). Emitted once per package while it waits,
     /// not on every re-check; it comes again after the package was absorbed or disappeared,
     /// and once more for a package still waiting after `lock` + unlock or after watching is

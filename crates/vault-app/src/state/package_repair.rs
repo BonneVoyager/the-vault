@@ -15,7 +15,8 @@ const LOCK_FILE_NAME: &str = ".lock";
 /// Status text when the retry after Repair finds no `vault.bin` (the damaged entry was a
 /// folder of that name, now moved aside).
 pub const REPAIRED_NO_VAULT: &str = "The damaged entry was moved aside, but this package has no \
-     vault file. Restore one from its backups folder in Finder, or open another vault.";
+     vault file. Restore a backup from ~/Library/Application Support/dev.vault.app/backups in \
+     Finder, or open another vault.";
 
 /// The choose card's Repair offer.
 #[derive(Debug, Clone, PartialEq)]

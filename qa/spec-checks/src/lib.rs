@@ -700,24 +700,50 @@ pub mod dev {
             )
             .unwrap();
             let rx = s.subscribe();
-            Dev {
+            let mut d = Dev {
                 s,
                 rx,
                 seen: vec![],
                 dev,
-            }
+            };
+            d.isolate_backups(path);
+            d
+        }
+        /// Gives this "Mac" a backups root next to the package (inside the test's temp dir,
+        /// never the user's real folders): see [`backups_root`].
+        fn isolate_backups(&mut self, pkg: &Path) {
+            self.s.set_backups_dir(Some(backups_root(pkg)));
+        }
+        /// The vault id as the folder name used under the backups root.
+        pub fn dev_vault_id(&self) -> String {
+            self.s
+                .backups_vault_dir()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        }
+        /// This vault's local backups folder (`<root>/<vault id>`), created 0700 if missing so a
+        /// check can plant files in it.
+        pub fn bk(&self) -> PathBuf {
+            let d = self.s.backups_vault_dir().expect("harness sets a root");
+            mkdir_700(&d);
+            d
         }
         pub fn open(path: &Path) -> Dev {
             let dev = uuid::Uuid::new_v4();
-            let mut s = SyncedVault::open(path, dev, hooks()).unwrap();
+            let s = SyncedVault::open(path, dev, hooks()).unwrap();
             let rx = s.subscribe();
-            s.unlock(&pw(PW)).unwrap();
-            Dev {
+            let mut d = Dev {
                 s,
                 rx,
                 seen: vec![],
                 dev,
-            }
+            };
+            d.isolate_backups(path);
+            d.s.unlock(&pw(PW)).unwrap();
+            d
         }
         pub fn v(&self) -> &vault_core::UnlockedVault {
             self.s.vault().unwrap()
@@ -807,14 +833,11 @@ pub mod dev {
         pub fn file(&self) -> Vec<u8> {
             self.v.serialize()
         }
-        /// Writes the current state as `pkg/vault.bin` (package and `backups/` 0700) and opens
-        /// it unlocked.
+        /// Writes the current state as `pkg/vault.bin` (package 0700) and opens it unlocked.
         pub fn install(&self, pkg: &Path) -> Dev {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::create_dir_all(pkg.join("backups")).unwrap();
-            for d in [pkg.to_path_buf(), pkg.join("backups")] {
-                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700)).unwrap();
-            }
+            std::fs::create_dir_all(pkg).unwrap();
+            std::fs::set_permissions(pkg, std::fs::Permissions::from_mode(0o700)).unwrap();
             std::fs::write(primary(pkg), self.v.serialize()).unwrap();
             Dev::open(pkg)
         }
@@ -838,6 +861,7 @@ pub mod dev {
             .map(|r| {
                 r.filter_map(|e| e.ok())
                     .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .filter(|n| !n.starts_with(".backups-root-"))
                     .collect()
             })
             .unwrap_or_default();
@@ -852,6 +876,49 @@ pub mod dev {
             .status()
             .unwrap();
         assert!(st.success());
+    }
+    /// The test's backups root for the package at `pkg`: `<pkg parent>/.backups-root-<pkg name>`.
+    pub fn backups_root(pkg: &Path) -> PathBuf {
+        let name = pkg.file_name().unwrap().to_string_lossy().into_owned();
+        pkg.parent()
+            .unwrap_or(Path::new("."))
+            .join(format!(".backups-root-{name}"))
+    }
+    fn mkdir_700(d: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = d.parent().unwrap();
+        for x in [root, d] {
+            if !x.exists() {
+                std::fs::create_dir_all(x).unwrap();
+                std::fs::set_permissions(x, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+    }
+    /// The local backups folder `<root>/<vault id>` the harness gave the vault at `pkg`, created
+    /// 0700 if missing. The id is read from `pkg/vault.bin`'s header, or (when that is not a
+    /// vault) taken from the one folder already in the root.
+    pub fn bk(pkg: &Path) -> PathBuf {
+        let root = backups_root(pkg);
+        let id = std::fs::read(primary(pkg))
+            .ok()
+            .and_then(|b| vault_core::LockedVault::parse(&b).ok())
+            .map(|l| l.vault_id().to_string())
+            .or_else(|| ls(&root).into_iter().next())
+            .expect("no vault id for the backups folder");
+        let d = root.join(id);
+        mkdir_700(&d);
+        d
+    }
+    /// The local backups folder without creating it (the id as in [`bk`]).
+    pub fn bk_peek(pkg: &Path) -> PathBuf {
+        let root = backups_root(pkg);
+        let id = std::fs::read(primary(pkg))
+            .ok()
+            .and_then(|b| vault_core::LockedVault::parse(&b).ok())
+            .map(|l| l.vault_id().to_string())
+            .or_else(|| ls(&root).into_iter().next())
+            .unwrap_or_default();
+        root.join(id)
     }
     pub fn primary(pkg: &Path) -> PathBuf {
         pkg.join("vault.bin")
