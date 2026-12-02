@@ -1,8 +1,9 @@
 //! The filesystem watcher (03 §1, §3) and conflicted-package name patterns (03 §6).
 //!
-//! One recursive watch on the package's parent directory covers both the package (only
-//! `vault.bin` matters; `attachments/` holds immutable blobs and `backups/` is ours, so both
-//! are ignored) and sibling `*.vault` packages that a cloud provider created as conflicted
+//! One recursive watch on the package's parent directory covers both the package (`vault.bin`
+//! matters; a blob `attachments/<32 hex>.bin` arriving, being replaced or going away only sets
+//! a flag that `poll` turns into one [`crate::SyncEvent::AttachmentsChanged`], never a merge;
+//! the rest of `attachments/` and `backups/` are ignored) and sibling `*.vault` packages that a cloud provider created as conflicted
 //! copies, including a `vault.bin` that arrives inside one after the directory itself. FSEvents
 //! watches whole subtrees at the OS level anyway, so this costs one stream start, where a
 //! second watch for the package would restart the stream. The debouncer runs without a file-id
@@ -23,6 +24,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
 
 use crate::atomic::parent_dir;
+use crate::attachments::parse_blob_name;
 use crate::error::SyncError;
 use crate::package::{self, VAULT_FILE_NAME, fold_name, strip_prefix_nfc};
 
@@ -123,6 +125,9 @@ pub(crate) struct Watcher {
     /// Set by the watcher thread when a signal could not be queued (channel full) or the OS
     /// asked for a rescan; `poll` then reconciles the primary and rescans for candidates.
     pub(crate) rescan: Arc<AtomicBool>,
+    /// Set by the watcher thread when an attachment blob of our package changed (or events
+    /// may have been lost); `poll` swaps it, so a burst of blobs coalesces into one event.
+    pub(crate) attachments: Arc<AtomicBool>,
     pub(crate) queue: CandidateQueue,
     package: PathBuf,
     parent: PathBuf,
@@ -144,6 +149,7 @@ impl Watcher {
         let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
         let (tx, signals) = crossbeam_channel::bounded(SIGNAL_CAPACITY);
         let rescan = Arc::new(AtomicBool::new(false));
+        let attachments = Arc::new(AtomicBool::new(false));
 
         let classifier = Classifier {
             package: [package.to_owned(), canonical(package)],
@@ -151,6 +157,7 @@ impl Watcher {
             package_name: package_name.clone(),
             tx,
             rescan: rescan.clone(),
+            attachments: attachments.clone(),
         };
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
             DEBOUNCE,
@@ -167,6 +174,7 @@ impl Watcher {
             _debouncer: debouncer,
             signals,
             rescan,
+            attachments,
             queue: CandidateQueue::default(),
             package: package.to_owned(),
             parent,
@@ -331,7 +339,11 @@ enum Place<'a> {
     Sibling(&'a str),
     /// A per-file conflict candidate directly inside our package ([`classify_inner`]).
     Inner(&'a str),
-    /// Anything else: `attachments/`, `backups/`, tmp files, other paths under the parent.
+    /// An attachment blob directly in our package's `attachments/`, named exactly as we name
+    /// blobs (`<32 lowercase hex>.bin`; not tmp files, not `orphaned/`).
+    Blob,
+    /// Anything else: the rest of `attachments/`, `backups/`, tmp files, other paths under
+    /// the parent.
     Ignored,
 }
 
@@ -345,6 +357,14 @@ struct Classifier {
     tx: Sender<WatchSignal>,
     /// Shared with [`Watcher::rescan`].
     rescan: Arc<AtomicBool>,
+    /// Shared with [`Watcher::attachments`].
+    attachments: Arc<AtomicBool>,
+}
+
+/// `attachments/<blob name>` (as the components after the package).
+fn is_blob(dir: Option<Option<&str>>, file: Option<Option<&str>>) -> bool {
+    matches!((dir, file), (Some(Some(d)), Some(Some(f)))
+        if same_name(d, package::ATTACHMENTS_DIR) && parse_blob_name(f).is_some())
 }
 
 impl Classifier {
@@ -365,10 +385,11 @@ impl Classifier {
         for pkg in &self.package {
             if let Some(rel) = strip_prefix_nfc(path, pkg) {
                 let mut parts = rel.components().map(|c| c.as_os_str().to_str());
-                return match (parts.next(), parts.next()) {
-                    (None, _) => Place::Primary,
-                    (Some(Some(f)), None) if same_name(f, VAULT_FILE_NAME) => Place::Primary,
-                    (Some(Some(f)), None) if classify_inner(f).is_some() => Place::Inner(f),
+                return match (parts.next(), parts.next(), parts.next()) {
+                    (None, _, _) => Place::Primary,
+                    (Some(Some(f)), None, _) if same_name(f, VAULT_FILE_NAME) => Place::Primary,
+                    (Some(Some(f)), None, _) if classify_inner(f).is_some() => Place::Inner(f),
+                    (d, f @ Some(_), None) if is_blob(d, f) => Place::Blob,
                     _ => Place::Ignored,
                 };
             }
@@ -391,7 +412,11 @@ impl Classifier {
         };
         if same_name(name, &self.package_name) {
             if blob.is_some() {
-                return Place::Ignored;
+                return if is_blob(inner, blob) {
+                    Place::Blob
+                } else {
+                    Place::Ignored
+                };
             }
             // Case-insensitive volume: another spelling of our own package.
             return if inner.is_none() || inner_is_vault_file {
@@ -422,6 +447,8 @@ impl Classifier {
             if event.need_rescan() {
                 // The scan itself runs in `poll`, bounded by the candidate queue.
                 self.rescan.store(true, Ordering::Release);
+                // Lost events may include blobs.
+                self.attachments.store(true, Ordering::Release);
                 primary = true;
             }
             for path in &event.paths {
@@ -437,6 +464,10 @@ impl Classifier {
                             self.send(WatchSignal::CandidateConflict(self.package[0].join(name)));
                         }
                     }
+                    // Any kind (create, rename into or out of place, data or metadata change
+                    // when a provider materialises a placeholder, removal): FSEvents coalesces
+                    // flags, so the kind is not a reliable filter. One flag per batch.
+                    Place::Blob => self.attachments.store(true, Ordering::Release),
                     Place::Ignored => {}
                 }
             }
@@ -493,6 +524,7 @@ mod tests {
             package_name: "Test.vault".to_owned(),
             tx,
             rescan: Arc::default(),
+            attachments: Arc::default(),
         };
         (c, rx)
     }
@@ -509,9 +541,34 @@ mod tests {
         ] {
             assert_eq!(c.place(Path::new(primary)), Place::Primary, "{primary}");
         }
-        for ignored in [
+        for blob in [
             "/d/Test.vault/attachments/00000000000000000000000000000001.bin",
+            "/private/d/Test.vault/attachments/0123456789abcdef0123456789abcdef.bin",
+            "/d/Test.vault/Attachments/00000000000000000000000000000001.bin",
+            // Another spelling of our own package on a case-insensitive volume.
+            "/d/test.vault/attachments/00000000000000000000000000000001.bin",
+        ] {
+            assert_eq!(c.place(Path::new(blob)), Place::Blob, "{blob}");
+        }
+        for ignored in [
             "/d/Test.vault/attachments",
+            "/d/Test.vault/attachments/orphaned",
+            "/d/Test.vault/attachments/orphaned/00000000000000000000000000000001.bin",
+            "/d/Test.vault/attachments/orphaned/00000000000000000000000000000001.bin.2",
+            "/d/Test.vault/attachments/.00000000000000000000000000000001.bin.tmp-0011aabb",
+            "/d/Test.vault/attachments/00000000000000000000000000000001.bin.tmp",
+            "/d/Test.vault/attachments/0123456789ABCDEF0123456789ABCDEF.bin",
+            "/d/Test.vault/attachments/00000000-0000-0000-0000-000000000001.bin",
+            "/d/Test.vault/attachments/0000000000000000000000000000001.bin",
+            "/d/Test.vault/attachments/0000000000000000000000000000000g.bin",
+            "/d/Test.vault/attachments/icon.png",
+            "/d/Test.vault/00000000000000000000000000000001.bin",
+            "/d/Test.vault/backups/00000000000000000000000000000001.bin",
+            "/d/Test.vault/backups/attachments/00000000000000000000000000000001.bin",
+            "/d/test.vault/attachments/orphaned/00000000000000000000000000000001.bin",
+            "/d/Other.vault/attachments/orphaned/00000000000000000000000000000001.bin",
+            "/d/sub/Test.vault/attachments/00000000000000000000000000000001.bin",
+            "/elsewhere/Test.vault/attachments/00000000000000000000000000000001.bin",
             "/d/Test.vault/backups/Test-2026-10-28T14-03-11Z.vault.bin",
             "/d/Test.vault/backups/conflict-2026-10-28T14-03-11Z-Test 2.vault/vault.bin",
             "/d/Test.vault/.vault.bin.tmp-0011aabb",
@@ -524,7 +581,6 @@ mod tests {
             "/d/Test 2.vault/attachments/x/y.bin",
             "/d/Test 2.vault/backups",
             "/d/Test 2.vault/backups/x.vault.bin",
-            "/d/test.vault/attachments/00000000000000000000000000000001.bin",
             "/d/sub/Test 2.vault",
             "/d",
             "/elsewhere/Test 2.vault",
@@ -612,6 +668,7 @@ mod tests {
             package_name: NFC_NAME.to_owned(),
             tx,
             rescan: Arc::default(),
+            attachments: Arc::default(),
         };
         (c, rx)
     }
@@ -630,8 +687,12 @@ mod tests {
             }
             let inner = format!("{dir}/{NFD_NAME}/vault 2.bin");
             assert_eq!(c.place(Path::new(&inner)), Place::Inner("vault 2.bin"));
+            let blob = format!("{dir}/{NFD_NAME}/attachments/00000000000000000000000000000001.bin");
+            assert_eq!(c.place(Path::new(&blob)), Place::Blob, "{blob}");
             for ignored in [
-                format!("{dir}/{NFD_NAME}/attachments/00000000000000000000000000000001.bin"),
+                format!(
+                    "{dir}/{NFD_NAME}/attachments/orphaned/00000000000000000000000000000001.bin"
+                ),
                 format!("{dir}/{NFD_NAME}/backups/x.vault.bin"),
             ] {
                 assert_eq!(c.place(Path::new(&ignored)), Place::Ignored, "{ignored}");
@@ -719,6 +780,73 @@ mod tests {
         );
     }
 
+    /// Blob events of our package set the attachments flag once per batch and send no
+    /// signal (no merge, no candidate); other packages' blobs and non-blob names do nothing.
+    #[test]
+    fn blob_events_set_the_flag_only() {
+        use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
+        use notify_debouncer_full::DebouncedEvent;
+        use std::time::Instant;
+
+        let (c, rx) = classifier();
+        let ev = |kind: EventKind, p: &str| {
+            DebouncedEvent::new(notify::Event::new(kind).add_path(p.into()), Instant::now())
+        };
+        let create = EventKind::Create(CreateKind::File);
+        let blob = "/d/Test.vault/attachments/00000000000000000000000000000001.bin";
+        c.handle(Ok(vec![
+            ev(
+                create,
+                "/d/Test.vault/attachments/.00000000000000000000000000000001.bin.tmp-01",
+            ),
+            ev(
+                create,
+                "/d/Test.vault/attachments/orphaned/00000000000000000000000000000001.bin",
+            ),
+            ev(
+                create,
+                "/d/Other.vault/attachments/00000000000000000000000000000001.bin",
+            ),
+            ev(create, "/d/Test.vault/attachments/notes.bin"),
+            ev(EventKind::Access(notify::event::AccessKind::Any), blob),
+        ]));
+        assert!(!c.attachments.load(Ordering::Acquire));
+        // `Other.vault` is a candidate sibling: its blob re-checks it (existing rule).
+        assert_eq!(
+            rx.try_iter().collect::<Vec<_>>(),
+            [WatchSignal::CandidateConflict(PathBuf::from(
+                "/d/Other.vault"
+            ))]
+        );
+        for kind in [
+            create,
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            EventKind::Modify(ModifyKind::Metadata(notify::event::MetadataKind::Any)),
+            EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+            EventKind::Remove(RemoveKind::File),
+        ] {
+            c.attachments.store(false, Ordering::Release);
+            let burst = (1..=50)
+                .map(|i| ev(kind, &format!("/d/Test.vault/attachments/{i:032x}.bin")))
+                .collect();
+            c.handle(Ok(burst));
+            assert!(c.attachments.load(Ordering::Acquire), "{kind:?}");
+            assert_eq!(rx.try_iter().count(), 0, "{kind:?} sent a signal");
+        }
+    }
+
+    #[test]
+    fn need_rescan_also_flags_attachments() {
+        use notify::event::Flag;
+        use notify_debouncer_full::DebouncedEvent;
+        use std::time::Instant;
+
+        let (c, _rx) = classifier();
+        let event = notify::Event::new(EventKind::Other).set_flag(Flag::Rescan);
+        c.handle(Ok(vec![DebouncedEvent::new(event, Instant::now())]));
+        assert!(c.attachments.load(Ordering::Acquire));
+    }
+
     fn cand(i: usize) -> PathBuf {
         PathBuf::from(format!("/d/Test {i:04}.vault"))
     }
@@ -785,6 +913,7 @@ mod tests {
             package_name: "Test.vault".to_owned(),
             tx,
             rescan: rescan.clone(),
+            attachments: Arc::default(),
         };
         c.send(WatchSignal::PrimaryChanged);
         c.send(WatchSignal::PrimaryChanged);

@@ -10,7 +10,13 @@
 //! it. Stored blobs are decoded by `icon_image::decode_stored` (at most 256 KB and 256 px
 //! per side, decoded under `image` limits, then handed to gpui as pixels). A blob that is
 //! larger, unreadable or undecodable is not cached; its id is remembered as rejected for
-//! the rest of the unlock and the tile shows the automatic icon. The cache holds at most
+//! the rest of the unlock and the tile shows the automatic icon, until vault-sync reports
+//! that blobs in the package changed (`SyncEvent::AttachmentsChanged`: one arrived,
+//! downloaded, was renamed into place or removed). That event
+//! ([`AppState::icon_blobs_changed`]) marks the cache for a rescan without touching the
+//! vault, the selection or an edit, and forgets the rejected ids, so a blob that was
+//! missing or caught half-written when the item arrived is tried again; images already
+//! decoded are kept as they are (a blob's id names its content). The cache holds at most
 //! [`ICON_CACHE_CAP`] images; inserting past that evicts the least recently drawn one, and
 //! a rescan never decodes into a full cache (so a vault with more image icons than that
 //! does not thrash: the rest show the automatic icon). Lock and vault switch empty it.
@@ -64,8 +70,12 @@ struct Cached {
 pub struct IconImages {
     entries: HashMap<Uuid, Cached>,
     /// Ids whose blob was too large, unreadable or undecodable this unlock: not cached,
-    /// not retried until the next unlock.
+    /// not retried until the next unlock or the next `AttachmentsChanged`.
     rejected: HashSet<Uuid>,
+    /// Bumped by each `AttachmentsChanged`. A decode that fails after the blobs changed
+    /// under it is not rejected but tried again at the next scan (it may have read a blob
+    /// the provider was still writing).
+    blob_changes: u64,
     /// Use counter for the LRU order (bumped by drawing, through `&self`).
     clock: Cell<u64>,
     /// Most entries kept ([`ICON_CACHE_CAP`]; tests lower it).
@@ -134,6 +144,7 @@ impl Default for IconImages {
         Self {
             entries: HashMap::new(),
             rejected: HashSet::new(),
+            blob_changes: 0,
             clock: Cell::new(0),
             cap: ICON_CACHE_CAP,
             ticket: 0,
@@ -151,6 +162,16 @@ impl IconImages {
     /// Marks the cache for a rescan on the next render.
     pub fn invalidate(&mut self) {
         self.dirty = true;
+    }
+
+    /// Blobs in the package changed (`SyncEvent::AttachmentsChanged`): rescan on the next
+    /// render and give every rejected id one more try. Ready images stay; nothing else on
+    /// `AppState` is touched. Bound: the event is coalesced to one per vault-sync poll, so
+    /// a permanently bad blob is decoded at most once per event, never in a loop.
+    pub fn blobs_changed(&mut self) {
+        self.dirty = true;
+        self.rejected.clear();
+        self.blob_changes = self.blob_changes.wrapping_add(1);
     }
 
     /// Whether attachment `id` is cached (ready or loading).
@@ -339,6 +360,7 @@ impl AppState {
         );
         self.icon_images.decodes += 1;
         let ticket = self.icon_images.ticket;
+        let changes = self.icon_images.blob_changes;
         let task = cx
             .background_executor()
             .spawn(async move { decode_stored(reader, size) });
@@ -364,6 +386,11 @@ impl AppState {
                         let evicted = ui.insert_ready(id, image);
                         Self::evict_icon_images(evicted, cx);
                     }
+                    // The blobs changed while this one was read: try it once more.
+                    None if ui.blob_changes != changes => {
+                        ui.entries.remove(&id);
+                        ui.dirty = true;
+                    }
                     None => ui.reject(id),
                 }
                 cx.notify();
@@ -371,6 +398,12 @@ impl AppState {
             .ok();
         })
         .detach();
+    }
+
+    /// `SyncEvent::AttachmentsChanged`: see [`IconImages::blobs_changed`]. The attachment
+    /// rows' state tags are read at render (a `stat`), so the caller's notify refreshes them.
+    pub(super) fn icon_blobs_changed(&mut self) {
+        self.icon_images.blobs_changed();
     }
 
     /// Lock / vault switch: forget every decoded image and take them out of the atlas.

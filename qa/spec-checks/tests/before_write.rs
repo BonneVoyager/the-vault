@@ -113,29 +113,114 @@ fn bw02_lock_runs_hook_before_unsaved_backup() {
     assert_eq!(n.load(SeqCst), before, "runs while locked");
 }
 
-/// "It never runs ... on `restore_from` (which writes the backup bytes as they are)".
+/// "It never runs ... on `restore_from` (which writes the backup bytes as they are)": the verbatim
+/// path (`RestoreOutcome::Replaced`: locked session, tampered primary with no verified copy).
 #[test]
-fn bw03_restore_from_writes_backup_bytes_unhooked() {
+fn bw03_restore_from_replaced_writes_backup_bytes_unhooked() {
     let d = tempdir();
     let pkg = d.path().join("br.vault");
+    let snap = {
+        let mut a = Dev::create(&pkg);
+        a.add_login("Before", now_ms());
+        a.s.save().unwrap();
+        a.s.backup_now().unwrap()
+    };
+    let snap_bytes = std::fs::read(&snap).unwrap();
+    let mut bytes = std::fs::read(primary(&pkg)).unwrap();
+    let n = bytes.len();
+    bytes[n - 5] ^= 0xff;
+    std::fs::write(primary(&pkg), &bytes).unwrap();
+    let mut s = SyncedVault::open(&pkg, Uuid::new_v4(), hooks()).unwrap();
+    s.set_backups_dir(Some(backups_root(&pkg)));
+    let (n, seen) = counters();
+    install_tagger(&mut s, n.clone(), seen);
+    let r = s.restore_from(&snap, &pw(PW)).unwrap();
+    assert!(matches!(r, vault_sync::RestoreOutcome::Replaced), "{r:?}");
+    assert_eq!(n.load(SeqCst), 0, "hook ran on a verbatim restore_from");
+    assert_eq!(
+        std::fs::read(primary(&pkg)).unwrap(),
+        snap_bytes,
+        "Replaced did not write the backup bytes as they are"
+    );
+}
+
+/// 03 §2 (2026-12-02): an ordinary restore (`Restamped`) is a normal save: the hook runs exactly
+/// once, after the restore was applied (it sees the restored content), and its change reaches disk.
+#[test]
+fn bw03b_restamped_restore_runs_the_hook_once_after_the_restore() {
+    let d = tempdir();
+    let pkg = d.path().join("br2.vault");
     let mut a = Dev::create(&pkg);
     a.add_login("Before", now_ms());
     a.s.save().unwrap();
     let snap = a.s.backup_now().unwrap();
-    let snap_bytes = std::fs::read(&snap).unwrap();
-    let (n, seen) = counters();
-    install_tagger(&mut a.s, n.clone(), seen);
     a.add_login("After", now_ms());
     a.s.save().unwrap();
-    let base = n.load(SeqCst);
-    a.s.restore_from(&snap, &pw(PW)).unwrap();
-    assert_eq!(n.load(SeqCst), base, "hook ran on restore_from");
-    assert_eq!(
-        std::fs::read(primary(&pkg)).unwrap(),
-        snap_bytes,
-        "restore_from did not write the backup bytes as they are"
+    let (n, seen) = counters();
+    install_tagger(&mut a.s, n.clone(), seen.clone());
+    let r = a.s.restore_from(&snap, &pw(PW)).unwrap();
+    assert!(
+        matches!(r, vault_sync::RestoreOutcome::Restamped { .. }),
+        "{r:?}"
     );
-    assert!(!swept(a.v(), "Before"));
+    assert_eq!(
+        n.load(SeqCst),
+        1,
+        "hook runs exactly once on a restamped restore"
+    );
+    let s = seen.lock().unwrap().clone();
+    assert_eq!(
+        s,
+        vec!["Before".to_string()],
+        "hook saw {s:?}, want the restored content"
+    );
+    assert!(
+        swept(&read_vault(&pkg), "Before"),
+        "hook change reached disk"
+    );
+}
+
+/// A backup-trash item returned with a new window is not stripped by a sweep-style hook running in
+/// the restore's own save, even when the backup held it as long expired.
+#[test]
+fn bw03c_restore_new_trash_window_survives_the_sweep_hook() {
+    let d = tempdir();
+    let pkg = d.path().join("br3.vault");
+    let mut a = Dev::create(&pkg);
+    let now = now_ms();
+    let id = a.add_login("old trash", now - 40 * DAY);
+    a.s.edit(|v| v.delete(id, now - 31 * DAY)).unwrap().unwrap();
+    a.s.save().unwrap();
+    let snap = a.s.backup_now().unwrap();
+    let n = Arc::new(AtomicUsize::new(0));
+    sweep_hook(&mut a.s, n.clone());
+    a.add_login("trigger", now_ms());
+    a.s.save().unwrap();
+    assert!(
+        !a.v()
+            .items_including_deleted()
+            .any(|i| i.id == id && i.has_content()),
+        "setup: sweep stripped the expired item"
+    );
+    let at = now_ms();
+    a.s.restore_from(&snap, &pw(PW)).unwrap();
+    assert_eq!(
+        n.load(SeqCst),
+        2,
+        "hook ran once more, in the restore's save"
+    );
+    for v in [read_vault(&pkg), read_vault(&pkg)] {
+        let it = v.items_including_deleted().find(|i| i.id == id).unwrap();
+        assert!(
+            it.has_content(),
+            "sweep stripped a trash item inside its new window"
+        );
+        assert!(
+            it.deleted_at.is_some_and(|t| t >= at),
+            "no new window: {:?}",
+            it.deleted_at
+        );
+    }
 }
 
 /// "right before every write that serialises it: inside each dirty save attempt after the

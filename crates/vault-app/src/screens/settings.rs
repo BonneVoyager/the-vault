@@ -683,10 +683,12 @@ impl SettingsView {
         let strip = confirm_strip(true, cx).mb(px(8.));
         if !r.asking_password {
             return strip
-                .child(div().text_sm().child(
-                    "Replace the current vault with this backup? The current vault is \
-                     backed up first.",
-                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .debug_selector(|| "restore-confirm-text".into())
+                        .child(crate::state::RESTORE_CONFIRM),
+                )
                 .child(
                     ui::h_flex().gap(px(8.)).justify_end().child(cancel).child(
                         state_button(
@@ -1032,12 +1034,16 @@ mod tests {
             matches!(sync[..], [("sync", 4), ("backups", n)] if n >= 2),
             "{sync:?}"
         );
-        // Restore's backup password: revealed, it never reaches the pasteboard.
+        // The confirm states what a restore does (owner decision 2026-12-02, "A1").
         state.update(&mut vcx, |s, cx| {
             let backup = s.sync.backups[0].path.clone();
             s.request_restore(backup, cx);
-            s.confirm_restore(cx);
         });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("restore-confirm-text").is_some());
+        assert!(crate::state::RESTORE_CONFIRM.contains("Every Mac that syncs this vault"));
+        // Restore's backup password: revealed, it never reaches the pasteboard.
+        state.update(&mut vcx, |s, cx| s.confirm_restore(cx));
         vcx.run_until_parked();
         let restore = settings.read_with(&vcx, |v, _| v.restore_input.clone());
         ui::assert_revealed_copy_refused(&restore, &mut vcx);

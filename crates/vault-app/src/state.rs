@@ -71,7 +71,7 @@ pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};
-pub use sync::BACKUPS_TRUNCATED;
+pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
 #[cfg(test)]
 pub use sync::{NOTHING_TO_REPAIR, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};

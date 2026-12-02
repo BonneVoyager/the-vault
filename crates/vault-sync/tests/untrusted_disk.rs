@@ -694,11 +694,13 @@ fn failed_save_attempts_write_no_backup() {
     assert_eq!(after.len(), before.len() + 1, "{after:?}");
 }
 
-/// `restore_from` binds its replace to the primary it snapshotted: a primary replaced between
-/// the pre-restore snapshot and the rename is not overwritten, the restore fails with
-/// `PrimaryChangedDuringSave`, and the snapshot is kept.
+/// A primary replaced between the pre-restore snapshot and the write (2026-12-02, restamp
+/// path): the restore is written through `save`, whose replace is bound to the file it read,
+/// so the peer's file is not overwritten unmerged: the save merges it and writes again. The
+/// restore still wins for everything stamped before it, and the peer's new item arrives as
+/// any merge adds it.
 #[test]
-fn restore_refuses_a_primary_replaced_after_its_snapshot() {
+fn restore_merges_a_primary_replaced_after_its_snapshot() {
     let (dir, path, mut v, _item) = setup();
     let file = path.join(VAULT_FILE_NAME);
     let backup = v.backup_now().unwrap();
@@ -710,25 +712,27 @@ fn restore_refuses_a_primary_replaced_after_its_snapshot() {
     let landing = file.clone();
     let landed = theirs.clone();
     vault_sync::before_next_primary_write_for_tests(move || land(&landing, &landed));
-    let err = v.restore_from(&backup, &pw()).unwrap_err();
+    let outcome = v.restore_from(&backup, &pw()).unwrap();
     assert!(
-        matches!(&err, SyncError::PrimaryChangedDuringSave(p) if p == &file),
-        "{err:?}"
+        matches!(
+            outcome,
+            vault_sync::RestoreOutcome::Restamped { saved: true, .. }
+        ),
+        "{outcome:?}"
     );
-    assert_eq!(
-        fs::read(&file).unwrap(),
-        theirs,
-        "their file was overwritten"
-    );
+    assert_ne!(fs::read(&file).unwrap(), theirs);
+    // "later" is not in the backup: in Recently Deleted. "peer" was never seen here before
+    // the restore: merged in as made.
+    assert_eq!(titles_in(&file), ["mail", "peer"]);
     let after = backup_paths(&v);
-    assert_eq!(
-        after.len(),
-        before.len() + 1,
-        "pre-restore snapshot not kept"
-    );
+    assert!(after.len() > before.len(), "pre-restore snapshot not kept");
     assert!(tmp_files(&path).is_empty());
-    // The in-memory vault is the one before the restore.
-    assert!(v.vault().unwrap().items().any(|i| i.title == "later"));
+    assert!(
+        v.vault()
+            .unwrap()
+            .items_including_deleted()
+            .any(|i| i.title == "later" && i.is_trashed())
+    );
 }
 
 /// Item 1 of the patch review: the primary is renumbered (new inode, same bytes, size and

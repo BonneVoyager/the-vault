@@ -673,7 +673,7 @@ fn rs03_corrupt_backup_sweep_never_replaces() {
     for (k, c) in cases.iter().enumerate() {
         std::fs::write(&bad_path, c).unwrap();
         match a.s.restore_from(&bad_path, &pw(PW)) {
-            Ok(()) => {
+            Ok(_) => {
                 // A flip in a field outside every AEAD/digest binding may still open; it must
                 // then hold the same items as the good backup (01 §4 accepted plaintext leaks).
                 let u = bytes_ok(&std::fs::read(primary(&pkg)).unwrap(), PW);
@@ -843,10 +843,90 @@ fn rs05_restore_with_two_watching_peers_converges() {
         disk.items().any(|i| i.id == gone)
     );
     assert!(conv, "three handles did not converge after a restore");
+    // 2026-12-02: the restore wins on every device, not only on A
+    for (n, x) in [("A", a.v()), ("B", b.v()), ("C", c.v())] {
+        assert!(
+            x.items().any(|i| i.id == gone),
+            "{n}: item deleted after the backup is not back"
+        );
+        let u = x.get(keep).unwrap();
+        assert_ne!(
+            u.field("username")
+                .map(|f| f.value.expose_secret().to_string())
+                .as_deref(),
+            Some("edited after backup"),
+            "{n}: edit made after the backup survived the restore"
+        );
+    }
 }
 
-/// 03 §4 "open a backup read-only … with the same password": a backup taken before a password
-/// change. Records which password restore_from takes and that the vault stays openable after.
+/// 03 §4 (owner decision 2026-12-02, replaces "newer stamps win again after a restore"): A restores
+/// a backup while B holds newer edits, a newer deletion and a new item. After syncing both ways
+/// both hold the backup's content, and the item B added (not in the backup) is in the trash.
+#[test]
+fn rs07_restore_wins_over_a_peers_newer_changes_on_both_devices() {
+    let d = tempdir();
+    let pkg = d.path().join("r2.vault");
+    let mut a = Dev::create(&pkg);
+    let keep = a.add_login("keep", now_ms());
+    let doomed = a.add_login("doomed", now_ms());
+    a.s.save().unwrap();
+    let snap = a.s.backup_now().unwrap();
+    let backup = bytes_ok(&std::fs::read(&snap).unwrap(), PW).unwrap();
+    let want = snap_content(&backup);
+    std::thread::sleep(Duration::from_millis(20));
+    let mut b = Dev::open(&pkg);
+    b.s.edit(|v| v.set_field_named(keep, "username", pw("newer edit on B"), now_ms()))
+        .unwrap()
+        .unwrap();
+    b.s.edit(|v| v.delete(doomed, now_ms())).unwrap().unwrap();
+    let fresh = b.add_login("new on B", now_ms());
+    b.s.save().unwrap();
+    a.s.start_watching().unwrap();
+    b.s.start_watching().unwrap();
+    settle();
+    let r = a.s.restore_from(&snap, &pw(PW)).unwrap();
+    assert!(
+        matches!(r, vault_sync::RestoreOutcome::Restamped { .. }),
+        "{r:?}"
+    );
+    for _ in 0..40 {
+        a.drain();
+        b.drain();
+        for x in [&mut a, &mut b] {
+            if x.s.is_dirty() {
+                let _ = x.s.save();
+            }
+        }
+        if snap_content(a.v()) == snap_content(b.v()) && has_item(a.v(), fresh) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    for (n, x) in [("A", a.v()), ("B", b.v()), ("disk", &read_vault(&pkg))] {
+        let got = snap_content(x);
+        // the backup's items hold the backup's content ...
+        for line in &want {
+            assert!(
+                got.contains(line),
+                "{n}: backup content missing: {line}\n got {got:?}"
+            );
+        }
+        // ... and the item B added is in the trash
+        let it = x.items_including_deleted().find(|i| i.id == fresh);
+        assert!(
+            it.is_some_and(|i| i.is_trashed()),
+            "{n}: item not in the backup is not in the trash"
+        );
+    }
+}
+fn has_item(v: &UnlockedVault, id: Uuid) -> bool {
+    v.items_including_deleted().any(|i| i.id == id)
+}
+
+/// 03 §4 (owner decision 2026-12-02): a backup taken before a password change restores into the
+/// current vault: it is opened with the password it was sealed under, the current password and key
+/// are kept, the backup's old password does not work afterwards.
 #[test]
 fn rs06_restore_across_password_change() {
     let d = tempdir();
@@ -859,31 +939,27 @@ fn rs06_restore_across_password_change() {
     a.s.edit(|v| v.change_password(&pw(PW), &pw(p2), KdfParams::for_tests(), now_ms()))
         .unwrap()
         .unwrap();
+    a.add_login("after change", now_ms());
     a.s.save().unwrap();
-    let with_new = a.s.restore_from(&snap, &pw(p2));
-    let with_old = if with_new.is_err() {
-        a.s.restore_from(&snap, &pw(PW))
-    } else {
-        Ok(())
-    };
-    eprintln!(
-        "INFO restore old backup with new password: {with_new:?}; with old password: {with_old:?}"
-    );
+    let r = a.s.restore_from(&snap, &pw(PW));
+    eprintln!("INFO restore old backup with its own password: {r:?}");
     assert!(
-        with_new.is_ok() || with_old.is_ok(),
-        "no password restores the old backup"
+        matches!(r, Ok(vault_sync::RestoreOutcome::Restamped { .. })),
+        "restore of a pre-password-change backup: {r:?}"
     );
-    let _ = a.s.lock();
-    let u_old = a.s.unlock(&pw(PW));
-    let opened_with = if u_old.is_ok() {
-        "old"
-    } else {
-        a.s.unlock(&pw(p2))
-            .expect("restored vault opens with neither password");
-        "new"
-    };
-    eprintln!("INFO after restore the vault opens with the {opened_with} password");
     assert!(a.v().get(id).is_some());
+    let _ = a.s.lock();
+    assert!(
+        a.s.unlock(&pw(PW)).is_err(),
+        "the backup's old password opens the vault after a restore"
+    );
+    a.s.unlock(&pw(p2))
+        .expect("the current password keeps working after a restore");
+    assert!(a.v().get(id).is_some());
+    assert!(
+        bytes_ok(&std::fs::read(primary(&pkg)).unwrap(), PW).is_none(),
+        "vault.bin still opens with the old password"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -905,12 +981,12 @@ fn has_content(v: &UnlockedVault, id: Uuid) -> bool {
         .unwrap_or(false)
 }
 
-/// 03 §1.1: a snapshot from inside the window "comes back into the trash when … restored; after
-/// the window it is stripped". restore_from "writes the backup bytes as they are" (03 §2), so the
-/// expired content is on disk until the next write; the next write (hook installed) strips it, and
-/// a watching peer with the hook strips it on its own merge write-back.
+/// 03 §1.1 (owner decision 2026-12-02, replaces "restore writes the bytes as they are, the sweep
+/// strips expired trash"): an item that is in the backup's trash comes back into the trash with a
+/// NEW window, so a restore of an old snapshot is not undone by the 30-day sweep: the item keeps
+/// its content on this device and after a peer's next write.
 #[test]
-fn tb01_restore_brings_back_expired_trash_then_sweep_strips() {
+fn tb01_restore_gives_backup_trash_a_new_window() {
     let d = tempdir();
     let pkg = d.path().join("tb.vault");
     let mut a = Dev::create(&pkg);
@@ -933,32 +1009,32 @@ fn tb01_restore_brings_back_expired_trash_then_sweep_strips() {
         !has_content(&read_vault(&pkg), id),
         "hook stripped expired trash"
     );
-    // restore the old snapshot
+    let before_restore = now_ms();
     a.s.restore_from(&snap, &pw(PW)).unwrap();
-    let on_disk_after_restore = has_content(&read_vault(&pkg), id);
-    let in_mem_after_restore = has_content(a.v(), id);
-    let dirty_after_restore = a.s.is_dirty();
-    eprintln!(
-        "INFO after restore: content on disk {on_disk_after_restore}, in memory {in_mem_after_restore}, dirty {dirty_after_restore}"
+    let it = |v: &UnlockedVault| {
+        v.items_including_deleted()
+            .find(|i| i.id == id)
+            .map(|i| (i.has_content(), i.deleted_at))
+    };
+    let (content, at) = it(a.v()).expect("item present after restore");
+    assert!(content, "restored trash item has its content");
+    assert!(
+        at.is_some_and(|t| t >= before_restore),
+        "backup-trash item must get a new window (deleted_at {at:?}, restore at {before_restore})"
     );
-    // a peer opens and watches with the app's hook; any write strips again
+    // a peer with the sweep hook writes: the new window protects the item
     let mut b = Dev::open(&pkg);
     let nb = Arc::new(AtomicUsize::new(0));
     sweep_hook(&mut b.s, nb.clone());
     b.add_login("peer edit", now_ms());
     b.s.save().unwrap();
     assert!(
-        !has_content(&read_vault(&pkg), id),
-        "peer's next write did not strip expired trash restored from a backup"
+        has_content(&read_vault(&pkg), id),
+        "peer's write stripped a trash item inside its new window"
     );
-    // A's next write also strips (its own state may still carry the content)
     a.add_login("a edit", now_ms());
     a.s.save().unwrap();
-    assert!(!has_content(&read_vault(&pkg), id));
-    assert!(
-        !has_content(a.v(), id),
-        "A in memory still carries stripped content"
-    );
+    assert!(has_content(&read_vault(&pkg), id));
 }
 
 /// 03 §1.1 "an item in the trash is inside any snapshot taken during its window and comes back into

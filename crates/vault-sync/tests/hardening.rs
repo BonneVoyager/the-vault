@@ -441,11 +441,16 @@ fn restore_over_unparseable_primary_keeps_its_raw_bytes() {
     let (_dir, path, mut a, _b) = two_devices();
     let snap = latest_snapshot(&path);
     plant(&path, b"half-synced garbage");
+    // Unlocked: the in-memory vault is usable, so the restore is restamped into it and saved
+    // over the garbage (2026-12-02).
     a.restore_from(&snap, &pw()).unwrap();
     let raw = unsaved_files(&a);
     assert_eq!(raw.len(), 1);
     assert_eq!(fs::read(&raw[0]).unwrap(), b"half-synced garbage");
-    assert_eq!(fs::read(&path).unwrap(), fs::read(&snap).unwrap());
+    vault_core::LockedVault::parse(&fs::read(&path).unwrap())
+        .unwrap()
+        .unlock(&pw())
+        .unwrap();
 }
 
 #[test]
@@ -486,7 +491,10 @@ fn restore_treats_version_zero_as_unparseable_but_refuses_next_version() {
     let raw = unsaved_files(&a);
     assert_eq!(raw.len(), 1);
     assert_eq!(fs::read(&raw[0]).unwrap(), zero);
-    assert_eq!(fs::read(&path).unwrap(), fs::read(&snap).unwrap());
+    vault_core::LockedVault::parse(&fs::read(&path).unwrap())
+        .unwrap()
+        .unlock(&pw())
+        .unwrap();
 }
 
 /// Times out `ensure_downloaded` while `.0` is set.
@@ -643,10 +651,21 @@ fn restore_keeps_a_clean_vault_whose_saved_state_is_gone() {
 
     a.restore_from(&backup, &pw()).unwrap();
 
+    // Since 2026-12-02 the restore goes into the in-memory vault and is saved over the
+    // foreign file, which is kept first as an Unsaved entry the listing does not validate.
     assert_eq!(titles(&a), ["mail"]);
-    assert_eq!(fs::read(&path).unwrap(), fs::read(&backup).unwrap());
+    let on_disk = LockedVault::parse(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(titles_of(&on_disk.unlock(&pw()).unwrap()), ["mail"]);
     assert_eq!(a.save_blocked(), None);
-    let kept = unsaved(&a);
+    let listed = a.backups().unwrap();
+    assert!(listed.iter().any(|b| b.kind == BackupKind::Unsaved
+        && !b.validated
+        && fs::read(&b.path).unwrap() == foreign));
+    let kept: Vec<_> = listed
+        .into_iter()
+        .filter(|b| b.kind == BackupKind::Unsaved && b.validated)
+        .map(|b| b.path)
+        .collect();
     assert_eq!(kept.len(), 1, "{kept:?}");
     let preserved = LockedVault::parse(&fs::read(&kept[0]).unwrap())
         .unwrap()

@@ -170,7 +170,7 @@ fn fb01_local_copy_ignores_package_backups_list_restore_delete() {
         bad.push("planted <pkg>/backups entry changed".into());
     }
     match a.s.restore_from(&p, &pw(PW)) {
-        Ok(()) => {
+        Ok(_) => {
             if !a.v().items().any(|i| i.title == "unsaved edit") {
                 bad.push("restore did not bring the edit back".into());
             }

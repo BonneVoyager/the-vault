@@ -992,12 +992,20 @@ fn restore_while_locked_absorbs_queued_conflicts() {
     ea.pump();
     assert!(ea.any(|e| matches!(e, SyncEvent::ConflictAbsorbed { .. })));
     assert!(!copy.exists());
-    assert!(titles(&a).contains(&"from b".to_owned()));
+    // Absorbed by the unlock, then restored over (2026-12-02): the backup lacks it, so it is
+    // in Recently Deleted, not lost.
+    assert!(!titles(&a).contains(&"from b".to_owned()));
+    assert!(
+        a.vault()
+            .unwrap()
+            .items_including_deleted()
+            .any(|i| i.title == "from b" && i.is_trashed())
+    );
 }
 
 /// Only `vault.bin` and sibling packages matter: writes under `attachments/` and `backups/`,
 /// tmp files in the package, and a sibling `*.vault` that is a plain file (the old layout)
-/// produce nothing.
+/// produce nothing; a blob only yields `AttachmentsChanged` (2026-12-02), never a merge.
 #[test]
 fn watcher_ignores_attachments_backups_and_non_package_siblings() {
     let (dir, path, mut a, mut b, _id) = two_devices();
@@ -1012,10 +1020,6 @@ fn watcher_ignores_attachments_backups_and_non_package_siblings() {
     drain_for(&mut a, 3);
     let mut ea = Events::new(&a);
 
-    plant(
-        &attachments.join("00000000000000000000000000000001.bin"),
-        b"blob",
-    );
     // A provider's conflicted copy of a blob is not a vault-file conflict.
     plant(
         &attachments.join("00000000000000000000000000000001 (Mac's conflicted copy).bin"),
@@ -1044,6 +1048,24 @@ fn watcher_ignores_attachments_backups_and_non_package_siblings() {
         0,
         "events inside the package were not ignored"
     );
+    // A blob of ours: told to the app, nothing else (no merge, no save).
+    plant(
+        &attachments.join("00000000000000000000000000000001.bin"),
+        b"blob",
+    );
+    // Not counted as work: nothing re-read `vault.bin`.
+    assert_eq!(drain_for(&mut a, 5), 0);
+    ea.pump();
+    assert!(
+        ea.seen
+            .iter()
+            .all(|e| matches!(e, SyncEvent::AttachmentsChanged)),
+        "{:?}",
+        ea.seen
+    );
+    assert!(ea.any(|e| matches!(e, SyncEvent::AttachmentsChanged)));
+    assert!(!a.is_dirty());
+    ea.seen.clear();
 
     // A sibling `.vault` file is a candidate name but not a package: never absorbed.
     b.edit(|v| v.insert(Item::new("from b", Uuid::nil(), T0), T0))

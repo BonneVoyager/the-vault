@@ -301,7 +301,10 @@ fn l30_pre_restore_snapshots_with_more_items_are_kept_and_bounded() {
     v.backup_now().unwrap();
     let all = [&one, &two, &pre, &post, &seven_a, &seven_b];
     let first: Vec<bool> = all.iter().map(|p| p.exists()).collect();
-    assert_eq!(first, [false, true, true, true, false, true]);
+    // Since 2026-12-02 the restore is restamped at the real clock, so the holders after it
+    // carry stamps newer than their (planted, past) names and are not trusted to stand in
+    // for `seven_a`: kept as well (more kept is the safe side).
+    assert_eq!(first, [false, true, true, true, true, true]);
     let backups = || fs::read_dir(backups_of(&path)).unwrap().count();
     let count = backups();
     v.backup_now().unwrap();

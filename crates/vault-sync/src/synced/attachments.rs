@@ -199,6 +199,9 @@ impl SyncedVault {
         let now = SystemTime::now() + self.prune_clock_offset;
         match attachments::prune(&self.attachments_dir(), &wanted, now) {
             Ok(report) => {
+                if report.restored > 0 {
+                    self.note_attachments_changed();
+                }
                 if report.restored + report.expired > 0 {
                     tracing::info!(
                         restored = report.restored,
@@ -225,10 +228,21 @@ impl SyncedVault {
         let wanted = self.refs(vault, wanted_blobs(&[vault]));
         match attachments::restore_quarantined(&self.attachments_dir(), &wanted) {
             Ok(0) => {}
-            Ok(n) => tracing::info!(count = n, "restored attachment blobs from quarantine"),
+            Ok(n) => {
+                tracing::info!(count = n, "restored attachment blobs from quarantine");
+                self.note_attachments_changed();
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "restoring attachment blobs from quarantine failed")
             }
+        }
+    }
+
+    /// Report [`SyncEvent::AttachmentsChanged`], only while unlocked (an unlock re-reads
+    /// everything, so nothing is lost by dropping it while locked).
+    pub(super) fn note_attachments_changed(&self) {
+        if self.unlocked.is_some() {
+            self.emit(SyncEvent::AttachmentsChanged);
         }
     }
 
@@ -243,7 +257,11 @@ impl SyncedVault {
         };
         let wanted = self.refs(vault, HashMap::from([(id, r)]));
         match attachments::restore_quarantined(&self.attachments_dir(), &wanted) {
-            Ok(n) => n > 0,
+            Ok(0) => false,
+            Ok(_) => {
+                self.note_attachments_changed();
+                true
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "restoring an attachment blob from quarantine failed");
                 false

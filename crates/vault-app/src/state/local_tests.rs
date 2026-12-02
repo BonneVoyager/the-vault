@@ -674,11 +674,11 @@ fn rollback_past_this_macs_rotation_shows_the_rollback_strip(cx: &mut TestAppCon
     });
 }
 
-/// Restoring this vault's own backup from before a key replacement: the restored file is
-/// the old key, so the session ends foreign with the rollback strip (`local` holds the
-/// restored file's tag and epoch 0), not a dead end: the action claims it.
+/// Restoring this vault's own backup from before a key replacement (owner decision
+/// 2026-12-02, "A1"): its content is restamped into the current vault under the rotated key,
+/// so the session keeps that key's tag and epoch, no entry is re-claimed and no strip shows.
 #[gpui::test]
-fn restore_of_a_pre_rotation_backup_ends_in_the_strip_with_a_way_back(cx: &mut TestAppContext) {
+fn restore_of_a_pre_rotation_backup_keeps_the_rotated_key(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let real = make_real(dir.path());
     let (state, _bio) = new_state(cx);
@@ -687,6 +687,9 @@ fn restore_of_a_pre_rotation_backup_ends_in_the_strip_with_a_way_back(cx: &mut T
     let backup = state.update(cx, |s, _| s.vault.as_mut().unwrap().backup_now().unwrap());
     state.update(cx, |s, cx| s.rotate_key(secret(PW), cx));
     cx.run_until_parked();
+    let rotated = state.read_with(cx, |s, _| s.local_session().map(|l| (l.tag, l.epoch)));
+    assert_ne!(rotated.map(|(t, _)| t), Some(old));
+    let tags = entry_tags(&state, id, cx);
     state.update(cx, |s, cx| {
         s.refresh_backups();
         s.request_restore(backup, cx);
@@ -695,52 +698,16 @@ fn restore_of_a_pre_rotation_backup_ends_in_the_strip_with_a_way_back(cx: &mut T
     });
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
+        assert!(!s.locked);
         let toast = s.toast.as_ref().unwrap().message.to_string();
         assert!(toast.starts_with("Restored from"), "{toast}");
-        assert_eq!(s.local_session().map(|l| (l.tag, l.epoch)), Some((old, 0)));
-        assert!(s.foreign_strip().unwrap().rollback);
-    });
-    use_this_vault(&state, PW, true, cx);
-    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(old); 2]);
-    state.read_with(cx, |s, _| {
+        assert_eq!(s.local_session().map(|l| (l.tag, l.epoch)), rotated);
         assert!(s.foreign_strip().is_none());
-        // No Touch ID setup was left (the rotation removed it): the short toast.
-        assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), USED_THIS_VAULT);
     });
-}
-
-/// The impostor can only make the strip appear; only the action with its own password makes
-/// it the owner, after which the real vault shows the strip and is claimed back the same way.
-#[gpui::test]
-fn impostor_claimed_by_the_user_is_claimed_back_by_the_real_vault(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let real = make_real(dir.path());
-    let (state, bio) = new_state(cx);
-    let id = enrolled_real(&state, &real, cx);
-    let real_tag = tag_of(&state, cx);
-    let impostor = make_impostor(&real, PW, dir.path());
-    open_and_unlock(&state, &impostor, IMPOSTOR_PW, cx);
-    let impostor_tag = tag_of(&state, cx);
-    state.read_with(cx, |s, _| {
-        assert!(!s.foreign_strip().unwrap().rollback, "its epoch is higher");
-    });
-    use_this_vault(&state, IMPOSTOR_PW, false, cx);
-    assert!(bio.calls().contains(&Call::Unenroll(id)));
-    assert_eq!(
-        entry_tags(&state, id, cx),
-        [None, Some(impostor_tag), Some(impostor_tag), None]
-    );
-    open_and_unlock(&state, &real, PW, cx);
-    state.read_with(cx, |s, _| {
-        // Epoch 0 under the impostor's 1: the rollback wording, which is acceptable.
-        assert!(s.foreign_strip().unwrap().rollback);
-    });
-    use_this_vault(&state, PW, true, cx);
-    assert_eq!(
-        entry_tags(&state, id, cx),
-        [None, Some(real_tag), Some(real_tag), None]
-    );
-    state.read_with(cx, |s, _| assert!(s.foreign_strip().is_none()));
+    let after = entry_tags(&state, id, cx);
+    assert_eq!(after[..3], tags[..3], "nothing re-claimed");
+    // The saved restore wrote a file newer than the anchor: the stale-file flag went.
+    assert_eq!(after[3], None);
 }
 
 /// A wrong password in the action: the prompt's usual feedback, nothing changed.

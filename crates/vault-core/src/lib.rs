@@ -16,7 +16,7 @@ pub mod vault;
 mod crypto;
 
 pub use attachment::AttachmentError;
-pub use error::{TamperKind, VaultError};
+pub use error::{RestoreRefusal, TamperKind, VaultError};
 pub use format::{FORMAT_VERSION, Header, KeySlot, MAGIC, OpaqueSlot, Slot, SlotKind};
 pub use item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,
@@ -26,7 +26,7 @@ pub use kdf::KdfParams;
 #[cfg(feature = "sync")]
 pub use vault::VaultKeyHandle;
 pub use vault::{LockedVault, UnlockedVault};
-pub use vault::{MergeReport, merge};
+pub use vault::{MergeReport, RestoreReport, RestoreSource, merge};
 
 // Re-exported so callers do not need to depend on these crates directly for the public API.
 pub use secrecy::{ExposeSecret, SecretString, SecretVec};

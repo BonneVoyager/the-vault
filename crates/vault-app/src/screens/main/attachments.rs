@@ -671,6 +671,62 @@ mod tests {
         assert!(shown("attachment-actions a.txt enabled", &mut vcx));
     }
 
+    /// `SyncEvent::AttachmentsChanged` alone (no vault change, no other notify) redraws
+    /// a row whose blob finished downloading and loads an icon whose blob just arrived.
+    #[gpui::test]
+    fn attachments_changed_refreshes_rows_and_icon(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::state::attachments_fake();
+        let (state, item, mut vcx) = open(dir.path(), store.clone(), cx);
+        add(
+            &state,
+            vec![file(dir.path(), "scan.pdf", &[0; 2000])],
+            &mut vcx,
+        );
+        let [pdf] = named(&state, item, ["scan.pdf"], &vcx);
+        store.set_state(pdf, AttachmentState::NotDownloaded);
+        // The icon reference merged in from another Mac before its blob.
+        let bytes = crate::icon_image::test_images::png(32, 32, [0, 90, 200, 255]);
+        let icon = vcx.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                let vault = s.vault.as_mut().unwrap();
+                let len = bytes.len() as u64;
+                let icon = store
+                    .add(vault, item, "icon.png", &mut &bytes[..], len, 2)
+                    .unwrap();
+                vault
+                    .edit(|v| v.update(item, 3, |it| it.icon = Some(crate::icon::image_icon(icon))))
+                    .unwrap()
+                    .unwrap();
+                store.blobs.lock().unwrap().remove(&icon);
+                s.vault_changed();
+                cx.notify();
+                icon
+            })
+        });
+        vcx.run_until_parked();
+        assert!(shown(
+            "attachment-row scan.pdf 2.0 KB NotDownloaded",
+            &mut vcx
+        ));
+        assert!(state.read_with(&vcx, |s, _| s.icon_image(icon).is_none()));
+
+        // Both blobs land; vault-sync reports it.
+        store.states.lock().unwrap().remove(&pdf);
+        store.blobs.lock().unwrap().insert(icon, bytes);
+        vcx.update(|_, cx| {
+            state.update(cx, |s, cx| {
+                s.handle_sync_event(vault_sync::SyncEvent::AttachmentsChanged, cx)
+            })
+        });
+        vcx.run_until_parked();
+        assert!(shown("attachment-row scan.pdf 2.0 KB Present", &mut vcx));
+        assert!(
+            state.read_with(&vcx, |s, _| s.icon_image(icon).is_some()),
+            "the detail render rescanned"
+        );
+    }
+
     #[gpui::test]
     fn image_and_text_previews_render(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();

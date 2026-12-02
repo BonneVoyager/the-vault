@@ -803,3 +803,181 @@ fn only_regular_files_are_read(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(stored(&state, id, cx).attachments.len(), 1);
 }
+
+/// Stores `bytes` as `item`'s image icon through the fake store, as a merge from another
+/// Mac would leave it; with `blob_here == false` the blob has not arrived yet.
+fn icon_from_elsewhere(
+    state: &Entity<AppState>,
+    store: &FakeStore,
+    item: Uuid,
+    bytes: &[u8],
+    blob_here: bool,
+    cx: &mut TestAppContext,
+) -> Uuid {
+    state.update(cx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        let len = bytes.len() as u64;
+        let blob = store
+            .add(vault, item, "icon.png", &mut &bytes[..], len, 2)
+            .unwrap();
+        vault
+            .edit(|v| v.update(item, 3, |it| it.icon = Some(icon::image_icon(blob))))
+            .unwrap()
+            .unwrap();
+        vault.save().unwrap();
+        if !blob_here {
+            store.blobs.lock().unwrap().remove(&blob);
+        }
+        s.vault_changed();
+        cx.notify();
+        blob
+    })
+}
+
+fn blobs_changed(state: &Entity<AppState>, cx: &mut TestAppContext) {
+    state.update(cx, |s, cx| {
+        s.handle_sync_event(vault_sync::SyncEvent::AttachmentsChanged, cx)
+    });
+}
+
+/// The listing's audit result: a new `Rc` each time `vault_changed` runs.
+fn issues(state: &Entity<AppState>, cx: &mut TestAppContext) -> std::rc::Rc<crate::audit::Issues> {
+    state.read_with(cx, |s, _| s.listing.issues.clone())
+}
+
+/// Owner report (two Macs, Dropbox): `vault.bin` arrives before the icon's blob. The tile
+/// is automatic until the blob lands; then `AttachmentsChanged` alone loads it.
+#[gpui::test]
+fn icon_blob_arriving_after_the_vault_loads_on_attachments_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, store) = setup(dir.path(), cx);
+    let bytes = png(32, 32, [0, 90, 200, 255]);
+    let blob = icon_from_elsewhere(&state, &store, id, &bytes, false, cx);
+    render_scan(&state, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.icon_image(blob).is_none(), "automatic tile meanwhile");
+        assert!(!s.icon_images.is_cached(blob) && !s.icon_images.is_rejected(blob));
+    });
+    // Without the event, later renders do not look again.
+    store.blobs.lock().unwrap().insert(blob, bytes);
+    render_scan(&state, cx);
+    assert!(state.read_with(cx, |s, _| s.icon_image(blob).is_none()));
+
+    let before = issues(&state, cx);
+    blobs_changed(&state, cx);
+    render_scan(&state, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.icon_image(blob).is_some(), "loaded by the event");
+        assert!(!s.vault.as_ref().unwrap().is_dirty(), "no vault edit");
+        assert!(s.toast.is_none(), "quiet");
+        assert_eq!(
+            s.sync.last_event.map(|(l, _)| l),
+            Some("attachments changed")
+        );
+    });
+    assert!(
+        std::rc::Rc::ptr_eq(&before, &issues(&state, cx)),
+        "vault_changed did not run"
+    );
+}
+
+/// A blob read while the provider was still writing it is retried once per event; one
+/// that is still bad stays rejected, and is not decoded again without another event.
+#[gpui::test]
+fn rejected_icon_is_retried_once_per_attachments_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, store) = setup(dir.path(), cx);
+    let good = png(32, 32, [10, 200, 10, 255]);
+    let half = good[..good.len() / 2].to_vec();
+    let blob = icon_from_elsewhere(&state, &store, id, &good, true, cx);
+    // Caught mid-download: the reference says the full size, the file holds half.
+    store.blobs.lock().unwrap().insert(blob, half);
+    render_scan(&state, cx);
+    let decodes = state.read_with(cx, |s, _| {
+        assert!(s.icon_images.is_rejected(blob));
+        s.icon_images.decodes
+    });
+
+    // Still half-written at the event: one more decode, rejected again.
+    blobs_changed(&state, cx);
+    render_scan(&state, cx);
+    render_scan(&state, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.icon_images.is_rejected(blob), "still bad, still rejected");
+        assert_eq!(s.icon_images.decodes, decodes + 1, "one retry per event");
+    });
+
+    // The provider finishes: the next event loads it.
+    store.blobs.lock().unwrap().insert(blob, good);
+    blobs_changed(&state, cx);
+    render_scan(&state, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.icon_image(blob).is_some());
+        assert!(!s.icon_images.is_rejected(blob));
+        assert_eq!(s.icon_images.decodes, decodes + 2);
+    });
+}
+
+/// A decode that fails after the blobs changed under it is retried at the next scan, not
+/// rejected until the following event.
+#[gpui::test]
+fn decode_failing_across_an_event_is_retried(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, store) = setup(dir.path(), cx);
+    let good = png(32, 32, [1, 2, 200, 255]);
+    let blob = icon_from_elsewhere(&state, &store, id, &good, true, cx);
+    store
+        .blobs
+        .lock()
+        .unwrap()
+        .insert(blob, good[..good.len() / 2].to_vec());
+    // The scan opens the half blob; the event lands before its decode finishes.
+    state.update(cx, |s, cx| {
+        s.load_icon_images(cx);
+        assert!(s.icon_images.is_cached(blob), "loading");
+        s.handle_sync_event(vault_sync::SyncEvent::AttachmentsChanged, cx);
+    });
+    store.blobs.lock().unwrap().insert(blob, good);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(!s.icon_images.is_rejected(blob)));
+    render_scan(&state, cx);
+    assert!(state.read_with(cx, |s, _| s.icon_image(blob).is_some()));
+}
+
+/// A burst of events neither reloads decoded icons nor disturbs an edit in progress.
+#[gpui::test]
+fn attachments_changed_keeps_ready_icons_and_the_edit(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, _) = setup(dir.path(), cx);
+    let a = with_saved_image(&state, id, dir.path(), cx);
+    render_scan(&state, cx);
+    let image = state.read_with(cx, |s, _| s.icon_image(a).expect("ready"));
+    let decodes = state.read_with(cx, |s, _| s.icon_images.decodes);
+
+    state.update(cx, |s, cx| {
+        // The icon's save written out, so a save the events caused would show as dirt.
+        s.vault.as_mut().unwrap().save().unwrap();
+        s.select(id, cx);
+        s.begin_edit(cx);
+        s.set_edit_title("Alpha (editing)".into(), cx);
+    });
+    let session = state.read_with(cx, |s, _| s.edit_session);
+    let before = issues(&state, cx);
+    for _ in 0..5 {
+        blobs_changed(&state, cx);
+        render_scan(&state, cx);
+    }
+    state.read_with(cx, |s, _| {
+        assert_eq!(s.icon_images.decodes, decodes, "nothing decoded again");
+        let now = s.icon_image(a).expect("still ready");
+        assert!(Arc::ptr_eq(&now, &image), "the same image: no flicker");
+        let b = s.edit_buffer().expect("still editing");
+        assert_eq!(b.item.title, "Alpha (editing)");
+        assert!(b.has_changes());
+        assert_eq!(s.edit_session, session);
+        assert_eq!(s.selection, Some(id));
+        assert!(!s.vault.as_ref().unwrap().is_dirty(), "nothing to save");
+    });
+    assert!(std::rc::Rc::ptr_eq(&before, &issues(&state, cx)));
+    assert_eq!(stored(&state, id, cx).title, "Alpha");
+}

@@ -132,6 +132,14 @@ pub enum SyncError {
     /// restore them (or remove the attachments) and retry.
     #[error("{} attachment(s) are not available on this Mac", .0.len())]
     AttachmentsUnavailable(Vec<(Uuid, Uuid)>),
+    /// `restore_from`: an item of the current vault or the backup already carries the
+    /// greatest possible stamp, so no restore stamp can beat it. Nothing was changed.
+    #[error("the restore cannot be stamped past an item already at the greatest stamp")]
+    RestoreStampExhausted,
+    /// `restore_from`: the backup was taken as sealed under the current vault key but is
+    /// not (an internal inconsistency; never expected). Nothing was changed.
+    #[error("the backup is sealed under another vault key")]
+    RestoreOtherKey,
     /// `unlock(password)` (security review 2026-11-28 I-15): the password does not open the
     /// vault file now on disk, but it does open the copy this handle last verified, so the
     /// file changed since (its header was edited, or the password was changed on another

@@ -3,8 +3,12 @@
 
 mod attachments;
 mod reconcile;
+mod restore;
 mod rotate;
 
+#[cfg(any(test, feature = "test-support"))]
+pub use restore::before_next_restore_lock_for_tests;
+pub use restore::{CLOCK_AHEAD_LIMIT, RestoreOutcome};
 pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
 
 use std::collections::HashMap;
@@ -602,6 +606,13 @@ impl SyncedVault {
             },
             _ => LockOutcome::Clean,
         };
+        self.drop_session();
+        outcome
+    }
+
+    /// The part of `lock` after preserving: drop the unlocked vault (zeroizing it) and the
+    /// session flags, carrying pending work over to the next unlock. Writes nothing.
+    fn drop_session(&mut self) {
         // A corrupt primary seen while unlocked was scheduled for rewrite only through `dirty`,
         // which locking discards; carry it over so the next unlock still rewrites the file.
         if std::mem::take(&mut self.dirty_from_corrupt) {
@@ -630,7 +641,6 @@ impl SyncedVault {
         self.key_mismatch = false;
         self.primary_missing = false;
         self.reset_truncation_note();
-        outcome
     }
 
     /// Whether the in-memory vault holds state that is not on disk: it is dirty, or our last
@@ -738,6 +748,13 @@ impl SyncedVault {
         } else {
             None
         };
+        self.save_with_lock_held()
+    }
+
+    /// The body of [`SyncedVault::save`] once its lock is held (or not needed): the attempts
+    /// of [`SyncedVault::save_locked`]. For callers that already hold the package lock
+    /// (`restore_from`); a second `PackageLock` in one process would wait for the first.
+    fn save_with_lock_held(&mut self) -> Result<(), SyncError> {
         let blocked_before = self.save_blocked;
         // A writer outside the lock (a sync client) can replace the primary between the
         // pre-write read and the rename; the rename then refuses and we merge again.
@@ -1271,44 +1288,39 @@ impl SyncedVault {
         self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot)
     }
 
-    /// Replace the vault with the backup at `backup` (03 §4 "Restore"): a `.vault.bin` file
-    /// directly in this vault's local backups folder `<backups root>/<vault id>/` (parent
-    /// resolved, entry never followed), else [`SyncError::NotABackup`] (also when no backups
-    /// folder is set).
+    /// Restore the backup at `backup` (03 §4 "Restore"): a `.vault.bin` file directly in this
+    /// vault's local backups folder `<backups root>/<vault id>/` (parent resolved, entry never
+    /// followed), else [`SyncError::NotABackup`] (also when no backups folder is set).
+    /// `password` must unlock the backup (it may differ from the current password); the backup
+    /// must be of this vault (same `vault_id`), else [`SyncError::ForeignVault`].
     ///
-    /// `password` must unlock the backup (it may differ from the current password if that has
-    /// since changed); the backup must be of this vault (same `vault_id`). The current primary
-    /// is snapshotted first. If it does not parse, its raw bytes are kept as a
-    /// [`BackupKind::Unsaved`] file (never pruned) before being replaced; if it is missing,
-    /// nothing is kept. If it was written by a newer format version, the restore is refused
-    /// with [`SaveBlocked::NewerVersion`]: replacing it would destroy that device's data, so
-    /// the user must update the app first. Conflicted copies queued while locked are absorbed
-    /// before this returns, as after `unlock`. Then the backup's exact
-    /// bytes atomically replace the primary and the in-memory vault becomes the restored one,
-    /// unlocked and clean.
+    /// **Restamped** (owner decision 2026-12-02, [`RestoreOutcome::Restamped`]): whenever there
+    /// is an unlocked vault (a locked session is unlocked first with `password`), the backup's
+    /// content is written into it as a change made now (core `restore_content_from`; current
+    /// password, key and header kept) and saved at once, so it wins on every device. Under the
+    /// package lock: the file on disk is read and kept (a readable file of this vault as a
+    /// Snapshot; garbage or another vault's file as a never-pruned Unsaved copy, another
+    /// vault's never listed as validated), merged, then the restore and the save, bound to the
+    /// file it read. Refused (nothing written to the vault): a locked session the password
+    /// does not open ([`SyncError::Locked`]: unlock with the current password first), a key
+    /// mismatch, a newer-format file, a Touch ID session needing a password unlock the
+    /// password does not give, core refusals ([`SyncError::RestoreStampExhausted`]).
     ///
-    /// The in-memory vault is kept first when [`lock`](SyncedVault::lock) would keep it: once
-    /// the backup has been read and unlocked, a vault that is dirty, or whose saved state is
-    /// no longer on disk (a key mismatch stands, saving is blocked, the primary is missing),
-    /// is written, encrypted, as a [`BackupKind::Unsaved`] backup (skipped when the newest
-    /// Unsaved file already holds all of it; [`SyncEvent::BackupTaken`]). If that write
-    /// fails, the restore is refused with its error and nothing changes: the state stays in
-    /// memory and locking can try to keep it again. Unlike `lock`, this does not run the
-    /// before-write hook.
+    /// **Replaced** ([`RestoreOutcome::Replaced`]): only when the session is locked and the
+    /// file does not open at all (tampered, no verified copy). The backup's exact bytes then
+    /// replace the primary, which is kept as an Unsaved backup first. The choice is made again
+    /// from the bytes read under the lock.
     ///
-    /// On any error before the replace, the primary and the in-memory vault are unchanged. A
-    /// failure after the Unsaved write (a newer-version primary, a lock timeout, a failed
-    /// pre-restore snapshot) leaves that Unsaved file behind: harmless, and it holds the
-    /// same state memory still does.
-    ///
-    /// The pre-restore snapshot runs retention, which may prune the very backup being restored
-    /// from. That is harmless: its bytes are already in memory and written to the primary. The
-    /// pre-restore snapshot counts for the hourly rule like any other.
+    /// The in-memory vault is kept first when [`lock`](SyncedVault::lock) would keep it (dirty,
+    /// or its saved state no longer on disk) as an Unsaved backup; a failure refuses the
+    /// restore. A restore that began locked and is refused after unlocking locks the session
+    /// again, writing nothing (only state that exists solely in memory is kept, as `lock`
+    /// keeps it). A newer-format primary is refused with [`SaveBlocked::NewerVersion`].
     pub fn restore_from(
         &mut self,
         backup: &Path,
         password: &SecretString,
-    ) -> Result<(), SyncError> {
+    ) -> Result<RestoreOutcome, SyncError> {
         // Only entries of this vault's local backups folder.
         self.backup_home(backup)?;
         // A regular file only, never through a symlink (the folder is local: no download).
@@ -1327,89 +1339,14 @@ impl SyncedVault {
         }
         let mut vault = locked.unlock(password)?;
         vault.set_device_id(self.device_id);
-
-        // Bug hunt 2026-11-22 L3: the restore replaces memory too, so keep what only memory
-        // holds first, exactly when `lock` would (03 §4, §8). A failure refuses the restore.
-        if self.must_preserve()
-            && let Some(current) = &self.unlocked
-        {
-            self.preserve_unsaved(current)?;
-        }
-
-        // Like `save`: no other writer between our read of the current primary and the
-        // replace. Released before `after_unlock`, whose conflict absorption saves (and locks).
-        let write_lock = PackageLock::exclusive(&self.path)?;
-        let mut oversized = false;
-        let current = match self.read_parsed(&self.file) {
-            // Not a vault this app wrote; too large to keep a copy of. Restoring replaces it.
-            Err(SyncError::PrimaryTooLarge(p)) => {
-                tracing::warn!(path = %p.display(), "primary is oversized; restoring without a pre-restore copy");
-                oversized = true;
-                None
-            }
-            r => r?,
-        };
-        // The replace below is bound to the primary read here (finding [2]); a missing one is
-        // only created, never replaced. An oversized one (not a vault) is replaced unbound.
-        let mode = match &current {
-            Some(read) => Mode::ReplaceIf(read.id),
-            None if oversized => Mode::Replace,
-            None => Mode::NoReplace,
-        };
-        match current {
-            Some(ReadParsed {
-                bytes: current,
-                parsed: Ok(_),
-                ..
-            }) => {
-                self.snapshot(&current, SystemTime::now(), BackupKind::Snapshot)?;
-            }
-            // Only a version above ours is "newer"; version 0 is damage (01 §1) and falls
-            // to the unparseable arm below.
-            Some(ReadParsed {
-                parsed: Err(VaultError::UnsupportedVersion(v)),
-                ..
-            }) if v > vault_core::FORMAT_VERSION => {
-                // A newer build wrote it; replacing it would destroy that device's data.
-                return Err(SyncError::SaveBlocked(SaveBlocked::NewerVersion(v)));
-            }
-            Some(ReadParsed {
-                bytes: current,
-                parsed: Err(e),
-                ..
-            }) => {
-                // Not openable, but maybe recoverable by hand: keep the raw bytes, unpruned.
-                tracing::warn!(path = %self.path.display(), error = %e, "primary is unparseable; keeping a raw copy before restoring");
-                self.snapshot(&current, SystemTime::now(), BackupKind::Unsaved)?;
-            }
-            None => {
-                tracing::warn!(path = %self.path.display(), "primary is missing; restoring without a pre-restore snapshot");
-            }
-        }
-
-        run_before_primary_write();
-        let durable = self.write(&bytes, mode)?;
-        drop(write_lock);
-        self.locked = locked;
-        self.locked_fallback = None;
-        // An explicit restore replaces whatever is on disk (a newer-format file was refused
-        // above), so earlier blocks and pending rewrites no longer apply.
-        self.save_blocked = None;
-        // The restored vault was opened with the password.
-        self.needs_password_unlock = false;
-        self.rewrite_on_unlock = false;
-        self.install(vault);
-        if let Err(e) = durable {
-            // The restore took effect but is not known durable: the next save rewrites it.
-            self.dirty = true;
-            self.emit_error(e);
-        }
-        // Restoring from locked is an unlock: absorb conflicted copies queued meanwhile.
-        self.after_unlock();
-        // The restored references may name blobs that cleanup quarantined (M-02).
-        self.restore_quarantined_blobs();
-        tracing::info!(path = %self.path.display(), from = %backup.display(), "restored vault from backup");
-        Ok(())
+        self.restore_backup(
+            restore::Backup {
+                bytes,
+                locked,
+                vault,
+            },
+            password,
+        )
     }
 
     /// 03 §4 "enable/disable". Disabling stops automatic snapshots on save; `backup_now` and

@@ -10,8 +10,8 @@ use crossbeam_channel::Receiver;
 use tempfile::TempDir;
 use vault_core::{Item, KdfParams, LockedVault, SecretString, UnlockedVault, Uuid};
 use vault_sync::{
-    BackupKind, CloudError, CloudHooks, LockOutcome, NoopHooks, SyncError, SyncEvent, SyncedVault,
-    VAULT_FILE_NAME,
+    BackupKind, CloudError, CloudHooks, LockOutcome, NoopHooks, RestoreOutcome, SyncError,
+    SyncEvent, SyncedVault, VAULT_FILE_NAME,
 };
 
 const NOW: u64 = 1_700_000_000_000;
@@ -203,9 +203,16 @@ fn restore_replaces_primary_and_snapshots_old_state() {
     insert_item(&mut v, "unsaved");
     let rx = v.subscribe();
 
-    v.restore_from(&snap, &pw()).unwrap();
+    let outcome = v.restore_from(&snap, &pw()).unwrap();
 
-    assert_eq!(fs::read(bin(&path)).unwrap(), snap_bytes);
+    // Restamped into the current vault (2026-12-02), not the backup's bytes: the file holds
+    // the backup's content, "b" (and the unsaved edit) in Recently Deleted.
+    assert!(
+        matches!(outcome, RestoreOutcome::Restamped { saved: true, report, .. } if report.trashed == 2),
+        "{outcome:?}"
+    );
+    assert_ne!(fs::read(bin(&path)).unwrap(), snap_bytes);
+    assert_eq!(titles_in(&bin(&path)), ["a"]);
     assert_eq!(titles(&v), ["a"]);
     assert!(!v.is_dirty());
     assert_eq!(v.vault().unwrap().device_id(), Uuid::from_u128(0xD0D0));
@@ -286,17 +293,25 @@ fn restore_works_from_locked_and_over_a_corrupt_primary() {
     let _ = v.lock();
     fs::write(bin(&path), b"garbage").unwrap();
 
-    v.restore_from(&snap, &pw()).unwrap();
+    // Locked over a garbage primary: the unlock opens the copy this handle verified, so
+    // the current vault is usable and the restore is restamped into it (2026-12-02).
+    let outcome = v.restore_from(&snap, &pw()).unwrap();
+    assert!(
+        matches!(outcome, RestoreOutcome::Restamped { saved: true, .. }),
+        "{outcome:?}"
+    );
     assert_eq!(titles(&v), ["a"]);
-    assert_eq!(fs::read(bin(&path)).unwrap(), fs::read(&snap).unwrap());
-    // The unparseable primary is kept raw (as an unsaved, never-pruned file).
+    assert_eq!(titles_in(&bin(&path)), ["a"]);
+    // The unparseable primary is kept raw (as an unsaved, never-pruned file). The unlock
+    // scheduled a rewrite of the garbage (dirty), so the in-memory vault was kept as an
+    // Unsaved copy too, as `lock` would.
     let list = v.backups().unwrap();
-    assert_eq!(list.len(), 2);
-    let raw = list
-        .iter()
-        .find(|b| b.kind == vault_sync::BackupKind::Unsaved)
-        .unwrap();
-    assert_eq!(fs::read(&raw.path).unwrap(), b"garbage");
+    assert_eq!(list.len(), 3);
+    assert!(
+        list.iter()
+            .any(|b| b.kind == vault_sync::BackupKind::Unsaved
+                && fs::read(&b.path).unwrap() == b"garbage")
+    );
 }
 
 /// The local folder lists only backup-named regular files: a conflict package, a directory
@@ -614,7 +629,8 @@ fn restore_keeps_unsaved_edits_in_an_unsaved_backup() {
 
     assert_eq!(titles(&v), ["a"]);
     assert!(!v.is_dirty());
-    assert_eq!(fs::read(bin(&path)).unwrap(), snap_bytes);
+    assert_ne!(fs::read(bin(&path)).unwrap(), snap_bytes);
+    assert_eq!(titles_in(&bin(&path)), ["a"]);
     let unsaved: Vec<_> = v
         .backups()
         .unwrap()

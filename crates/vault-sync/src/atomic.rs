@@ -65,6 +65,12 @@ impl FileId {
     /// of its current bytes (SMB/FUSE mounts renumber inodes on lookup; iCloud rewrites the
     /// same bytes). The bytes are read through one no-follow handle, at most `size + 1` of
     /// them. Missing, symlinked or unreadable counts as changed.
+    /// Same device, inode, size and mtime (the hash, if any, is not compared).
+    pub(crate) fn same_stat(&self, other: &FileId) -> bool {
+        (self.dev, self.ino, self.size, self.mtime)
+            == (other.dev, other.ino, other.size, other.mtime)
+    }
+
     fn still_at(&self, path: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;

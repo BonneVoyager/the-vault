@@ -2,7 +2,7 @@
 //! [`VaultError::NoUsableSlot`] (forward compatibility, 01 §9) and the field-identity pair
 //! [`VaultError::FieldNotFound`] / [`VaultError::AmbiguousField`] (02 `set_field`,
 //! `set_field_named`, `remove_field`) are not in the §7 listing yet and are pending a spec
-//! amendment.
+//! amendment; so is [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02).
 
 use uuid::Uuid;
 
@@ -44,6 +44,30 @@ pub enum VaultError {
     /// the 01 §7 enum.
     #[error("more than one field has that name; address it by id")]
     AmbiguousField,
+    /// `UnlockedVault::restore_content_from` refused the backup; nothing was changed.
+    /// Documented extension to the 01 §7 enum (02 "restore", 03 §4; 2026-12-02), so a
+    /// caller tells the reasons apart by type instead of by message text.
+    #[error("restore refused: {0}")]
+    RestoreRefused(RestoreRefusal),
+}
+
+/// Why `UnlockedVault::restore_content_from` refused a backup. The texts name no item and
+/// hold nothing read from a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum RestoreRefusal {
+    /// The backup carries another `vault_id`: it is not a backup of this vault.
+    #[error("the backup belongs to another vault")]
+    OtherVault,
+    /// The backup is sealed under another vault key and the caller passed
+    /// `RestoreSource::SameKey`. A backup from before a key replacement is restored only
+    /// with `RestoreSource::OtherKey`, on the caller's word and the user's request.
+    #[error("the backup is sealed under another vault key")]
+    OtherKey,
+    /// An item the backup holds, live or in its trash, already carries the greatest
+    /// possible stamp in the current vault or in the backup, so the restored content
+    /// could not win a merge strictly.
+    #[error("an item already carries the greatest possible stamp")]
+    StampExhausted,
 }
 
 /// Which part of the file failed its integrity check.

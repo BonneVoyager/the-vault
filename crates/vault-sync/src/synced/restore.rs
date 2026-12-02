@@ -1,0 +1,431 @@
+//! Restore from a backup as a change made now (owner decision 2026-12-02; 03 §4 "Restore").
+//!
+//! Writing a backup's bytes back verbatim kept its old stamps, so the next merge with any
+//! device that held newer stamps undid the restore. Whenever there is a usable current vault,
+//! [`SyncedVault::restore_from`] now rewrites the current vault's items to the backup's
+//! content under stamps past every stamp of both (core
+//! [`UnlockedVault::restore_content_from`]) and saves it through the normal save path. The
+//! verbatim replace is kept only for a session that has no vault to restamp into and whose
+//! file cannot be opened.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use vault_core::{
+    LockedVault, Millis, RestoreRefusal, RestoreReport, RestoreSource, SecretString, UnlockedVault,
+    VaultError,
+};
+
+use super::{ReadParsed, SyncedVault, run_before_primary_write};
+use crate::atomic::{FileId, Mode};
+use crate::backup::BackupKind;
+use crate::error::{SaveBlocked, SyncError};
+use crate::lock::PackageLock;
+
+/// What [`SyncedVault::restore_from`] did (03 §4, §8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreOutcome {
+    /// The current vault's items now hold the backup's content, stamped as a change made
+    /// now, so the restore wins on every device at the next merge. The current password,
+    /// key and header were kept; nothing of the backup's header or key was written.
+    /// `saved` is false when the save after the restore failed: the restored content is in
+    /// memory and dirty (the next save retries, as after any edit) and the error was emitted
+    /// as [`crate::SyncEvent`]s. `other_key` is true when the backup was sealed under another
+    /// vault key than the current one (a backup from before a key replacement; core then drops
+    /// backup-only attachment references under the old key). `clock_ahead` is true when
+    /// `report.stamp` (the greatest stamp written) is more than [`CLOCK_AHEAD_LIMIT`] past
+    /// this Mac's clock: some item already carried a stamp from a clock that ran ahead, and
+    /// a change made later on a correct clock loses to it until then. Logged as a warning.
+    Restamped {
+        report: RestoreReport,
+        saved: bool,
+        other_key: bool,
+        clock_ahead: bool,
+    },
+    /// There was no vault to restamp into (the session was locked and the given password
+    /// opened no readable copy: the file is tampered with no verified copy to fall back on),
+    /// so the backup file replaced `vault.bin` exactly as it was: this Mac now uses it with
+    /// the backup's own password and key, and its old stamps lose against any newer state
+    /// another device still holds.
+    Replaced,
+}
+
+/// How far past the wall clock a restore stamp may land before
+/// [`RestoreOutcome::Restamped`] says `clock_ahead` (one day).
+pub const CLOCK_AHEAD_LIMIT: Millis = 24 * 60 * 60 * 1000;
+
+/// Rounds of "decide, lock, read" before giving up on a primary that keeps changing.
+const RESTORE_ATTEMPTS: u32 = 3;
+
+/// Which way [`SyncedVault::restore_from`] goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestorePath {
+    Restamp,
+    Verbatim,
+}
+
+/// The backup as read and unlocked by `restore_from`.
+pub(super) struct Backup {
+    pub(super) bytes: Vec<u8>,
+    pub(super) locked: LockedVault,
+    pub(super) vault: UnlockedVault,
+}
+
+impl SyncedVault {
+    /// Everything after the backup was read, checked and unlocked. On `Err` from a session
+    /// that was locked when the call began, the session is locked again (see `restore_from`).
+    pub(super) fn restore_backup(
+        &mut self,
+        backup: Backup,
+        password: &SecretString,
+    ) -> Result<RestoreOutcome, SyncError> {
+        let was_locked = self.unlocked.is_none();
+        let result = self.restore_attempts(backup, password);
+        if result.is_err() && was_locked && self.unlocked.is_some() {
+            self.relock_after_refusal();
+        }
+        result
+    }
+
+    fn restore_attempts(
+        &mut self,
+        backup: Backup,
+        password: &SecretString,
+    ) -> Result<RestoreOutcome, SyncError> {
+        for _ in 0..RESTORE_ATTEMPTS {
+            let path = self.restore_path(password)?;
+
+            // Bug hunt 2026-11-22 L3: the restore replaces memory, so keep what only memory
+            // holds first, exactly when `lock` would (03 §4, §8). A failure refuses it.
+            if self.must_preserve()
+                && let Some(current) = &self.unlocked
+            {
+                self.preserve_unsaved(current)?;
+            }
+
+            run_before_restore_lock();
+            // Like `save`: no other writer between our read of the current primary and the
+            // write. Held to the end (the restamp path saves under it).
+            let write_lock = PackageLock::exclusive(&self.path)?;
+            let mut oversized = false;
+            let current = match self.read_parsed(&self.file) {
+                // Not a vault this app wrote; too large to keep a copy of.
+                Err(SyncError::PrimaryTooLarge(p)) => {
+                    tracing::warn!(path = %p.display(), "primary is oversized; restoring without a pre-restore copy");
+                    oversized = true;
+                    None
+                }
+                r => r?,
+            };
+            if let Some(ReadParsed {
+                parsed: Err(VaultError::UnsupportedVersion(v)),
+                ..
+            }) = &current
+                && *v > vault_core::FORMAT_VERSION
+            {
+                // A newer build wrote it; replacing it would destroy that device's data.
+                // (Version 0 is damage, 01 §1, and is kept raw below like any garbage.)
+                return Err(SyncError::SaveBlocked(SaveBlocked::NewerVersion(*v)));
+            }
+            // Decided again from the bytes actually read under the lock (review W2). A file of
+            // this vault that landed since the decision: if the password opens it, there is a
+            // vault to restamp into after all (unlock it outside the lock); if it needs
+            // another password it is a readable vault, never replaced verbatim: refused as
+            // in `restore_path`. Only a file that opens with nothing goes on verbatim.
+            if path == RestorePath::Verbatim
+                && let Some(ReadParsed { parsed: Ok(v), .. }) = &current
+                && v.vault_id() == self.locked.vault_id()
+            {
+                match v.unlock(password) {
+                    Ok(_) => {
+                        tracing::info!("a readable vault file arrived; restoring into it instead");
+                        drop(write_lock);
+                        continue;
+                    }
+                    Err(VaultError::WrongPassword) => return Err(SyncError::Locked),
+                    Err(_) => {}
+                }
+            }
+            let ours = |r: &ReadParsed| matches!(&r.parsed, Ok(v) if v.vault_id() == self.locked.vault_id());
+            // The pre-restore copy, before anything changes. Only a readable file of this
+            // vault that is restamped over is an ordinary Snapshot; anything the restore
+            // replaces (the verbatim path, another vault's file, garbage) is kept as a
+            // never-pruned Unsaved file with its exact bytes (review W1, W3).
+            let foreign = match &current {
+                Some(read) if path == RestorePath::Restamp && ours(read) => {
+                    self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot)?;
+                    None
+                }
+                Some(read) => {
+                    tracing::warn!(path = %self.file.display(), "keeping the file the restore replaces as an unsaved backup");
+                    let kept =
+                        self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Unsaved)?;
+                    let other_vault = read.parsed.is_ok() && !ours(read);
+                    if other_vault {
+                        // Another vault's file in our folder: kept, never listed as ours.
+                        self.backup_checks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .distrust(&kept);
+                    }
+                    other_vault.then_some(read.id)
+                }
+                None => {
+                    tracing::warn!(path = %self.path.display(), "primary is missing or oversized; restoring without a pre-restore copy");
+                    None
+                }
+            };
+
+            let outcome = match path {
+                RestorePath::Restamp => self.restore_in_place(backup, foreign),
+                RestorePath::Verbatim => {
+                    let mode = match &current {
+                        Some(read) => Mode::ReplaceIf(read.id),
+                        None if oversized => Mode::Replace,
+                        None => Mode::NoReplace,
+                    };
+                    self.restore_verbatim(backup, mode, write_lock)
+                }
+            };
+            return outcome;
+        }
+        Err(SyncError::PrimaryChangedDuringSave(self.file.clone()))
+    }
+
+    /// Decide the restore path from the session's state before the lock; may unlock.
+    fn restore_path(&mut self, password: &SecretString) -> Result<RestorePath, SyncError> {
+        if self.unlocked.is_none() {
+            // Restoring from locked: open the current vault first, with the given password.
+            match self.unlock(password) {
+                Ok(()) => {}
+                // The current vault is readable but this password does not open it: it is
+                // the backup's only. Unlock with the current password first.
+                Err(SyncError::Vault(VaultError::WrongPassword))
+                | Err(SyncError::FileChangedSinceVerified(_)) => return Err(SyncError::Locked),
+                // The current vault cannot be read (tampered, no verified copy to fall back to).
+                Err(SyncError::Vault(VaultError::Tampered(kind))) => {
+                    tracing::warn!(
+                        ?kind,
+                        "current vault does not open; restoring the backup file as it is"
+                    );
+                    return Ok(RestorePath::Verbatim);
+                }
+                Err(e) => return Err(e),
+            }
+        } else if self.needs_password_unlock {
+            // The restamped save would stamp the header: verify it like a password unlock.
+            self.unlock(password)
+                .map_err(|_| SyncError::SaveBlocked(SaveBlocked::PasswordUnlockRequired))?;
+        }
+        // Key mismatch and save blocks are judged from the file read under the lock.
+        Ok(RestorePath::Restamp)
+    }
+
+    /// The restamp path after the pre-restore copy, with the package's exclusive lock held by
+    /// the caller throughout: merge the file on disk first (so the restore stamp is past it
+    /// too, whatever the clocks say), rewrite the items, then save at once through the
+    /// normal save attempts (pre-write merge, atomic write bound to the file it read,
+    /// retries), then the quarantine pass.
+    ///
+    /// `foreign`: the identity of another vault's file found in place of ours and already
+    /// kept as an Unsaved copy; the save may replace that file (and only that one).
+    /// A core refusal changes neither memory nor the file.
+    fn restore_in_place(
+        &mut self,
+        backup: Backup,
+        foreign: Option<FileId>,
+    ) -> Result<RestoreOutcome, SyncError> {
+        if self.reconcile_primary()? {
+            self.dirty = true;
+        }
+        if self.key_mismatch {
+            return Err(SyncError::KeyMismatch);
+        }
+        match self.save_blocked {
+            None => {}
+            // The file the reconcile just refused is the one kept above: replace it.
+            Some(SaveBlocked::ForeignVault)
+                if foreign.is_some_and(|kept| {
+                    self.primary_seen.is_some_and(|seen| seen.same_stat(&kept))
+                }) =>
+            {
+                tracing::warn!("replacing another vault's file with the restored vault");
+                self.save_blocked = None;
+            }
+            Some(blocked) => return Err(SyncError::SaveBlocked(blocked)),
+        }
+        let Backup { vault: backup, .. } = backup;
+        let current = self.unlocked.as_mut().ok_or(SyncError::Locked)?;
+        // The two vaults' local state tags derive from their keys: they differ exactly when
+        // the backup is under another key. The caller confined the backup to a regular file
+        // directly in this vault's own local backups folder, which is what lets core take it
+        // as `OtherKey` (security review 2026-12-02).
+        let other_key = current.local_state_tag() != backup.local_state_tag();
+        let source = if other_key {
+            RestoreSource::OtherKey
+        } else {
+            RestoreSource::SameKey
+        };
+        let now = wall_ms();
+        let report = current
+            .restore_content_from(&backup, source, now)
+            .map_err(restore_error)?;
+        // Zeroizes the backup's key and items.
+        drop(backup);
+        let clock_ahead = report.stamp.saturating_sub(now) > CLOCK_AHEAD_LIMIT;
+        if clock_ahead {
+            tracing::warn!(
+                ahead_ms = report.stamp.saturating_sub(now),
+                "restore stamped past this Mac's clock: an item carried a stamp from a clock that ran ahead"
+            );
+        }
+        self.dirty = true;
+        let saved = match self.save_with_lock_held() {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!(error = %e, "restored content could not be saved yet");
+                self.emit_error(e);
+                false
+            }
+        };
+        // Restored references may name blobs that cleanup quarantined (M-02); the save's
+        // cleanup pass does this too when it ran.
+        self.restore_quarantined_blobs();
+        tracing::info!(
+            ?report,
+            saved,
+            other_key,
+            clock_ahead,
+            "restored backup content as a change made now"
+        );
+        Ok(RestoreOutcome::Restamped {
+            report,
+            saved,
+            other_key,
+            clock_ahead,
+        })
+    }
+
+    /// The verbatim path: the backup's exact bytes replace the primary (bound to the file
+    /// read under `write_lock`) and become the session's vault.
+    fn restore_verbatim(
+        &mut self,
+        backup: Backup,
+        mode: Mode,
+        write_lock: PackageLock,
+    ) -> Result<RestoreOutcome, SyncError> {
+        run_before_primary_write();
+        let durable = self.write(&backup.bytes, mode)?;
+        drop(write_lock);
+        self.locked = backup.locked;
+        self.locked_fallback = None;
+        // An explicit restore replaces whatever is on disk (a newer-format file was refused),
+        // so earlier blocks and pending rewrites no longer apply.
+        self.save_blocked = None;
+        // The restored vault was opened with the password.
+        self.needs_password_unlock = false;
+        self.rewrite_on_unlock = false;
+        self.install(backup.vault);
+        if let Err(e) = durable {
+            // The restore took effect but is not known durable: the next save rewrites it.
+            self.dirty = true;
+            self.emit_error(e);
+        }
+        // Restoring from locked is an unlock: absorb conflicted copies queued meanwhile.
+        self.after_unlock();
+        // The restored references may name blobs that cleanup quarantined (M-02).
+        self.restore_quarantined_blobs();
+        tracing::info!(path = %self.path.display(), "replaced the vault file with a backup");
+        Ok(RestoreOutcome::Replaced)
+    }
+
+    /// A restore that began locked was refused after it unlocked the session: lock again,
+    /// writing nothing (review N1). Only state that exists solely in memory (an absorbed
+    /// conflicted copy whose save failed) is kept, as `lock` keeps it.
+    fn relock_after_refusal(&mut self) {
+        if self.dirty && !self.dirty_from_corrupt {
+            if let super::LockOutcome::Unpreserved(e) = self.lock() {
+                tracing::error!(error = %e, "could not keep unsaved state after a refused restore");
+            }
+        } else {
+            self.drop_session();
+        }
+    }
+}
+
+fn wall_ms() -> Millis {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// Core's refusals of `restore_content_from` as [`SyncError`]s (no secret text). Another
+/// vault cannot reach here (the vault id was checked first) and the source follows the key
+/// tags, so only the stamp exhaustion is expected.
+fn restore_error(e: VaultError) -> SyncError {
+    match e {
+        VaultError::RestoreRefused(RestoreRefusal::StampExhausted) => {
+            tracing::warn!("restore refused: an item already carries the greatest stamp");
+            SyncError::RestoreStampExhausted
+        }
+        VaultError::RestoreRefused(RestoreRefusal::OtherKey) => {
+            tracing::error!("restore refused: backup under another key passed as the same key");
+            SyncError::RestoreOtherKey
+        }
+        VaultError::RestoreRefused(RestoreRefusal::OtherVault) => {
+            tracing::error!("restore refused: backup of another vault reached the core call");
+            SyncError::Vault(e)
+        }
+        e => SyncError::Vault(e),
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BEFORE_RESTORE_LOCK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: run `f` once on this thread inside the next `restore_from`, after it decided
+/// between restamping and the verbatim replace and right before it takes the package lock
+/// (a file landing in that window).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn before_next_restore_lock_for_tests(f: impl FnOnce() + 'static) {
+    BEFORE_RESTORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_before_restore_lock() {
+    if let Some(f) = BEFORE_RESTORE_LOCK.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_before_restore_lock() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_refusals_map_to_clear_errors() {
+        let refused = |r| restore_error(VaultError::RestoreRefused(r));
+        assert!(matches!(
+            refused(RestoreRefusal::StampExhausted),
+            SyncError::RestoreStampExhausted
+        ));
+        assert!(matches!(
+            refused(RestoreRefusal::OtherKey),
+            SyncError::RestoreOtherKey
+        ));
+        assert!(matches!(
+            refused(RestoreRefusal::OtherVault),
+            SyncError::Vault(VaultError::RestoreRefused(RestoreRefusal::OtherVault))
+        ));
+        assert!(matches!(
+            restore_error(VaultError::WrongPassword),
+            SyncError::Vault(VaultError::WrongPassword)
+        ));
+    }
+}

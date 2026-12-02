@@ -16,8 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui::{Context, SharedString};
-use vault_core::{Item, SecretString};
-use vault_sync::{BackupInfo, Freshness, SaveBlocked, SyncError, SyncEvent, SyncedVault};
+use vault_core::{Item, RestoreRefusal, SecretString, VaultError};
+use vault_sync::{
+    BackupInfo, Freshness, RestoreOutcome, SaveBlocked, SyncError, SyncEvent, SyncedVault,
+};
 
 use super::local::{self, LocalSession};
 use super::{
@@ -121,6 +123,7 @@ pub fn sync_event_label(event: &SyncEvent) -> &'static str {
         SyncEvent::PrimaryMissing => "vault file missing",
         SyncEvent::CloudUnavailable => "cloud unavailable",
         SyncEvent::AttachmentsPruned(_) => "attachments pruned",
+        SyncEvent::AttachmentsChanged => "attachments changed",
         SyncEvent::BackupTaken(_) => "backup taken",
         SyncEvent::BackupDeleted(_) => "backup deleted",
         SyncEvent::SaveBlocked(_) => "save blocked",
@@ -659,6 +662,11 @@ impl AppState {
             SyncEvent::CloudUnavailable => self.sync.waiting_for_cloud = true,
             // Orphan blobs deleted after a save: nothing the user needs to see.
             SyncEvent::AttachmentsPruned(_) => {}
+            // A blob arrived, downloaded or went: no toast and no `vault_changed` (the
+            // vault did not change; an edit, the selection and scroll stay). Icon images
+            // rescan (rejected ids retried once); the rows' state tags and item windows
+            // redraw from the `notify` below.
+            SyncEvent::AttachmentsChanged => self.icon_blobs_changed(),
             SyncEvent::BackupTaken(path) => {
                 eprintln!("vault: backup taken: {}", path.display());
                 self.refresh_backups();
@@ -947,30 +955,52 @@ impl AppState {
             return;
         };
         let task_backup = backup.clone();
-        self.run_bg(
+        self.run_bg_cx(
             Busy::Restoring,
             cx,
             move || {
                 let result = vault.restore_from(&task_backup, &password);
                 (vault, result)
             },
-            move |this, (mut vault, result), outcome| match (outcome, result) {
+            move |this, (mut vault, result), outcome, cx| match (outcome, result) {
                 (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
                     let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     this.sync.restore = None;
-                    if let Err(e) = result {
-                        this.set_toast(Toast::window(format!(
-                            "Restore failed: {}",
-                            error_text(&e)
-                        )));
+                    match result {
+                        Err(e) => {
+                            this.set_toast(Toast::window(format!(
+                                "Restore failed: {}",
+                                error_text(&e)
+                            )));
+                        }
+                        // The next unlock needs the backup's password: say so here too.
+                        Ok(RestoreOutcome::Replaced) => {
+                            this.set_toast(Toast::window(RESTORE_REPLACED));
+                        }
+                        Ok(RestoreOutcome::Restamped { .. }) => {}
                     }
                     this.report_lock(None, &lock);
                 }
-                (Outcome::Fresh, Ok(())) => {
+                (Outcome::Fresh, Ok(restore)) => {
                     this.vault = Some(vault);
-                    this.restored(&backup);
+                    this.restored(&backup, restore, cx);
+                }
+                // vault-sync's typed refusal, or core's passed through as it is.
+                (
+                    Outcome::Fresh,
+                    Err(
+                        SyncError::RestoreStampExhausted
+                        | SyncError::Vault(VaultError::RestoreRefused(
+                            RestoreRefusal::StampExhausted,
+                        )),
+                    ),
+                ) => {
+                    this.vault = Some(vault);
+                    if let Some(r) = this.sync.restore.as_mut() {
+                        r.error = Some(RESTORE_EXHAUSTED.into());
+                    }
                 }
                 // L-05: a planted package entry refuses every restore until repaired. This
                 // Mac's own backups folder is not the package's: the prompt shows its error.
@@ -1081,34 +1111,76 @@ impl AppState {
         cx.notify();
     }
 
-    /// After a successful restore: the vault is unlocked and clean, everything derived
-    /// from it is stale.
-    fn restored(&mut self, backup: &Path) {
+    /// After a successful restore (owner decision 2026-12-02, "A1"). Either way the edit
+    /// buffer is gone (the guard discarded it before the restore started) and everything
+    /// derived from the vault is stale.
+    ///
+    /// - [`RestoreOutcome::Restamped`]: the backup's content is a change made now, under
+    ///   this session's password and key. Nothing went backwards, so no local-state claim
+    ///   and no freshness reset. Saved: booked like any save (the anchor moves forward) and,
+    ///   the file now being newer than the anchor, the stale-file flag goes. Not saved: the
+    ///   content is in memory and dirty, and vault-sync's queued save errors are applied at
+    ///   once, so the status line or strip shows what any failed save shows; the error's
+    ///   toast wins over [`RESTORE_NOT_SAVED`], which shows only when no error toasted.
+    ///   No trash sweep here: the before-write hook sweeps in the restore's save (and in
+    ///   the retry), and a restore leaves every trashed item at a fresh `deleted_at`.
+    /// - [`RestoreOutcome::Replaced`]: this Mac now uses the backup file as it was, with
+    ///   that backup's password and key: judged like an unlock, the anchor reset to it, then
+    ///   locked (the password may differ from the one this session was unlocked with).
+    fn restored(&mut self, backup: &Path, outcome: RestoreOutcome, cx: &mut Context<Self>) {
         let name = disk_name(backup);
         self.leave_edit_mode();
         self.discard_prompt = None;
         self.delete_confirm = None;
         self.generator_target = None;
-        self.sync = SyncUi {
-            last_saved: Some(SystemTime::now()),
-            ..SyncUi::default()
-        };
-        self.sync_status = SyncStatus::Idle;
-        // The restored file may carry another key (a backup from before a rotation, or a
-        // planted file this password opens): judged like an unlock, never re-claiming
-        // (L-39). Only the vault the entries belong to resets them.
-        let session = self.vault.as_ref().and_then(super::local_of);
-        self.claim_local(session, false);
-        // A restore is a deliberate rollback: the anchor becomes the restored file and the
-        // stale-file strip goes (L-37).
-        let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
-        self.reset_freshness(file);
-        self.vault_changed();
-        // A backup may hold trash past its 30 days: swept as after an unlock. That
-        // leaves the vault dirty, and the next tick's `needs_save` schedules the write.
-        self.expire_trash();
-        self.refresh_backups();
-        self.set_toast(Toast::window(format!("Restored from {name}")));
+        match outcome {
+            RestoreOutcome::Restamped { report, saved, .. } => {
+                self.sync.restore = None;
+                self.sync.busy_retried = false;
+                if saved {
+                    self.record_save(Ok(()));
+                    self.set_stale_flag(false);
+                }
+                self.vault_changed();
+                // A pre-restore snapshot row is new.
+                self.refresh_backups();
+                if saved {
+                    self.set_toast(Toast::window(restored_message(&name, report.trashed)));
+                } else {
+                    // A stale ordinary toast must not pass for the save error's.
+                    if !self.danger_toast_showing() {
+                        self.toast = None;
+                    }
+                    self.poll_sync(cx);
+                    if self.toast.is_none() {
+                        self.set_toast(Toast::window(format!(
+                            "Restored from {name}. {RESTORE_NOT_SAVED}"
+                        )));
+                    }
+                }
+            }
+            RestoreOutcome::Replaced => {
+                self.sync = SyncUi {
+                    last_saved: Some(SystemTime::now()),
+                    ..SyncUi::default()
+                };
+                self.sync_status = SyncStatus::Idle;
+                // The restored file may carry another key (a backup from before a rotation,
+                // or a planted file this password opens): judged like an unlock, never
+                // re-claiming (L-39). Only the vault the entries belong to resets them.
+                let session = self.vault.as_ref().and_then(super::local_of);
+                self.claim_local(session, false);
+                // The file went back to the backup: the anchor becomes the restored file
+                // and the stale-file strip goes (L-37).
+                let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
+                self.reset_freshness(file);
+                self.vault_changed();
+                self.expire_trash();
+                self.refresh_backups();
+                self.lock(cx);
+                self.set_toast(Toast::window(RESTORE_REPLACED));
+            }
+        }
     }
 }
 
@@ -1275,6 +1347,36 @@ pub const NOTHING_TO_REPAIR: &str = "Nothing to repair.";
 
 /// Toast when a restore is refused until the package is repaired (L-05).
 pub const REPAIR_FIRST: &str = "Repair the vault package first.";
+
+/// The restore confirm in Settings (and so for the backup viewer's Replace, which opens it).
+/// Owner decision 2026-12-02 ("A1"): a restore is a change made now and wins on every Mac.
+pub const RESTORE_CONFIRM: &str = "Replace the current vault with this backup? Every Mac that \
+     syncs this vault goes back to it too. Items not in the backup move to Recently Deleted. \
+     The current vault is backed up first.";
+
+/// Appended to "Restored from <name>." when the restore's save failed.
+pub const RESTORE_NOT_SAVED: &str = "Not saved yet.";
+
+/// Toast for [`RestoreOutcome::Replaced`]: the vault locks right after it.
+pub const RESTORE_REPLACED: &str = "This Mac now uses the backup file as it was. Its password \
+     is the one that backup was saved with.";
+
+/// The restore prompt's error for [`SyncError::RestoreStampExhausted`].
+pub const RESTORE_EXHAUSTED: &str =
+    "This backup cannot be restored over the current vault. Open it and copy items across instead.";
+
+/// Toast for a saved [`RestoreOutcome::Restamped`]: "Restored from <name>", then how many
+/// items live before the restore went to Recently Deleted (absent from the backup or only
+/// in its trash), when any did.
+fn restored_message(name: &str, trashed: usize) -> String {
+    match trashed {
+        0 => format!("Restored from {name}"),
+        1 => format!("Restored from {name}. 1 item not in the backup moved to Recently Deleted."),
+        n => {
+            format!("Restored from {name}. {n} items not in the backup moved to Recently Deleted.")
+        }
+    }
+}
 
 /// Status line and toast text for a refused save (03 §3).
 fn save_blocked_message(blocked: &SaveBlocked) -> &'static str {
@@ -2162,7 +2264,7 @@ mod tests {
                 )
             );
             assert!(!message.chars().any(unsafe_char), "{message:?}");
-            s.restored(&path);
+            s.restored(&path, restamped(0, true), cx);
             let message = s.toast.as_ref().unwrap().message.to_string();
             assert_eq!(message, format!("Restored from {clean}"));
         });
@@ -2170,6 +2272,204 @@ mod tests {
         let long = dir.path().join("y".repeat(200));
         assert_eq!(disk_name(&long), format!("{}…", "y".repeat(DISK_NAME_MAX)));
         assert_eq!(disk_name(Path::new("/")), "unnamed");
+    }
+
+    /// A [`RestoreOutcome::Restamped`] with `trashed` items moved to the trash.
+    fn restamped(trashed: usize, saved: bool) -> RestoreOutcome {
+        RestoreOutcome::Restamped {
+            report: vault_core::RestoreReport {
+                trashed,
+                ..Default::default()
+            },
+            saved,
+            other_key: false,
+            clock_ahead: false,
+        }
+    }
+
+    #[test]
+    fn restore_texts_are_the_approved_ones() {
+        assert_eq!(
+            RESTORE_CONFIRM,
+            "Replace the current vault with this backup? Every Mac that syncs this vault goes \
+             back to it too. Items not in the backup move to Recently Deleted. The current \
+             vault is backed up first."
+        );
+        assert_eq!(
+            RESTORE_REPLACED,
+            "This Mac now uses the backup file as it was. Its password is the one that backup \
+             was saved with."
+        );
+        assert_eq!(
+            RESTORE_EXHAUSTED,
+            "This backup cannot be restored over the current vault. Open it and copy items \
+             across instead."
+        );
+        assert_eq!(restored_message("b.bin", 0), "Restored from b.bin");
+        assert_eq!(
+            restored_message("b.bin", 1),
+            "Restored from b.bin. 1 item not in the backup moved to Recently Deleted."
+        );
+        assert_eq!(
+            restored_message("b.bin", 2),
+            "Restored from b.bin. 2 items not in the backup moved to Recently Deleted."
+        );
+    }
+
+    /// Sets this vault's stale-file flag and returns its freshness anchor.
+    fn flag_stale(s: &mut AppState) -> Option<FreshnessSeen> {
+        s.set_stale_flag(true);
+        assert!(s.stale_strip());
+        let id = s.vault_id.unwrap();
+        local::owned(&s.settings.freshness_seen, id, s.local_tag()).copied()
+    }
+
+    /// Owner decision 2026-12-02 ("A1"): only `Replaced` (the file went back to the backup
+    /// as it was) resets the anchor and locks; `Restamped` keeps the session and never
+    /// lowers the anchor. A saved restamp clears the stale-file flag (the file is newer now);
+    /// an unsaved one keeps it, is not booked as saved and says "Not saved yet." unless a
+    /// save error toasted, which wins (the status line keeps the error either way).
+    #[gpui::test]
+    fn restore_outcomes_do_only_their_own_bookkeeping(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let path = dir.path().join("t-x.vault.bin");
+        state.update(cx, |s, cx| {
+            let anchor = flag_stale(s);
+            let saved_at = s.sync.last_saved;
+            s.toast = Some(Toast::window("an older toast"));
+            s.restored(&path, restamped(0, false), cx);
+            assert!(!s.locked && s.stale_strip(), "unsaved keeps the flag");
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Restored from t-x.vault.bin. Not saved yet."
+            );
+            assert_eq!(s.sync.last_saved, saved_at, "not booked as saved");
+            let id = s.vault_id.unwrap();
+            let now = local::owned(&s.settings.freshness_seen, id, s.local_tag()).copied();
+            assert_eq!(now, anchor, "anchor untouched");
+
+            // The save error vault-sync queued wins the toast; the status line keeps it.
+            let (tx, rx) = crossbeam_channel::unbounded();
+            s.sync_events = Some(rx);
+            tx.send(SyncEvent::Error("disk full".into())).unwrap();
+            s.restored(&path, restamped(1, false), cx);
+            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), "disk full");
+            assert!(matches!(&s.sync_status, SyncStatus::Error(e) if e.as_ref() == "disk full"));
+
+            s.restored(&path, restamped(3, true), cx);
+            assert!(
+                !s.locked && !s.stale_strip(),
+                "saved restamp clears the flag"
+            );
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Restored from t-x.vault.bin. 3 items not in the backup moved to Recently \
+                 Deleted."
+            );
+            let raised = local::owned(&s.settings.freshness_seen, id, s.local_tag()).copied();
+            let floor = anchor.map_or(0, |a| a.max_item_modified_at);
+            assert!(
+                raised.is_some_and(|r| r.max_item_modified_at >= floor),
+                "not lowered"
+            );
+
+            flag_stale(s);
+            s.restored(&path, RestoreOutcome::Replaced, cx);
+            assert!(s.locked, "replaced locks");
+            assert!(
+                s.settings.stale_vaults.is_empty(),
+                "replaced clears the flag"
+            );
+            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), RESTORE_REPLACED);
+        });
+    }
+
+    /// A restamped restore: the item added since the backup moves to Recently Deleted, the
+    /// selection leaves it, the edit is gone, counts and the backups list are current, the
+    /// session stays unlocked and the toast counts the trashed item.
+    #[gpui::test]
+    fn restamped_restore_shows_the_restored_state(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, id) = two_devices(dir.path(), cx);
+        let backup = state.update(cx, |s, cx| {
+            s.backup_now(cx);
+            s.sync.backups[0].path.clone()
+        });
+        let added = state.update(cx, |s, cx| {
+            let device = s.vault.as_ref().unwrap().device_id();
+            let added = s
+                .vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| v.insert(Item::new("Added later", device, 20), 20))
+                .unwrap();
+            s.vault_changed();
+            s.save_now(cx);
+            s.select(added, cx);
+            assert_eq!(s.counts.deleted, 0);
+            // An open edit without changes passes the guard and is left.
+            s.begin_edit(cx);
+            assert!(s.is_editing());
+            added
+        });
+        let rows = state.read_with(cx, |s, _| s.sync.backups.len());
+        state.update(cx, |s, cx| {
+            s.request_restore(backup, cx);
+            s.confirm_restore(cx);
+            s.restore_backup(secret(PW), cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked);
+            assert!(!s.is_editing(), "edit buffer discarded");
+            assert!(s.sync.restore.is_none());
+            let vault = s.unlocked_vault().unwrap();
+            assert!(vault.get(added).is_some_and(Item::is_deleted));
+            assert!(vault.get(id).is_some_and(|i| !i.is_deleted()));
+            assert_ne!(s.selection, Some(added), "trashed item not selected");
+            assert!(!s.listing.items.contains(&added));
+            assert_eq!(s.counts.deleted, 1, "trash count");
+            assert!(s.sync.backups.len() > rows, "pre-restore backup listed");
+            assert!(!s.vault.as_ref().unwrap().is_dirty(), "saved");
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(
+                toast.ends_with(". 1 item not in the backup moved to Recently Deleted."),
+                "{toast}"
+            );
+        });
+    }
+
+    /// An item already at the greatest stamp: no restore stamp can beat it, and the prompt
+    /// says so.
+    #[gpui::test]
+    fn exhausted_restore_stamp_is_explained_in_the_prompt(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, id) = two_devices(dir.path(), cx);
+        let backup = state.update(cx, |s, cx| {
+            s.backup_now(cx);
+            s.sync.backups[0].path.clone()
+        });
+        state.update(cx, |s, cx| {
+            // The backup holds this item live.
+            s.vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| v.delete(id, u64::MAX))
+                .unwrap()
+                .unwrap();
+            s.vault_changed();
+            s.save_now(cx);
+            s.request_restore(backup, cx);
+            s.confirm_restore(cx);
+            s.restore_backup(secret(PW), cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked);
+            let r = s.sync.restore.as_ref().expect("prompt stays up");
+            assert_eq!(r.error.as_deref(), Some(RESTORE_EXHAUSTED));
+        });
     }
 
     #[gpui::test]
@@ -2332,19 +2632,13 @@ mod tests {
                     .starts_with("Restored from ")
             );
         });
-        state.update(cx, |s, cx| {
-            // The expired tombstone came back with the backup and was swept at once;
-            // the tick schedules the save that writes the stripped vault.
+        state.read_with(cx, |s, _| {
+            // Core restarts the trash window of everything a restore leaves in the trash
+            // (`restore_content_from`, "The trash after a restore"): the item the backup
+            // held deleted is in Recently Deleted again, and the restore is saved.
             let restored = s.unlocked_vault().unwrap();
             assert!(restored.get(expired).is_some_and(Item::is_deleted));
-            assert!(
-                restored.deleted_items().all(|i| i.id != expired),
-                "expired content kept after restore"
-            );
-            assert!(s.vault.as_ref().unwrap().is_dirty());
-            s.autosave_pending = false;
-            s.poll_sync(cx);
-            assert!(s.autosave_pending, "the sweep's write is scheduled");
+            assert!(!s.vault.as_ref().unwrap().is_dirty());
         });
     }
 

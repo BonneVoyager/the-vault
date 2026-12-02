@@ -1538,9 +1538,11 @@ fn merge_flags_only_a_file_that_brought_nothing_in(cx: &mut TestAppContext) {
     });
 }
 
-/// A restore is a deliberate rollback: the anchor becomes the restored file.
+/// A restore is a change made now (owner decision 2026-12-02, "A1"): the restamped save
+/// raises the anchor like any save, nothing lowers it, and the stale-file flag goes (the
+/// file just written is newer than the anchor).
 #[gpui::test]
-fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
+fn restore_moves_the_freshness_anchor_forward(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let path = create(dir.path()).path().to_owned();
     let state = new_state(cx);
@@ -1554,7 +1556,7 @@ fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
     let before = anchor(&state, cx);
     assert_eq!(before.item_count, 2);
     state.update(cx, |s, cx| {
-        // L-37: a restore clears a stale-file flag.
+        // L-37's flag: the restore's save writes a file newer than the anchor.
         let (id, tag) = (s.vault_id.unwrap(), s.local_session().unwrap());
         s.settings
             .stale_vaults
@@ -1567,19 +1569,15 @@ fn restore_resets_the_freshness_anchor(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let after = anchor(&state, cx);
     state.read_with(cx, |s, _| {
+        assert!(!s.locked, "a restamped restore does not lock");
         assert_eq!(s.item_count(), 0, "{:?}", s.toast);
         let file = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
         assert_eq!(after, FreshnessSeen::of(&file));
     });
-    assert_eq!(after.item_count, 0);
-    assert!(after.max_item_modified_at < before.max_item_modified_at);
+    assert!(after.max_item_modified_at > before.max_item_modified_at);
     state.read_with(cx, |s, _| {
         assert!(!s.stale_strip() && s.settings.stale_vaults.is_empty())
     });
-    // And the next unlock of the restored file does not flag it.
-    state.update(cx, |s, cx| s.lock(cx));
-    fixture_unlock(&state, PW, cx);
-    state.read_with(cx, |s, _| assert!(!s.stale_strip()));
 }
 
 // L-36: free error text is cleaned, cut to final path components and capped.

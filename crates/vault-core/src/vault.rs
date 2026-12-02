@@ -67,6 +67,8 @@ use crate::kdf::KdfParams;
 
 pub mod merge;
 pub use merge::MergeReport;
+mod restore;
+pub use restore::{RestoreReport, RestoreSource};
 
 /// Maximum number of `history` entries kept per item (01 §4, 02 "set_field").
 pub const HISTORY_CAP: usize = 10;

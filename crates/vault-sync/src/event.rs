@@ -114,6 +114,18 @@ pub enum SyncEvent {
     /// [`crate::MAX_VAULT_FILE_SIZE`]) is [`SyncEvent::Error`]. The path is as received from the
     /// filesystem (not sanitised).
     UnreadableConflict(PathBuf),
+    /// Attachment blobs in this package's `attachments/` may have changed state: a file named
+    /// like one of our blobs (`<32 lowercase hex>.bin` directly in `attachments/`, not in
+    /// `orphaned/`, not a tmp file) was created, renamed into or out of place, modified
+    /// (a provider materialising a placeholder) or removed, or a quarantined blob was moved
+    /// back (03 §1.1). Re-query [`crate::SyncedVault::attachment_state`] for what is shown
+    /// (custom icons, attachment rows). Nothing was merged or saved; no file is named.
+    /// Coalesced: at most one per `poll`, however many blobs changed, and it also comes when
+    /// the watcher may have lost events. Only while unlocked (an unlock re-reads everything
+    /// anyway); changes seen while locked are dropped. Blobs this process wrote itself
+    /// (`add_attachment`, conflict blob copies, key rotation) are not told apart: they cause
+    /// the event too.
+    AttachmentsChanged,
 }
 
 /// Plaintext freshness facts of a vault file, readable without unlocking: the newest item

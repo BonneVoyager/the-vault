@@ -52,7 +52,8 @@ pub(crate) enum SiblingReport {
 impl SyncedVault {
     /// Start watching the vault package's parent directory recursively, debounced by
     /// [`crate::DEBOUNCE`] (03 §1, §3): `vault.bin` and sibling `*.vault` packages count;
-    /// `attachments/`, `backups/` and everything else is ignored. Existing `*.vault` siblings are queued once, so
+    /// a blob in `attachments/` only yields [`SyncEvent::AttachmentsChanged`];
+    /// `backups/` and everything else is ignored. Existing `*.vault` siblings are queued once, so
     /// conflicted packages created while the app was not running are picked up by the first
     /// [`poll`]. A no-op if already watching. Nothing is processed until [`poll`] is called.
     ///
@@ -91,7 +92,8 @@ impl SyncedVault {
     /// [`CANDIDATES_PER_POLL`] candidate conflicted packages (03 §6); further candidates stay
     /// queued for the next call, so one call never holds the caller's thread for long.
     /// Outcomes are reported as [`SyncEvent`]s, never as errors. Returns the amount of work
-    /// done (signals drained plus candidates processed; 0 when idle or not watching). Call it
+    /// done (signals drained plus candidates processed; 0 when idle or not watching; a blob
+    /// event alone counts 0 although it emits [`SyncEvent::AttachmentsChanged`]). Call it
     /// from the app's tick.
     ///
     /// Bounds (review finding [11]): the watcher's channel holds [`SIGNAL_CAPACITY`] signals;
@@ -128,6 +130,10 @@ impl SyncedVault {
             primary = true;
             watcher.queue.request_scan();
         }
+        // Never a merge or a save: blobs are immutable and not part of `vault.bin`. Not
+        // counted in the return value either: callers treat work done as "the vault file was
+        // re-read" (the app clears its waiting-for-cloud state on it).
+        let blobs = watcher.attachments.swap(false, Ordering::AcqRel);
         watcher.scan_if_due();
         let batch: Vec<PathBuf> = std::iter::from_fn(|| watcher.queue.pop())
             .take(CANDIDATES_PER_POLL)
@@ -149,6 +155,9 @@ impl SyncedVault {
                 self.emit_error(e);
             }
         }
+        if blobs {
+            self.note_attachments_changed();
+        }
         let processed = batch.len();
         for path in batch {
             self.on_candidate_conflict(&path);
@@ -161,6 +170,16 @@ impl SyncedVault {
     #[doc(hidden)]
     pub fn pending_candidates_for_tests(&self) -> usize {
         self.watcher.as_ref().map_or(0, |w| w.queue.len())
+    }
+
+    /// Tests only: what the watcher thread does for an event on one of our blobs (sets the
+    /// flag the next `poll` turns into one [`SyncEvent::AttachmentsChanged`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn simulate_blob_event_for_tests(&mut self) {
+        if let Some(w) = &self.watcher {
+            w.attachments.store(true, Ordering::Release);
+        }
     }
 
     /// Tests only: lose every queued signal and candidate, as if the channel had been full

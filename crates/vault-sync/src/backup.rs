@@ -427,6 +427,19 @@ impl Checks {
     /// (header check passed) for as long as it keeps its current stamp, even if its header is
     /// longer than [`MAX_HEADER_LEN`]; a [`BackupKind::Snapshot`] also becomes the newest own
     /// snapshot for the hourly rule. A file that cannot be stat'ed is not recorded.
+    /// A file we wrote that holds another vault's bytes (a foreign primary kept before a
+    /// restore replaced it): never listed as validated, whatever `wrote` recorded.
+    pub(crate) fn distrust(&mut self, path: &Path) {
+        if let Some(stamp) = FileStamp::of(path) {
+            let seen = Seen {
+                stamp,
+                verdict: Verdict::Unknown,
+                fresh: Fresh::Unread,
+            };
+            self.seen.insert(path.to_owned(), seen);
+        }
+    }
+
     pub(crate) fn wrote(&mut self, path: &Path, taken_at: SystemTime, kind: BackupKind) {
         let Some(stamp) = FileStamp::of(path) else {
             return;
