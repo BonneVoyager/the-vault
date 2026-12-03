@@ -252,6 +252,11 @@ mod tests {
                 Tagged::new(owner(3, 1), StaleMark {}),
             )]
             .into(),
+            password_changed: [(
+                vault_core::Uuid::new_v4(),
+                Tagged::new(owner(4, 2), crate::state::PasswordChangedMark {}),
+            )]
+            .into(),
             plain_temp_dirs: vec![PathBuf::from("/Users/a/Downloads"), PathBuf::from("/tmp")],
         };
         save_settings_to(dir.path(), &settings);

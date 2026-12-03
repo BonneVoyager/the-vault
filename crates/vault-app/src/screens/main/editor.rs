@@ -1680,11 +1680,12 @@ impl Render for Editor {
                 .copied()
                 .filter(|h| !buffer.removed_history.contains(&h.replaced_at))
                 .collect();
-            // Pending removals of this row's entries.
-            let removed = buffer
-                .removed_history
+            // Pending removals of this row's entries, counted as entries: removal is per
+            // stamp in core and in the format (`removed_history` holds stamps), so every
+            // entry sharing a trashed entry's stamp goes with it and is counted.
+            let removed = owned
                 .iter()
-                .filter(|t| owned.iter().any(|h| h.replaced_at == **t))
+                .filter(|h| buffer.removed_history.contains(&h.replaced_at))
                 .count();
             kinds.push(Child::History(row.key));
             rows.push(history_disclosure(

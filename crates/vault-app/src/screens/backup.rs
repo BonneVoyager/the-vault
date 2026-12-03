@@ -38,7 +38,9 @@ use super::main::sidebar::{SidebarColumn, sidebar_column};
 use super::main::{LIST, SIDEBAR, fit_widths};
 use crate::actions::{CopyUsername, FocusDetail, LIST_CONTEXT, NextItem, PrevItem, Search};
 use crate::listing::{self, Counts, Listing, Row};
-use crate::state::{AppState, COPIED_TTL, CopyTarget, Filter, Sort, disk_name, parse_totp};
+use crate::state::{
+    AppState, COPIED_TTL, CopyTarget, Filter, HistoryKey, Sort, disk_name, parse_totp,
+};
 use crate::ui::Clickable as _;
 use crate::{audit, text, theme, ui};
 
@@ -78,6 +80,9 @@ pub struct BackupWindow {
     selection: Option<Uuid>,
     /// Field ids of the selected item whose values are revealed.
     revealed: HashSet<Uuid>,
+    /// History entries revealed by their own toggle (cleared with `revealed` and when
+    /// the disclosure closes).
+    revealed_history: HashSet<HistoryKey>,
     history_open: bool,
     /// Why the backup could not be opened, other than a wrong password (unreadable,
     /// refused, newer format): shown as text under the field.
@@ -273,6 +278,7 @@ impl BackupWindow {
             sort_focus: cx.focus_handle(),
             selection: None,
             revealed: HashSet::new(),
+            revealed_history: HashSet::new(),
             history_open: false,
             error: None,
             failures: 0,
@@ -342,6 +348,7 @@ impl BackupWindow {
         self.list_state.reset(0);
         self.selection = None;
         self.revealed.clear();
+        self.revealed_history.clear();
         self.option_reveal = false;
     }
 
@@ -435,6 +442,7 @@ impl BackupWindow {
         {
             self.selection = self.listing.items.first().copied();
             self.revealed.clear();
+            self.revealed_history.clear();
             self.history_open = false;
             self.option_reveal = false;
         }
@@ -447,6 +455,7 @@ impl BackupWindow {
         if self.selection != Some(id) {
             self.selection = Some(id);
             self.revealed.clear();
+            self.revealed_history.clear();
             self.history_open = false;
             self.option_reveal = false;
         }
@@ -470,21 +479,21 @@ impl BackupWindow {
                 }
                 cx.notify();
             }
+            DetailAction::RevealHistory(key) => {
+                if !self.revealed_history.remove(&key) {
+                    self.revealed_history.insert(key);
+                }
+                cx.notify();
+            }
             DetailAction::ToggleHistory => {
                 self.history_open = !self.history_open;
+                if !self.history_open {
+                    self.revealed_history.clear();
+                }
                 cx.notify();
             }
             DetailAction::Copy(target) => self.copy(target, cx),
-            DetailAction::CopyHistory(stamp, field) => {
-                let ix = self.selected_item(cx).and_then(|item| {
-                    item.history
-                        .iter()
-                        .position(|h| h.replaced_at == stamp && h.field_id == field)
-                });
-                if let Some(ix) = ix {
-                    self.copy(CopyTarget::History(ix), cx);
-                }
-            }
+            DetailAction::CopyHistory(key) => self.copy(CopyTarget::History(key), cx),
             DetailAction::OpenUrl(ix) => {
                 let url = self
                     .selected_item(cx)
@@ -519,7 +528,7 @@ impl BackupWindow {
                 FieldKind::Section => None,
                 _ => Some(field.value.clone()),
             }),
-            CopyTarget::History(ix) => item.history.get(ix).map(|h| h.value.clone()),
+            CopyTarget::History(key) => key.find(&item.history).map(|h| h.value.clone()),
             // ⌘C in the list, as in the main window.
             CopyTarget::Username => listing::username_field(item).map(|f| f.value.clone()),
             _ => None,
@@ -916,6 +925,7 @@ impl BackupWindow {
             Some(item) => ReadDetail {
                 state: &self.state,
                 revealed: &self.revealed,
+                revealed_history: &self.revealed_history,
                 history_open: self.history_open,
                 actions,
                 standalone: true,
@@ -1929,6 +1939,37 @@ mod tests {
         });
     }
 
+    /// The viewer reveals like the main detail (05 §2.3), so its history entries take the
+    /// same eye: masked by default, one entry per toggle, cleared on another selection and
+    /// when the disclosure closes.
+    #[gpui::test]
+    fn history_entries_reveal_in_the_backup_viewer(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, view, mut vcx, rich, other) = rich(dir.path(), cx);
+        view.update(&mut vcx, |w, cx| w.act(DetailAction::ToggleHistory, cx));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("history-masked 0").is_some(), "masked");
+        let eye = bounds("history-reveal 0", &mut vcx).center();
+        vcx.simulate_click(eye, gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("history-plain 0").is_some(), "revealed");
+        view.update(&mut vcx, |w, cx| {
+            w.act(DetailAction::ToggleHistory, cx);
+            assert!(w.revealed_history.is_empty(), "closing masks");
+            w.act(DetailAction::ToggleHistory, cx);
+            let key = w.selected_item(cx).map(|item| HistoryKey {
+                replaced_at: item.history[0].replaced_at,
+                field_id: item.history[0].field_id,
+                nth: 0,
+                len: item.history[0].value.expose_secret().len(),
+            });
+            w.act(DetailAction::RevealHistory(key.unwrap()), cx);
+            w.select(other, cx);
+            w.select(rich, cx);
+            assert!(w.revealed_history.is_empty(), "another item masks");
+        });
+    }
+
     /// Mouse-driven: a row click selects, the shared Reveal button reveals.
     #[gpui::test]
     fn clicks_select_rows_and_reveal(cx: &mut TestAppContext) {
@@ -2033,9 +2074,15 @@ mod tests {
         });
         board.set("x");
         view.update(&mut vcx, |w, cx| {
-            w.act(DetailAction::CopyHistory(5, Some(pw)), cx);
+            let key = |replaced_at| HistoryKey {
+                replaced_at,
+                field_id: Some(pw),
+                nth: 0,
+                len: "Old-passphrase-42".len(),
+            };
+            w.act(DetailAction::CopyHistory(key(5)), cx);
             // No such entry: nothing copied.
-            w.act(DetailAction::CopyHistory(6, Some(pw)), cx);
+            w.act(DetailAction::CopyHistory(key(6)), cx);
         });
         assert_eq!(board.contents().as_deref(), Some("Old-passphrase-42"));
 

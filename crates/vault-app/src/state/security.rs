@@ -176,6 +176,18 @@ impl AppState {
     /// say more than "wrong password" ([`KDF_CHANGED`], [`FILE_CHANGED_SINCE_VERIFIED`]);
     /// a plain wrong password is the shake alone (05 §2.2, no inline error).
     pub fn unlock_status(&self) -> Option<SharedString> {
+        self.unlock_error_status()
+    }
+
+    /// The unlock card's notice above [`Self::unlock_status`]: the session was locked for a
+    /// password change on another Mac. A failed attempt keeps it (its own status, if any,
+    /// shows under it).
+    pub fn unlock_notice(&self) -> Option<&'static str> {
+        self.password_unlock_required()
+            .then_some(super::sync::PASSWORD_CHANGED_ELSEWHERE)
+    }
+
+    fn unlock_error_status(&self) -> Option<SharedString> {
         self.error
             .clone()
             .filter(|e| *e == KDF_CHANGED || *e == FILE_CHANGED_SINCE_VERIFIED)
@@ -735,5 +747,112 @@ mod tests {
             assert!(toast.danger, "{}", toast.message);
             assert!(toast.message.starts_with(super::super::LOCK_LOST));
         });
+    }
+
+    /// Ticks the app (watcher poll + events) until `done` holds; false after 20 s.
+    fn wait_for(
+        state: &Entity<AppState>,
+        cx: &mut TestAppContext,
+        done: impl Fn(&AppState) -> bool,
+    ) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(20) {
+            state.update(cx, |s, cx| s.tick(0.0, cx));
+            cx.run_until_parked();
+            if state.read_with(cx, |s, _| done(s)) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    /// Another Mac on the same package, unlocked with `pw`, adds an item titled `title`.
+    fn other_mac_adds(path: &Path, pw: &str, title: &str) {
+        let mut other = SyncedVault::open(path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        other.unlock(&secret(pw)).unwrap();
+        let device = other.device_id();
+        other
+            .edit(|v| v.insert(Item::new(title, device, crate::text::now_millis()), 1))
+            .unwrap();
+        other.save().unwrap();
+    }
+
+    fn shows(state: &Entity<AppState>, title: &'static str, cx: &mut TestAppContext) -> bool {
+        wait_for(state, cx, move |s| {
+            s.unlocked_vault()
+                .is_some_and(|v| v.items().any(|i| i.title == title))
+                && s.listing.items.len() == 3
+        })
+    }
+
+    /// Owner report 2026-12-04, part B: after "Change Password" on this Mac, an edit made
+    /// on another Mac afterwards must arrive while this Mac stays unlocked.
+    #[gpui::test]
+    fn edits_from_another_mac_arrive_after_a_password_change(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, path) = setup(dir.path(), cx);
+        // A wrong current password first (one of the task's exits).
+        state.update(cx, |s, cx| {
+            s.change_master_password(secret("wrong"), secret("new pw"), secret("new pw"), cx)
+        });
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            s.change_master_password(secret(PW), secret("new pw"), secret("new pw"), cx)
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(s.busy.is_none() && s.vault.is_some() && !s.locked);
+        });
+        other_mac_adds(&path, "new pw", "From B");
+        assert!(shows(&state, "From B", cx), "B's item never arrived");
+    }
+
+    /// The same with "Also replace the vault key" ticked (one operation, L-29).
+    #[gpui::test]
+    fn edits_from_another_mac_arrive_after_a_password_and_key_change(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, path) = setup(dir.path(), cx);
+        state.update(cx, |s, cx| {
+            s.security.replace_key = true;
+            s.change_master_password(secret(PW), secret("new pw"), secret("new pw"), cx)
+        });
+        cx.run_until_parked();
+        assert!(wait_for(&state, cx, |s| s.busy.is_none()));
+        state.read_with(cx, |s, _| assert!(s.vault.is_some() && !s.locked));
+        other_mac_adds(&path, "new pw", "From B");
+        assert!(shows(&state, "From B", cx), "B's item never arrived");
+    }
+
+    /// The owner's order: B was unlocked before the change, adopts A's new header through
+    /// its watcher, then edits.
+    #[gpui::test]
+    fn edits_from_a_mac_unlocked_before_the_change_arrive(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, path) = setup(dir.path(), cx);
+        let mut b = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        b.unlock(&secret(PW)).unwrap();
+        let events = b.subscribe();
+        b.start_watching().unwrap();
+        state.update(cx, |s, cx| {
+            s.change_master_password(secret(PW), secret("new pw"), secret("new pw"), cx)
+        });
+        cx.run_until_parked();
+        // B's watcher adopts A's header (a Merged, then PasswordChangedElsewhere).
+        let start = std::time::Instant::now();
+        let mut adopted = false;
+        while !adopted && start.elapsed() < std::time::Duration::from_secs(20) {
+            b.poll();
+            adopted |= events
+                .try_iter()
+                .any(|e| matches!(e, vault_sync::SyncEvent::PasswordChangedElsewhere));
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(adopted, "B adopted A's header");
+        let device = b.device_id();
+        b.edit(|v| v.insert(Item::new("From B", device, crate::text::now_millis()), 1))
+            .unwrap();
+        b.save().unwrap();
+        assert!(shows(&state, "From B", cx), "B's item never arrived");
     }
 }

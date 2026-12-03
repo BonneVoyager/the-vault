@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use gpui::Context;
 use vault_core::totp::Totp;
-use vault_core::{ExposeSecret, Field, FieldKind, Item, SecretString, UnlockedVault, Uuid};
+use vault_core::{
+    ExposeSecret, Field, FieldKind, HistoryEntry, Item, SecretString, UnlockedVault, Uuid,
+};
 use vault_sync::SyncedVault;
 
 use super::edit::edit_result;
@@ -36,8 +38,60 @@ pub enum CopyTarget {
     /// The field with this id (01 §4: names are not unique); a TOTP field copies its
     /// current code, a section copies nothing.
     Field(Uuid),
-    /// `item.history[i]`.
-    History(usize),
+    /// The history entry `key` names.
+    History(HistoryKey),
+}
+
+/// One password-history entry of an item, by `(replaced_at, field_id)` and its rank
+/// among the entries sharing both. Stamp and field alone are not unique: a 1PUX import
+/// stamps by the whole second (no time at all is 0) and a merge unions same-stamp values
+/// (01 §4 union key `(value, replaced_at)`), so the first match is not always the entry
+/// shown. Entries of one key all sit in one disclosure, in `item.history` order.
+///
+/// `len` (the value's length in bytes, no hash) guards a merge landing between render and
+/// click: if it inserts an earlier entry of the same stamp and field, `nth` names another
+/// entry, whose length most likely differs, and the key then names nothing (no copy, no
+/// reveal) rather than the wrong entry. `Debug` leaves the length out.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HistoryKey {
+    pub replaced_at: u64,
+    pub field_id: Option<Uuid>,
+    pub nth: usize,
+    pub len: usize,
+}
+
+impl std::fmt::Debug for HistoryKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HistoryKey")
+            .field("replaced_at", &self.replaced_at)
+            .field("field_id", &self.field_id)
+            .field("nth", &self.nth)
+            .finish_non_exhaustive()
+    }
+}
+
+impl HistoryKey {
+    /// The key of `entries[i]`, ranked among the earlier entries of `entries` (the whole
+    /// history, or one disclosure's entries in history order).
+    pub fn of(entries: &[&HistoryEntry], i: usize) -> Option<Self> {
+        let h = entries.get(i)?;
+        let same = |e: &&&HistoryEntry| e.replaced_at == h.replaced_at && e.field_id == h.field_id;
+        Some(Self {
+            replaced_at: h.replaced_at,
+            field_id: h.field_id,
+            nth: entries[..i].iter().filter(same).count(),
+            len: h.value.expose_secret().len(),
+        })
+    }
+
+    /// The entry this key names in `history`, if it is still there.
+    pub fn find(self, history: &[HistoryEntry]) -> Option<&HistoryEntry> {
+        history
+            .iter()
+            .filter(|h| h.replaced_at == self.replaced_at && h.field_id == self.field_id)
+            .nth(self.nth)
+            .filter(|h| h.value.expose_secret().len() == self.len)
+    }
 }
 
 /// Parses a TOTP field value: an `otpauth://` URI, or a bare base32 secret.
@@ -63,6 +117,7 @@ impl AppState {
         self.selection = None;
         self.leave_edit_mode();
         self.revealed.clear();
+        self.revealed_history.clear();
         self.option_reveal = false;
         self.history_open = false;
         self.query.clear();
@@ -150,6 +205,7 @@ impl AppState {
         if self.selection != id {
             self.selection = id;
             self.revealed.clear();
+            self.revealed_history.clear();
             self.option_reveal = false;
             self.history_open = false;
             self.delete_confirm = None;
@@ -280,7 +336,7 @@ impl AppState {
                 }),
                 "value",
             ),
-            CopyTarget::History(i) => (item.history.get(i).map(|h| h.value.clone()), "value"),
+            CopyTarget::History(key) => (key.find(&item.history).map(|h| h.value.clone()), "value"),
         };
         match value {
             Some(value) => self.copy_secret(value, cx),
@@ -385,8 +441,20 @@ impl AppState {
         }
     }
 
+    /// Reveal toggle for one history entry; like a field's, transient (cleared with
+    /// `revealed`, and when the disclosure closes).
+    pub fn toggle_reveal_history(&mut self, key: HistoryKey, cx: &mut Context<Self>) {
+        if !self.revealed_history.remove(&key) {
+            self.revealed_history.insert(key);
+        }
+        cx.notify();
+    }
+
     pub fn toggle_history(&mut self, cx: &mut Context<Self>) {
         self.history_open = !self.history_open;
+        if !self.history_open {
+            self.revealed_history.clear();
+        }
         cx.notify();
     }
 

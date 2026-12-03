@@ -1707,3 +1707,6 @@ fn issue_strip_dot_centres_on_the_first_line(cx: &mut TestAppContext) {
         );
     }
 }
+
+#[path = "detail_history_tests.rs"]
+mod history;

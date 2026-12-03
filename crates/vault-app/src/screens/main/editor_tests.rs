@@ -2737,3 +2737,60 @@ fn field_icon_search_picks_a_catalog_icon(cx: &mut TestAppContext) {
         "read mode draws it from the catalog"
     );
 }
+
+/// Review 2026-12-04: entries sharing a stamp (a 1PUX import stamps by the second) cannot
+/// be removed one by one: removal is per stamp in vault-core and in the format
+/// (`removed_history`). Trashing one marks all of them, and the note counts every entry
+/// that goes, so nothing disappears unannounced.
+#[gpui::test]
+fn trashing_one_of_three_same_stamp_entries_counts_all_three(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _main, mut vcx) = open(dir.path(), cx);
+    state.update(&mut vcx, |s, cx| {
+        let device = s.device_id();
+        let id = s
+            .vault
+            .as_mut()
+            .unwrap()
+            .edit(|v| {
+                let mut it = vault_core::Item::new("GitHub", device, 10);
+                it.fields = vec![vault_core::Field::new(
+                    "password",
+                    FieldKind::Password,
+                    SecretString::new("now".into()),
+                    10,
+                )];
+                it.history = ["a", "b", "c"]
+                    .into_iter()
+                    .map(|v| vault_core::HistoryEntry {
+                        value: SecretString::new(v.into()),
+                        replaced_at: 5000,
+                        field_id: None,
+                    })
+                    .collect();
+                v.insert(it, 10)
+            })
+            .unwrap();
+        s.vault_changed();
+        s.select(id, cx);
+        s.toggle_history(cx);
+        s.begin_edit(cx);
+    });
+    vcx.run_until_parked();
+    let trash = vcx.debug_bounds("history-remove 1").expect("trash button");
+    vcx.simulate_click(trash.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("history-removed 3").is_some(),
+        "all three counted"
+    );
+    assert!(
+        vcx.debug_bounds("history-remove 0").is_none(),
+        "none left shown"
+    );
+    state.update(&mut vcx, |s, cx| s.save_edit(cx));
+    vcx.run_until_parked();
+    state.read_with(&vcx, |s, _| {
+        assert!(s.selected_item().unwrap().history.is_empty());
+    });
+}

@@ -28,7 +28,7 @@ use super::prompts;
 use super::sync_banners;
 use crate::actions::{DETAIL_CONTEXT, DeleteItem, EditItem, RecoverItem, ToggleFavorite};
 use crate::audit::FieldIssue;
-use crate::state::{AppState, CopyTarget, Mode, ToastPlace, expiry_text, parse_totp};
+use crate::state::{AppState, CopyTarget, HistoryKey, Mode, ToastPlace, expiry_text, parse_totp};
 use crate::ui::Clickable as _;
 use crate::{text, ui};
 
@@ -43,10 +43,11 @@ const TAGS_MAX_H: f32 = 64.;
 #[derive(Clone)]
 pub(crate) enum DetailAction {
     Copy(CopyTarget),
-    /// A history entry by `(replaced_at, field_id)`: entries of two fields saved in one
-    /// edit share a stamp.
-    CopyHistory(u64, Option<Uuid>),
+    /// A history entry, by its key (not its index, which a merge can shift).
+    CopyHistory(HistoryKey),
     Reveal(Uuid),
+    /// Reveal toggle of one history entry.
+    RevealHistory(HistoryKey),
     OpenUrl(usize),
     ToggleHistory,
 }
@@ -61,16 +62,9 @@ impl DetailActions {
         Self(Rc::new(move |action, cx| {
             state.update(cx, |s, cx| match action {
                 DetailAction::Copy(target) => s.copy(target, cx),
-                DetailAction::CopyHistory(stamp, field) => {
-                    if let Some(ix) = s.viewed_item().and_then(|item| {
-                        item.history
-                            .iter()
-                            .position(|h| h.replaced_at == stamp && h.field_id == field)
-                    }) {
-                        s.copy(CopyTarget::History(ix), cx);
-                    }
-                }
+                DetailAction::CopyHistory(key) => s.copy(CopyTarget::History(key), cx),
                 DetailAction::Reveal(field) => s.toggle_reveal(field, cx),
+                DetailAction::RevealHistory(key) => s.toggle_reveal_history(key, cx),
                 DetailAction::OpenUrl(ix) => s.open_url(Some(ix), cx),
                 DetailAction::ToggleHistory => s.toggle_history(cx),
             })
@@ -82,6 +76,8 @@ impl DetailActions {
 pub(crate) struct ReadDetail<'a> {
     pub state: &'a Entity<AppState>,
     pub revealed: &'a HashSet<Uuid>,
+    /// History entries revealed by their own toggle.
+    pub revealed_history: &'a HashSet<HistoryKey>,
     pub history_open: bool,
     pub actions: DetailActions,
     pub standalone: bool,
@@ -638,6 +634,7 @@ impl MainScreen {
             Some(item) => ReadDetail {
                 state: &self.state,
                 revealed: &s.revealed,
+                revealed_history: &s.revealed_history,
                 history_open: s.history_open,
                 actions: DetailActions::main(self.state.clone()),
                 standalone: false,
@@ -1159,7 +1156,11 @@ impl ReadDetail<'_> {
             },
             None,
             self.state,
-            self.history_open,
+            Disclosure {
+                open: self.history_open,
+                revealed: self.revealed_history,
+                peek: self.peek,
+            },
             self.actions.clone(),
             now,
             cx,
@@ -1198,7 +1199,12 @@ pub(super) fn history_disclosure(
         history,
         removed,
         state,
-        s.history_open,
+        // Hold ⌥ does not apply in edit mode (05 §2.3).
+        Disclosure {
+            open: s.history_open,
+            revealed: &s.revealed_history,
+            peek: false,
+        },
         DetailActions::main(state.clone()),
         now,
         cx,
@@ -1212,6 +1218,14 @@ pub(super) struct History<'a> {
     pub row: usize,
 }
 
+/// The disclosure's view state: open, the entries revealed by their own toggle, and
+/// whether ⌥ is held (every entry shown, `revealed` untouched).
+struct Disclosure<'a> {
+    open: bool,
+    revealed: &'a HashSet<HistoryKey>,
+    peek: bool,
+}
+
 fn history_view(
     History {
         entries: history,
@@ -1220,7 +1234,11 @@ fn history_view(
     }: History<'_>,
     removed: Option<usize>,
     state: &Entity<AppState>,
-    open: bool,
+    Disclosure {
+        open,
+        revealed,
+        peek,
+    }: Disclosure<'_>,
     actions: DetailActions,
     now: u64,
     cx: &App,
@@ -1295,8 +1313,10 @@ fn history_view(
         .iter()
         .take(HISTORY_SHOWN)
         .enumerate()
-        .map(|(j, h)| {
-            let (stamp, field_id) = (h.replaced_at, h.field_id);
+        .filter_map(|(j, h)| Some((j, h, HistoryKey::of(history, j)?)))
+        .map(|(j, h, key)| {
+            let stamp = h.replaced_at;
+            let shown_plain = peek || revealed.contains(&key);
             // Version 2 entries know their field: say which one (its name now, or that it
             // was removed). Entries without a field id read as before.
             let field = h.field_id.map(|id| {
@@ -1319,9 +1339,39 @@ fn history_view(
                     },
                 )
                 .debug_selector(move || format!("history-copy {j}{sfx}"))
-                .on_click(move |_, _, cx| {
-                    (actions.0)(DetailAction::CopyHistory(stamp, field_id), cx)
-                })
+                .on_click(move |_, _, cx| (actions.0)(DetailAction::CopyHistory(key), cx))
+            };
+            // The field row's eye (`reveal_button`): same icon, size and wording pattern,
+            // before the copy button; it shows this entry's own toggle, not ⌥.
+            let reveal = {
+                let actions = actions.clone();
+                let sfx = sfx.clone();
+                let on = revealed.contains(&key);
+                let (icon, verb) = if on {
+                    (IconName::EyeOff, "Hide")
+                } else {
+                    (IconName::Eye, "Reveal")
+                };
+                let what = if pin {
+                    "previous PIN"
+                } else {
+                    "previous password"
+                };
+                ui::icon_button((id("history-reveal"), j), icon, &format!("{verb} {what}"))
+                    .debug_selector(move || format!("history-reveal {j}{sfx}"))
+                    .on_click(move |_, _, cx| (actions.0)(DetailAction::RevealHistory(key), cx))
+            };
+            // Masked dots or the value, in the revealed current password's mono style;
+            // a long value wraps inside its own column, so the line and buttons stay put.
+            let value = {
+                let sfx = sfx.clone();
+                let el = if shown_plain {
+                    mono(h.value.expose_secret().to_string(), cx)
+                        .debug_selector(move || format!("history-plain {j}{sfx}"))
+                } else {
+                    mono(text::DOTS, cx).debug_selector(move || format!("history-masked {j}{sfx}"))
+                };
+                el.text_color(theme.muted_foreground).flex_1().min_w_0()
             };
             let remove = editing.then(|| {
                 let state = state.clone();
@@ -1339,11 +1389,7 @@ fn history_view(
             ui::h_flex()
                 .pl(px(18.))
                 .gap(px(8.))
-                .child(
-                    mono(text::DOTS, cx)
-                        .text_color(theme.muted_foreground)
-                        .flex_1(),
-                )
+                .child(value)
                 .child({
                     let replaced = format!(
                         "replaced {} ({})",
@@ -1365,6 +1411,7 @@ fn history_view(
                         .truncate()
                         .debug_selector(move || selector.clone())
                 })
+                .child(div().flex_none().child(reveal))
                 .child(div().flex_none().child(copy))
                 .children(remove.map(|r| div().flex_none().child(r)))
         });

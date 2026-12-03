@@ -16,7 +16,7 @@ use gpui_component::{ActiveTheme as _, Root};
 use vault_core::{ExposeSecret as _, FieldKind, SecretString, Uuid};
 
 use super::main::detail::{DetailAction, DetailActions, ItemSource, ReadDetail};
-use crate::state::{AppState, CopyTarget, parse_totp};
+use crate::state::{AppState, CopyTarget, HistoryKey, parse_totp};
 use crate::{text, theme, ui};
 
 /// Longest window title, in characters (an ellipsis included), so a huge item title
@@ -109,6 +109,8 @@ struct ItemWindow {
     state: Entity<AppState>,
     id: Uuid,
     revealed: HashSet<Uuid>,
+    /// History entries revealed by their own toggle (cleared when the disclosure closes).
+    revealed_history: HashSet<HistoryKey>,
     history_open: bool,
     status_clear: Option<gpui::Task<()>>,
     status: Option<String>,
@@ -178,6 +180,7 @@ impl ItemWindow {
             state,
             id,
             revealed: HashSet::new(),
+            revealed_history: HashSet::new(),
             history_open: false,
             status_clear: None,
             status: None,
@@ -227,26 +230,21 @@ impl ItemWindow {
                 }
                 cx.notify();
             }
+            DetailAction::RevealHistory(key) => {
+                if !self.revealed_history.remove(&key) {
+                    self.revealed_history.insert(key);
+                }
+                cx.notify();
+            }
             DetailAction::ToggleHistory => {
                 self.history_open = !self.history_open;
+                if !self.history_open {
+                    self.revealed_history.clear();
+                }
                 cx.notify();
             }
             DetailAction::Copy(target) => self.copy(target, cx),
-            DetailAction::CopyHistory(stamp, field) => {
-                let ix = self
-                    .state
-                    .read(cx)
-                    .unlocked_vault()
-                    .and_then(|v| v.get(self.id))
-                    .and_then(|item| {
-                        item.history
-                            .iter()
-                            .position(|h| h.replaced_at == stamp && h.field_id == field)
-                    });
-                if let Some(ix) = ix {
-                    self.copy(CopyTarget::History(ix), cx);
-                }
-            }
+            DetailAction::CopyHistory(key) => self.copy(CopyTarget::History(key), cx),
             DetailAction::OpenUrl(ix) => {
                 let url = self
                     .state
@@ -280,7 +278,7 @@ impl ItemWindow {
                         _ => Some(field.value.clone()),
                     })
                 }
-                CopyTarget::History(ix) => item.history.get(ix).map(|h| h.value.clone()),
+                CopyTarget::History(key) => key.find(&item.history).map(|h| h.value.clone()),
                 _ => None,
             }
         };
@@ -339,6 +337,7 @@ impl Render for ItemWindow {
                 ReadDetail {
                     state: &self.state,
                     revealed: &self.revealed,
+                    revealed_history: &self.revealed_history,
                     history_open: self.history_open,
                     actions,
                     standalone: true,
@@ -1033,5 +1032,71 @@ mod tests {
         let totp_window = open(&state, totp, cx);
         assert!(!ticking(plain_window, cx), "no TOTP, no ticker");
         assert!(ticking(totp_window, cx));
+    }
+
+    /// 05 §2.3 history in an item window (bug 2026-12-04): entries sharing a stamp copy
+    /// their own values; the eye reveals one entry, hold-⌥ (key window) all of them, and
+    /// closing the disclosure masks them again.
+    #[gpui::test]
+    fn history_entries_copy_and_reveal_in_the_item_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, _) = setup(dir.path(), cx);
+        let board = crate::clipboard::fake::FakePasteboard::default();
+        state.update(cx, |s, _| {
+            s.set_pasteboard(Box::new(board.clone()));
+            s.vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| {
+                    v.update(plain, 20, |it| {
+                        it.history = ["a", "b", "c"]
+                            .into_iter()
+                            .map(|v| vault_core::HistoryEntry {
+                                value: SecretString::new(v.into()),
+                                replaced_at: 5000,
+                                field_id: None,
+                            })
+                            .collect();
+                    })
+                })
+                .unwrap()
+                .unwrap();
+            s.vault_changed();
+        });
+        let handle = open(&state, plain, cx);
+        let mut item = gpui::VisualTestContext::from_window(handle, cx);
+        item.update(|window, _| window.activate_window());
+        item.run_until_parked();
+        let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
+            let at = vcx.debug_bounds(key).expect(key).center();
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        };
+        click("history-toggle", &mut item);
+        for (key, want) in [
+            ("history-copy 0", "a"),
+            ("history-copy 1", "b"),
+            ("history-copy 2", "c"),
+        ] {
+            click(key, &mut item);
+            assert_eq!(board.contents().as_deref(), Some(want), "{key}");
+        }
+        assert!(item.debug_bounds("detail-copy-feedback").is_some());
+        let plain_entries = |vcx: &mut gpui::VisualTestContext| -> Vec<bool> {
+            ["history-plain 0", "history-plain 1", "history-plain 2"]
+                .into_iter()
+                .map(|k| shown(k, vcx))
+                .collect()
+        };
+        assert_eq!(plain_entries(&mut item), [false; 3], "masked by default");
+        click("history-reveal 1", &mut item);
+        assert_eq!(plain_entries(&mut item), [false, true, false]);
+        hold(option(), &mut item);
+        assert_eq!(plain_entries(&mut item), [true; 3]);
+        hold(gpui::Modifiers::none(), &mut item);
+        assert_eq!(plain_entries(&mut item), [false, true, false]);
+        click("history-toggle", &mut item);
+        click("history-toggle", &mut item);
+        assert_eq!(plain_entries(&mut item), [false; 3], "closing masks");
     }
 }

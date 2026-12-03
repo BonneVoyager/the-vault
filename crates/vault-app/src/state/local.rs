@@ -188,6 +188,10 @@ impl<T> std::ops::DerefMut for Tagged<T> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct StaleMark {}
 
+/// Content of a `password_changed` entry: the flag is the entry itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PasswordChangedMark {}
+
 /// The tag and key epoch of the vault an unlock opened (also the owner stored in an entry).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocalSession {
@@ -406,6 +410,7 @@ impl AppState {
         changed |= claim_in(&mut s.kdf_seen, id, mine, prev, password);
         changed |= claim_in(&mut s.freshness_seen, id, mine, prev, password);
         changed |= claim_in(&mut s.stale_vaults, id, mine, prev, password);
+        changed |= claim_in(&mut s.password_changed, id, mine, prev, password);
         self.local = Some(mine);
         if changed {
             self.save_policy();
@@ -430,6 +435,7 @@ impl AppState {
             changed |= retag_in(&mut s.kdf_seen, id, old, new);
             changed |= retag_in(&mut s.freshness_seen, id, old, new);
             changed |= retag_in(&mut s.stale_vaults, id, old, new);
+            changed |= retag_in(&mut s.password_changed, id, old, new);
             if changed {
                 self.save_policy();
             }
@@ -463,6 +469,7 @@ impl AppState {
             || foreign(&s.kdf_seen, id, mine, prev)
             || foreign(&s.freshness_seen, id, mine, prev)
             || foreign(&s.stale_vaults, id, mine, prev)
+            || foreign(&s.password_changed, id, mine, prev)
     }
 
     /// Some stored entry of the open vault's id is another file's.
@@ -475,6 +482,7 @@ impl AppState {
             || foreign_in(&s.kdf_seen, id, tag)
             || foreign_in(&s.freshness_seen, id, tag)
             || foreign_in(&s.stale_vaults, id, tag)
+            || foreign_in(&s.password_changed, id, tag)
     }
 
     /// The Touch ID setup stored for this vault id is another file's.
@@ -499,6 +507,7 @@ impl AppState {
             foreign_epoch(&s.kdf_seen, id, mine.tag),
             foreign_epoch(&s.freshness_seen, id, mine.tag),
             foreign_epoch(&s.stale_vaults, id, mine.tag),
+            foreign_epoch(&s.password_changed, id, mine.tag),
         ]
         .into_iter()
         .flatten()
@@ -582,6 +591,7 @@ impl AppState {
             s.kdf_seen.remove(&id);
             s.freshness_seen.remove(&id);
             s.stale_vaults.remove(&id);
+            s.password_changed.remove(&id);
             if let (Some(owner), Some(seen)) =
                 (self.local, self.vault.as_ref().and_then(kdf_seen_of))
             {

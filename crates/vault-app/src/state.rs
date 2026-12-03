@@ -58,7 +58,8 @@ pub use icon_images::IconImages;
 pub use local::LocalTag;
 use local::local_of;
 pub use local::{
-    LocalSession, StaleMark, Tagged, USE_OLD_FILE, USE_THIS_VAULT, USE_THIS_VAULT_PROMPT,
+    LocalSession, PasswordChangedMark, StaleMark, Tagged, USE_OLD_FILE, USE_THIS_VAULT,
+    USE_THIS_VAULT_PROMPT,
 };
 pub use package_repair::{OpenRepair, REPAIRED_NO_VAULT};
 pub use prefs::{LoginRow, dock_icon_shown_now, set_dock_icon};
@@ -70,10 +71,10 @@ pub use rotation::{enter_final_for_tests, rotation_control_for_tests};
 pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
-pub use session::{COPIED_TTL, CopyTarget, FocusTarget, parse_totp};
+pub use session::{COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, parse_totp};
 pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
 #[cfg(test)]
-pub use sync::{NOTHING_TO_REPAIR, REPAIR_FIRST};
+pub use sync::{NOTHING_TO_REPAIR, PASSWORD_CHANGED_ELSEWHERE, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
 pub use touch_id::{TouchAuto, TouchDenied, TouchIdPolicy, TouchUi};
 pub use transfer::{export_cloud_hint, write_private};
@@ -319,6 +320,14 @@ pub struct Settings {
     /// unclaimed entries. A malformed entry is dropped alone.
     #[serde(deserialize_with = "local::lenient_stale")]
     pub stale_vaults: BTreeMap<Uuid, Tagged<StaleMark>>,
+    /// Vaults whose master password was changed on another Mac while this Mac held them
+    /// (`SyncEvent::PasswordChangedElsewhere`, decision 2026-12-04): the next unlock must be
+    /// by password (no Touch ID, the unlock card's notice), after a relaunch too. Cleared
+    /// only by a master-password unlock of that vault. Before an unlock any entry of the id
+    /// counts (entries are hints then, fail closed). No secrets. Tagged like `touch_id`; a
+    /// malformed entry is dropped alone.
+    #[serde(deserialize_with = "lenient_map")]
+    pub password_changed: BTreeMap<Uuid, Tagged<PasswordChangedMark>>,
     /// Folders of the last plaintext writes (CSV export, "Save decrypted copy…"), newest
     /// first, at most `plain_temps::MAX_DIRS`: swept for stale temps at launch and after
     /// each unlock (security review 2026-11-28 I-20). Folders only, never a file name. A
@@ -552,6 +561,7 @@ impl Default for Settings {
             kdf_seen: BTreeMap::new(),
             freshness_seen: BTreeMap::new(),
             stale_vaults: BTreeMap::new(),
+            password_changed: BTreeMap::new(),
             plain_temp_dirs: Vec::new(),
         }
     }
@@ -588,6 +598,9 @@ pub struct AppState {
     pub listing_version: u64,
     /// Field ids of the selected item whose values are revealed.
     pub revealed: HashSet<Uuid>,
+    /// History entries of the selected item whose values are revealed (cleared with
+    /// `revealed`, and when the history disclosure closes).
+    pub revealed_history: HashSet<HistoryKey>,
     /// ⌥ alone is held in the main window (05 §2.3 "Hold ⌥ to reveal"): the read-mode
     /// detail shows every masked value. Transient; cleared on lock, selection change and
     /// window deactivation so a missed key-up cannot leave secrets on screen.
@@ -783,6 +796,7 @@ impl AppState {
             counts: Counts::default(),
             listing_version: 0,
             revealed: HashSet::new(),
+            revealed_history: HashSet::new(),
             option_reveal: false,
             history_open: false,
             sidebar_toggles: 0,

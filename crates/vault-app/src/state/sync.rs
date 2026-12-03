@@ -131,6 +131,7 @@ pub fn sync_event_label(event: &SyncEvent) -> &'static str {
         SyncEvent::KeyRotatedOnDisk => "key rotated on disk",
         SyncEvent::Error(_) => "error",
         SyncEvent::BackupFailed { .. } => "backup failed",
+        SyncEvent::PasswordChangedElsewhere => "password changed elsewhere",
     }
 }
 
@@ -146,6 +147,11 @@ pub struct SaveBlockedNotice {
     /// Offer "Show backups": the file on disk was replaced or altered (another vault id).
     pub offers_backups: bool,
 }
+
+/// The unlock card's status line after a lock for a password change on another Mac
+/// (owner decision 2026-12-04).
+pub const PASSWORD_CHANGED_ELSEWHERE: &str =
+    "The master password was changed on another Mac. Enter the new password.";
 
 /// Toast on the Merged that follows re-entering the password after a key rotation.
 pub const KEY_ROTATED_RESOLVED: &str = "Now using the vault's new key";
@@ -708,6 +714,24 @@ impl AppState {
             } => self.refresh_backups(),
             SyncEvent::BackupFailed { message, .. } => self.sync_error(message, cx),
             SyncEvent::Error(message) => self.sync_error(message, cx),
+            // A merge adopted another Mac's master password (or KDF) change: lock here too
+            // (owner decision 2026-12-04), through the one lock path (saves, or keeps an
+            // Unsaved backup), and require the new password: no Touch ID until a password
+            // unlock, persisted for this vault (`password_changed`). `poll_sync` leaves
+            // events queued while a task holds the vault, so this runs once the vault is
+            // back. Already locked (an auto-lock, sleep or a task that returned locked
+            // before this was handled): the requirement is recorded all the same.
+            SyncEvent::PasswordChangedElsewhere => {
+                if !self.locked {
+                    self.lock(cx);
+                    // After the lock, which clears the session's toasts: the merge's
+                    // "updated" toast means nothing on the unlock screen.
+                    if !self.danger_toast_showing() {
+                        self.toast = None;
+                    }
+                }
+                self.require_password_unlock();
+            }
         }
         cx.notify();
     }

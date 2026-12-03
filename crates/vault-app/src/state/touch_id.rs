@@ -123,6 +123,11 @@ pub struct TouchUi {
     /// The system reported a biometry change in this session: the setup is removed after
     /// the next master-password unlock of the vault it belongs to.
     pub biometry_changed: bool,
+    /// The session was locked because the master password changed on another Mac: the
+    /// next unlock is by password (no Touch ID button, no automatic prompt). The persisted
+    /// twin is `Settings::password_changed`; this one covers a session that may not write
+    /// it (another file's entries, L-39). Cleared by a password unlock and a vault switch.
+    pub password_required: bool,
 }
 
 /// The Touch ID sheet's reason line for the vault whose package stem is `name`: a file
@@ -274,6 +279,10 @@ impl AppState {
         if policy.stale || self.touch.suspect || self.touch.biometry_changed {
             return Err(TouchDenied::Stale);
         }
+        // The unlock card's status line already asks for the new password.
+        if self.password_unlock_required() {
+            return Err(TouchDenied::NotEnrolled);
+        }
         if !self.touch.enrolled {
             return Err(TouchDenied::NotEnrolled);
         }
@@ -342,12 +351,53 @@ impl AppState {
         }
     }
 
+    /// The master password changed on another Mac since this Mac last unlocked the open
+    /// vault with it: the next unlock is by password only. Before an unlock any entry of the
+    /// vault id counts (a hint, failing closed).
+    pub fn password_unlock_required(&self) -> bool {
+        self.touch.password_required
+            || self
+                .vault_id
+                .is_some_and(|id| self.settings.password_changed.contains_key(&id))
+    }
+
+    /// `PasswordChangedElsewhere`: requires a password unlock, for this session and,
+    /// when this session may write its entries, persisted for the vault.
+    pub(super) fn require_password_unlock(&mut self) {
+        self.touch.password_required = true;
+        self.touch.auto = TouchAuto::Off;
+        if let (Some(id), Some(owner)) = (self.vault_id, self.write_owner())
+            && local::owned(&self.settings.password_changed, id, Some(owner.tag)).is_none()
+            && local::put(
+                &mut self.settings.password_changed,
+                id,
+                owner,
+                local::PasswordChangedMark {},
+            )
+        {
+            self.save_policy();
+        }
+    }
+
+    /// A master-password unlock: the requirement is met. Only this vault's own entry goes
+    /// (another file's stays, L-39).
+    fn clear_password_unlock_required(&mut self) {
+        self.touch.password_required = false;
+        let tag = self.local_tag();
+        if let Some(id) = self.vault_id
+            && local::remove_owned(&mut self.settings.password_changed, id, tag)
+        {
+            self.save_policy();
+        }
+    }
+
     /// A master-password unlock (or create) succeeded. `session`: this session is now
     /// password-unlocked (false when a lock won the race).
     pub(super) fn password_unlocked(&mut self, session: bool) {
         if session {
             self.unlocked_with_password_at = Some(Instant::now());
         }
+        self.clear_password_unlock_required();
         // Another file's setup keeps its clock, its failure count and this session's
         // reasons not to offer it (L-39).
         if self.touch_foreign() {
@@ -736,7 +786,7 @@ mod tests {
 
     use gpui::{AppContext as _, Entity, TestAppContext};
     use vault_core::{Item, KdfParams, LockedVault};
-    use vault_sync::NoopHooks;
+    use vault_sync::{NoopHooks, SyncEvent};
 
     use super::*;
     use crate::biometric::fake::{Call, FakeBiometrics};
@@ -1536,5 +1586,207 @@ mod tests {
             assert!(s.touch.enrolled);
             assert_eq!(s.touch_policy(), Ok(()));
         });
+    }
+
+    const PW2: &str = "a different password";
+
+    /// Another Mac changes the master password (fresh salt, as the app's Change Password).
+    fn other_mac_changes_password(path: &Path) {
+        let mut other = other_device(path);
+        other
+            .edit(|v| {
+                let kdf = KdfParams {
+                    salt: KdfParams::recommended().salt,
+                    ..v.header().kdf.clone()
+                };
+                v.change_password(&secret(PW), &secret(PW2), kdf, crate::text::now_millis())
+            })
+            .unwrap()
+            .unwrap();
+        other.save().unwrap();
+    }
+
+    fn notice(state: &Entity<AppState>, cx: &mut TestAppContext) -> Option<&'static str> {
+        state.read_with(cx, |s, _| s.unlock_notice())
+    }
+
+    /// Owner decision 2026-12-04: a merge that adopts another Mac's password change locks
+    /// this Mac through the normal lock (the unsaved edit is saved), asks for the new
+    /// password, and does not offer Touch ID for that one unlock.
+    #[gpui::test]
+    fn password_changed_elsewhere_locks_and_asks_for_the_new_password(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, path) = setup(dir.path(), cx);
+        enable(&state, cx);
+        // An edit not saved yet (the autosave timer has not fired).
+        state.update(cx, |s, cx| {
+            let id = s.unlocked_vault().unwrap().items().next().unwrap().id;
+            s.vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| {
+                    v.update(id, crate::text::now_millis(), |it| {
+                        it.title = "Edited".into()
+                    })
+                })
+                .unwrap()
+                .unwrap();
+            s.vault_changed();
+            s.schedule_autosave(cx);
+        });
+        other_mac_changes_password(&path);
+        assert!(wait_for(&state, cx, |s| s.locked), "locked by the event");
+        state.update(cx, |s, cx| {
+            assert_eq!(s.screen, Screen::Unlock);
+            assert_eq!(
+                s.unlock_notice(),
+                Some(super::super::sync::PASSWORD_CHANGED_ELSEWHERE)
+            );
+            assert!(s.toast.is_none(), "no merge toast on the unlock screen");
+            assert!(s.touch_policy().is_err(), "no Touch ID button");
+            assert_eq!(s.touch.auto, TouchAuto::Off);
+            s.auto_touch_unlock(true, cx);
+            s.touch_unlock(cx);
+            assert!(s.busy.is_none(), "Touch ID not started");
+        });
+        assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unlock(..))));
+
+        // A wrong password keeps the notice; the new one clears it, the edit is there.
+        password_unlock(&state, "nope", cx);
+        state.read_with(cx, |s, _| assert!(s.locked));
+        assert!(notice(&state, cx).is_some(), "kept after a wrong password");
+        password_unlock(&state, PW2, cx);
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked);
+            assert!(
+                s.unlocked_vault()
+                    .unwrap()
+                    .items()
+                    .any(|i| i.title == "Edited")
+            );
+        });
+        assert!(notice(&state, cx).is_none(), "cleared by the unlock");
+        // The enclave slot still opens the vault (same key): Touch ID works again.
+        lock(&state, cx);
+        state.read_with(cx, |s, _| assert_eq!(s.touch_policy(), Ok(())));
+    }
+
+    /// While a task holds the vault the event waits in the queue; the lock comes as soon as
+    /// the vault is back.
+    #[gpui::test]
+    fn password_changed_elsewhere_waits_for_a_task(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _bio, path) = setup(dir.path(), cx);
+        state.update(cx, |s, _| s.busy = Some(Busy::ChangingPassword));
+        other_mac_changes_password(&path);
+        for _ in 0..20 {
+            state.update(cx, |s, cx| s.tick(0.0, cx));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        state.read_with(cx, |s, _| assert!(!s.locked, "held while busy"));
+        state.update(cx, |s, _| s.busy = None);
+        assert!(wait_for(&state, cx, |s| s.locked), "locked once back");
+        assert!(notice(&state, cx).is_some());
+    }
+
+    /// Review 2026-12-04: the session locked (auto-lock, sleep, a task returning locked)
+    /// before the queued event was handled: the requirement is recorded all the same, so
+    /// the still-valid enclave slot cannot open the vault without the new password.
+    #[gpui::test]
+    fn password_changed_elsewhere_while_locked_still_requires_the_password(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, _) = setup(dir.path(), cx);
+        enable(&state, cx);
+        lock(&state, cx);
+        state.update(cx, |s, cx| {
+            assert_eq!(s.touch_policy(), Ok(()), "Touch ID offered before");
+            s.handle_sync_event(SyncEvent::PasswordChangedElsewhere, cx);
+            assert!(s.locked);
+            assert!(s.unlock_notice().is_some(), "notice set");
+            assert!(s.touch_policy().is_err(), "no Touch ID");
+            let id = s.vault_id.unwrap();
+            assert!(s.settings.password_changed.contains_key(&id), "persisted");
+            s.auto_touch_unlock(true, cx);
+            s.touch_unlock(cx);
+            assert!(s.busy.is_none());
+        });
+        assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unlock(..))));
+    }
+
+    /// A new state over this Mac's saved settings (a relaunch), the same fake Keychain.
+    fn relaunch(
+        settings: crate::state::Settings,
+        bio: &Arc<FakeBiometrics>,
+        path: &Path,
+        cx: &mut TestAppContext,
+    ) -> Entity<AppState> {
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        let (b, p) = (bio.clone(), path.to_owned());
+        state.update(cx, |s, cx| {
+            s.settings = settings;
+            s.set_biometrics(b);
+            s.open_vault(p, cx);
+        });
+        cx.run_until_parked();
+        state
+    }
+
+    /// The requirement survives a relaunch (settings.json), only for its own vault, and only
+    /// a master-password unlock of that vault clears it.
+    #[gpui::test]
+    fn password_requirement_survives_relaunch_and_is_per_vault(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, path) = setup(dir.path(), cx);
+        enable(&state, cx);
+        lock(&state, cx);
+        state.update(cx, |s, cx| {
+            s.handle_sync_event(SyncEvent::PasswordChangedElsewhere, cx)
+        });
+        let support = tempfile::tempdir().unwrap();
+        state.read_with(cx, |s, _| {
+            crate::persist::save_settings_to(support.path(), &s.settings)
+        });
+        let saved = crate::persist::load_settings_from(support.path());
+        let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+        assert!(saved.password_changed.contains_key(&id));
+
+        // Control: the same settings without the entry offer Touch ID after a relaunch.
+        let mut without = saved.clone();
+        without.password_changed.clear();
+        let control = relaunch(without, &bio, &path, cx);
+        control.read_with(cx, |s, _| {
+            assert_eq!(s.touch_policy(), Ok(()));
+            assert!(s.unlock_notice().is_none());
+        });
+
+        let again = relaunch(saved, &bio, &path, cx);
+        again.update(cx, |s, cx| {
+            assert!(s.unlock_notice().is_some(), "notice after relaunch");
+            assert!(s.touch_policy().is_err(), "no Touch ID after relaunch");
+            s.auto_touch_unlock(false, cx);
+            s.touch_unlock(cx);
+            assert!(s.busy.is_none(), "no Touch ID prompt");
+        });
+        // Another vault on the same Mac is not affected.
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_path = make_vault(other_dir.path());
+        let settings = again.read_with(cx, |s, _| s.settings.clone());
+        let other = relaunch(settings, &bio, &other_path, cx);
+        other.read_with(cx, |s, _| assert!(s.unlock_notice().is_none()));
+        // Switching vaults does not clear it.
+        again.update(cx, |s, cx| s.close_vault(cx));
+        again.update(cx, |s, cx| s.open_vault(path.clone(), cx));
+        cx.run_until_parked();
+        assert!(notice(&again, cx).is_some(), "kept across a vault switch");
+        // The password unlock clears it, in settings too.
+        password_unlock(&again, PW, cx);
+        again.read_with(cx, |s, _| {
+            assert!(!s.locked);
+            assert!(!s.settings.password_changed.contains_key(&id));
+        });
+        lock(&again, cx);
+        assert!(notice(&again, cx).is_none());
     }
 }

@@ -126,6 +126,26 @@ pub enum SyncEvent {
     /// (`add_attachment`, conflict blob copies, key rotation) are not told apart: they cause
     /// the event too.
     AttachmentsChanged,
+    /// Another device changed the master password, or the password's KDF settings, and this
+    /// unlocked session took over that device's header in a merge (03 §5 "Header merge": an
+    /// external change of `vault.bin` or a conflicted copy). The vault key is unchanged, so
+    /// the session keeps working and saving; the app is expected to lock, so that the next
+    /// unlock asks for the new password (owner decision 2026-12-04).
+    ///
+    /// Emitted once per adopted header whose KDF parameters (salt, costs) or set of `password`
+    /// slot ids differ from the ones the session held before the merge (a format upgrade,
+    /// which re-wraps the same slots under the same KDF inputs, does not count; a
+    /// re-calibration, same password with new costs and salt, cannot be told apart and does
+    /// count): right after the
+    /// [`SyncEvent::Merged`] that carried it, or for a conflicted copy as soon as it is merged,
+    /// ahead of its [`SyncEvent::ConflictAbsorbed`] / [`SyncEvent::WaitingForBlobs`] (which a
+    /// failed save may defer). Not emitted for this device's own change, for a header that changed
+    /// only other slots (Touch ID enrolled or removed elsewhere, slots of unknown kind), when
+    /// our header wins the merge, for an unlock (the user just entered the password that
+    /// opened the file), or for a key replacement elsewhere ([`SyncEvent::KeyRotatedOnDisk`] /
+    /// [`SyncEvent::KeyMismatch`] report that; their re-unlock with the password adopts the
+    /// new header without this event). A session unlocked with Touch ID is told too.
+    PasswordChangedElsewhere,
 }
 
 /// Plaintext freshness facts of a vault file, readable without unlocking: the newest item

@@ -376,6 +376,19 @@ impl Render for UnlockScreen {
             );
         } else {
             controls = controls.child(password_field);
+            // Locked for a password change on another Mac; a failed attempt's own status
+            // (if it has one) goes under it, same style.
+            if let Some(notice) = state.unlock_notice() {
+                let key = format!("unlock-status {notice}");
+                controls = controls.child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .debug_selector(move || key.clone())
+                        .child(notice),
+                );
+            }
             // A failed unlock that says more than "wrong password" (L-01, I-15).
             if let Some(status) = state.unlock_status() {
                 let key = format!("unlock-status {status}");
@@ -948,6 +961,69 @@ mod tests {
             vcx.debug_bounds(status(FILE_CHANGED_SINCE_VERIFIED))
                 .is_none()
         );
+    }
+
+    /// Owner decision 2026-12-04: locked for a password change on another Mac, the card
+    /// says so under the field; a failed attempt's own line goes under it, both above
+    /// Unlock; no Touch ID button.
+    #[gpui::test]
+    fn password_changed_elsewhere_notice_over_the_status_line(cx: &mut TestAppContext) {
+        use crate::state::KDF_CHANGED;
+        use vault_sync::SyncEvent;
+        let leak = |text: &str| -> &'static str {
+            Box::leak(format!("unlock-status {text}").into_boxed_str())
+        };
+        let notice = leak(crate::state::PASSWORD_CHANGED_ELSEWHERE);
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx)
+        });
+        vcx.run_until_parked();
+        // Another copy changes the password and the costs.
+        let path = state.read_with(&vcx, |s, _| s.vault_path.clone().unwrap());
+        let (old, new) = (
+            SecretString::new("pw".into()),
+            SecretString::new("new".into()),
+        );
+        let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        other.unlock(&old).unwrap();
+        let kdf = KdfParams {
+            t_cost: 2,
+            ..KdfParams::for_tests()
+        };
+        other
+            .edit(|v| v.change_password(&old, &new, kdf, 1))
+            .unwrap()
+            .unwrap();
+        other.save().unwrap();
+        drop(other);
+        state.update(&mut vcx, |s, cx| {
+            s.handle_sync_event(SyncEvent::PasswordChangedElsewhere, cx)
+        });
+        vcx.run_until_parked();
+        let field = vcx.debug_bounds("unlock-password").unwrap();
+        let line = vcx.debug_bounds(notice).expect("notice");
+        assert!(line.top() >= field.bottom());
+        assert!(vcx.debug_bounds("unlock-touch-id").is_none());
+
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("wrong".into()), cx)
+        });
+        vcx.run_until_parked();
+        let line = vcx
+            .debug_bounds(notice)
+            .expect("kept after a wrong password");
+        let status = vcx.debug_bounds(leak(KDF_CHANGED)).expect("its own line");
+        let button = vcx.debug_bounds("unlock-button").unwrap();
+        assert!(line.bottom() <= status.top() && status.bottom() <= button.top());
+
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("new".into()), cx)
+        });
+        vcx.run_until_parked();
+        assert!(!state.read_with(&vcx, |s, _| s.locked));
+        assert!(state.read_with(&vcx, |s, _| s.unlock_notice().is_none()));
     }
 
     #[gpui::test]

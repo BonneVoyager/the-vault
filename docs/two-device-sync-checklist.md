@@ -27,6 +27,8 @@ Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/
 - **S15 (15.3, 15.4):** the lock toast ends "Unsaved changes were kept on this Mac (Settings ▸ Sync & Backup lists it as Unsaved edits)."; the `-unsaved` file is in the local folder.
 - **1.1 and the "what to collect" list:** a new package has no `backups/` folder. A `backups/` folder left by an earlier build is ignored; delete it in Finder once on either Mac. For a problem report also copy the local backups folder of each Mac.
 - **New check S26:** edit on A, wait for B to merge, then look at Settings ▸ Sync & Backup on both: no row tagged anything except "Unsaved edits", and no row on B that A created.
+- **S4 (owner run 2026-12-04):** what decides is which action is later by the clock, not which Mac. Delete on A and an edit of the same item on B a few seconds LATER: the item comes back on A with B's edit (the edit is newer than the delete), which is step 4.2. Edit on B first and delete on A later: the item is gone on both (4.4). Leave at least 10 s between the two actions so clock differences between the Macs do not decide it.
+- **S11 (owner decision 2026-12-04; overrides 11.2 to 11.4):** when the master password is changed on A, an unlocked B locks as soon as it receives the change and asks for the new password; B cannot keep editing under the old one. The old password no longer unlocks on B, the new one does. Also check: an edit made on B right after it unlocks with the new password reaches A while A stays unlocked.
 
 ### S1 First sync of a new vault
 

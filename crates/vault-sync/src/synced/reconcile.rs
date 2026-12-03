@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use vault_core::{
-    Header, LockedVault, MergeReport, Slot, SlotKind, UnlockedVault, Uuid, VaultError,
+    Header, KdfParams, LockedVault, MergeReport, Slot, SlotKind, UnlockedVault, Uuid, VaultError,
 };
 
 use super::attachments::wanted_blobs;
@@ -394,6 +394,7 @@ impl SyncedVault {
         let Some(ours) = self.unlocked.as_mut() else {
             return false;
         };
+        let password_before = PasswordSlots::of(ours.header());
         let report = match ours.merge_from(&theirs) {
             Ok(r) => r,
             Err(e) => {
@@ -401,6 +402,8 @@ impl SyncedVault {
                 return false;
             }
         };
+        let password_changed =
+            report.header_updated && PasswordSlots::of(ours.header()) != password_before;
         let disk_behind = match theirs.merge_from(ours) {
             Ok(r) => r.changed(),
             Err(e) => {
@@ -416,7 +419,18 @@ impl SyncedVault {
         // `locked` is the file just merged (set by the caller).
         let peer = Freshness::of(&self.locked);
         self.emit(SyncEvent::Merged(MergeEvent { report, peer }));
+        if password_changed {
+            self.note_password_changed_elsewhere();
+        }
         report.changed() || disk_behind
+    }
+
+    /// The merge just adopted another device's header with other password slots or KDF
+    /// parameters: the master password was changed there. The session keeps working (same
+    /// vault key); the app locks on the event (owner decision 2026-12-04).
+    fn note_password_changed_elsewhere(&self) {
+        tracing::info!("adopted a header whose master password was changed on another device");
+        self.emit(SyncEvent::PasswordChangedElsewhere);
     }
 
     /// 03 §6 for a candidate: a sibling `*.vault` package, or a per-file copy of `vault.bin`
@@ -727,6 +741,7 @@ impl SyncedVault {
     /// the copy must then stay where it is, and a change this merge made is kept for the retry.
     fn merge_conflict(&mut self, path: &Path, opened: &UnlockedVault) -> Option<MergeReport> {
         let ours = self.unlocked.as_mut()?;
+        let password_before = PasswordSlots::of(ours.header());
         let report = match ours.merge_from(opened) {
             Ok(r) => r,
             Err(e) => {
@@ -734,6 +749,11 @@ impl SyncedVault {
                 return None;
             }
         };
+        // Reported at adoption, ahead of the copy's own event (which may be deferred to a
+        // retry): the adoption happens once, in memory, whatever the save does.
+        if report.header_updated && PasswordSlots::of(ours.header()) != password_before {
+            self.note_password_changed_elsewhere();
+        }
         if report.changed() {
             self.dirty = true;
         }
@@ -1012,6 +1032,44 @@ fn looks_rotated(ours: &Header, theirs: &Header) -> bool {
         rewrapped |= disk.nonce != mine.nonce || disk.wrapped_key != mine.wrapped_key;
     }
     rewrapped
+}
+
+/// What tells a master password change apart in a header (01 §3, core `change_password`),
+/// compared before and after a merge that adopted a peer's header:
+///
+/// - the KDF inputs of the password KEK: the header-wide `kdf` (salt, m/t/p costs; there are
+///   no per-slot KDF parameters), which every shipping change path replaces with a fresh salt;
+/// - the ids of the `password` slots, which `change_password` always replaces (fresh ids),
+///   so a core caller that reuses the salt is still told.
+///
+/// Deliberately not the nonce or wrapped key: `upgrade_format` re-wraps every password slot
+/// under the SAME KEK (same ids, same `kdf`) and is not a password change (code review
+/// 2026-12-04). Enclave, recovery and opaque slots are left out, so Touch ID enrolled or
+/// removed on another Mac compares equal, and so does a pure re-stamp. A re-calibration
+/// (same password, new costs and salt) is indistinguishable from a password change here:
+/// both go through `change_password`, and only the KEK itself would tell them apart.
+#[derive(PartialEq)]
+struct PasswordSlots {
+    kdf: KdfParams,
+    ids: Vec<Uuid>,
+}
+
+impl PasswordSlots {
+    fn of(header: &Header) -> Self {
+        let mut ids: Vec<Uuid> = header
+            .slots
+            .iter()
+            .filter_map(|s| match s {
+                Slot::Key(k) if k.kind == SlotKind::Password => Some(k.id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        Self {
+            kdf: header.kdf.clone(),
+            ids,
+        }
+    }
 }
 
 /// Cap on [`super::SyncedVault`]'s `unreported_merges` (keyed by paths anyone with write
