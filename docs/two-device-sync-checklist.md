@@ -264,12 +264,24 @@ Only possible if you still have a copy of a vault last saved by a build older th
 | 20.5 | A | Settings > Security > "Change…". Enter the current password, a NEW password twice, tick "Also replace the vault key", submit. | Progress "Re-encrypting attachments… 1 of 1" (n of m), then the toast "Vault key replaced." (plus " Touch ID needs to be enabled again." if it was on). The list and item stay visible meanwhile. | [ ] |
 | 20.6 | A | Settings > Security > "Copy diagnostics", paste. | `key epoch: 1` (one higher than before). | [ ] |
 | 20.7 | A | Open the attachment again. | Opens. | [ ] |
-| 20.8 | B | Wait 2 min for sync. Enter the OLD password. | Wrong password (shake). | [ ] |
-| 20.9 | B | Enter the NEW password. | Unlocks. An amber strip reads "This Mac's saved settings are for a different version of this vault. If you replaced the vault key on another device, choose Use this vault on this Mac." with links "Show backups" and "Use this vault on this Mac". | [ ] |
-| 20.10 | B | Click "Use this vault on this Mac". | A confirm: "Use this file as the vault this Mac remembers? It may be your vault after its key was replaced on another device, an older copy of it, or a different file with the same identity. Touch ID will need to be enabled again." Its "Use this file" button is grey for half a second, then red. | [ ] |
-| 20.11 | B | Click "Use this file", enter the NEW password at "Enter your master password to use this vault on this Mac." | Toast "This Mac now uses this vault."; the strip is gone and stays gone after lock and unlock. | [ ] |
+| 20.8 | B | Wait 2 min for sync. Enter the OLD password. | One shake and the red line "This password opens the vault as this Mac last saw it, but not the file that is there now. The vault file may have been altered or replaced, or its password changed on another device; a backup may hold a good copy." (the old password still opens the copy B last verified, but not the new file). | [ ] |
+| 20.9 | B | Enter the NEW password. | Unlocks with all items. NO amber strip: B was unlocked earlier in this same run of the app, so it recognises the new key as its own vault's (05 "re-claimed in session"). If Touch ID was enabled on B: toast "Another device changed this vault's keys, so Touch ID must be set up again in Settings > Security." | [ ] |
+| 20.10 | B | Settings > Security > "Copy diagnostics", paste. | `key epoch: 1`, the same as A. | [ ] |
+| 20.11 | B | Lock and unlock again with the NEW password. | Unlocks; still no amber strip. | [ ] |
 | 20.12 | B | Open the item's attachment. | Opens (it may show "Not downloaded yet" for a moment first: the file has a new name after the key replacement). | [ ] |
 | 20.13 | A, B | In Terminal on each: `ls "$PKG/attachments"` a few minutes later. | Only the new attachment file(s); the old file name from before 20.5 is gone on both. Note any that remain. | [ ] |
+
+### S20b Key replacement while B is not running (cold start)
+
+Same as S20, but B has QUIT Vault before 20.5 and opens it only afterwards. A Mac that has not unlocked the vault in the current run of the app cannot tell the new key from a foreign file, so it asks.
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 20b.1 | B | Quit Vault (`Cmd+Q`). | Not running. | [ ] |
+| 20b.2 | A | Replace the vault key again as in 20.5 (new password, box ticked). Wait for the toast and for sync. | "Vault key replaced."; diagnostics `key epoch: 2`. | [ ] |
+| 20b.3 | B | Open Vault, unlock with the NEW password. | Unlocks. An amber strip reads "This Mac's saved settings are for a different version of this vault. If you replaced the vault key on another device, choose Use this vault on this Mac." with links "Show backups" and "Use this vault on this Mac". | [ ] |
+| 20b.4 | B | Click "Use this vault on this Mac". | A confirm: "Use this file as the vault this Mac remembers? It may be your vault after its key was replaced on another device, an older copy of it, or a different file with the same identity. Touch ID will need to be enabled again." Its "Use this file" button is grey for half a second, then red. | [ ] |
+| 20b.5 | B | Click "Use this file", enter the NEW password at "Enter your master password to use this vault on this Mac." | Toast "This Mac now uses this vault."; the strip is gone and stays gone after lock and unlock. | [ ] |
 
 ### S21 Key replacement while the other Mac has unsynced work (known limit)
 
@@ -281,7 +293,7 @@ This shows why S20 says "B synced and locked first". The result below is the doc
 | 21.2 | B | Wi-Fi off. Delete item D. Edit item E (change the username), Save. | Local only. | [ ] |
 | 21.3 | A | Replace the vault key as in 20.5 (new password, box ticked). Wait for the toast. | "Vault key replaced." | [ ] |
 | 21.4 | B | Wi-Fi on. Wait. | B shows "This vault was re-keyed on another device. Enter the master password to continue." | [ ] |
-| 21.5 | B | Enter the NEW password. If the amber "saved settings are for a different version" strip appears, do 20.10 and 20.11. | Unlocked on the new key. | [ ] |
+| 21.5 | B | Enter the NEW password. If the amber "saved settings are for a different version" strip appears, do 20b.4 and 20b.5. | Unlocked on the new key. | [ ] |
 | 21.6 | A, B | Look at D and E on both Macs after sync settles. | E has B's edit on both. D MAY have come back on both (B's delete can lose to the key replacement). Record what happened. | [ ] |
 | 21.7 | A, B | Open E's attachment on both. | Record whether it opens or shows "Missing" on either Mac. | [ ] |
 
@@ -294,9 +306,9 @@ Needs the safety copy from 20.3.
 | 22.1 | B | Quit Vault on B for this scenario. | n/a | [ ] |
 | 22.2 | A | Lock. Keep the current file: `cp "$PKG/vault.bin" ~/vault-test-copies/current-s22.bin` | Copy exists. | [ ] |
 | 22.3 | A | Put the old file back: `cp ~/vault-test-copies/before-s20.vault/vault.bin "$PKG/vault.bin"` | Old file in place. | [ ] |
-| 22.4 | A | Unlock with the OLD password (the one from before S20). | Unlocks. An amber strip reads "This vault file is from before the newest vault key this Mac has seen for it. It may be an old copy." with "Show backups" and "Use this vault on this Mac". | [ ] |
+| 22.4 | A | Unlock with the OLD password (the one from before S20). | Unlocks. An amber strip reads "This vault file is from before the newest vault key this Mac has seen for it. It may be an old copy." with "Show backups" and "Use this vault on this Mac". Attachments of items in this old file show the red "Missing" tag: that is expected, because the key replacement gave every attachment a new file and removed the old ones at once (03 §1.2), so the old file points at files that no longer exist. | [ ] |
 | 22.5 | A | Do NOT click "Use this vault on this Mac". Lock. Put the current file back: `cp ~/vault-test-copies/current-s22.bin "$PKG/vault.bin"` | Current file in place. | [ ] |
-| 22.6 | A | Unlock with the NEW password. | Unlocks with the current items; no amber strip. | [ ] |
+| 22.6 | A | Unlock with the NEW password. | Unlocks with the current items; no amber strip; attachments open again (no "Missing" tag). | [ ] |
 | 22.7 | B | Open Vault on B, let it sync. | Same items as A; no strip. | [ ] |
 
 ### S23 Password changed on A while B was already locked

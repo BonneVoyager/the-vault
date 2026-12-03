@@ -292,7 +292,7 @@ Owner's manual two-Mac checks confirmed S7, S11, S13, S13b, S14, S15, S16 and th
 - Docs: checklist S17–S25 rewritten as step tables with exact commands and texts (owner request); specs 05 updated.
 - Checks: build, vault-app 892 (two identical runs), nextest 1,141, clippy, fmt, ledger 463/463; vault-macos GUI and CLI script passed in the run before the review fixes (crates unchanged since).
 - Notes: a danger button's hover and pressed fills (component library) stay below 4.5:1; the kept confirm checks listed, not validated (vault-sync re-checks at the action); two-Mac scenarios still unconfirmed by the owner: S18–S24 (S12, S17, S25, S8, S9 conditional).
-- Eye checks pending (list in the checkpoint message).
+- Owner eye checks 1–9 passed. Owner's two-Mac run continued: S18, S19, S20, S20b (added after the run: a Mac that was unlocked earlier in the same run re-claims a rotated key silently, the strip appears only on a cold start; checklist 20.8–20.11 corrected), S21, S22 (old file shows attachments as "Missing", expected after "old blobs deleted at once"; noted in the checklist), S23, S24 pass; S25 skipped (no old `backups/` folder). Not run: S12 (signed build), S17 (no old-format vault), S8/S9 (iCloud).
 Bug hunt: not yet run for this wave (nor for the eight waves since the 2026-11-30 hunt).
 
 ## CHECKPOINT — Window stays filled during long tasks; grey-then-red confirms; deleted-elsewhere-while-editing notice 2026-12-04
