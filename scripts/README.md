@@ -79,3 +79,4 @@ root-only.
 stale binary. `check-entitlements.sh` reads entitlements with `codesign -d --entitlements - --xml`
 only, treats an extraction or parse failure as a failed check, and also rejects the forbidden keys
 (get-task-allow, the cs.* injection and debugger keys) independently of the equality check.
+- `two-mac/run.sh`: the sync checklist's data scenarios (S1-S6, S10) across two real Macs over ssh and a real Dropbox folder; `--self-test` runs it on one Mac. See `scripts/two-mac/README.md`.
