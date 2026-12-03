@@ -6,6 +6,10 @@ One person, two Macs (A and B), one vault package shared through iCloud Drive (p
 
 What this checklist does not repeat: `scripts/sync-lab.sh` already proves, through the CLI and a fake cloud, the merge rules of 03 §5 (different fields, same field, delete vs edit, rename vs favourite, tag vs icon, field removal, attachment blob order, conflict copies in all four shapes, v1 upgrade, concurrent writers on one package). Scenarios 2 to 7 below repeat a lab case only for what the lab cannot show: the app's edit buffer stamping only the touched attribute on Save, the real provider's delivery, and the toasts. The lab never touches real iCloud/Dropbox, eviction, Touch ID, the Settings tabs or the lock path; those are scenarios 8 to 16.
 
+## Automated part (Dropbox pass)
+
+`scripts/two-mac/run.sh` runs S1 to S6 and S10 on two real Macs: it runs on A, drives B over SSH, uses the CLI on both against a dedicated `vault-two-mac-test` folder in Dropbox, and prints PASS or FAIL per scenario. Setup and limits are in `scripts/two-mac/README.md`; try `run.sh --self-test` first (one Mac, no SSH, no Dropbox). It checks that the data ends up right on both Macs through the real provider. It does not show anything the app displays, so these stay manual: toasts and notices, S3's history list, S7 to S9, S11 to S16, S13b, and everything from S17 on.
+
 ## 1. Preconditions
 
 - [ ] Both Macs: macOS 15+, same Apple ID (iCloud Drive on) and the same Dropbox account, both signed in and idle (no "syncing" badge).

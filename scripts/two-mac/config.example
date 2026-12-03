@@ -1,0 +1,29 @@
+# Copy to config.local (git-ignored) and edit. Sourced by run.sh as bash; plain VAR=value lines.
+# Nothing below is a real value. Do not commit config.local.
+
+# ssh alias for Mac B (from ~/.ssh/config on Mac A). Must work with no prompt: ssh-key login.
+SSH_B="mac-b"
+
+# Path of the vault repository checkout on each Mac (the SAME commit built on both).
+# REPO_A defaults to the checkout this script lives in.
+#REPO_A="/path/to/the-vault"
+REPO_B="/path/to/the-vault"
+
+# The synced TEST folder in Dropbox, as seen on each Mac (the paths differ per Mac).
+# The final component MUST be exactly "vault-two-mac-test" and the path must contain "Dropbox".
+# The script creates and deletes only inside this folder.
+TEST_DIR_A="/path/to/Dropbox/vault-two-mac-test"
+TEST_DIR_B="/path/to/Dropbox/vault-two-mac-test"
+
+# How to run the CLI on each side. Default: cargo in the repo. A prebuilt binary also works:
+#CLI_A="/path/to/the-vault/target/debug/vault"
+#CLI_B="/path/to/the-vault/target/debug/vault"
+#CLI_A="cargo run -q -p vault-cli --"
+#CLI_B="cargo run -q -p vault-cli --"
+
+# Timeouts and pacing (seconds).
+#SYNC_TIMEOUT=180   # wait for convergence before a scenario fails
+#STABLE_SECS=8      # vault.bin must be equal on both Macs and unchanged this long
+#POLL_SECS=3
+#ORDER_GAP=10       # pause between two actions whose order matters (S3, S4); keep >= 10
+#CLOCK_SKEW_MAX=5   # refuse to run if the clocks differ by more than this

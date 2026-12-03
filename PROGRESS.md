@@ -292,7 +292,7 @@ Owner eye checks of the previous wave passed (1–6); reports from the same sess
 - Docs: `docs/two-device-sync-checklist.md` rewritten in place for the current design (per-Mac backups S13, restore S13b, lock on password change S11, Touch ID S12, no conflict rows); specs 05 updated.
 - Checks: build, vault-app 878, nextest 1,141, vault-macos GUI, clippy, fmt, CLI 216/216, ledger 463/463 when run alone (`k09_wrong_password_timing_coarse` failed once under load again: flaky timing check, robust version not yet packaged).
 - Notes: a failed save shows core's technical wording; while the "permanently deleted" notice shows, history remove is hidden on screen only; diff over the 400-line guideline (mostly tests); a search typed during a task applies when it ends.
-- In progress at this checkpoint: `scripts/two-mac/` (stage 1 automation of S1–S6, S10 over SSH with the CLI; owner said "Let's try stage 1").
+- `scripts/two-mac/` (routine-implementer; code-reviewer PASS with warnings → fixed; owner said "Let's try stage 1"): `run.sh` automates S1–S6 and S10 on two real Macs over SSH with the CLI against a `vault-two-mac-test` Dropbox folder; `--self-test` runs the same scenarios on one Mac (all PASS, guard checks G1–G5); Dropbox always restarted and its state printed on exit; "sync was not paused" detection; `.gitignore` covers `config.local`. NOT yet run against real Dropbox or SSH; S3 history, S11, S13, S13b not scriptable (CLI has no history, change-password, restore or backup command); shellcheck not installed. Owner eye checks 1–5 of this wave passed.
 - Eye checks pending (list in the checkpoint message).
 Bug hunt: not yet run for this wave (nor for b8948a4, ca4c85d, 54f84f3, f3a5135, d6805ab, and the 2026-11-30 hunt-fix wave).
 
