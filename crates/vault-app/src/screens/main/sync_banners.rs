@@ -23,6 +23,9 @@ pub const KEY_ROTATED: &str = "The vault key was rotated on another device. Ente
 pub const KEY_MISMATCH: &str =
     "This vault was re-keyed on another device. Enter the master password to continue.";
 
+/// Placeholder of the key-mismatch prompt's field.
+pub const KEY_PLACEHOLDER: &str = "Master password";
+
 /// All active banners, or `None` when there are none.
 pub fn render(
     s: &AppState,
@@ -54,24 +57,30 @@ pub fn render(
                 ui::h_flex()
                     .gap(px(8.))
                     .child(ui::refuse_plain_copy(
-                        div()
-                            .flex_1()
-                            .child(ui::input(key_input).small().mask_toggle()),
+                        div().flex_1().child(ui::task_input(key_input, busy)),
                     ))
                     .child(
-                        Button::new("key-mismatch-submit")
-                            .primary()
-                            .small()
-                            .label("Continue")
-                            .loading(busy)
-                            .clickable_when(!busy)
-                            .on_click(move |_, window, cx| {
-                                submit_key(&submit_state, &submit_input, window, cx);
-                            }),
+                        ui::task_button(
+                            Button::new("key-mismatch-submit")
+                                .primary()
+                                .small()
+                                .label("Continue"),
+                            busy,
+                            crate::screens::security::CHECKING_PASSWORD,
+                        )
+                        .clickable_when(!busy)
+                        .on_click(move |_, window, cx| {
+                            submit_key(&submit_state, &submit_input, window, cx);
+                        }),
                     ),
             )
             .when_some(s.sync.key_mismatch_error.clone(), |col, error| {
-                col.child(div().text_sm().text_color(theme.danger).child(error))
+                col.child(
+                    div()
+                        .text_sm()
+                        .text_color(crate::theme::danger_text(cx))
+                        .child(error),
+                )
             })
     });
     Some(
@@ -87,13 +96,19 @@ pub fn render(
             .px(px(ui::COLUMN_PAD_X - ui::FOCUS_RING_WIDTH))
             .gap(px(8.))
             .when(s.sync.corrupt, |col| {
-                col.child(Alert::error("banner-corrupt", CORRUPT).small())
+                // The library alert's own red text is 3.72:1 on its tint in light mode.
+                col.child(
+                    Alert::error("banner-corrupt", CORRUPT)
+                        .small()
+                        .text_color(crate::theme::danger_text(cx)),
+                )
             })
             .when(s.sync.waiting_for_cloud, |col| {
+                // The orange notice (owner report 2026-12-04): the library's warning alert
+                // drew #F5A524 text at 1.98:1 on its light tint.
                 col.child(
-                    div()
-                        .debug_selector(|| "banner-cloud".into())
-                        .child(Alert::warning("banner-cloud", WAITING_FOR_CLOUD).small()),
+                    ui::notice_banner(WAITING_FOR_CLOUD, cx)
+                        .debug_selector(|| "banner-cloud".into()),
                 )
             })
             .children(key_prompt)
@@ -101,17 +116,21 @@ pub fn render(
     )
 }
 
-/// Enter in the prompt or "Continue": hand the password to the state and clear the field.
+/// Enter in the prompt or "Continue": hand the password to the state.
 pub fn submit_key(
     state: &Entity<AppState>,
     input: &Entity<InputState>,
     window: &mut gpui::Window,
     cx: &mut App,
 ) {
-    if ui::input_is_empty(input, cx) {
+    if ui::input_is_empty(input, cx) || state.read(cx).busy.is_some() {
         return;
     }
-    let password = ui::input_secret(input, cx);
-    ui::clear_input(input, window, cx);
+    // Cleared at once, as before 2026-12-04; dots stand in while the check runs and go
+    // when it ends (`MainScreen::sync`).
+    let password = ui::take_for_task(input, window, cx);
     state.update(cx, |s, cx| s.resolve_key_mismatch(password, cx));
+    if state.read(cx).busy != Some(Busy::Reverifying) {
+        ui::end_task_dots(input, KEY_PLACEHOLDER, window, cx);
+    }
 }

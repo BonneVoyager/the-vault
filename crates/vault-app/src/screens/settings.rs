@@ -15,7 +15,6 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::menu::DropdownMenu as _;
 use gpui_component::switch::Switch;
 use gpui_component::tab::{Tab, TabBar};
-use gpui_component::tag::Tag;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use vault_sync::{BackupInfo, BackupKind};
@@ -48,13 +47,15 @@ pub struct SettingsView {
     state: Entity<AppState>,
     /// Master password for restoring a backup.
     restore_input: Entity<InputState>,
+    /// The restore task, to clear (and on failure refocus) the field when it ends.
+    restore_task: ui::TaskEnd,
     security: Entity<SecurityView>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let restore_input = ui::password_input("Master password of the backup", window, cx);
+        let restore_input = ui::password_input(RESTORE_PLACEHOLDER, window, cx);
         let security = cx.new(|cx| SecurityView::new(state.clone(), window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
@@ -68,14 +69,23 @@ impl SettingsView {
             ),
             // Clear the password field whenever the restore prompt goes away.
             cx.observe_in(&state, window, |this, state, window, cx| {
-                let asking = state
-                    .read(cx)
-                    .sync
-                    .restore
-                    .as_ref()
-                    .is_some_and(|r| r.asking_password);
+                let (asking, restoring) = {
+                    let s = state.read(cx);
+                    let asking = s.sync.restore.as_ref().is_some_and(|r| r.asking_password);
+                    (asking, s.busy == Some(Busy::Restoring))
+                };
                 if !asking && !ui::input_is_empty(&this.restore_input, cx) {
                     ui::clear_input(&this.restore_input, window, cx);
+                }
+                // No restore running: the dots go (the field was emptied at submit).
+                if !restoring {
+                    ui::end_task_dots(&this.restore_input, RESTORE_PLACEHOLDER, window, cx);
+                }
+                if !asking {
+                    this.restore_task.forget();
+                } else if this.restore_task.ended(restoring) {
+                    // Failed with the prompt still up: the field is active again, focused.
+                    ui::focus_input(&this.restore_input, window, cx);
                 }
                 cx.notify();
             }),
@@ -83,21 +93,41 @@ impl SettingsView {
         Self {
             state,
             restore_input,
+            restore_task: ui::TaskEnd::default(),
             security,
             _subscriptions: subscriptions,
         }
     }
 
     fn submit_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if ui::input_is_empty(&self.restore_input, cx) {
-            return;
-        }
-        let password = ui::input_secret(&self.restore_input, cx);
-        ui::clear_input(&self.restore_input, window, cx);
-        self.state
-            .update(cx, |s, cx| s.restore_backup(password, cx));
+        submit_restore(&self.state, &self.restore_input, window, cx);
     }
 }
+
+/// Placeholder of the restore prompt's field.
+const RESTORE_PLACEHOLDER: &str = "Master password of the backup";
+
+/// Enter or "Restore": moves the password out (the field is cleared at once, as before
+/// 2026-12-04) and hands it to the state; while the restore runs the disabled field shows
+/// the task dots.
+fn submit_restore(
+    state: &Entity<AppState>,
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if ui::input_is_empty(input, cx) || state.read(cx).busy.is_some() {
+        return;
+    }
+    let password = ui::take_for_task(input, window, cx);
+    state.update(cx, |s, cx| s.restore_backup(password, cx));
+    if state.read(cx).busy != Some(Busy::Restoring) {
+        ui::end_task_dots(input, RESTORE_PLACEHOLDER, window, cx);
+    }
+}
+
+/// Label of "Restore" while the restore runs.
+pub const RESTORING: &str = "Restoring\u{2026}";
 
 const DOCK_HINT: &str = "Also hides the menu bar. A padlock in the menu bar opens Vault instead.";
 const LOGIN_HINT: &str = "Starts in the menu bar when the Dock icon is off.";
@@ -479,7 +509,12 @@ impl SettingsView {
             )
             .child(ui::muted(status, cx))
             .when_some(sync_error, |col, e| {
-                col.child(div().text_sm().text_color(theme.danger).child(e))
+                col.child(
+                    div()
+                        .text_sm()
+                        .text_color(crate::theme::danger_text(cx))
+                        .child(e),
+                )
             });
 
         let enabled_state = self.state.clone();
@@ -555,7 +590,7 @@ impl SettingsView {
         if let Some(e) = s.sync.backups_error.clone() {
             return div()
                 .text_sm()
-                .text_color(cx.theme().danger)
+                .text_color(crate::theme::danger_text(cx))
                 .child(e)
                 .into_any_element();
         }
@@ -589,7 +624,9 @@ impl SettingsView {
             .gap(px(8.))
             .debug_selector(move || format!("backup-row {ix}: {}", tag.unwrap_or("")))
             .child(div().text_sm().child(date.clone()))
-            .children(tag.map(|t| Tag::info().small().child(t)))
+            // An orange notice pill (owner report 2026-12-04: the cyan info tag drew
+            // 2.33:1 light, 2.03:1 dark text): a state the user should notice.
+            .children(tag.map(|t| ui::notice_badge(t, cx).flex_none()))
             .child(div().flex_1());
         // While confirming, the size gives way to the question so the buttons fit.
         let line = if confirming {
@@ -678,11 +715,11 @@ impl SettingsView {
     }
 
     fn restore_prompt(&self, r: &RestorePrompt, s: &AppState, cx: &App) -> gpui::Div {
-        let theme = cx.theme();
         let cancel = state_button("restore-cancel", "Cancel", &self.state, |s, cx| {
             s.cancel_restore(cx)
         })
-        .ghost();
+        .ghost()
+        .debug_selector(|| "restore-cancel".into());
         let strip = confirm_strip(true, cx).mb(px(8.));
         if !r.asking_password {
             return strip
@@ -706,6 +743,8 @@ impl SettingsView {
                 ));
         }
         let busy = s.busy == Some(Busy::Restoring);
+        // The restore cannot be cancelled once it runs (Cancel would only hide it).
+        let cancel = cancel.disabled(busy).clickable_when(!busy);
         // The master password is the strip's only input: a revealed one is never copied out.
         ui::refuse_plain_copy(strip)
             .child(
@@ -713,30 +752,31 @@ impl SettingsView {
                     .text_sm()
                     .child("Enter the master password this backup was saved with."),
             )
-            .child(ui::input(&self.restore_input).small().mask_toggle())
+            .child(ui::task_input(&self.restore_input, busy))
             .when_some(r.error.clone(), |col, e| {
-                col.child(div().text_sm().text_color(theme.danger).child(e))
+                col.child(
+                    div()
+                        .text_sm()
+                        .text_color(crate::theme::danger_text(cx))
+                        .child(e),
+                )
             })
             .child(
                 ui::h_flex().gap(px(8.)).justify_end().child(cancel).child(
-                    Button::new("restore-submit")
-                        .danger()
-                        .small()
-                        .label("Restore")
-                        .loading(busy)
-                        .clickable_when(!busy)
-                        .on_click({
-                            let input = self.restore_input.clone();
-                            let state = self.state.clone();
-                            move |_, window, cx| {
-                                if ui::input_is_empty(&input, cx) {
-                                    return;
-                                }
-                                let password = ui::input_secret(&input, cx);
-                                ui::clear_input(&input, window, cx);
-                                state.update(cx, |s, cx| s.restore_backup(password, cx));
-                            }
-                        }),
+                    ui::task_button(
+                        Button::new("restore-submit")
+                            .danger()
+                            .small()
+                            .label("Restore"),
+                        busy,
+                        RESTORING,
+                    )
+                    .clickable_when(!busy)
+                    .on_click({
+                        let input = self.restore_input.clone();
+                        let state = self.state.clone();
+                        move |_, window, cx| submit_restore(&state, &input, window, cx)
+                    }),
                 ),
             )
     }
@@ -840,7 +880,9 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let restoring = self.state.read(cx).busy == Some(Busy::Restoring);
+        ui::release_task_focus(restoring, &[&self.restore_input], window, cx);
         let tab = self.state.read(cx).settings_tab.min(TABS.len() - 1);
         let state = self.state.clone();
         let tabs = TabBar::new("settings-tabs")
@@ -1040,6 +1082,100 @@ mod tests {
             cx.notify();
         });
         vcx.run_until_parked();
+    }
+
+    /// Owner report 2026-12-04 (c): the backup's password stays in its (disabled) field
+    /// while the restore runs, Restore reads "Restoring…" and Cancel is inert; a wrong
+    /// password re-enables the field cleared and focused, with the error.
+    #[gpui::test]
+    fn restore_field_is_disabled_while_it_runs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = SyncedVault::create(
+            &dir.path().join("t.vault"),
+            &SecretString::new("pw".into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        vault.save().unwrap();
+        crate::state::test_backups_root(&mut vault);
+        vault.backup_now().unwrap();
+        cx.update(gpui_component::init);
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        let mut settings = None;
+        let window = cx.add_window(|window, cx| {
+            theme::apply(window, cx);
+            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
+            settings = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let settings = settings.unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.install_unlocked_for_tests(vault);
+            s.refresh_backups();
+            s.open_settings(true, cx);
+        });
+        vcx.run_until_parked();
+        show_tab(SYNC_TAB, &state, &mut vcx);
+        state.update(&mut vcx, |s, cx| {
+            let backup = s.sync.backups[0].path.clone();
+            s.request_restore(backup, cx);
+            s.confirm_restore(cx);
+        });
+        vcx.run_until_parked();
+        let input = settings.read_with(&vcx, |v, _| v.restore_input.clone());
+        vcx.update(|w, cx| ui::focus_input(&input, w, cx));
+        vcx.simulate_input("wrong");
+        let work = std::time::Duration::from_secs(2);
+        state.update(&mut vcx, |s, _| s.fake_work_time = work);
+        vcx.update(|w, cx| settings.update(cx, |v, cx| v.submit_restore(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(state.read_with(&vcx, |s, _| s.busy), Some(Busy::Restoring));
+        ui::assert_task_field(&input, "wrong".len(), &mut vcx);
+        assert!(vcx.debug_bounds("busy-button Restoring\u{2026}").is_some());
+        let cancel = vcx.debug_bounds("restore-cancel").expect("Cancel drawn");
+        vcx.simulate_click(cancel.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(
+            state.read_with(&vcx, |s, _| s.sync.restore.is_some()),
+            "Cancel inert while it runs"
+        );
+        state.update(&mut vcx, |s, _| {
+            s.fake_work_time = std::time::Duration::ZERO
+        });
+        vcx.executor().advance_clock(work);
+        vcx.run_until_parked();
+        let (busy, error) = state.read_with(&vcx, |s, _| {
+            (
+                s.busy,
+                s.sync.restore.as_ref().and_then(|r| r.error.clone()),
+            )
+        });
+        assert_eq!(busy, None);
+        assert!(error.is_some(), "the error shows as before");
+        ui::assert_task_field_reset(&input, RESTORE_PLACEHOLDER, true, &mut vcx);
+
+        // Again, revealed before submit, and a lock while it runs: locks at once; the
+        // field comes back empty, masked, with its placeholder, and is not refocused.
+        vcx.update(|w, cx| ui::focus_input(&input, w, cx));
+        vcx.simulate_input("again");
+        ui::reveal_input(&input, &mut vcx);
+        state.update(&mut vcx, |s, _| s.fake_work_time = work);
+        vcx.update(|w, cx| settings.update(cx, |v, cx| v.submit_restore(w, cx)));
+        vcx.run_until_parked();
+        ui::assert_task_field(&input, "again".len(), &mut vcx);
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.locked));
+        state.update(&mut vcx, |s, _| {
+            s.fake_work_time = std::time::Duration::ZERO
+        });
+        vcx.executor().advance_clock(work);
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.busy.is_none()));
+        ui::assert_task_field_reset(&input, RESTORE_PLACEHOLDER, false, &mut vcx);
     }
 
     /// The owner's screenshot showed a line under the last row of every tab: rows are

@@ -149,7 +149,11 @@ impl Render for GeneratorView {
             .font_family(theme.mono_font_family.clone())
             .text_lg()
             .whitespace_normal()
-            .child(tinted(preview, theme.primary, theme.danger));
+            .child(tinted(
+                preview,
+                theme.primary,
+                crate::theme::danger_text(cx),
+            ));
 
         let controls = match tab {
             GenTab::Password => {

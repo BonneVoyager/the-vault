@@ -863,9 +863,39 @@ impl AppState {
     }
 
     /// Re-reads the backups directory for the Sync & Backup tab.
+    ///
+    /// An armed "Delete this backup?" and the restore prompt stay on their backup when it
+    /// is still listed: they hold its path, so a row that slides into their place never
+    /// inherits them, and the confirm's guard keeps its start (owner report 2026-12-04: the
+    /// previous delete's `BackupDeleted` reload disarmed the next row's confirm mid-guard).
+    /// They go when their backup is no longer listed.
     pub fn refresh_backups(&mut self) {
-        // Rows may have moved under the pointer: an armed "Delete this backup?" goes (I-21).
-        self.sync.delete_confirm = None;
+        self.reload_backups();
+        let listed = |p: &PathBuf, s: &Self| s.sync.backups.iter().any(|b| &b.path == p);
+        if self
+            .sync
+            .delete_confirm
+            .as_ref()
+            .is_some_and(|p| !listed(p, self))
+        {
+            self.sync.delete_confirm = None;
+        }
+        // A running restore already holds its file; its prompt carries the outcome. A
+        // folder that could not be listed is not a deleted backup: the prompt stays and
+        // its Restore reports that error (as before).
+        let gone = self.busy != Some(Busy::Restoring)
+            && self.sync.backups_error.is_none()
+            && self
+                .sync
+                .restore
+                .as_ref()
+                .is_some_and(|r| !listed(&r.backup, self));
+        if gone {
+            self.sync.restore = None;
+        }
+    }
+
+    fn reload_backups(&mut self) {
         self.sync.backups_truncated = false;
         let Some(vault) = self.vault.as_ref() else {
             self.sync.backups.clear();
@@ -2735,8 +2765,8 @@ mod tests {
     }
 
     /// I-21: Delete ignores activation for 500 ms after the confirm appears (it sits where
-    /// the trash button was), and the armed confirm never survives a Settings close, a
-    /// list reload, a lock or a vault switch.
+    /// the trash button was), and the armed confirm never survives a Settings close or
+    /// reopen, a lock or a vault switch.
     #[gpui::test]
     fn backup_delete_confirm_is_guarded_and_never_left_armed(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -2768,10 +2798,11 @@ mod tests {
             assert!(s.sync.delete_confirm.is_none());
             s.open_settings(true, cx);
             s.confirm_delete_backup(cx);
-            // A list reload disarms it.
+            // A list reload keeps it while its backup is listed (owner report
+            // 2026-12-04; `a_reload_keeps_the_armed_backup_confirm`).
             s.request_delete_backup(snapshot.clone(), cx);
             s.refresh_backups();
-            assert!(s.sync.delete_confirm.is_none());
+            assert_eq!(s.sync.delete_confirm.as_ref(), Some(&snapshot));
             // So does a path that closes the sheet without `open_settings(false)`:
             // the reopen reloads the list.
             s.request_delete_backup(snapshot.clone(), cx);
@@ -2790,6 +2821,103 @@ mod tests {
             assert!(s.sync.delete_confirm.is_none(), "vault switch");
         });
         assert!(snapshot.exists());
+    }
+
+    /// Three listed backups: the snapshot, its Unsaved copy and a second Unsaved copy
+    /// stamped one second off, in list order.
+    fn three_backups(state: &Entity<AppState>, cx: &mut TestAppContext) -> Vec<PathBuf> {
+        let (snapshot, unsaved) = backups_with_unsaved(state, cx);
+        let name = text::file_name(&unsaved).to_owned();
+        let at = "t-".len() + 18;
+        let digit = if &name[at..at + 1] == "0" { "1" } else { "0" };
+        let other =
+            unsaved
+                .parent()
+                .unwrap()
+                .join(format!("{}{digit}{}", &name[..at], &name[at + 1..]));
+        fs::copy(&snapshot, &other).unwrap();
+        state.update(cx, |s, _| s.refresh_backups());
+        let list = state.read_with(cx, |s, _| {
+            s.sync
+                .backups
+                .iter()
+                .map(|b| b.path.clone())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(list.len(), 3, "{list:?}");
+        list
+    }
+
+    /// Owner report 2026-12-04: deleting several backups in a row. The previous delete's
+    /// `BackupDeleted` reload lands while the next row's confirm waits out its guard: the
+    /// confirm stays armed on the SAME backup (by path, not row: rows shift up), turns red
+    /// at its original time, and Delete removes that backup.
+    #[gpui::test]
+    fn a_reload_keeps_the_armed_backup_confirm(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let list = three_backups(&state, cx);
+        let (a, c) = (list[1].clone(), list[2].clone());
+        let wait = |d: Duration, cx: &mut TestAppContext| {
+            cx.executor().advance_clock(d);
+            cx.run_until_parked();
+        };
+        state.update(cx, |s, cx| {
+            s.confirm_guard = super::super::CONFIRM_GUARD;
+            s.open_settings(true, cx);
+            // Delete row 1, as its own (earlier) confirm did.
+            s.vault.as_mut().unwrap().delete_backup(&a).unwrap();
+            // Arm row 2 before row 1's reload lands.
+            s.request_delete_backup(c.clone(), cx);
+        });
+        wait(Duration::from_millis(300), cx);
+        state.update(cx, |s, cx| {
+            s.handle_sync_event(SyncEvent::BackupDeleted(a.clone()), cx);
+            assert_eq!(s.sync.backups.len(), 2, "reloaded");
+            let row = s.sync.backups.iter().position(|b| b.path == c);
+            assert_eq!(row, Some(1), "the armed backup slid up a row");
+            assert_eq!(
+                s.sync.delete_confirm.as_ref(),
+                Some(&c),
+                "still armed, same backup"
+            );
+            s.confirm_delete_backup(cx);
+        });
+        assert!(
+            c.exists(),
+            "300 ms: still guarded (the reload did not disarm it)"
+        );
+        // Red at the original time: 500 ms after the click, not after the reload.
+        wait(Duration::from_millis(200), cx);
+        state.update(cx, |s, cx| s.confirm_delete_backup(cx));
+        assert!(!c.exists(), "Delete removed the armed backup");
+        assert!(list[0].exists(), "and nothing else");
+    }
+
+    /// A reload whose list no longer holds the armed backup (deleted elsewhere) disarms
+    /// it; the restore prompt follows the same rule.
+    #[gpui::test]
+    fn a_reload_disarms_a_confirm_whose_backup_went(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let list = three_backups(&state, cx);
+        state.update(cx, |s, cx| {
+            s.open_settings(true, cx);
+            s.request_delete_backup(list[2].clone(), cx);
+            s.handle_sync_event(SyncEvent::BackupTaken(list[0].clone()), cx);
+            assert_eq!(s.sync.delete_confirm.as_ref(), Some(&list[2]), "kept");
+            fs::remove_file(&list[2]).unwrap();
+            s.handle_sync_event(SyncEvent::BackupDeleted(list[2].clone()), cx);
+            assert!(s.sync.delete_confirm.is_none(), "its backup went");
+
+            s.request_restore(list[1].clone(), cx);
+            s.refresh_backups();
+            assert!(s.sync.restore.is_some(), "restore prompt kept by a reload");
+            assert_eq!(s.sync.restore.as_ref().unwrap().backup, list[1]);
+            fs::remove_file(&list[1]).unwrap();
+            s.refresh_backups();
+            assert!(s.sync.restore.is_none(), "its backup went");
+        });
     }
 
     /// I-21: Restore's "Replace…" ignores activation for 500 ms after the prompt appears.

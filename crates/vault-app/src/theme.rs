@@ -93,6 +93,14 @@ pub struct VaultTheme {
     pub text: Hsla,
     pub text_muted: Hsla,
     pub danger: Hsla,
+    /// Red text (errors, danger strips' text): #E5484D's hue at the smallest lightness
+    /// change that reaches WCAG 4.5:1 on the window, card and danger-tinted strip fills
+    /// (owner report 2026-12-04; #E5484D gave 3.17-3.91 light, 3.32-4.35 dark).
+    pub danger_text: Hsla,
+    /// Text of a danger button on its translucent red fill, same rule.
+    pub danger_button_text: Hsla,
+    /// A red fill under white text (the "!" alert dot): 4.51:1 for white.
+    pub danger_fill: Hsla,
     pub warning: Hsla,
     pub success: Hsla,
     /// Panels, dialogs, popovers.
@@ -197,6 +205,9 @@ impl VaultTheme {
             text: hex(text),
             text_muted: hex(muted),
             danger: hex(0xE5484D),
+            danger_text: hex(if dark { 0xEB7478 } else { 0xCE1D23 }),
+            danger_button_text: hex(if dark { 0xEF8F92 } else { 0xBD1B20 }),
+            danger_fill: hex(0xE12F35),
             warning: hex(0xF5A524),
             success: hex(0x30A46C),
             radius_panel: px(8.),
@@ -259,6 +270,7 @@ impl VaultTheme {
         theme.title_bar = self.bg_sidebar;
         theme.title_bar_border = self.border;
         theme.danger = self.danger;
+        theme.button_danger_foreground = self.danger_button_text;
         theme.warning = self.warning;
         theme.success = self.success;
         theme.radius = self.radius_control;
@@ -266,6 +278,17 @@ impl VaultTheme {
         theme.font_size = self.font_size;
         theme.mono_font_family = mono;
     }
+}
+
+/// The current appearance's red text colour ([`VaultTheme::danger_text`]): every error
+/// line and red label uses it.
+pub fn danger_text(cx: &App) -> Hsla {
+    VaultTheme::for_appearance(gpui_component::ActiveTheme::theme(cx).is_dark()).danger_text
+}
+
+/// The current appearance's red fill under white text ([`VaultTheme::danger_fill`]).
+pub fn danger_fill(cx: &App) -> Hsla {
+    VaultTheme::for_appearance(gpui_component::ActiveTheme::theme(cx).is_dark()).danger_fill
 }
 
 /// Opacity of the sidebar tint over the blurred window (05 §5; tuned by eye check).

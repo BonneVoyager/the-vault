@@ -1390,7 +1390,7 @@ fn totp_hint(key: u64, buffer: &EditBuffer, cx: &App) -> Option<AnyElement> {
     let (icon, color) = if valid {
         (IconName::CircleCheck, theme.success)
     } else {
-        (IconName::CircleX, theme.danger)
+        (IconName::CircleX, crate::theme::danger_text(cx))
     };
     Some(
         ui::h_flex()
@@ -1595,7 +1595,6 @@ impl Render for Editor {
             return div().into_any_element();
         };
         self.scores.update(buffer, s);
-        let theme = cx.theme();
         let new_kind = match s.mode {
             Mode::New(kind, _) => Some(kind),
             _ => None,
@@ -1806,7 +1805,12 @@ impl Render for Editor {
             })
             .children(prompts::discard(s, &self.state, cx))
             .when_some(buffer.error.clone(), |col, error| {
-                col.child(div().text_sm().text_color(theme.danger).child(error))
+                col.child(
+                    div()
+                        .text_sm()
+                        .text_color(crate::theme::danger_text(cx))
+                        .child(error),
+                )
             })
             .child(ui::divider(cx));
 

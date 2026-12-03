@@ -11,7 +11,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::spinner::Spinner;
-use gpui_component::tag::Tag;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use vault_core::{AttachmentRef, Item, Uuid};
@@ -141,16 +140,26 @@ fn row_shell(
         .child(Icon::new(icon).size_4().text_color(theme.muted_foreground))
         .child(div().flex_1().min_w_0().truncate().child(name))
         .child(ui::muted(text::file_size(size), cx).text_xs().flex_none())
-        .when_some(label, |row, (label, danger)| {
-            row.child(if danger {
-                Tag::danger().small().child(label)
+        // Both states in the orange notice style (owner report 2026-12-04: the library's
+        // warning and danger tags drew 1.44-3.75:1 text).
+        // "Not downloaded yet" (transient) is the orange notice; "Missing" (the blob is
+        // gone, possibly for good) the red badge. Both pass 4.5:1 (owner report
+        // 2026-12-04: the library's warning and danger tags drew 1.44-3.75:1 text).
+        .when_some(label, |row, (label, missing)| {
+            let badge = if missing {
+                ui::danger_badge(label, cx)
             } else {
-                Tag::warning().small().child(label)
-            })
+                ui::notice_badge(label, cx)
+            };
+            row.child(
+                badge
+                    .flex_none()
+                    .debug_selector(move || format!("attachment-state {label}")),
+            )
         })
 }
 
-/// The tag for a blob state: Missing is red, Not downloaded amber.
+/// The pill for a blob state ("Not downloaded yet", "Missing") and whether it is Missing.
 fn tag_for(state: AttachmentState) -> Option<(&'static str, bool)> {
     state_label(state).map(|l| (l, state == AttachmentState::Missing))
 }
@@ -625,6 +634,21 @@ mod tests {
             &mut vcx
         ));
         assert!(shown("attachment-row photo.heic 10 B Missing", &mut vcx));
+        // Owner report 2026-12-04: both states are orange notice pills (contrast in
+        // `ui::pill_tests::notice_text_contrast`), and a pill does not change the row height.
+        assert!(shown("attachment-state Not downloaded yet", &mut vcx));
+        assert!(shown("attachment-state Missing", &mut vcx));
+        let height = |key: &'static str, vcx: &mut VisualTestContext| {
+            vcx.debug_bounds(key).unwrap().size.height
+        };
+        // The small-tag size (same box as `Tag::small`): well inside the 36 px row
+        // minimum, so the row keeps its height.
+        for key in [
+            "attachment-state Missing",
+            "attachment-state Not downloaded yet",
+        ] {
+            assert!(height(key, &mut vcx) <= px(20.), "{key}");
+        }
         assert!(shown("attachment-preview notes.txt", &mut vcx));
         assert!(!shown("attachment-preview scan.pdf", &mut vcx));
         assert!(!shown("attachment-preview photo.heic", &mut vcx));

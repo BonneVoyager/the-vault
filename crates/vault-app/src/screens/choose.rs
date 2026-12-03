@@ -463,7 +463,7 @@ impl ChooseScreen {
                                 col.child(
                                     div()
                                         .text_xs()
-                                        .text_color(theme.danger)
+                                        .text_color(crate::theme::danger_text(cx))
                                         .child(LEGACY_LAYOUT),
                                 )
                             }),
@@ -486,7 +486,10 @@ impl ChooseScreen {
             controls = controls.child(busy_row(REPAIRING, cx));
         }
         if let Some(error) = error {
-            let message = div().text_sm().text_color(theme.danger).child(error);
+            let message = div()
+                .text_sm()
+                .text_color(crate::theme::danger_text(cx))
+                .child(error);
             controls = controls.child(if repair {
                 self.repair_row(message, busy.is_none(), cx)
             } else {
@@ -579,7 +582,6 @@ impl ChooseScreen {
         let busy = state.busy;
         let error = self.problem.clone().or_else(|| state.error.clone());
         let ready = self.check.ready();
-        let theme = cx.theme();
         let folder_text = self
             .folder
             .as_ref()
@@ -639,6 +641,7 @@ impl ChooseScreen {
                 &self.check,
                 "create-suggest",
                 cx.listener(|this, _, window, cx| this.suggest(window, cx)),
+                calibrating,
                 cx,
             ))
             .child(ui::input(&self.confirm).readonly(calibrating))
@@ -666,7 +669,12 @@ impl ChooseScreen {
             },
         ));
         if let Some(error) = error {
-            controls = controls.child(div().text_sm().text_color(theme.danger).child(error));
+            controls = controls.child(
+                div()
+                    .text_sm()
+                    .text_color(crate::theme::danger_text(cx))
+                    .child(error),
+            );
         }
         let controls = controls
             .child(

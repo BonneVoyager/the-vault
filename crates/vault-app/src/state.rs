@@ -960,9 +960,11 @@ impl AppState {
         if open {
             self.help_open = false;
         }
-        // Reopening never finds a confirm still armed (I-21): the list reload below clears
-        // it too, for the paths that close the sheet without coming through here.
+        // Reopening never finds a confirm still armed (I-21), also after the paths that
+        // close the sheet without coming through here.
         if open && !self.settings_open {
+            self.sync.delete_confirm = None;
+            self.sync.restore = None;
             self.refresh_backups();
             self.refresh_touch();
             self.refresh_login_item();

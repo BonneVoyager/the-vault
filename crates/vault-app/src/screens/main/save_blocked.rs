@@ -133,7 +133,7 @@ pub(super) fn any(s: &AppState) -> bool {
 pub(super) fn colours(tone: Tone, cx: &App) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
     let theme = cx.theme();
     let (tint, text) = match tone {
-        Tone::Danger => (theme.danger, theme.danger),
+        Tone::Danger => (theme.danger, crate::theme::danger_text(cx)),
         Tone::Warning => (theme.warning, theme.foreground),
     };
     (

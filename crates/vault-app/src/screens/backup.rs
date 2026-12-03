@@ -587,7 +587,6 @@ impl BackupWindow {
     /// It behaves like the unlock screen: a wrong password shakes the field; while
     /// verifying, the controls are hidden under "Unlocking…".
     fn render_prompt(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
         let field = div()
             .w_full()
             .debug_selector(|| "backup-password".into())
@@ -601,7 +600,12 @@ impl BackupWindow {
                 "backup-input-shake",
             ))
             .when_some(self.error.clone(), |col, e| {
-                col.child(div().text_sm().text_color(theme.danger).child(e))
+                col.child(
+                    div()
+                        .text_sm()
+                        .text_color(crate::theme::danger_text(cx))
+                        .child(e),
+                )
             })
             .child(
                 Button::new("backup-open")

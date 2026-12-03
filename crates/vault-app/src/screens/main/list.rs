@@ -37,7 +37,8 @@ pub fn alert_dot(size: f32, cx: &App) -> gpui::Div {
         .flex_shrink_0()
         .size(px(size))
         .rounded_full()
-        .bg(cx.theme().danger)
+        // A shade of the danger red where the white "!" reaches 4.51:1 (#E5484D: 3.91).
+        .bg(crate::theme::danger_fill(cx))
         .flex()
         .items_center()
         .justify_center()

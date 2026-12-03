@@ -384,7 +384,7 @@ impl Render for UnlockScreen {
                     div()
                         .w_full()
                         .text_sm()
-                        .text_color(theme.danger)
+                        .text_color(crate::theme::danger_text(cx))
                         .debug_selector(move || key.clone())
                         .child(notice),
                 );
@@ -396,7 +396,7 @@ impl Render for UnlockScreen {
                     div()
                         .w_full()
                         .text_sm()
-                        .text_color(theme.danger)
+                        .text_color(crate::theme::danger_text(cx))
                         .debug_selector(move || key.clone())
                         .child(status),
                 );

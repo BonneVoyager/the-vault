@@ -511,7 +511,7 @@ fn trash_card(deleted_at: u64, now: u64, frozen: bool, cx: &App) -> impl IntoEle
                         .debug_selector(|| "trash-delete".into())
                         .small()
                         .label("Delete")
-                        .text_color(theme.danger)
+                        .text_color(crate::theme::danger_text(cx))
                         .tooltip("Delete permanently  \u{2318}\u{232b}")
                         .disabled(frozen)
                         .clickable_when(!frozen)
@@ -1098,6 +1098,8 @@ impl ReadDetail<'_> {
         let period = totp.period().max(1);
         let urgent = remaining < TOTP_URGENT_SECS;
         let color = if urgent { theme.warning } else { theme.primary };
+        // The countdown and code as text: readable amber in both appearances.
+        let urgent_text = ui::warning_text(cx);
         // Fraction of the period left, as 0–100 for the ring.
         let pct = remaining as f32 / period as f32 * 100.;
 
@@ -1114,7 +1116,7 @@ impl ReadDetail<'_> {
                 div()
                     .text_xs()
                     .text_color(if urgent {
-                        theme.warning
+                        urgent_text
                     } else {
                         theme.muted_foreground
                     })
@@ -1143,7 +1145,7 @@ impl ReadDetail<'_> {
                     .debug_selector(move || format!("totp-code {code}"))
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(urgent, |d| d.text_color(theme.warning)),
+                    .when(urgent, |d| d.text_color(urgent_text)),
             )
             .child(ring)
             .into_any_element()

@@ -43,6 +43,31 @@ pub const ROTATE_WARNING: &str = "Rotating replaces the key that encrypts every 
 pub const OLD_PASSWORD_HINT: &str =
     "Older copies of the vault (backups, cloud history) still open with the old password.";
 
+/// The task each form runs (05 §2.5 "Forms while their task runs"): its fields are
+/// disabled and its button loading while this is `busy`.
+fn task_of(form: SecurityForm, busy: Option<Busy>) -> bool {
+    match form {
+        SecurityForm::ChangePassword => {
+            matches!(busy, Some(Busy::ChangingPassword | Busy::RotatingKey))
+        }
+        SecurityForm::Recalibrate => busy == Some(Busy::Recalibrating),
+        SecurityForm::RotateKey => busy == Some(Busy::RotatingKey),
+        SecurityForm::DisableTouchId => busy == Some(Busy::DisablingTouchId),
+        SecurityForm::UseThisVault => busy == Some(Busy::UsingThisVault),
+    }
+}
+
+/// Button labels while a form's task runs.
+pub const MEASURING: &str = "Measuring this Mac\u{2026}";
+pub const CHANGING_PASSWORD: &str = "Changing password\u{2026}";
+pub const TURNING_OFF_TOUCH_ID: &str = "Turning off Touch ID\u{2026}";
+pub const CHECKING_PASSWORD: &str = "Checking password\u{2026}";
+pub const ENABLING_TOUCH_ID: &str = "Enabling Touch ID\u{2026}";
+
+/// Placeholders of the form fields (put back when a task's dots go).
+const CURRENT_PLACEHOLDER: &str = "Current master password";
+const PROMPT_PLACEHOLDER: &str = "Master password";
+
 /// What a single-password prompt does with the password.
 type Submit = fn(&mut AppState, SecretString, &mut Context<AppState>);
 
@@ -97,19 +122,21 @@ pub struct SecurityView {
     /// The "Use this vault on this Mac" prompt was showing at the last state change: it
     /// takes the focus when it appears (it is opened from the main window's strip).
     use_prompt_shown: bool,
+    /// The open form's task, to clear (and on failure refocus) its fields when it ends.
+    task: ui::TaskEnd,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SecurityView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let current = ui::password_input("Current master password", window, cx);
+        let current = ui::password_input(CURRENT_PLACEHOLDER, window, cx);
         let new = ui::password_input("New master password", window, cx);
         let confirm = ui::password_input("Confirm new master password", window, cx);
         let prompts: Vec<Prompt> = PROMPTS
             .iter()
             .map(|&(form, submit)| Prompt {
                 form,
-                input: ui::password_input("Master password", window, cx),
+                input: ui::password_input(PROMPT_PLACEHOLDER, window, cx),
                 submit,
             })
             .collect();
@@ -127,16 +154,35 @@ impl SecurityView {
                 }
             }),
             cx.observe_in(&state, window, |this, state, window, cx| {
-                let (form, visible, unlocked, use_confirmed) = {
+                let (form, visible, unlocked, use_confirmed, busy) = {
                     let s = state.read(cx);
                     (
                         s.security.form,
                         s.settings_open && s.settings_tab == SECURITY_TAB,
                         !s.locked,
                         s.security.use_confirmed,
+                        s.busy,
                     )
                 };
                 let form = form.filter(|_| visible);
+                let running = form.is_some_and(|f| task_of(f, busy));
+                // No task (it ended, failed at once, or the form went away): the submitted
+                // fields drop their dots and are enabled again. They were emptied at submit.
+                if !running {
+                    this.end_dots(window, cx);
+                }
+                match form {
+                    // Ended with the form still open: a failure. The first field (already
+                    // empty) takes the focus; Change password keeps new and confirm.
+                    Some(f) if this.task.ended(running) => {
+                        if let Some(first) = this.first_input(f) {
+                            ui::focus_input(&first, window, cx);
+                        }
+                    }
+                    Some(_) => {}
+                    // The form went away: a task ending later must not act on the next one.
+                    None => this.task.forget(),
+                }
                 let use_prompt = form == Some(SecurityForm::UseThisVault) && use_confirmed;
                 if use_prompt
                     && !std::mem::replace(&mut this.use_prompt_shown, true)
@@ -178,6 +224,7 @@ impl SecurityView {
             prompts,
             check: ui::MasterPasswordCheck::default(),
             use_prompt_shown: false,
+            task: ui::TaskEnd::default(),
             _subscriptions: subscriptions,
         }
     }
@@ -187,6 +234,25 @@ impl SecurityView {
         clear(&self.new, window, cx);
         clear(&self.confirm, window, cx);
         self.check.reset(&self.new, window, cx);
+    }
+
+    /// Puts back the placeholders the submitted fields' task dots replaced.
+    fn end_dots(&self, window: &mut Window, cx: &mut App) {
+        ui::end_task_dots(&self.current, CURRENT_PLACEHOLDER, window, cx);
+        // New/confirm keep their text and placeholder; only the disabled flag goes.
+        for input in [&self.new, &self.confirm] {
+            ui::enable_input(input, cx);
+        }
+        for p in &self.prompts {
+            ui::end_task_dots(&p.input, PROMPT_PLACEHOLDER, window, cx);
+        }
+    }
+
+    fn first_input(&self, form: SecurityForm) -> Option<Entity<InputState>> {
+        match form {
+            SecurityForm::ChangePassword => Some(self.current.clone()),
+            f => self.prompt(f).cloned(),
+        }
     }
 
     fn recheck(&mut self, cx: &mut Context<Self>) {
@@ -223,22 +289,30 @@ impl SecurityView {
             cx.notify();
             return;
         }
-        let current = ui::input_secret(&self.current, cx);
         let new = ui::input_secret(&self.new, cx);
         let confirm = ui::input_secret(&self.confirm, cx);
-        // The current-password field is cleared at once; new/confirm stay so a mismatch
-        // can be fixed. All three clear when the form closes, and at once for a key
+        // The current password is cleared at once and shows dots while the task runs;
+        // new/confirm stay (in their inputs, as before 2026-12-04) so a mismatch or a
+        // wrong current password can be fixed without retyping them, re-masked and
+        // disabled meanwhile. All three clear when the form closes, and at once for a key
         // replacement, whose form gives way to the progress line.
-        clear(&self.current, window, cx);
-        if self.state.read(cx).security.replace_key
-            && !new.expose_secret().is_empty()
-            && new.expose_secret() == confirm.expose_secret()
-        {
-            self.clear_change_form(window, cx);
+        let current = ui::take_for_task(&self.current, window, cx);
+        for input in [&self.new, &self.confirm] {
+            input.update(cx, |s, cx| s.set_masked(true, window, cx));
         }
+        let replacing = self.state.read(cx).security.replace_key
+            && !new.expose_secret().is_empty()
+            && new.expose_secret() == confirm.expose_secret();
         self.state.update(cx, |s, cx| {
             s.change_master_password(current, new, confirm, cx)
         });
+        if replacing {
+            self.clear_change_form(window, cx);
+        }
+        if !task_of(SecurityForm::ChangePassword, self.state.read(cx).busy) {
+            // Refused at once (a mismatch): no dots.
+            ui::end_task_dots(&self.current, CURRENT_PLACEHOLDER, window, cx);
+        }
     }
 
     fn prompt(&self, form: SecurityForm) -> Option<&Entity<InputState>> {
@@ -248,14 +322,21 @@ impl SecurityView {
             .map(|p| &p.input)
     }
 
-    /// Reads and clears the prompt's password, then hands it to the state.
+    /// Moves the prompt's password out (the field is cleared at once), then hands it to
+    /// the state.
     fn submit_prompt(&mut self, form: SecurityForm, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = self.prompts.iter().find(|p| p.form == form) else {
             return;
         };
-        let submit = p.submit;
-        if let Some(password) = take(&p.input, window, cx) {
-            self.state.update(cx, |s, cx| submit(s, password, cx));
+        let (submit, input) = (p.submit, p.input.clone());
+        if ui::input_is_empty(&input, cx) {
+            return;
+        }
+        // Cleared at once, as before; dots stand in while the task runs.
+        let password = ui::take_for_task(&input, window, cx);
+        self.state.update(cx, |s, cx| submit(s, password, cx));
+        if !task_of(form, self.state.read(cx).busy) {
+            ui::end_task_dots(&input, PROMPT_PLACEHOLDER, window, cx);
         }
     }
 }
@@ -275,16 +356,6 @@ fn clear(input: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     if !ui::input_is_empty(input, cx) {
         ui::clear_input(input, window, cx);
     }
-}
-
-/// Reads and clears a password input; `None` if it is empty.
-fn take(input: &Entity<InputState>, window: &mut Window, cx: &mut App) -> Option<SecretString> {
-    if ui::input_is_empty(input, cx) {
-        return None;
-    }
-    let secret = ui::input_secret(input, cx);
-    ui::clear_input(input, window, cx);
-    Some(secret)
 }
 
 /// A labelled row: label (with an optional caption) left, control right. Its divider
@@ -321,7 +392,12 @@ fn strip(danger: bool, cx: &App) -> gpui::Div {
 }
 
 fn error_line(error: Option<gpui::SharedString>, cx: &App) -> Option<gpui::Div> {
-    error.map(|e| div().text_sm().text_color(cx.theme().danger).child(e))
+    error.map(|e| {
+        div()
+            .text_sm()
+            .text_color(crate::theme::danger_text(cx))
+            .child(e)
+    })
 }
 
 fn notice_line(notice: Option<gpui::SharedString>, cx: &App) -> Option<gpui::Div> {
@@ -416,7 +492,11 @@ impl SecurityView {
         let toggle = ui::h_flex()
             .gap(px(8.))
             .when(busy == Some(Busy::EnablingTouchId), |r| {
-                r.child(Spinner::new().small())
+                r.child(Spinner::new().small()).child(
+                    ui::muted(ENABLING_TOUCH_ID, cx)
+                        .text_xs()
+                        .debug_selector(|| format!("busy-label {ENABLING_TOUCH_ID}")),
+                )
             })
             .child(toggle)
             .into_any_element();
@@ -433,7 +513,7 @@ impl SecurityView {
             )
             .children(
                 self.prompt(SecurityForm::DisableTouchId)
-                    .map(|i| ui::input(i).small().mask_toggle()),
+                    .map(|i| ui::task_input(i, working)),
             )
             .children(error_line(error, cx))
             .child(
@@ -450,15 +530,18 @@ impl SecurityView {
                             .on_click(cx.listener(|this, _, w, cx| this.open(None, w, cx))),
                     )
                     .child(
-                        Button::new("touch-off-submit")
-                            .primary()
-                            .small()
-                            .label("Turn Off")
-                            .loading(working)
-                            .clickable_when(!working)
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.submit_prompt(SecurityForm::DisableTouchId, w, cx)
-                            })),
+                        ui::task_button(
+                            Button::new("touch-off-submit")
+                                .primary()
+                                .small()
+                                .label("Turn Off"),
+                            working,
+                            TURNING_OFF_TOUCH_ID,
+                        )
+                        .clickable_when(!working)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.submit_prompt(SecurityForm::DisableTouchId, w, cx)
+                        })),
                     ),
             );
         (touch_row, Some(prompt.into_any_element()))
@@ -538,7 +621,7 @@ impl SecurityView {
                 .child(div().text_sm().child(USE_THIS_VAULT_PROMPT))
                 .children(
                     self.prompt(SecurityForm::UseThisVault)
-                        .map(|i| ui::input(i).small().mask_toggle()),
+                        .map(|i| ui::task_input(i, working)),
                 )
                 .children(error_line(error, cx))
                 .child(
@@ -547,16 +630,19 @@ impl SecurityView {
                         .justify_end()
                         .child(cancel("use-vault-cancel", cx))
                         .child(
-                            Button::new("use-vault-submit")
-                                .primary()
-                                .small()
-                                .label("Use This Vault")
-                                .loading(working)
-                                .clickable_when(!working)
-                                .debug_selector(|| "use-vault-submit".into())
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.submit_prompt(SecurityForm::UseThisVault, w, cx)
-                                })),
+                            ui::task_button(
+                                Button::new("use-vault-submit")
+                                    .primary()
+                                    .small()
+                                    .label("Use This Vault")
+                                    .debug_selector(|| "use-vault-submit".into()),
+                                working,
+                                CHECKING_PASSWORD,
+                            )
+                            .clickable_when(!working)
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.submit_prompt(SecurityForm::UseThisVault, w, cx)
+                            })),
                         ),
                 )
         };
@@ -577,15 +663,16 @@ impl SecurityView {
         let toggle = self.state.clone();
         // Every input here is a master password: a revealed one is never copied out.
         ui::refuse_plain_copy(strip(false, cx))
-            .child(ui::input(&self.current).small().mask_toggle())
-            .child(ui::input(&self.new).small().mask_toggle())
+            .child(ui::task_input(&self.current, busy))
+            .child(ui::task_input(&self.new, busy))
             .child(ui::master_password_feedback(
                 &self.check,
                 "change-suggest",
                 cx.listener(|this, _, w, cx| this.suggest(w, cx)),
+                busy,
                 cx,
             ))
-            .child(ui::input(&self.confirm).small().mask_toggle())
+            .child(ui::task_input(&self.confirm, busy))
             .child(
                 ui::v_flex()
                     .gap(px(2.))
@@ -630,14 +717,17 @@ impl SecurityView {
                     .child(ui::submit_gate(
                         "change-submit",
                         ready && !busy,
-                        Button::new("change-submit")
-                            .primary()
-                            .small()
-                            .label("Change Password")
-                            .loading(busy)
-                            .disabled(!ready)
-                            .clickable_when(ready && !busy)
-                            .on_click(cx.listener(|this, _, w, cx| this.submit_change(w, cx))),
+                        ui::task_button(
+                            Button::new("change-submit")
+                                .primary()
+                                .small()
+                                .label("Change Password"),
+                            busy,
+                            CHANGING_PASSWORD,
+                        )
+                        .disabled(!ready && !busy)
+                        .clickable_when(ready && !busy)
+                        .on_click(cx.listener(|this, _, w, cx| this.submit_change(w, cx))),
                     )),
             )
     }
@@ -655,7 +745,7 @@ impl SecurityView {
             ))
             .children(
                 self.prompt(SecurityForm::Recalibrate)
-                    .map(|i| ui::input(i).small().mask_toggle()),
+                    .map(|i| ui::task_input(i, busy)),
             )
             .children(error_line(error, cx))
             .when(busy, |col| {
@@ -678,15 +768,18 @@ impl SecurityView {
                             .on_click(cx.listener(|this, _, w, cx| this.open(None, w, cx))),
                     )
                     .child(
-                        Button::new("recalibrate-submit")
-                            .primary()
-                            .small()
-                            .label("Re-calibrate")
-                            .loading(busy)
-                            .clickable_when(!busy)
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.submit_prompt(SecurityForm::Recalibrate, w, cx)
-                            })),
+                        ui::task_button(
+                            Button::new("recalibrate-submit")
+                                .primary()
+                                .small()
+                                .label("Re-calibrate"),
+                            busy,
+                            MEASURING,
+                        )
+                        .clickable_when(!busy)
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.submit_prompt(SecurityForm::Recalibrate, w, cx)
+                        })),
                     ),
             )
     }
@@ -701,7 +794,7 @@ impl SecurityView {
             .child(div().text_sm().child(ROTATE_WARNING))
             .children(
                 self.prompt(SecurityForm::RotateKey)
-                    .map(|i| ui::input(i).small().mask_toggle()),
+                    .map(|i| ui::task_input(i, busy)),
             )
             .children(error_line(error, cx))
             .children(notice_line(self.state.read(cx).security.notice.clone(), cx))
@@ -719,6 +812,8 @@ impl SecurityView {
                             .on_click(cx.listener(|this, _, w, cx| this.open(None, w, cx))),
                     )
                     .child(
+                        // No busy label: the progress view replaces this form for
+                        // the whole rotation (`replacing` is set with `busy`).
                         Button::new("rotate-submit")
                             .danger()
                             .small()
@@ -734,7 +829,20 @@ impl SecurityView {
 }
 
 impl Render for SecurityView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // No caret in a field whose task runs (Tab could move into one).
+        let (form, busy) = {
+            let s = self.state.read(cx);
+            (s.security.form, s.busy)
+        };
+        if let Some(f) = form
+            && task_of(f, busy)
+        {
+            let mut inputs = vec![self.current.clone(), self.new.clone(), self.confirm.clone()];
+            inputs.extend(self.prompts.iter().map(|p| p.input.clone()));
+            let refs: Vec<&Entity<InputState>> = inputs.iter().collect();
+            ui::release_task_focus(true, &refs, window, cx);
+        }
         let use_vault_row = self.use_vault_row(cx);
         let touch_row = self.touch_id_row(cx);
         let s = self.state.read(cx);
@@ -1040,6 +1148,252 @@ mod tests {
         let hint: &'static str =
             Box::leak(format!("replace-key-hint: {REPLACE_KEY_HINT}").into_boxed_str());
         assert!(shown(hint, &mut vcx));
+    }
+
+    /// How long each task's work waits on the fake clock.
+    const WORK: std::time::Duration = std::time::Duration::from_secs(2);
+
+    fn hold_work(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+        state.update(vcx, |s, _| {
+            s.fake_work_time = WORK;
+            s.security.calibration_target = std::time::Duration::from_millis(1);
+        });
+    }
+
+    fn finish_work(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+        state.update(vcx, |s, _| s.fake_work_time = std::time::Duration::ZERO);
+        vcx.executor().advance_clock(WORK);
+        vcx.run_until_parked();
+    }
+
+    fn prompt_of(
+        view: &Entity<SecurityView>,
+        f: SecurityForm,
+        vcx: &VisualTestContext,
+    ) -> Entity<InputState> {
+        view.read_with(vcx, |v, _| v.prompt(f).unwrap().clone())
+    }
+
+    fn submit(view: &Entity<SecurityView>, f: SecurityForm, vcx: &mut VisualTestContext) {
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.submit_prompt(f, w, cx)));
+        vcx.run_until_parked();
+    }
+
+    /// Owner report 2026-12-04 (a): Re-calibrate's field is emptied at submit and shows
+    /// dots, disabled, while the task runs; the button reads "Measuring this Mac…"; a wrong
+    /// password re-enables it empty, masked (it was revealed) and focused, with the error;
+    /// the right one closes the form.
+    #[gpui::test]
+    fn recalibrate_field_is_disabled_while_it_runs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        let f = SecurityForm::Recalibrate;
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.open(Some(f), w, cx)));
+        let input = prompt_of(&view, f, &vcx);
+        for (password, ok) in [("wrong", false), (PW, true)] {
+            type_into(&input, password, &mut vcx);
+            ui::reveal_input(&input, &mut vcx);
+            hold_work(&state, &mut vcx);
+            submit(&view, f, &mut vcx);
+            assert_eq!(
+                state.read_with(&vcx, |s, _| s.busy),
+                Some(Busy::Recalibrating)
+            );
+            ui::assert_task_field(&input, password.len(), &mut vcx);
+            assert!(shown("busy-button Measuring this Mac\u{2026}", &mut vcx));
+            finish_work(&state, &mut vcx);
+            let (busy, form, error) = state.read_with(&vcx, |s, _| {
+                (s.busy, s.security.form, s.security.error.clone())
+            });
+            assert_eq!(busy, None);
+            assert!(!shown("busy-button Measuring this Mac\u{2026}", &mut vcx));
+            if ok {
+                assert_eq!(form, None, "success closes the form");
+            } else {
+                assert_eq!(form, Some(f), "failure keeps it");
+                assert!(error.is_some(), "the error shows as before");
+            }
+            ui::assert_task_field_reset(&input, PROMPT_PLACEHOLDER, !ok, &mut vcx);
+        }
+    }
+
+    /// Owner report 2026-12-04 (b): the current password is emptied at submit (dots);
+    /// new and confirm keep their text, disabled and re-masked, as do the checkbox and
+    /// Suggest; a wrong current password leaves only the current field empty and focused
+    /// (new and confirm stay, the pre-2026-12-04 rule).
+    #[gpui::test]
+    fn change_fields_are_disabled_while_it_runs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        let (current, new, confirm) = view.read_with(&vcx, |v, _| {
+            (v.current.clone(), v.new.clone(), v.confirm.clone())
+        });
+        open_form(&view, &mut vcx);
+        type_into(&current, "wrong", &mut vcx);
+        type_into(&new, STRONG, &mut vcx);
+        type_into(&confirm, STRONG, &mut vcx);
+        ui::reveal_input(&new, &mut vcx);
+        hold_work(&state, &mut vcx);
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.submit_change(w, cx)));
+        vcx.run_until_parked();
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.busy),
+            Some(Busy::ChangingPassword)
+        );
+        ui::assert_task_field(&current, "wrong".len(), &mut vcx);
+        ui::assert_kept_field(&new, STRONG, &mut vcx);
+        ui::assert_kept_field(&confirm, STRONG, &mut vcx);
+        assert!(shown("busy-button Changing password\u{2026}", &mut vcx));
+        click("replace-key false", &mut vcx);
+        assert!(
+            !state.read_with(&vcx, |s, _| s.security.replace_key),
+            "checkbox inert"
+        );
+        click("change-suggest", &mut vcx);
+        ui::assert_kept_field(&new, STRONG, &mut vcx);
+        finish_work(&state, &mut vcx);
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.security.form),
+            Some(SecurityForm::ChangePassword)
+        );
+        ui::assert_task_field_reset(&current, CURRENT_PLACEHOLDER, true, &mut vcx);
+        vcx.update(|_, cx| {
+            for input in [&new, &confirm] {
+                let s = input.read(cx);
+                assert_eq!(s.text().to_string(), STRONG, "kept after a wrong current");
+                assert!(!s.presentation().is_disabled() && s.presentation().is_masked());
+            }
+        });
+    }
+
+    /// Rotate key: the password leaves the field at submit and the progress view replaces
+    /// the form at once (so the form never draws a busy label).
+    #[gpui::test]
+    fn rotate_clears_the_field_at_submit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| s.toggle_security_advanced(cx));
+        let f = SecurityForm::RotateKey;
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.open(Some(f), w, cx)));
+        let input = prompt_of(&view, f, &vcx);
+        type_into(&input, "wrong", &mut vcx);
+        hold_work(&state, &mut vcx);
+        submit(&view, f, &mut vcx);
+        let (busy, replacing) =
+            state.read_with(&vcx, |s, _| (s.busy, s.security.replacing.is_some()));
+        assert_eq!(busy, Some(Busy::RotatingKey));
+        assert!(replacing, "the progress view replaces the form");
+        vcx.update(|_, cx| assert_eq!(input.read(cx).text().len(), 0, "cleared at submit"));
+        assert!(shown("reseal-cancel", &mut vcx));
+        finish_work(&state, &mut vcx);
+        assert_eq!(state.read_with(&vcx, |s, _| s.busy), None);
+        ui::assert_task_field_reset(&input, PROMPT_PLACEHOLDER, true, &mut vcx);
+    }
+
+    /// "Use this vault on this Mac", the real task: empty with dots and "Checking
+    /// password…" while it runs; a wrong password re-enables it, focused.
+    #[gpui::test]
+    fn use_this_vault_field_is_disabled_while_it_checks(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            let id = s.vault_id.unwrap();
+            let other = crate::state::LocalSession {
+                tag: crate::state::LocalTag([0x5a; 32]),
+                epoch: 2,
+            };
+            s.settings.stale_vaults.insert(
+                id,
+                crate::state::Tagged::new(other, crate::state::StaleMark {}),
+            );
+            s.request_use_this_vault(cx);
+            s.security.use_confirmed = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let f = SecurityForm::UseThisVault;
+        let input = prompt_of(&view, f, &vcx);
+        type_into(&input, "nope", &mut vcx);
+        hold_work(&state, &mut vcx);
+        submit(&view, f, &mut vcx);
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.busy),
+            Some(Busy::UsingThisVault)
+        );
+        ui::assert_task_field(&input, 4, &mut vcx);
+        assert!(shown("busy-button Checking password\u{2026}", &mut vcx));
+        finish_work(&state, &mut vcx);
+        assert_eq!(state.read_with(&vcx, |s, _| s.security.form), Some(f));
+        ui::assert_task_field_reset(&input, PROMPT_PLACEHOLDER, true, &mut vcx);
+    }
+
+    /// Turning Touch ID off, the real task (fake biometrics): same rule, "Turning off
+    /// Touch ID…".
+    #[gpui::test]
+    fn touch_off_field_is_disabled_while_it_runs(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.set_biometrics(crate::biometric::fake::FakeBiometrics::new());
+            s.unlocked_with_password_at = Some(std::time::Instant::now());
+            s.enable_touch_id(cx);
+        });
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.touch_enabled()));
+        let f = SecurityForm::DisableTouchId;
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.open(Some(f), w, cx)));
+        let input = prompt_of(&view, f, &vcx);
+        type_into(&input, "nope", &mut vcx);
+        hold_work(&state, &mut vcx);
+        submit(&view, f, &mut vcx);
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.busy),
+            Some(Busy::DisablingTouchId)
+        );
+        ui::assert_task_field(&input, 4, &mut vcx);
+        assert!(shown("busy-button Turning off Touch ID\u{2026}", &mut vcx));
+        finish_work(&state, &mut vcx);
+        assert!(
+            state.read_with(&vcx, |s, _| s.touch_enabled()),
+            "wrong password"
+        );
+        ui::assert_task_field_reset(&input, PROMPT_PLACEHOLDER, true, &mut vcx);
+    }
+
+    /// Lock mid-task locks at once; the form goes with the sheet, its field is empty and
+    /// the task's end does not refocus the next form.
+    #[gpui::test]
+    fn lock_mid_task_clears_the_form(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx) = window(dir.path(), cx);
+        let f = SecurityForm::Recalibrate;
+        vcx.update(|w, cx| view.update(cx, |v, cx| v.open(Some(f), w, cx)));
+        let input = prompt_of(&view, f, &vcx);
+        type_into(&input, PW, &mut vcx);
+        hold_work(&state, &mut vcx);
+        submit(&view, f, &mut vcx);
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.locked && !s.settings_open));
+        vcx.update(|_, cx| assert_eq!(input.read(cx).text().len(), 0, "cleared"));
+        finish_work(&state, &mut vcx);
+        assert!(state.read_with(&vcx, |s, _| s.locked && s.busy.is_none()));
+        ui::assert_task_field_reset(&input, PROMPT_PLACEHOLDER, false, &mut vcx);
+    }
+
+    /// Enabling Touch ID has no field: its switch is disabled with the spinner and the
+    /// label "Enabling Touch ID…".
+    #[gpui::test]
+    fn enabling_touch_id_shows_its_label(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.busy = Some(Busy::EnablingTouchId);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(shown("busy-label Enabling Touch ID\u{2026}", &mut vcx));
+        state.update(&mut vcx, |s, _| s.busy = None);
     }
 
     /// The checkbox ticks; while a replacement runs the form gives way to the status line

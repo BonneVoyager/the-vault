@@ -402,6 +402,102 @@ pub fn assert_revealed_copy_refused(input: &Entity<InputState>, vcx: &mut gpui::
     });
 }
 
+/// Test check for a field submitted to its form's task, while the task runs: its input
+/// buffer is EMPTY (the password moved into the task at submit), it shows `dots` mask
+/// dots as its placeholder, it is disabled, masked and not focused, and typing or pasting
+/// into it (even after focusing it) changes nothing.
+#[cfg(test)]
+pub fn assert_task_field(
+    input: &Entity<InputState>,
+    dots: usize,
+    vcx: &mut gpui::VisualTestContext,
+) {
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let s = input.read(cx);
+        assert_eq!(
+            s.text().len(),
+            0,
+            "no password in the input during the task"
+        );
+        let p = s.presentation();
+        assert_eq!(
+            p.placeholder().as_ref(),
+            "\u{2022}".repeat(dots),
+            "dots shown"
+        );
+        assert!(p.is_disabled(), "disabled");
+        assert!(p.is_masked(), "masked");
+        let focus = gpui::Focusable::focus_handle(input, cx);
+        assert!(!focus.is_focused(window), "no caret");
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted".into()));
+        focus_input(input, window, cx);
+    });
+    vcx.simulate_input("typed");
+    vcx.simulate_keystrokes("cmd-v");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(input.read(cx).text().len(), 0, "typing and paste ignored");
+        // A disabled input draws no caret even when focused (gpui-base `show_cursor`);
+        // drop the focus this check put there.
+        window.blur(cx);
+    });
+}
+
+/// Test check for a field that keeps its text while its form's task runs (Change
+/// password's new and confirm): `text`, disabled, masked, typing and paste ignored.
+#[cfg(test)]
+pub fn assert_kept_field(
+    input: &Entity<InputState>,
+    text: &str,
+    vcx: &mut gpui::VisualTestContext,
+) {
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let p = input.read(cx).presentation();
+        assert!(p.is_disabled() && p.is_masked(), "disabled and masked");
+        focus_input(input, window, cx);
+    });
+    vcx.simulate_input("typed");
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        assert_eq!(input.read(cx).text().to_string(), text, "typing ignored");
+        window.blur(cx);
+    });
+}
+
+/// Test check for a field after its form's task ended: empty, enabled, masked, its own
+/// `placeholder` back; focused exactly when `focused` (the first field of a form still up
+/// after a failure).
+#[cfg(test)]
+pub fn assert_task_field_reset(
+    input: &Entity<InputState>,
+    placeholder: &str,
+    focused: bool,
+    vcx: &mut gpui::VisualTestContext,
+) {
+    vcx.update(|w, _| w.refresh());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        let s = input.read(cx);
+        assert_eq!(s.text().len(), 0, "cleared");
+        let p = s.presentation();
+        assert!(!p.is_disabled(), "enabled again");
+        assert!(p.is_masked(), "masked again");
+        assert_eq!(p.placeholder().as_ref(), placeholder, "placeholder back");
+        let focus = gpui::Focusable::focus_handle(input, cx);
+        assert_eq!(focus.is_focused(window), focused, "focus");
+    });
+}
+
+/// Test: reveals `input` with its eye, as the user may before submitting.
+#[cfg(test)]
+pub fn reveal_input(input: &Entity<InputState>, vcx: &mut gpui::VisualTestContext) {
+    vcx.update(|window, cx| input.update(cx, |s, cx| s.set_masked(false, window, cx)));
+}
+
 /// The styled gpui-component input element for `state`.
 pub fn input(state: &Entity<InputState>) -> Input {
     Input::new(state)
@@ -766,6 +862,36 @@ pub fn notice_badge(text: impl Into<SharedString>, cx: &App) -> Div {
         .child(text.into())
 }
 
+/// Amber text on the window background (the urgent TOTP countdown): the warning colour
+/// in dark mode (8.34:1 on #1C1C1E); in light mode, where #F5A524 reaches only 2.04:1 on
+/// white, [`NOTICE_FILL_IN_DARK`] (4.52:1), the same hue (owner report 2026-12-04).
+pub fn warning_text(cx: &App) -> gpui::Hsla {
+    if cx.theme().is_dark() {
+        cx.theme().warning
+    } else {
+        gpui::rgb(NOTICE_FILL_IN_DARK).into()
+    }
+}
+
+/// (fill, text) of [`danger_badge`]: the danger red at 10 % (drawn over the window or a
+/// card) with [`crate::theme::danger_text`], 4.5:1 or more on both in both appearances.
+pub fn danger_badge_colours(cx: &App) -> (gpui::Hsla, gpui::Hsla) {
+    (
+        cx.theme().danger.opacity(0.10),
+        crate::theme::danger_text(cx),
+    )
+}
+
+/// A small red badge for a state that may mean loss ("Missing"): [`notice_badge`]'s size,
+/// pale red fill, red text and border, no hover.
+pub fn danger_badge(text: impl Into<SharedString>, cx: &App) -> Div {
+    let (fill, fg) = danger_badge_colours(cx);
+    notice_badge(text, cx)
+        .bg(fill)
+        .border_color(cx.theme().danger.opacity(0.35))
+        .text_color(fg)
+}
+
 /// A full-width orange notice over the edit form, wrapping, in [`notice_colours`].
 pub fn notice_banner(text: impl Into<SharedString>, cx: &App) -> Div {
     let (fill, fg) = notice_colours(cx);
@@ -942,9 +1068,9 @@ pub fn master_password_feedback(
     check: &MasterPasswordCheck,
     suggest_id: &'static str,
     on_suggest: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    busy: bool,
     cx: &App,
 ) -> Div {
-    let theme = cx.theme();
     let problem = check.problem();
     v_flex()
         .gap(px(6.))
@@ -958,7 +1084,7 @@ pub fn master_password_feedback(
                         .flex_1()
                         .min_w_0()
                         .text_xs()
-                        .text_color(theme.danger)
+                        .text_color(crate::theme::danger_text(cx))
                         .when_some(problem, |d, p| {
                             d.debug_selector(move || format!("master-problem {p}"))
                                 .child(p)
@@ -970,16 +1096,18 @@ pub fn master_password_feedback(
                         .link()
                         .small()
                         .label("Suggest passphrase")
+                        // Inert while the form's task runs, like its fields.
+                        .disabled(busy)
                         .on_click(on_suggest),
                 ),
         )
+        // A notice, not amber text: #F5A524 on the card reached 1.91:1 in light mode
+        // (owner report 2026-12-04).
         .when(check.suggested, |col| {
             col.child(
-                gpui::div()
-                    .debug_selector(|| "master-write-it-down".into())
+                notice_banner(WRITE_IT_DOWN, cx)
                     .text_xs()
-                    .text_color(theme.warning)
-                    .child(WRITE_IT_DOWN),
+                    .debug_selector(|| "master-write-it-down".into()),
             )
         })
 }
@@ -1004,6 +1132,117 @@ pub fn quiet_link(
         .child(gpui::div().text_color(theme.muted_foreground).child(hint))
         .disabled(!enabled)
         .clickable_when(enabled)
+}
+
+/// A password form's input (05 §2.5 "Forms while their task runs"): small, with the
+/// reveal toggle, and disabled (greyed, no caret, typing and paste ignored) while `busy`.
+/// A field submitted to the task is already empty then and shows [`take_for_task`]'s dots.
+pub fn task_input(state: &Entity<InputState>, busy: bool) -> Input {
+    input(state).small().mask_toggle().disabled(busy)
+}
+
+/// Most mask dots a field shows while its task runs: a masked field showed one per
+/// character, so this hides lengths past 24 and shows nothing a masked field did not.
+pub const TASK_DOTS_MAX: usize = 24;
+
+/// Submit of a password field whose form runs a task: moves the value into the returned
+/// `SecretString` and clears the input at once (as before 2026-12-04, so no password stays
+/// in the input's rope during the task), re-masks it (a reveal ends), disables it and
+/// shows one mask dot per character, at most [`TASK_DOTS_MAX`], as its placeholder: a
+/// non-secret look-alike of the masked field, in the same element, so nothing moves.
+/// [`end_task_dots`] puts the placeholder back.
+pub fn take_for_task(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut App,
+) -> SecretString {
+    let secret = input_secret(input, cx);
+    let dots = "\u{2022}".repeat(secret.expose_secret().chars().count().min(TASK_DOTS_MAX));
+    input.update(cx, |s, cx| {
+        s.set_value("", window, cx);
+        s.set_masked(true, window, cx);
+        s.set_disabled(true, cx);
+        s.set_placeholder(dots, window, cx);
+    });
+    secret
+}
+
+/// Re-enables an input drawn disabled while its form's task ran (the flag is otherwise
+/// only refreshed when the input is drawn again).
+pub fn enable_input(input: &Entity<InputState>, cx: &mut App) {
+    if input.read(cx).presentation().is_disabled() {
+        input.update(cx, |s, cx| s.set_disabled(false, cx));
+    }
+}
+
+/// The task of [`take_for_task`] ended (or never started): enabled, and the field's own
+/// `placeholder` again in place of the dots (the field was emptied at submit).
+pub fn end_task_dots(
+    input: &Entity<InputState>,
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    enable_input(input, cx);
+    let current = input.read(cx).presentation().placeholder().clone();
+    if current.as_ref() != placeholder {
+        input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(placeholder, window, cx);
+        });
+    }
+}
+
+/// A password form's primary button while its task runs: loading (inert, the spinner as
+/// its icon; gpui-component draws the spinner only in place of an icon) with the
+/// present-participle `label`. Unchanged when not `busy`. Tests find it by
+/// `"busy-button <label>"`.
+pub fn task_button(button: Button, busy: bool, label: &'static str) -> Button {
+    if !busy {
+        return button;
+    }
+    button
+        .label(label)
+        .loading(true)
+        .icon(gpui_component::spinner::Spinner::new())
+        .debug_selector(move || format!("busy-button {label}"))
+}
+
+/// Drops the focus from `inputs` while their form's task runs, so no caret stays in a
+/// disabled field (Tab could otherwise move into one). Call from `render`.
+pub fn release_task_focus(
+    busy: bool,
+    inputs: &[&Entity<InputState>],
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if busy
+        && inputs
+            .iter()
+            .any(|i| gpui::Focusable::focus_handle(*i, cx).contains_focused(window, cx))
+    {
+        window.blur(cx);
+    }
+}
+
+/// Sees a form's task end: `ended(busy_now)` is true once, on the first call after the
+/// task (seen running at an earlier call) is no longer running. The form then clears its
+/// fields, and refocuses the first one if it is still open (a failure).
+#[derive(Debug, Default)]
+pub struct TaskEnd {
+    seen: bool,
+}
+
+impl TaskEnd {
+    pub fn ended(&mut self, busy_now: bool) -> bool {
+        std::mem::replace(&mut self.seen, busy_now) && !busy_now
+    }
+
+    /// The form went away (sheet closed, tab hidden, lock): a task that ends later must
+    /// not act on the next form opened.
+    pub fn forget(&mut self) {
+        self.seen = false;
+    }
 }
 
 /// Wraps a form's primary button so headless tests can see whether it is enabled
@@ -1750,15 +1989,12 @@ fn badge_bubble(icon: IconName, side: f32, cx: &App) -> Div {
 }
 
 /// A static info-coloured tag with no hover, for labels that are not buttons; black text
-/// in dark mode (owner decision 2026-11-22). Matches `Tag::info()` at the default size,
-/// whose render adds an opacity hover that `refine_style` cannot remove.
+/// (owner decision 2026-11-22 for dark mode; light mode too since 2026-12-04, where the
+/// library's #FAFAFA on #06B6D4 was 2.33:1 and black is 8.8:1). Matches `Tag::info()` at
+/// the default size, whose render adds an opacity hover that `refine_style` cannot remove.
 pub fn info_label(text: impl Into<SharedString>, cx: &App) -> Div {
     let theme = cx.theme();
-    let fg = if theme.mode.is_dark() {
-        gpui::black()
-    } else {
-        theme.info_foreground
-    };
+    let fg = gpui::black();
     gpui::div()
         .flex()
         .items_center()
@@ -2046,7 +2282,8 @@ mod pill_tests {
     use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
 
     use super::{
-        NOTICE_FILL_IN_DARK, danger_pill, notice_badge, notice_banner, notice_colours, pill,
+        NOTICE_FILL_IN_DARK, danger_pill, info_label, notice_badge, notice_banner, notice_colours,
+        pill,
     };
     use crate::theme::VaultTheme;
 
@@ -2190,6 +2427,84 @@ mod pill_tests {
         // The old dark-mode pairing would fail: white on the light fill.
         assert!(contrast(gpui::white(), hex(0xF5A524)) < 4.5);
         assert_eq!(hex(NOTICE_FILL_IN_DARK), hex(0xA66908));
+    }
+
+    /// Owner report 2026-12-04: amber text on the window background (the urgent TOTP
+    /// code and countdown) reaches 4.5:1 in both appearances.
+    #[gpui::test]
+    fn warning_text_contrast(cx: &mut TestAppContext) {
+        for (mode, text) in [
+            (ThemeMode::Light, hex(NOTICE_FILL_IN_DARK)),
+            (ThemeMode::Dark, hex(0xF5A524)),
+        ] {
+            set_mode(mode, cx);
+            cx.update(|cx| {
+                Theme::global_mut(cx).warning = VaultTheme::for_appearance(mode.is_dark()).warning;
+                assert_eq!(super::warning_text(cx), text, "{mode:?}");
+                let bg = VaultTheme::for_appearance(mode.is_dark()).bg;
+                let ratio = contrast(text, bg);
+                assert!(ratio >= 4.5, "{mode:?}: {ratio}");
+            });
+        }
+        // What it was in light mode: #F5A524 on white.
+        assert!(contrast(hex(0xF5A524), hex(0xFFFFFF)) < 4.5);
+    }
+
+    /// Owner report 2026-12-04: red text reaches 4.5:1 on every fill it is drawn on, in
+    /// both appearances: the window, cards (sheet, unlock card, popover) and both with the
+    /// 10 % danger tint of the danger strips; a danger button's text on its own fill over
+    /// the window and a card; white on the alert dot; black on the info label.
+    #[gpui::test]
+    fn error_text_contrast(cx: &mut TestAppContext) {
+        use crate::state::Appearance;
+        cx.update(gpui_component::init);
+        for (app, text, button) in [
+            (Appearance::Light, hex(0xCE1D23), hex(0xBD1B20)),
+            (Appearance::Dark, hex(0xEB7478), hex(0xEF8F92)),
+        ] {
+            cx.update(|cx| {
+                cx.set_global(crate::theme::ThemePrefs {
+                    appearance: app,
+                    scale: 1.0,
+                });
+                crate::theme::reapply(cx);
+                let v = VaultTheme::for_appearance(cx.theme().is_dark());
+                assert_eq!(crate::theme::danger_text(cx), text, "{app:?}");
+                assert_eq!((v.danger_text, v.danger_button_text), (text, button));
+                for base in [v.bg, v.bg_elevated] {
+                    for fill in [base, base.blend(v.danger.opacity(0.10))] {
+                        let r = contrast(text, fill);
+                        assert!(r >= 4.5, "{app:?} text on {fill:?}: {r}");
+                    }
+                    let t = cx.theme();
+                    assert_eq!(t.button_danger_foreground, button, "{app:?}");
+                    let fill = base.blend(t.button_danger);
+                    let r = contrast(button, fill);
+                    assert!(r >= 4.5, "{app:?} danger button: {r}");
+                    // What it was: #E5484D on the window.
+                    assert!(contrast(v.danger, base) < 4.5);
+                }
+                // The "Missing" badge: pale red over the window or a card, red text.
+                let (fill, fg) = super::danger_badge_colours(cx);
+                assert_eq!(fg, text, "{app:?}");
+                let mut badge = super::danger_badge("Missing", cx);
+                let style = badge.style();
+                let bg = style.background.as_ref().and_then(|f| f.color());
+                assert_eq!(bg.and_then(|b| b.as_solid()), Some(fill));
+                assert_eq!(style.text.color, Some(fg));
+                for base in [v.bg, v.bg_elevated] {
+                    let r = contrast(fg, base.blend(fill));
+                    assert!(r >= 4.5, "{app:?} Missing badge: {r}");
+                }
+                let dot = crate::theme::danger_fill(cx);
+                assert!(contrast(gpui::white(), dot) >= 4.5, "{app:?} alert dot");
+                let t = cx.theme();
+                let r = contrast(gpui::black(), t.info);
+                assert!(r >= 4.5, "{app:?} info label: {r}");
+                let mut label = info_label("x", cx);
+                assert_eq!(label.style().text.color, Some(gpui::black()));
+            });
+        }
     }
 
     /// Bug hunt 2026-11-21 N6: the danger pill's text reaches WCAG 4.5:1 on its fill

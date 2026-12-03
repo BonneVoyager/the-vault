@@ -56,7 +56,7 @@ use vault_core::Uuid;
 
 use self::editor::Editor;
 use self::generator::GeneratorView;
-use crate::state::{AppState, FocusTarget};
+use crate::state::{AppState, Busy, FocusTarget};
 use crate::{text, ui};
 
 /// Default widths and ranges for the sidebar and item list (§1).
@@ -198,6 +198,8 @@ pub struct MainScreen {
     search: Entity<InputState>,
     /// Master password for the "re-keyed on another device" prompt.
     key_input: Entity<InputState>,
+    /// The key-mismatch re-entry's task, to clear the field when it ends.
+    key_task: ui::TaskEnd,
     editor: Entity<Editor>,
     generator: Entity<GeneratorView>,
     list_focus: FocusHandle,
@@ -241,7 +243,7 @@ impl MainScreen {
             widths[1].clamp(LIST.1, LIST.2),
         ];
         let search = ui::text_input("Search", window, cx);
-        let key_input = ui::password_input("Master password", window, cx);
+        let key_input = ui::password_input(sync_banners::KEY_PLACEHOLDER, window, cx);
         let generator = cx.new(|cx| GeneratorView::new(state.clone(), window, cx));
         let editor = cx.new(|cx| Editor::new(state.clone(), generator.clone(), window, cx));
         // One Tab stop for the whole list (05 §6); rows are never Tab stops.
@@ -325,6 +327,7 @@ impl MainScreen {
             column_drag: false,
             search,
             key_input,
+            key_task: ui::TaskEnd::default(),
             editor,
             generator,
             list_focus,
@@ -440,6 +443,23 @@ impl MainScreen {
         if locked && !self.seen_locked {
             ui::clear_input(&self.search, window, cx);
             ui::clear_input(&self.key_input, window, cx);
+        }
+        // The key-mismatch prompt's task (05 §2.5 "Forms while their task runs"): no caret
+        // while it runs; when it ends the field clears, and refocuses if the prompt is
+        // still up (a failure).
+        let (reverifying, prompt_up) = {
+            let s = self.state.read(cx);
+            (s.busy == Some(Busy::Reverifying), s.sync.key_mismatch)
+        };
+        ui::release_task_focus(reverifying, &[&self.key_input], window, cx);
+        if !reverifying {
+            ui::end_task_dots(&self.key_input, sync_banners::KEY_PLACEHOLDER, window, cx);
+        }
+        if !prompt_up || locked {
+            self.key_task.forget();
+        } else if self.key_task.ended(reverifying) {
+            // Failed with the prompt still up: the (empty) field takes the focus.
+            ui::focus_input(&self.key_input, window, cx);
         }
         self.seen_locked = locked;
         // Item ▸ Recover / Delete Permanently exist only while the trash shows, and
@@ -1439,5 +1459,80 @@ mod tests {
             assert_eq!(s.counts.all, 2);
             assert!(s.selection.is_some_and(|id| id != doomed));
         });
+    }
+
+    /// The key-mismatch re-entry (05 §2.5 "Forms while their task runs"): the field keeps
+    /// its dots, disabled, and "Continue" reads "Checking password…" while the check runs;
+    /// a wrong password re-enables it cleared and focused; the right one ends the prompt.
+    #[gpui::test]
+    fn key_mismatch_field_is_disabled_while_it_checks(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, main, mut vcx) = open(true, dir.path(), cx);
+        let input = main.read_with(&vcx, |m, _| m.key_input.clone());
+        state.update(&mut vcx, |s, cx| {
+            s.sync.key_mismatch = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let work = Duration::from_secs(2);
+        for (password, ok) in [("wrong", false), (PW, true)] {
+            vcx.update(|w, cx| {
+                ui::clear_input(&input, w, cx);
+                ui::focus_input(&input, w, cx);
+            });
+            vcx.simulate_input(password);
+            state.update(&mut vcx, |s, _| s.fake_work_time = work);
+            vcx.update(|w, cx| sync_banners::submit_key(&state, &input, w, cx));
+            vcx.run_until_parked();
+            assert_eq!(
+                state.read_with(&vcx, |s, _| s.busy),
+                Some(Busy::Reverifying)
+            );
+            ui::assert_task_field(&input, password.len(), &mut vcx);
+            assert!(
+                vcx.debug_bounds("busy-button Checking password\u{2026}")
+                    .is_some()
+            );
+            state.update(&mut vcx, |s, _| s.fake_work_time = Duration::ZERO);
+            vcx.executor().advance_clock(work);
+            vcx.run_until_parked();
+            vcx.update(|w, _| w.refresh());
+            vcx.run_until_parked();
+            let (busy, prompt) = state.read_with(&vcx, |s, _| (s.busy, s.sync.key_mismatch));
+            assert_eq!(busy, None);
+            assert_eq!(prompt, !ok, "the prompt stays only after a failure");
+            ui::assert_task_field_reset(&input, sync_banners::KEY_PLACEHOLDER, !ok, &mut vcx);
+        }
+    }
+
+    /// Lock while the key-mismatch check runs: locks at once, the field is empty and
+    /// enabled with its placeholder, and nothing refocuses it after the task ends.
+    #[gpui::test]
+    fn key_mismatch_lock_mid_task(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, main, mut vcx) = open(true, dir.path(), cx);
+        let input = main.read_with(&vcx, |m, _| m.key_input.clone());
+        state.update(&mut vcx, |s, cx| {
+            s.sync.key_mismatch = true;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        vcx.update(|w, cx| ui::focus_input(&input, w, cx));
+        vcx.simulate_input(PW);
+        let work = Duration::from_secs(2);
+        state.update(&mut vcx, |s, _| s.fake_work_time = work);
+        vcx.update(|w, cx| sync_banners::submit_key(&state, &input, w, cx));
+        vcx.run_until_parked();
+        ui::assert_task_field(&input, PW.len(), &mut vcx);
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.locked));
+        state.update(&mut vcx, |s, _| s.fake_work_time = Duration::ZERO);
+        vcx.executor().advance_clock(work);
+        vcx.run_until_parked();
+        vcx.update(|w, _| w.refresh());
+        vcx.run_until_parked();
+        assert!(state.read_with(&vcx, |s, _| s.locked && s.busy.is_none()));
+        ui::assert_task_field_reset(&input, sync_banners::KEY_PLACEHOLDER, false, &mut vcx);
     }
 }

@@ -208,43 +208,126 @@ Backups live on each Mac in `~/Library/Application Support/dev.vault.app/backups
 | 16.3 | B | Watch the edit form. | No discard dialog; toast "Vault updated from another device"; the Username row shows the badge "changed remotely - your edit will win on save" (editor.rs `REMOTE_BADGE`, 03 §3 dirty paragraph, 05 §3). | [ ] |
 | 16.4 | B | Save. Wait. | `b-edit` on both (the later edit wins, 03 §5). | [ ] |
 
-### Additions 2026-11-30 (format 4, key replacement, strips, Repair)
+### S17 to S25: format, key replacement, warning strips, Repair
 
-Preconditions for these: both Macs run the SAME build at or after commit 58195c6 (an older build refuses a format 4 file), and each has unlocked the vault once with the master password so it is at format 4 (Settings ▸ Security ▸ Copy diagnostics shows "format version: 4"). Touch ID is only testable on a signed build (`docs/signing.md`); on an unsigned build skip S12 and the Touch ID lines below. Keep one copy of the test package outside any synced folder before S19 and S22.
+Before starting this block:
+
+- [ ] Both Macs run the SAME build. Both have unlocked the test vault once with the master password. Check on each: Settings > Security > "Copy diagnostics", paste into a text editor: the line `format version: 4` must be there.
+- [ ] In the steps below `PKG` means the full path of the test package on that Mac, for example `~/Library/CloudStorage/Dropbox/vault-test/sync1.vault`. In Terminal set it once per Mac: `PKG="<path to the package>"` (drag the package from Finder into Terminal to get the path).
+- [ ] Make a folder OUTSIDE Dropbox and iCloud for safety copies: `mkdir -p ~/vault-test-copies`.
+- [ ] Touch ID lines need a signed build (`docs/signing.md`); on an unsigned build skip them.
 
 ### S17 Format upgrade across devices
-- [ ] Start from a vault B last opened with an older build (or a format 3 copy). A unlocks with the password: toast "Vault upgraded to format 4. Touch ID needs to be enabled again."
-- [ ] After sync, B (same build) unlocks with the password: no second upgrade toast beyond its own Touch ID line, items intact, diagnostics "format version: 4" on both.
 
-### S18 Stale-file strip is not raised by ordinary sync
-- [ ] B offline: edit item X. A online: edit item Y, wait for the save. B online, wait for sync.
-- [ ] Both show both edits; neither shows the amber "older than the version last seen on this Mac" strip, and no "older vault file arrived" toast.
+Only possible if you still have a copy of a vault last saved by a build older than 58195c6 (format 3 or lower). If you have none, skip S17.
 
-### S19 Rollback is flagged
-- [ ] On A: unlock, add an item, lock. In Finder replace `vault.bin` inside the package with the copy kept before the edit. Unlock.
-- [ ] A shows the amber strip "This vault file is older than the version last seen on this Mac." with "Show backups" and "Keep this version"; it survives lock and relaunch. Use "Show backups" and restore the newest backup; once the restore is saved the strip is gone and the item is back.
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 17.1 | A, B | Put the old-format package in the test folder; wait until it has synced to B. Do not open it on B yet. | Package present on both. | [ ] |
+| 17.2 | A | Open it and unlock with the master password. | Toast "Vault upgraded to format 4." (with " Touch ID needs to be enabled again." if Touch ID was enabled for it). | [ ] |
+| 17.3 | A | Settings > Security > "Copy diagnostics", paste somewhere. | `format version: 4`. | [ ] |
+| 17.4 | B | Wait for sync, then open and unlock with the master password. | Unlocks; all items present; no second "upgraded" toast other than B's own Touch ID line; diagnostics show `format version: 4`. | [ ] |
+| 17.5 | B | Edit an item, wait. | A shows the edit ("Vault updated from another device"); A does NOT lock (a format upgrade is not a password change). | [ ] |
 
-### S20 Replace the vault key on A (both Macs synced and B LOCKED first)
-- [ ] All attachments downloaded on A (open each once). Settings ▸ Security ▸ Change…, tick "Also replace the vault key", submit. Progress "Re-encrypting attachments… n of m", then the toast; Copy diagnostics shows "key epoch: 1".
-- [ ] After sync, B unlocks only with the NEW password. B shows the amber strip "This Mac's saved settings are for a different version of this vault…": choose "Use this vault on this Mac", confirm, enter the password; toast "This Mac now uses this vault."; the strip is gone. Attachments open on B (they download under their new names).
-- [ ] The old attachment files are gone from `attachments/` on both Macs once sync settles (note any that remain).
+### S18 The "older file" warning is not raised by ordinary sync
 
-### S21 Key replacement while the other Mac has unsynced work (documented limit)
-- [ ] B offline: delete item D and edit item E (E has an attachment). A: replace the vault key as in S20. B online; B re-unlocks with the password when asked.
-- [ ] Expected by design (spec 03 §1.2): D may come back; E keeps B's edit. Record whether E's attachment reads Missing on either Mac. This is the reason to rotate only when the other devices are synced and locked.
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 18.1 | A, B | Both unlocked and in sync. B: Wi-Fi off. | n/a | [ ] |
+| 18.2 | B | Edit item X (any field), Save. | Saved locally. | [ ] |
+| 18.3 | A | Edit a different item Y, Save, wait 10 s. | Saved and uploaded. | [ ] |
+| 18.4 | B | Wi-Fi on. Wait up to 2 min. | Both Macs show both edits. | [ ] |
+| 18.5 | A, B | Look at the top of the main window and at the toasts on both. | NO amber strip "This vault file is older than the version last seen on this Mac." and NO toast "An older vault file arrived from another device; your newer state was kept." | [ ] |
 
-### S22 Old copy from before a key replacement
-- [ ] After S20, on A: lock, put back the `vault.bin` copy kept from before S20, unlock with the password of that copy.
-- [ ] A shows the amber strip "This vault file is from before the newest vault key this Mac has seen for it. It may be an old copy." Do NOT click "Use this vault on this Mac"; use "Show backups", or put the current file back, and confirm the strip clears after the next unlock of the current file.
+### S19 Putting an old file back is flagged (rollback)
 
-### S23 Changed-file message and replaced-file strip
-- [ ] A changes the master password WITHOUT ticking the box. On B, still locked from before, wait for sync and enter the OLD password: one shake and the red line "This password opens the vault as this Mac last saw it, but not the file that is there now. …". The new password unlocks.
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 19.1 | B | Quit Vault on B for this whole scenario (so B does not interfere). | n/a | [ ] |
+| 19.2 | A | Lock Vault (`Cmd+L`). In Terminal: `cp "$PKG/vault.bin" ~/vault-test-copies/before-s19.bin` | A copy of the current file exists. | [ ] |
+| 19.3 | A | Unlock, add a new item "S19 item", wait 5 s, lock (`Cmd+L`). | Saved. | [ ] |
+| 19.4 | A | In Terminal: `cp ~/vault-test-copies/before-s19.bin "$PKG/vault.bin"` | The old file is back in the package. | [ ] |
+| 19.5 | A | Unlock with the master password. | Unlocks. "S19 item" is missing. An amber strip at the top of the main window reads "This vault file is older than the version last seen on this Mac." with two links: "Show backups" and "Keep this version". | [ ] |
+| 19.6 | A | Lock and unlock; then quit Vault and open it again. | The strip is still there each time. | [ ] |
+| 19.7 | A | Click "Show backups". In the list pick the newest row, "Restore…", confirm, enter the master password. | Toast "Restored from …"; "S19 item" is back; the strip is gone. | [ ] |
+| 19.8 | A | Repeat 19.2 to 19.5, then click "Keep this version" instead. | The strip disappears and stays away after lock and relaunch; "S19 item" stays missing (you accepted the older file). | [ ] |
+| 19.9 | B | Open Vault on B again and let it sync. | B ends with the same items as A. | [ ] |
 
-### S24 Repair
-- [ ] Quit Vault on A. In Terminal: `rm X.vault/.lock; mkdir X.vault/.lock`. Open X from Recents: red "damaged entry" message with "Repair"; click it: toast, then the unlock screen. After sync B still opens the vault normally and a `.lock.quarantined-…` entry sits in the package on both.
+### S20 Replace the vault key on A (B synced and LOCKED first)
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 20.1 | A, B | Both in sync. Give one item an attachment on A and wait until B shows it without "Not downloaded yet". | Attachment present on both. | [ ] |
+| 20.2 | B | Lock Vault (`Cmd+L`) and leave it on the unlock screen. | Locked. | [ ] |
+| 20.3 | A | Safety copy: `cp -R "$PKG" ~/vault-test-copies/before-s20.vault` | Copy exists (needed for S22). | [ ] |
+| 20.4 | A | Open the item's attachment once (preview) so it is downloaded. | Opens. | [ ] |
+| 20.5 | A | Settings > Security > "Change…". Enter the current password, a NEW password twice, tick "Also replace the vault key", submit. | Progress "Re-encrypting attachments… 1 of 1" (n of m), then the toast "Vault key replaced." (plus " Touch ID needs to be enabled again." if it was on). The list and item stay visible meanwhile. | [ ] |
+| 20.6 | A | Settings > Security > "Copy diagnostics", paste. | `key epoch: 1` (one higher than before). | [ ] |
+| 20.7 | A | Open the attachment again. | Opens. | [ ] |
+| 20.8 | B | Wait 2 min for sync. Enter the OLD password. | Wrong password (shake). | [ ] |
+| 20.9 | B | Enter the NEW password. | Unlocks. An amber strip reads "This Mac's saved settings are for a different version of this vault. If you replaced the vault key on another device, choose Use this vault on this Mac." with links "Show backups" and "Use this vault on this Mac". | [ ] |
+| 20.10 | B | Click "Use this vault on this Mac". | A confirm: "Use this file as the vault this Mac remembers? It may be your vault after its key was replaced on another device, an older copy of it, or a different file with the same identity. Touch ID will need to be enabled again." Its "Use this file" button is grey for half a second, then red. | [ ] |
+| 20.11 | B | Click "Use this file", enter the NEW password at "Enter your master password to use this vault on this Mac." | Toast "This Mac now uses this vault."; the strip is gone and stays gone after lock and unlock. | [ ] |
+| 20.12 | B | Open the item's attachment. | Opens (it may show "Not downloaded yet" for a moment first: the file has a new name after the key replacement). | [ ] |
+| 20.13 | A, B | In Terminal on each: `ls "$PKG/attachments"` a few minutes later. | Only the new attachment file(s); the old file name from before 20.5 is gone on both. Note any that remain. | [ ] |
+
+### S21 Key replacement while the other Mac has unsynced work (known limit)
+
+This shows why S20 says "B synced and locked first". The result below is the documented behaviour, not a bug (03 §1.2).
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 21.1 | A, B | Both in sync and unlocked. Items D and E exist; E has an attachment. | n/a | [ ] |
+| 21.2 | B | Wi-Fi off. Delete item D. Edit item E (change the username), Save. | Local only. | [ ] |
+| 21.3 | A | Replace the vault key as in 20.5 (new password, box ticked). Wait for the toast. | "Vault key replaced." | [ ] |
+| 21.4 | B | Wi-Fi on. Wait. | B shows "This vault was re-keyed on another device. Enter the master password to continue." | [ ] |
+| 21.5 | B | Enter the NEW password. If the amber "saved settings are for a different version" strip appears, do 20.10 and 20.11. | Unlocked on the new key. | [ ] |
+| 21.6 | A, B | Look at D and E on both Macs after sync settles. | E has B's edit on both. D MAY have come back on both (B's delete can lose to the key replacement). Record what happened. | [ ] |
+| 21.7 | A, B | Open E's attachment on both. | Record whether it opens or shows "Missing" on either Mac. | [ ] |
+
+### S22 An old copy from before the key replacement is flagged
+
+Needs the safety copy from 20.3.
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 22.1 | B | Quit Vault on B for this scenario. | n/a | [ ] |
+| 22.2 | A | Lock. Keep the current file: `cp "$PKG/vault.bin" ~/vault-test-copies/current-s22.bin` | Copy exists. | [ ] |
+| 22.3 | A | Put the old file back: `cp ~/vault-test-copies/before-s20.vault/vault.bin "$PKG/vault.bin"` | Old file in place. | [ ] |
+| 22.4 | A | Unlock with the OLD password (the one from before S20). | Unlocks. An amber strip reads "This vault file is from before the newest vault key this Mac has seen for it. It may be an old copy." with "Show backups" and "Use this vault on this Mac". | [ ] |
+| 22.5 | A | Do NOT click "Use this vault on this Mac". Lock. Put the current file back: `cp ~/vault-test-copies/current-s22.bin "$PKG/vault.bin"` | Current file in place. | [ ] |
+| 22.6 | A | Unlock with the NEW password. | Unlocks with the current items; no amber strip. | [ ] |
+| 22.7 | B | Open Vault on B, let it sync. | Same items as A; no strip. | [ ] |
+
+### S23 Password changed on A while B was already locked
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 23.1 | B | Lock Vault (`Cmd+L`) and leave it on the unlock screen. | Locked. | [ ] |
+| 23.2 | A | Settings > Security > "Change…", new password, do NOT tick the box. | Success. | [ ] |
+| 23.3 | B | Wait 2 min for sync. Enter the OLD password. | One shake and a red line under the field: "This password opens the vault as this Mac last saw it, but not the file that is there now. The vault file may have been altered or replaced, or its password changed on another device; a backup may hold a good copy." | [ ] |
+| 23.4 | B | Enter the NEW password. | Unlocks; the red line is gone. (B was locked when the change arrived, so it does not show the "master password was changed on another Mac" notice of S11, and Touch ID, if enabled, still works.) | [ ] |
+
+### S24 Repair a damaged package
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 24.1 | A | Quit Vault on A. | n/a | [ ] |
+| 24.2 | A | Damage the lock entry on purpose: `rm -f "$PKG/.lock"; mkdir "$PKG/.lock"` | `.lock` is now a folder. | [ ] |
+| 24.3 | A | Open Vault and open the package (Recents). | A red message: "This vault package has a damaged entry (“.lock”) and cannot be opened yet." with a "Repair" link. | [ ] |
+| 24.4 | A | Click "Repair". | Toast "Moved 1 item(s) aside; opening the vault.", then the unlock screen. Unlock works; items intact. | [ ] |
+| 24.5 | A | `ls -a "$PKG"` | A `.lock.quarantined-<number>` entry exists beside `vault.bin` (nothing was deleted). | [ ] |
+| 24.6 | B | Wait for sync. Use the vault normally (edit an item). | B works normally; the edit reaches A. The quarantined entry may appear in B's package too; that is fine. | [ ] |
+| 24.7 | A | Clean up: `rm -rf "$PKG"/.lock.quarantined-*` | Removed. | [ ] |
 
 ### S25 Old in-package backups folder is ignored
-- [ ] If a package still has a `backups/` folder from a build before 2026-12-01: the app does not list, read, change or delete anything in it. Delete the folder in Finder on one Mac; the other follows by sync; the app shows no message.
+
+Only if a package still has a `backups/` folder from a build before 2026-12-01 (`ls "$PKG"` shows `backups`).
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 25.1 | A | Note what is in it: `ls "$PKG/backups" | wc -l`. Use the vault for a while (edit, "Back up now", lock, unlock). | The count does not change: the app does not list, read, write or delete anything there. Settings > Sync & Backup shows none of those files. | [ ] |
+| 25.2 | A | Delete it: `rm -rf "$PKG/backups"` | Gone on A; gone on B after sync; no message in the app on either Mac. | [ ] |
 
 ## 3. Pass 2 (Dropbox)
 
