@@ -666,10 +666,13 @@ impl SettingsView {
                 .flex_none(),
             )
             .child(
-                state_button("backup-delete-ok", "Delete", &self.state, |s, cx| {
-                    s.confirm_delete_backup(cx)
-                })
-                .danger()
+                ui::guarded_confirm(
+                    state_button("backup-delete-ok", "Delete", &self.state, |s, cx| {
+                        s.confirm_delete_backup(cx)
+                    }),
+                    "backup-delete-ok",
+                    self.state.read(cx).confirm_settled(cx),
+                )
                 .flex_none(),
             )
     }
@@ -689,17 +692,18 @@ impl SettingsView {
                         .debug_selector(|| "restore-confirm-text".into())
                         .child(crate::state::RESTORE_CONFIRM),
                 )
-                .child(
-                    ui::h_flex().gap(px(8.)).justify_end().child(cancel).child(
+                .child(ui::h_flex().gap(px(8.)).justify_end().child(cancel).child(
+                    ui::guarded_confirm(
                         state_button(
                             "restore-confirm",
                             "Replace\u{2026}",
                             &self.state,
                             |s, cx| s.confirm_restore(cx),
-                        )
-                        .danger(),
+                        ),
+                        "restore-confirm",
+                        s.confirm_settled(cx),
                     ),
-                );
+                ));
         }
         let busy = s.busy == Some(Busy::Restoring);
         // The master password is the strip's only input: a revealed one is never copied out.
@@ -956,6 +960,78 @@ mod tests {
             found.push((name, rows.len()));
         }
         found
+    }
+
+    /// The Sync & Backup tab over a vault with two backups on this Mac, the confirm guard
+    /// on (I-21).
+    fn guarded_sync_tab(
+        dir: &std::path::Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppState>, VisualTestContext) {
+        let mut vault = SyncedVault::create(
+            &dir.join("t.vault"),
+            &SecretString::new("pw".into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        let device = vault.device_id();
+        for (n, title) in ["GitHub", "GitLab"].into_iter().enumerate() {
+            let at = n as u64 + 1;
+            vault
+                .edit(|v| v.insert(Item::new(title, device, at), at))
+                .unwrap();
+            vault.save().unwrap();
+            crate::state::test_backups_root(&mut vault);
+            vault.backup_now().unwrap();
+        }
+        cx.update(gpui_component::init);
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        let window = cx.add_window(|window, cx| {
+            theme::apply(window, cx);
+            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.install_unlocked_for_tests(vault);
+            s.refresh_backups();
+            s.open_settings(true, cx);
+            s.settings_tab = SYNC_TAB;
+            s.confirm_guard = crate::state::CONFIRM_GUARD;
+        });
+        vcx.run_until_parked();
+        (state, vcx)
+    }
+
+    /// "Delete this backup?": Delete drawn disabled for 500 ms, then red.
+    #[gpui::test]
+    fn backup_delete_confirm_is_drawn_disabled_during_the_guard(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = guarded_sync_tab(dir.path(), cx);
+        let backup = state.update(&mut vcx, |s, cx| {
+            let backup = s.sync.backups[0].path.clone();
+            s.request_delete_backup(backup.clone(), cx);
+            backup
+        });
+        ui::check_guarded_confirm("backup-delete-ok", &mut vcx, |_| !backup.exists());
+    }
+
+    /// Restore's "Replace…": drawn disabled for 500 ms, then red.
+    #[gpui::test]
+    fn restore_replace_is_drawn_disabled_during_the_guard(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, mut vcx) = guarded_sync_tab(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            let backup = s.sync.backups[0].path.clone();
+            s.request_restore(backup, cx);
+        });
+        ui::check_guarded_confirm("restore-confirm", &mut vcx, |vcx| {
+            state.read_with(vcx, |s, _| {
+                s.sync.restore.as_ref().is_some_and(|r| r.asking_password)
+            })
+        });
     }
 
     fn show_tab(tab: usize, state: &Entity<AppState>, vcx: &mut VisualTestContext) {

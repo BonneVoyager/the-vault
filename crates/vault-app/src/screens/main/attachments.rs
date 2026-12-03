@@ -214,14 +214,16 @@ fn row(
                         }),
                 )
                 .child(
-                    Button::new(("attachment-remove-ok", id.as_u128() as u64))
-                        .danger()
-                        .xsmall()
-                        .label("Remove")
-                        .clickable()
-                        .on_click(move |_, _, cx| {
-                            confirm.update(cx, |s, cx| s.confirm_remove_attachment(id, cx))
-                        }),
+                    ui::guarded_confirm(
+                        Button::new(("attachment-remove-ok", id.as_u128() as u64))
+                            .xsmall()
+                            .label("Remove"),
+                        "attachment-remove-ok",
+                        s.confirm_settled(cx),
+                    )
+                    .on_click(move |_, _, cx| {
+                        confirm.update(cx, |s, cx| s.confirm_remove_attachment(id, cx))
+                    }),
                 ),
         );
     } else {

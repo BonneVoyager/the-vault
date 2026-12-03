@@ -11,7 +11,7 @@ use vault_core::{
     Uuid, VaultError,
 };
 
-use super::{AppState, ChooseIntent, Filter, FocusTarget, Mode};
+use super::{AppState, ChooseIntent, DeletedElsewhere, Filter, FocusTarget, Mode};
 use crate::icon::{self, Move, PickerCell, PickerCursor};
 use crate::templates::Template;
 use crate::text;
@@ -1020,6 +1020,10 @@ impl AppState {
         if self.refuse_while_replacing(cx) {
             return;
         }
+        // Frozen view: a new item would need the vault and move the selection.
+        if self.is_frozen() {
+            return;
+        }
         if self.main_active() {
             self.template_picker = Some(title);
             cx.notify();
@@ -1063,6 +1067,10 @@ impl AppState {
         if self.refuse_while_replacing(cx) {
             return;
         }
+        // Frozen view: a new item would need the vault and move the selection.
+        if self.is_frozen() {
+            return;
+        }
         self.template_picker = None;
         if !self.main_active() || !self.guard(Navigation::New(template, title.clone()), cx) {
             return;
@@ -1101,7 +1109,13 @@ impl AppState {
             return;
         }
         if self.is_editing() {
+            // Deleted elsewhere: nothing is written and the item stays deleted; the list
+            // then selects as when a shown item is deleted by a merge (`refresh`).
+            let gone = self.edit_deleted_elsewhere().is_some();
             self.end_edit(cx);
+            if gone {
+                self.refresh();
+            }
             self.generator_target = None;
             self.request_focus(FocusTarget::Detail, cx);
             cx.notify();
@@ -1140,6 +1154,9 @@ impl AppState {
             return;
         }
         let is_new = matches!(self.mode, Mode::New(..));
+        // Deleted on another device meanwhile: Save brings it back (see `deleted_edit`).
+        let deleted = self.edit_deleted_elsewhere();
+        let device_id = self.device_id;
         let Some(buffer) = self.edit_buffer_mut() else {
             return;
         };
@@ -1163,8 +1180,16 @@ impl AppState {
                 f.modified_at = now;
             }
             vault.edit(|v| Ok(v.insert(item, now)))
+        } else if deleted == Some(DeletedElsewhere::Purged) {
+            let new = super::deleted_edit::as_new_item(item, device_id, now);
+            vault.edit(|v| v.try_insert(new, now))
         } else {
             vault.edit(|v| {
+                // In Recently Deleted elsewhere: the recovery and the edit are one write,
+                // so no merge can see one without the other.
+                if deleted == Some(DeletedElsewhere::Trashed) {
+                    v.recover(item.id, now)?;
+                }
                 // History removals first, so `apply_edit`'s field diff (and a changed
                 // password's new history entry) runs on the trimmed history.
                 remove_history(v, item.id, &removed, now)?;
@@ -1181,8 +1206,12 @@ impl AppState {
         self.leave_edit_mode();
         self.discard_prompt = None;
         self.generator_target = None;
+        // A recovered (or re-created) item shows in All Items, as after Recover.
+        if deleted.is_some() {
+            self.filter = Filter::All;
+        }
         self.vault_changed();
-        if is_new {
+        if is_new || deleted.is_some() {
             self.reveal_new(id);
         }
         self.schedule_autosave(cx);
@@ -1191,9 +1220,11 @@ impl AppState {
     }
 
     fn edit_failed(&mut self, message: String, cx: &mut Context<Self>) {
-        self.edit(cx, |b| {
-            b.error = Some(format!("Could not save: {message}").into())
-        });
+        // Set directly: `edit` clears `error` after its closure (a keystroke hides it).
+        if let Some(b) = self.edit_buffer_mut() {
+            b.error = Some(format!("Could not save: {message}").into());
+            cx.notify();
+        }
     }
 
     /// Selects a just-created item, widening the filter or clearing the search if they

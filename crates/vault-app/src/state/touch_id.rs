@@ -510,7 +510,7 @@ impl AppState {
         let Some(vault_id) = self.vault_id else {
             return;
         };
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         super::local_backups::unclaimed(&mut vault);
@@ -616,7 +616,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         let bio = self.biometrics.clone();

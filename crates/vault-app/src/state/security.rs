@@ -400,7 +400,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         self.security.error = None;

@@ -321,7 +321,7 @@ impl AppState {
         // L-39: the session the rotation starts from (its entries move to the new tag), and
         // whether this vault id's Keychain item is ours to remove (not another file's).
         let (start, unenroll) = (self.local, !self.touch_foreign());
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         let control = Arc::new(RotationControl::default());
@@ -479,6 +479,7 @@ impl AppState {
         self.end_replacement(control);
         if self.busy == Some(Busy::RotatingKey) {
             self.busy = None;
+            self.frozen = None;
             if !self.touch_foreign()
                 && let Err(e) = self.biometrics.unenroll(vault_id)
             {

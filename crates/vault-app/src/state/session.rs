@@ -114,6 +114,8 @@ fn totp_code(field: &Field) -> Option<SecretString> {
 impl AppState {
     /// Resets everything tied to the unlocked session (lock, vault switch).
     pub(super) fn clear_session(&mut self) {
+        // The frozen view's copies are zeroized with it.
+        self.frozen = None;
         self.selection = None;
         self.leave_edit_mode();
         self.revealed.clear();
@@ -162,6 +164,9 @@ impl AppState {
     /// The vault's contents changed (unlock, edit): recompute the sidebar counts and the
     /// listing. Query, filter and sort changes only need [`Self::refresh`].
     pub fn vault_changed(&mut self) {
+        if self.defer_while_frozen() {
+            return;
+        }
         self.icon_images.invalidate();
         self.counts = self
             .unlocked_vault()
@@ -183,6 +188,9 @@ impl AppState {
     /// Recomputes the listing. Keeps the selection if it is still visible (or being
     /// edited, so a search never yanks the editor away), else selects the first visible item.
     pub fn refresh(&mut self) {
+        if self.defer_while_frozen() {
+            return;
+        }
         let Some(vault) = self.unlocked_vault() else {
             self.listing = listing::Listing::default();
             self.listing_version = self.listing_version.wrapping_add(1);
@@ -221,6 +229,10 @@ impl AppState {
     }
 
     pub fn set_filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
+        // Frozen: the snapshot has no rows for another filter.
+        if self.selection_frozen() {
+            return;
+        }
         if self.filter != filter && self.guard(Navigation::Filter(filter.clone()), cx) {
             self.filter = filter;
             self.refresh();
@@ -242,6 +254,10 @@ impl AppState {
         if self.selection == Some(id) && matches!(self.mode, Mode::Edit(_)) {
             return;
         }
+        // Frozen: only the shown item is held in full.
+        if self.selection_frozen() {
+            return;
+        }
         if self.listing.items.contains(&id) && self.guard(Navigation::Select(id), cx) {
             self.set_selection(Some(id));
             cx.notify();
@@ -250,6 +266,9 @@ impl AppState {
 
     /// ↓ / ↑: move the selection by `delta` within the visible items, clamped.
     pub fn select_offset(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.selection_frozen() {
+            return;
+        }
         if self.listing.items.is_empty() || !self.guard(Navigation::Offset(delta), cx) {
             return;
         }
@@ -314,7 +333,7 @@ impl AppState {
         if !self.main_active() {
             return;
         }
-        let Some(item) = self.viewed_item() else {
+        let Some(item) = self.shown_item() else {
             return;
         };
         let (value, what) = match target {
@@ -391,7 +410,7 @@ impl AppState {
         if !self.main_active() {
             return;
         }
-        let raw = self.viewed_item().and_then(|item| match ix {
+        let raw = self.shown_item().and_then(|item| match ix {
             Some(i) => item.fields.get(i).filter(|f| f.kind == FieldKind::Url),
             None => first_of(item, FieldKind::Url),
         });
@@ -433,7 +452,7 @@ impl AppState {
             return;
         }
         let field = self
-            .viewed_item()
+            .shown_item()
             .and_then(|item| first_of(item, FieldKind::Password))
             .map(|f| f.id);
         if let Some(field) = field {

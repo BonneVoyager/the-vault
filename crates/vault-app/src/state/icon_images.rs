@@ -520,9 +520,7 @@ impl AppState {
         if let Err(refusal) = check_regular_file(&path) {
             return self.show_toast(refusal.message(), cx);
         }
-        self.hold_selected();
-        let Some(mut vault) = self.vault.take() else {
-            self.attachments.held = None;
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         if let Some(b) = self.edit_buffer_mut() {
@@ -553,7 +551,6 @@ impl AppState {
                 (vault, store, result)
             },
             move |this, (mut vault, store, result), outcome, cx| {
-                this.attachments.held = None;
                 let editing = this.edit_session == session
                     && matches!(&this.mode, Mode::Edit(b) if b.item.id == item);
                 if let Some(b) = this.edit_buffer_mut() {

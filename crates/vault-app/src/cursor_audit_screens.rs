@@ -455,6 +455,36 @@ fn main_delete_prompt(cx: &mut TestAppContext) {
     );
 }
 
+/// I-21 guard (owner decision 2026-12-04): the confirm is drawn disabled, with the arrow,
+/// for its first 500 ms; then it takes the pointer like any button.
+#[gpui::test]
+fn main_delete_prompt_guarded(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, mut vcx) = main_window(dir.path(), SHORT, cx);
+    state.update(&mut vcx, |s, cx| {
+        s.confirm_guard = crate::state::CONFIRM_GUARD;
+        s.request_delete(cx);
+    });
+    audit(
+        Case {
+            label: "delete prompt, guarded",
+            targets: &["delete-cancel"],
+            disabled: &["delete-confirm"],
+        },
+        &mut vcx,
+    );
+    vcx.executor().advance_clock(crate::state::CONFIRM_GUARD);
+    vcx.run_until_parked();
+    audit(
+        Case {
+            label: "delete prompt, settled",
+            targets: &["delete-confirm", "delete-cancel"],
+            disabled: &[],
+        },
+        &mut vcx,
+    );
+}
+
 #[gpui::test]
 fn main_empty_vault(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

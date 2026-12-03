@@ -820,6 +820,7 @@ impl BackupWindow {
                         let (view, focus) = (view.clone(), focus.clone());
                         item_row(
                             ix,
+                            false,
                             item,
                             None,
                             this.listing.issues(id),

@@ -18,6 +18,15 @@ pub use {detail::detail_placeholder, list::list_placeholder};
 #[cfg(test)]
 #[path = "main/collapse_tests.rs"]
 mod collapse_tests;
+#[cfg(test)]
+#[path = "main/deleted_notice_tests.rs"]
+mod deleted_notice_tests;
+#[cfg(test)]
+#[path = "main/frozen_tests.rs"]
+mod frozen_tests;
+#[cfg(test)]
+#[path = "main/guard_tests.rs"]
+mod guard_tests;
 mod prompts;
 mod save_blocked;
 #[cfg(test)]

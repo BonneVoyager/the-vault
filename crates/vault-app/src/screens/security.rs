@@ -479,6 +479,7 @@ impl SecurityView {
         let confirmed = s.security.use_confirmed;
         let error = s.security.error.clone().filter(|_| open);
         let confirm_text = s.use_confirm_message();
+        let settled = s.confirm_settled(cx);
         let button = Button::new("use-vault")
             .small()
             .label(format!("{USE_THIS_VAULT}\u{2026}"))
@@ -520,15 +521,16 @@ impl SecurityView {
                         .justify_end()
                         .child(cancel("use-vault-confirm-cancel", cx))
                         .child(
-                            Button::new("use-vault-old-file")
-                                .danger()
-                                .small()
-                                .label(USE_OLD_FILE)
-                                .clickable()
-                                .debug_selector(|| "use-vault-old-file".into())
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.confirm_use_old_file(cx))
-                                })),
+                            ui::guarded_confirm(
+                                Button::new("use-vault-old-file")
+                                    .small()
+                                    .label(USE_OLD_FILE),
+                                "use-vault-old-file",
+                                settled,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.confirm_use_old_file(cx))
+                            })),
                         ),
                 )
         } else {
@@ -992,6 +994,30 @@ mod tests {
         let b = vcx.debug_bounds(key).expect(key);
         vcx.simulate_click(b.center(), Modifiers::none());
         vcx.run_until_parked();
+    }
+
+    /// "Use this file" in the danger confirm (L-39): drawn disabled for 500 ms, then red.
+    #[gpui::test]
+    fn use_this_file_is_drawn_disabled_during_the_guard(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = window(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            let id = s.vault_id.unwrap();
+            let other = crate::state::LocalSession {
+                tag: crate::state::LocalTag([0x5a; 32]),
+                epoch: 2,
+            };
+            s.settings.stale_vaults.insert(
+                id,
+                crate::state::Tagged::new(other, crate::state::StaleMark {}),
+            );
+            s.confirm_guard = crate::state::CONFIRM_GUARD;
+            s.request_use_this_vault(cx);
+        });
+        vcx.update(|w, _| w.refresh());
+        ui::check_guarded_confirm("use-vault-old-file", &mut vcx, |vcx| {
+            state.read_with(vcx, |s, _| s.security.use_confirmed)
+        });
     }
 
     /// The change form says the old password still opens older copies (L-03), in the

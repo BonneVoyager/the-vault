@@ -1,5 +1,7 @@
 # Two-device sync checklist (manual)
 
+Up to date with the build of 2026-12-04 (backups local to each Mac, conflicted copies deleted after merge, restore wins on every Mac, a Mac locks when the master password is changed on another). Run both Macs on the SAME build.
+
 One person, two Macs (A and B), one vault package shared through iCloud Drive (pass 1) and again through Dropbox (pass 2). Tick the box per step. Citations in parentheses point to `specs/03-sync.md` (03), `04-macos.md` (04), `05-ui.md` (05) or the app source for the exact string.
 
 What this checklist does not repeat: `scripts/sync-lab.sh` already proves, through the CLI and a fake cloud, the merge rules of 03 §5 (different fields, same field, delete vs edit, rename vs favourite, tag vs icon, field removal, attachment blob order, conflict copies in all four shapes, v1 upgrade, concurrent writers on one package). Scenarios 2 to 7 below repeat a lab case only for what the lab cannot show: the app's edit buffer stamping only the touched attribute on Save, the real provider's delivery, and the toasts. The lab never touches real iCloud/Dropbox, eviction, Touch ID, the Settings tabs or the lock path; those are scenarios 8 to 16.
@@ -16,26 +18,12 @@ What this checklist does not repeat: `scripts/sync-lab.sh` already proves, throu
 
 ## 2. Scenarios
 
-## Changes 2026-12-01 (read first; these override the steps below)
-
-Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/backups/<vault id>/`), not inside the package, and a provider's conflicted copy is deleted after it is merged. Where a step below says otherwise, expect this instead:
-
-- **Toasts (2.4, 9.3, 10.3, 12.6):** a merged conflicted copy shows "Vault updated from another device", or nothing when it held nothing new. "Merged a conflicted copy (…)" no longer exists.
-- **S9, S10 (9.4, 9.5, 10.4):** the conflicted copy is gone from the folder after the merge and there is no "Conflict copy" row and no `backups/conflict-*` anywhere. Both edits are in the item. A copy you made yourself under another name (for example `Test copy.vault`) is merged and left untouched.
-- **S13 (13.5, 13.6, 13.7), S25:** each Mac lists only its own backups; B does not see A's snapshots, deleting a row on A changes nothing on B, and there is no "Not downloaded" or "Unknown file" tag. Different "Keep daily backups for" settings no longer interact.
-- **Backup count:** with automatic backups on, at most one automatic backup per hour per Mac; unlocking, deleting items or receiving the other Mac's change within the hour adds none. "Back up now" always adds one.
-- **S15 (15.3, 15.4):** the lock toast ends "Unsaved changes were kept on this Mac (Settings ▸ Sync & Backup lists it as Unsaved edits)."; the `-unsaved` file is in the local folder.
-- **1.1 and the "what to collect" list:** a new package has no `backups/` folder. A `backups/` folder left by an earlier build is ignored; delete it in Finder once on either Mac. For a problem report also copy the local backups folder of each Mac.
-- **New check S26:** edit on A, wait for B to merge, then look at Settings ▸ Sync & Backup on both: no row tagged anything except "Unsaved edits", and no row on B that A created.
-- **S4 (owner run 2026-12-04):** what decides is which action is later by the clock, not which Mac. Delete on A and an edit of the same item on B a few seconds LATER: the item comes back on A with B's edit (the edit is newer than the delete), which is step 4.2. Edit on B first and delete on A later: the item is gone on both (4.4). Leave at least 10 s between the two actions so clock differences between the Macs do not decide it.
-- **S11 (owner decision 2026-12-04; overrides 11.2 to 11.4):** when the master password is changed on A, an unlocked B locks as soon as it receives the change and asks for the new password; B cannot keep editing under the old one. The old password no longer unlocks on B, the new one does. Also check: an edit made on B right after it unlocks with the new password reaches A while A stays unlocked.
-
 ### S1 First sync of a new vault
 
 | # | Dev | Action | Expected | Pass |
 |---|---|---|---|---|
-| 1.1 | A | Create new vault `sync1.vault` in the test folder. Add item "Login1" (username, password, URL) and one tag. | Package shows as one item in Finder (UTI). Inside (Show Package Contents): `vault.bin`, `backups/`, no `.vault.bin.tmp-*` left (03 §1, §2). | [ ] |
-| 1.2 | A | Wait for the upload badge to clear. | Settings shows a backup row (first save after unlock takes a snapshot) (03 §4). | [ ] |
+| 1.1 | A | Create new vault `sync1.vault` in the test folder. Add item "Login1" (username, password, URL) and one tag. | Package shows as one item in Finder (UTI). Inside (Show Package Contents): `vault.bin` and nothing else (an `attachments/` folder appears with the first attachment); no `backups/` folder and no `.vault.bin.tmp-*` left (03 §1, §2). A `backups/` folder inside an older package is ignored by the app; delete it in Finder once. | [ ] |
+| 1.2 | A | Wait for the upload badge to clear. | Settings ▸ Sync & Backup on A shows one backup row (automatic backups on: the first save of a vault with no backup yet takes one; after that at most one per hour, 03 §4). The file is in `~/Library/Application Support/dev.vault.app/backups/<vault id>/` on A only. | [ ] |
 | 1.3 | B | Wait for the package to appear. `Cmd+O` > Open existing vault, pick it, unlock with the master password. | Unlocks; "Login1" listed with the same fields and tag. Footer reads "created <d> · modified <d> · <device>" with A's device name (05 §2.3). | [ ] |
 | 1.4 | B | Settings > Sync & Backup. | Same provider label as A; "watching for changes" (settings.rs). | [ ] |
 | 1.5 | B | Add item "Login2", wait 5 s. | A (unlocked) lists "Login2" and shows the toast "Vault updated from another device" (sync.rs, 03 §3 step 6, 05 §3). | [ ] |
@@ -48,7 +36,7 @@ Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/
 | 2.1 | A, B | Both unlocked, "Login1" visible. Both go offline. | n/a | [ ] |
 | 2.2 | A | Edit Username to `alice`, Save (`Cmd+S`). | Saved locally. | [ ] |
 | 2.3 | B | Edit URL to `https://example.org`, Save. | Saved locally. | [ ] |
-| 2.4 | A, B | Both online, Wait. | Both show `alice` and the new URL (03 §5 field merge by id; sync.rs). The toast depends on the provider: "Vault updated from another device" when the provider delivered the other device's file as `vault.bin`, or "Merged a conflicted copy (…)" when it kept both files and made a conflicted copy, which is what Dropbox does after two offline edits (owner run 2026-11-30). Either is a pass. | [ ] |
+| 2.4 | A, B | Both online, Wait. | Both show `alice` and the new URL (03 §5 field merge by id; sync.rs). Each shows the toast "Vault updated from another device", whether the provider delivered the other Mac's file directly or made a conflicted copy that the app merged (Dropbox after two offline edits). No toast mentions a conflict, and no conflicted copy is left in the package once both are idle. | [ ] |
 | 2.5 | A, B | Compare `vault.bin` hashes when idle. | Identical (03 §5: idempotent, converges in two rounds). | [ ] |
 
 ### S3 Concurrent edit of the same field, history check
@@ -60,9 +48,12 @@ Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/
 | 3.3 | B | Wait 10 s. Set Password to `from-B-2`, Save. | Saved. | [ ] |
 | 3.4 | A, B | Both online, Wait, reveal Password on both. | Both show `from-B-2`: greater `modified_at` wins whole (03 §5 field table). | [ ] |
 | 3.5 | A, B | Open the password history disclosure on both. | `from-A-1` is in the list (the losing value is kept for password fields, 03 §5 clock skew paragraph); lines read "Password · replaced <date> (<relative>)" (detail.rs). Both devices list the same entries (union, cap 10, 03 §5). | [ ] |
-| 3.6 | A | Reverse the roles once: B edits first, A edits 10 s later. | Now A's value wins on both. | [ ] |
+| 3.6 | A | In the history list: click the eye on one entry, then hold `Option`. Click Copy on each entry in turn and paste into a text field. | The eye reveals only that entry; holding Option reveals all entries, releasing hides the ones not toggled. Each Copy pastes that entry's own value (also when two entries carry the same date). | [ ] |
+| 3.7 | A | Reverse the roles once: B edits first, A edits 10 s later. | Now A's value wins on both. | [ ] |
 
 ### S4 Delete on A vs edit on B, both orders
+
+What decides is which action is later by the clock, not which Mac. Keep at least 10 s between the two actions.
 
 | # | Dev | Action | Expected | Pass |
 |---|---|---|---|---|
@@ -70,7 +61,7 @@ Backups are now local to each Mac (`~/Library/Application Support/dev.vault.app/
 | 4.2 | A, B | Both online, Wait. | "Login2" is present on both with B's edit: the edit is later than the delete, so the live item wins (03 §5 item table; 03 §9). | [ ] |
 | 4.3 | A, B | Order 2. Both offline. B edits "Login2" (Username), Save. Wait 10 s. A deletes it. | Local only. | [ ] |
 | 4.4 | A, B | Both online, Wait. | "Login2" is gone on both (tombstone wins when `deleted_at >= modified_at`, 03 §5). | [ ] |
-| 4.5 | A, B | Open Settings > Sync & Backup on both. | A backup exists from the item-count decrease (03 §4). | [ ] |
+| 4.5 | A | Sidebar > Recently Deleted. | After 4.4 "Login2" is listed there and can be recovered; deleting an item does not by itself create a backup. | [ ] |
 
 ### S5 Rename on A, favourite on B
 
@@ -94,7 +85,8 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 |---|---|---|---|---|
 | 7.1 | A | Add file (a 20 MB file, so the blob lags the vault) to "Login1" via "Add file...". | Attachment row with name and size; blob written in `<pkg>/attachments/<id hex>.bin` (03 §1.1, 05 §2.3). | [ ] |
 | 7.2 | B | Select "Login1" as soon as the vault update toast shows, before the blob finishes downloading (Finder shows progress on the blob). | Row state reads "Not downloaded yet" (or "Missing" while the blob has not arrived at all); the item itself opens normally (03 §1.1, attachments.rs). | [ ] |
-| 7.3 | B | When Finder shows the blob complete, re-select the item. | The state label disappears (Present). Record whether the row updated without re-selecting. | [ ] |
+| 7.3 | B | When Finder shows the blob complete, do nothing. | The state label disappears by itself within a few seconds (Present), without re-selecting the item (03 §3 `AttachmentsChanged`). | [ ] |
+| 7.3b | A, B | A: edit mode, header tile > choose an image as the icon, Save. B: watch the item. | B first shows the automatic letter tile, then the image by itself once the image file has arrived; no click needed. | [ ] |
 | 7.4 | B | Preview (image or text) or "Save decrypted copy...". | Content matches the original; save shows the confirm "This writes an unencrypted copy to disk." (05 §2.3). | [ ] |
 | 7.5 | A | Remove the attachment, Save. B waits. | B's row disappears (a removal tombstone survives merge, 03 §5). The blob is not deleted before 24 h (orphan grace, 03 §1.1): `attachments/` still holds it. | [ ] |
 
@@ -116,9 +108,10 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 |---|---|---|---|---|
 | 9.1 | A, B | Both unlocked, both offline. A edits Username of "Login1", B edits URL; both Save and wait 3 s (autosave is 2 s, 03 §8). | Local only. | [ ] |
 | 9.2 | A, B | Both online. Look at the parent folder in Finder on both. | Either one vault with merged data (iCloud merged per file), or a sibling `sync1 2.vault` / `sync1 (<host>'s conflicted copy <date>).vault` (03 §6). Record which. | [ ] |
-| 9.3 | A or B | If a sibling appeared, leave the app unlocked and Wait. | Toast "Merged a conflicted copy (<name of the copy>)" (sync.rs, 03 §6 step 5). The sibling is gone from the folder. | [ ] |
-| 9.4 | A or B | Settings > Sync & Backup. | A backup row tagged "Conflict copy"; on disk `backups/conflict-<timestamp>-<original name>/` (03 §6 step 4, settings.rs). Both edits present in the item. | [ ] |
-| 9.5 | the other | Wait. | Receives the merged `vault.bin` and the conflict package inside `backups/`; shows "Vault updated from another device" (03 §3). | [ ] |
+| 9.3 | A or B | If a sibling appeared, leave the app unlocked and Wait. | Toast "Vault updated from another device" (or none if the copy held nothing new). The sibling package is gone from the folder (03 §6 discard rule). | [ ] |
+| 9.4 | A or B | Settings > Sync & Backup; Finder. | No new row for the conflicted copy, no tag other than "Unsaved edits" anywhere. Both edits are present in the item. | [ ] |
+| 9.5 | the other | Wait. | Receives the merged `vault.bin`; shows "Vault updated from another device" (03 §3). No sibling remains on either Mac. | [ ] |
+| 9.5b | A | Optional: in Finder duplicate the package as `sync1 copy.vault` beside the original, wait. | The copy is merged (nothing changes) and LEFT in place untouched: only provider-named conflicted copies are deleted. Delete the copy by hand afterwards. | [ ] |
 | 9.6 | A, B | If no sibling appeared in 9.2, repeat 9.1 up to three times varying timing. | A sibling appearing is the goal; if it never does, record "not reproduced". | [ ] |
 
 ### S10 Per-file conflict copy (Dropbox pass only)
@@ -127,42 +120,60 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 |---|---|---|---|---|
 | 10.1 | A, B | As 9.1 with the package in Dropbox. | Local only. | [ ] |
 | 10.2 | A, B | Both online. Show Package Contents. | `vault.bin` plus possibly `vault (<host>'s conflicted copy <date>).bin` (03 §6). | [ ] |
-| 10.3 | A or B | Wait with the app unlocked. | Toast "Merged a conflicted copy (<file name>)"; the copy is gone from the package top level (sync.rs). | [ ] |
-| 10.4 | A or B | Settings > Sync & Backup; Finder. | Row tagged "Conflict copy"; file `backups/conflict-<timestamp>-vault (...).vault.bin` (03 §6 step 4). Never deleted, only moved (03 §6). Both edits present. | [ ] |
+| 10.3 | A or B | Wait with the app unlocked. | Toast "Vault updated from another device"; the conflicted copy is gone from the package (03 §6). | [ ] |
+| 10.4 | A or B | Settings > Sync & Backup; Finder. | No row for the copy, no `backups/` folder in the package, no hidden `.vault….merged-…` file left behind. Both edits present. | [ ] |
 | 10.5 | the other | Wait. | Converges; hashes of `vault.bin` equal. | [ ] |
 
-### S11 Password change on A, unlock on B
+### S11 Password change on A while B is unlocked
 
 | # | Dev | Action | Expected | Pass |
 |---|---|---|---|---|
-| 11.1 | A | Settings > Security > change master password (meets the 50-bit minimum, 05 §2.5). Wait. | Success. | [ ] |
-| 11.2 | B | Unlocked and idle during the change. | No prompt and no banner: the vault key is unchanged, B keeps working with its cached key (03 §5 header merge). If B shows "This vault was re-keyed on another device. Enter the master password to continue." instead, record it (that is the KeyMismatch path, 03 §8 `KeyMismatch`). | [ ] |
-| 11.3 | B | Make an edit, wait 5 s, lock. Unlock with the OLD password. | Wrong password: field shakes, inline error (05 §2.2). | [ ] |
-| 11.4 | B | Unlock with the NEW password. | Unlocks; B's edit and A's data are present (03 §5 header merge keeps the newer slot set on both sides). | [ ] |
-| 11.5 | A | Edit something, wait. | B merges it; hashes converge. | [ ] |
+| 11.1 | B | Unlocked, an item open. | n/a | [ ] |
+| 11.2 | A | Settings > Security > Change…, new master password (50-bit minimum), do NOT tick "Also replace the vault key". | Success. The list and the item detail on A stay visible while the change runs. | [ ] |
+| 11.3 | B | Wait. | B locks by itself within seconds. The unlock card shows in red "The master password was changed on another Mac. Enter the new password." and offers no Touch ID button (05 §2.2). | [ ] |
+| 11.4 | B | Enter the OLD password. | Field shakes; the red message stays. | [ ] |
+| 11.5 | B | Quit and relaunch Vault before unlocking. | The message is still there and Touch ID is still not offered. | [ ] |
+| 11.6 | B | Enter the NEW password. | Unlocks; the message is gone; A's data is present; Touch ID (if enabled) works again at the next lock. | [ ] |
+| 11.7 | B | Edit an item, wait. | A (still unlocked, never locked since 11.2) shows the edit and the toast "Vault updated from another device". If A does not show it within 2 min, use Settings > Security > "Copy diagnostics" on A BEFORE locking it and keep the text (owner report 2026-12-04, not reproduced in tests). | [ ] |
+| 11.8 | A | Edit something, wait. | B merges it; hashes converge. | [ ] |
+| 11.9 | A | Optional: Settings > Security > Re-calibrate. | B locks with the same message although the password is unchanged (the file cannot tell the two apart); the usual password unlocks. | [ ] |
 
-### S12 Touch ID re-check after a merge replaces the slots
-
-| # | Dev | Action | Expected | Pass |
-|---|---|---|---|---|
-| 12.1 | B | Settings > Security > enable "Unlock with Touch ID". | Enabled. | [ ] |
-| 12.2 | A | Change the master password again, Wait. | n/a | [ ] |
-| 12.3 | B | Unlocked: wait for the merge. | Toast "Another device changed this vault's keys, so Touch ID must be set up again in Settings > Security." (touch_id.rs `SLOT_GONE`, 03 §5 header merge). | [ ] |
-| 12.4 | B | Settings > Security. | Touch ID off; caption "Touch ID must be set up again." (security.rs). | [ ] |
-| 12.5 | B | Lock. | Unlock screen offers only the password; Touch ID does not unlock. | [ ] |
-| 12.6 | B | Repeat 12.1, then absorb a conflict copy (S9 or S10) that replaces the slots, if reproducible. | Same toast after "Merged a conflicted copy (...)" (sync.rs recheck after ConflictAbsorbed). | [ ] |
-
-### S13 Backups visible in Settings
+### S12 Touch ID across a password change (signed build only)
 
 | # | Dev | Action | Expected | Pass |
 |---|---|---|---|---|
-| 13.1 | A | Lock, unlock, edit one field, wait 3 s. | A new snapshot row appears (first save after unlock, 03 §4). | [ ] |
-| 13.2 | A | Edit again within the hour. | No new snapshot (03 §4: one per hour). | [ ] |
-| 13.3 | A | Delete an item. | An extra snapshot (item count decreased, 03 §4). | [ ] |
-| 13.4 | A | "Back up now". | Toast "Backed up to <file name>" and a new row (sync.rs). | [ ] |
-| 13.5 | B | Settings > Sync & Backup. | A's snapshots are listed too, because `backups/` lives in the synced package (03 §1). Same-second names get `-2`, `-3` suffixes (03 §4). | [ ] |
-| 13.6 | A | Open one row, then Delete it (trash > "Delete this backup?" > Delete). | Row vanishes on A; the file disappears from `backups/` on B after sync. | [ ] |
-| 13.7 | A | Inspect the "Conflict copy" and "Unsaved edits" rows from S9, S10, S15. | They are never pruned by retention (03 §8). Pruning of old snapshots (24 h, 30 d, 12 w) cannot be observed in one session; the unit tests cover it (03 §9). | [ ] |
+| 12.1 | B | Settings > Security > enable "Unlock with Touch ID". Wait until A has received the change (A shows "Vault updated from another device"). | Enabled. | [ ] |
+| 12.2 | A | Change the master password, Wait. | n/a | [ ] |
+| 12.3 | B | Unlocked: wait. | B locks with the red "master password was changed" message; no Touch ID button (S11). | [ ] |
+| 12.4 | B | Unlock with the new password, then lock and unlock with Touch ID. | Touch ID works: a password change keeps this Mac's Touch ID. | [ ] |
+| 12.5 | A, B | Variant: enable Touch ID on B while B is OFFLINE, change the password on A, then bring B online. | After B unlocks with the new password: toast "Another device changed this vault's keys, so Touch ID must be set up again in Settings > Security." and Touch ID is off (A changed the password before it had B's Touch ID entry; touch_id.rs `SLOT_GONE`). | [ ] |
+
+### S13 Backups (each Mac keeps its own)
+
+Backups live on each Mac in `~/Library/Application Support/dev.vault.app/backups/<vault id>/`, not in the synced package. Each Mac lists only its own.
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 13.1 | A | Note the newest row's time in Settings > Sync & Backup. Lock, unlock, edit one field, wait 3 s. | No new row if the newest is less than an hour old (at most one automatic backup per hour; unlocking does not add one, 03 §4). | [ ] |
+| 13.2 | A | Delete an item. | No new row. | [ ] |
+| 13.3 | B | Edit an item; A merges it. | No new row on A from receiving B's change. | [ ] |
+| 13.4 | A | "Back up now". | Toast "Backed up to <file name>" and a new row. An automatic backup will not follow within the hour. | [ ] |
+| 13.5 | A | Turn "Automatic backups" off, edit, wait; then "Back up now". | No automatic row; "Back up now" still adds one. Turn it back on. | [ ] |
+| 13.6 | B | Settings > Sync & Backup. | Only B's own backups. None of A's rows, and no tag other than "Unsaved edits" on any row ("Conflict copy", "Unknown file" and "Not downloaded" no longer exist). | [ ] |
+| 13.7 | A | Click the trash on a row. | "Delete this backup?" appears; its Delete button is grey and does nothing for about half a second, then turns red and works. After Delete the row is gone on A; nothing changes on B. | [ ] |
+| 13.8 | A | Open a row. | A read-only "Backup" window with that backup's items; Option and the eye reveal values as in the main window. | [ ] |
+| 13.9 | A | Different "Keep daily backups for" on A and B. | Each Mac prunes only its own folder; the settings do not interact. Pruning itself cannot be observed in one session (unit tests cover it). | [ ] |
+
+### S13b Restore wins on every Mac
+
+| # | Dev | Action | Expected | Pass |
+|---|---|---|---|---|
+| 13b.1 | A | "Back up now". Note the row. | n/a | [ ] |
+| 13b.2 | B | Edit item X, delete item Y, add item Z. Wait for A to merge all three. | A shows them. | [ ] |
+| 13b.3 | A | Restore… on the row from 13b.1. | Confirm reads "Replace the current vault with this backup? Every Mac that syncs this vault goes back to it too. Items not in the backup move to Recently Deleted. The current vault is backed up first."; then the password line. | [ ] |
+| 13b.4 | A | Enter the master password the backup was saved with. | Toast "Restored from <name>. 1 item not in the backup moved to Recently Deleted." A does not lock. X has its old value, Y is back, Z is in Recently Deleted. A new backup row holds the state from just before the restore. | [ ] |
+| 13b.5 | B | Wait. | "Vault updated from another device"; B ends with the same content as A (X old, Y back, Z in Recently Deleted). B's newer changes did NOT undo the restore. | [ ] |
+| 13b.6 | B | Edit X again, wait. | The new edit wins on both (a change made after the restore is newer). | [ ] |
 
 ### S14 Changes arriving while locked (ChangedWhileLocked)
 
@@ -172,7 +183,7 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 | 14.2 | A | Edit "Login1" title and add an item; wait for upload. | n/a | [ ] |
 | 14.3 | B | Watch the unlock screen for 30 s. | No toast and no change (the event has no UI, sync.rs; 03 §3 step 5). | [ ] |
 | 14.4 | B | Unlock with the password. | The list shows A's title and new item immediately: the on-disk version is what opens (03 §3 step 5). Note whether a toast appears. | [ ] |
-| 14.5 | B | Check Settings > Sync & Backup. | Nothing lost; no "Conflict copy" or "Unsaved edits" rows added by this step. | [ ] |
+| 14.5 | B | Check Settings > Sync & Backup. | Nothing lost; no "Unsaved edits" row added by this step. | [ ] |
 
 ### S15 "Unsaved" backup after a lock-time save timeout
 
@@ -180,9 +191,9 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 |---|---|---|---|---|
 | 15.1 | A | In Terminal hold the save lock for 60 s: `python3 -c 'import fcntl,time;f=open("<pkg>/.lock","a");fcntl.flock(f,fcntl.LOCK_EX);time.sleep(60)'` | Lock held (03 §2). | [ ] |
 | 15.2 | A | Within that minute edit a field and Save or wait for autosave. | The UI may freeze up to 10 s, then the toast "Another process is writing this vault. Try again in a moment." (sync.rs `SAVE_BUSY`, 03 §2). | [ ] |
-| 15.3 | A | Lock (`Cmd+L`) while the lock is still held. | Toast "Could not save before locking (<error>). Unsaved changes were kept in the backups folder." (state.rs `LOCK_KEPT`, 03 §8 `Snapshotted`). If instead "Could not save or back up your unsaved changes before locking." appears, record it as a fail (`Unpreserved`). | [ ] |
-| 15.4 | A | After the 60 s, unlock, open Settings > Sync & Backup. | A row tagged "Unsaved edits" with a `-unsaved` file in `backups/` (03 §4, settings.rs). The edit is not in the vault; "Open" on the row shows it. | [ ] |
-| 15.5 | B | Wait. | B receives the backup file and never merges it into the vault; the row appears on B too and is not pruned (03 §8). | [ ] |
+| 15.3 | A | Lock (`Cmd+L`) while the lock is still held. | Toast "Could not save before locking (<error>). Unsaved changes were kept on this Mac (Settings ▸ Sync & Backup lists it as Unsaved edits)." (state.rs `LOCK_KEPT`, 03 §8 `Snapshotted`). If instead "Could not save or back up your unsaved changes before locking." appears, record it as a fail (`Unpreserved`). | [ ] |
+| 15.4 | A | After the 60 s, unlock, open Settings > Sync & Backup. | A row tagged "Unsaved edits"; its `-unsaved` file is in A's local backups folder (03 §4, settings.rs). The edit is not in the vault; "Open" on the row shows it. | [ ] |
+| 15.5 | B | Settings > Sync & Backup. | Nothing new on B: the copy exists only on A and is never pruned there (03 §4). | [ ] |
 
 ### S16 Remote change while editing
 
@@ -207,7 +218,7 @@ Preconditions for these: both Macs run the SAME build at or after commit 58195c6
 
 ### S19 Rollback is flagged
 - [ ] On A: unlock, add an item, lock. In Finder replace `vault.bin` inside the package with the copy kept before the edit. Unlock.
-- [ ] A shows the amber strip "This vault file is older than the version last seen on this Mac." with "Show backups" and "Keep this version"; it survives lock and relaunch. Use "Show backups" and restore the newest snapshot; the strip is gone and the item is back.
+- [ ] A shows the amber strip "This vault file is older than the version last seen on this Mac." with "Show backups" and "Keep this version"; it survives lock and relaunch. Use "Show backups" and restore the newest backup; once the restore is saved the strip is gone and the item is back.
 
 ### S20 Replace the vault key on A (both Macs synced and B LOCKED first)
 - [ ] All attachments downloaded on A (open each once). Settings ▸ Security ▸ Change…, tick "Also replace the vault key", submit. Progress "Re-encrypting attachments… n of m", then the toast; Copy diagnostics shows "key epoch: 1".
@@ -228,18 +239,19 @@ Preconditions for these: both Macs run the SAME build at or after commit 58195c6
 ### S24 Repair
 - [ ] Quit Vault on A. In Terminal: `rm X.vault/.lock; mkdir X.vault/.lock`. Open X from Recents: red "damaged entry" message with "Repair"; click it: toast, then the unlock screen. After sync B still opens the vault normally and a `.lock.quarantined-…` entry sits in the package on both.
 
-### S25 Backups folder shared by two Macs
-- [ ] Settings ▸ Sync & Backup on both lists the same snapshots after sync; an evicted one on either Mac shows "Not downloaded" (iCloud pass, "Optimise Mac Storage" on). Set different "Keep daily backups for" values on A and B and note that the shared folder is pruned to the smaller one (spec 03 §4).
+### S25 Old in-package backups folder is ignored
+- [ ] If a package still has a `backups/` folder from a build before 2026-12-01: the app does not list, read, change or delete anything in it. Delete the folder in Finder on one Mac; the other follows by sync; the app shows no message.
 
 ## 3. Pass 2 (Dropbox)
 
-Move the vault to a fresh Dropbox folder (new vault, do not copy the iCloud one) and repeat S1 to S7, S10 (replaces S9), S11 to S16, and step 8.7 (skip 8.1 to 8.6). Provider label must read "Dropbox" in step 1.4.
+Move the vault to a fresh Dropbox folder (new vault, do not copy the iCloud one) and repeat S1 to S7, S10 (replaces S9), S11 to S16 with S13b, and step 8.7 (skip 8.1 to 8.6). Provider label must read "Dropbox" in step 1.4.
 
 ## 4. What to collect when a step fails
 
 - Terminal stderr of the app on both Macs (`vault: ...` lines, `backup taken: <path>`); start with `RUST_LOG=debug` for more.
 - Screenshot of the toast or banner and of Settings > Sync & Backup.
-- The whole package, copied before touching it (`cp -R`): `vault.bin`, `backups/` (snapshots, `-unsaved`, `conflict-*`), `attachments/`, and any sibling `* 2.vault` or `vault (... conflicted copy ...).bin` still unabsorbed. Note the `ls -l@` and `shasum vault.bin` per Mac.
+- The whole package, copied before touching it (`cp -R`): `vault.bin`, `attachments/`, and any sibling `* 2.vault` or `vault (... conflicted copy ...).bin` still unmerged; and each Mac's local backups folder `~/Library/Application Support/dev.vault.app/backups/<vault id>/` (backups and `-unsaved` copies).
+- Settings > Security > "Copy diagnostics" on both Macs, taken before locking or quitting. Note the `ls -l@` and `shasum vault.bin` per Mac.
 - Inspect each side from the COPY (the CLI saves and merges when it runs `sync`; never run it on the live package): `export VAULT_FILE=<copy>`; `cargo run -p vault-cli -- list`; `cargo run -p vault-cli -- get "<title>" --ids --reveal` (add `--password-env VAR` to skip the prompt). Diff A's and B's output; field ids show which side holds which field.
 - To see what the merge would do: `cargo run -p vault-cli -- sync` on the copy (prints the events and "synced: N conflict copies absorbed"; a problem line plus "not converged" is a fail).
 - The Mac names, the exact wall-clock time of each edit, and whether Wi-Fi was off, so clock-order questions can be answered.

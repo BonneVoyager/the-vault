@@ -49,10 +49,7 @@ fn window_title_for(title: &str) -> String {
 
 /// The window title for item `id` as it is now in `s`.
 fn item_title(s: &AppState, id: Uuid) -> String {
-    let title = s
-        .unlocked_vault()
-        .and_then(|vault| vault.get(id))
-        .map_or("", |item| item.title.as_str());
+    let title = s.shown(id).map_or("", |item| item.title.as_str());
     window_title_for(title)
 }
 
@@ -99,8 +96,7 @@ pub fn open_item_window(
 /// second (the item-window twin of `detail::shows_totp`).
 fn pinned_totp(s: &AppState, id: Uuid) -> bool {
     s.main_active()
-        && s.unlocked_vault()
-            .and_then(|vault| vault.get(id))
+        && s.shown(id)
             .filter(|item| !item.is_deleted())
             .is_some_and(|item| item.fields.iter().any(|f| f.kind == FieldKind::Totp))
 }
@@ -138,10 +134,7 @@ impl ItemWindow {
     ) -> Self {
         let subscription = cx.observe_in(&state, window, move |this, state, window, cx| {
             let s = state.read(cx);
-            let exists = s
-                .unlocked_vault()
-                .and_then(|vault| vault.get(id))
-                .is_some_and(|item| !item.is_deleted());
+            let exists = s.shown(id).is_some_and(|item| !item.is_deleted());
             if !s.main_active() || !exists {
                 // Lock, vault switch, or the item gone. The window is about to go, so
                 // this is defensive: it matters only if something still holds the view
@@ -249,8 +242,7 @@ impl ItemWindow {
                 let url = self
                     .state
                     .read(cx)
-                    .unlocked_vault()
-                    .and_then(|v| v.get(self.id))
+                    .shown(self.id)
                     .and_then(|item| item.fields.get(ix))
                     .filter(|f| f.kind == FieldKind::Url)
                     .and_then(|field| text::browser_url(field.value.expose_secret()));
@@ -264,7 +256,7 @@ impl ItemWindow {
     fn copy(&mut self, target: CopyTarget, cx: &mut Context<Self>) {
         let value = {
             let s = self.state.read(cx);
-            let Some(item) = s.unlocked_vault().and_then(|vault| vault.get(self.id)) else {
+            let Some(item) = s.shown(self.id) else {
                 return;
             };
             match target {
@@ -330,8 +322,7 @@ impl Render for ItemWindow {
         let s = self.state.read(cx);
         let theme = cx.theme();
         let content = s
-            .unlocked_vault()
-            .and_then(|v| v.get(self.id))
+            .shown(self.id)
             .filter(|item| !item.is_deleted())
             .map(|item| {
                 ReadDetail {
@@ -625,6 +616,35 @@ mod tests {
             "a".repeat(120),
             "120 fits"
         );
+    }
+
+    /// The frozen view (owner report 2026-12-04): while a task holds the vault the item
+    /// window stays open and copies from its snapshot; the snapshot goes with the task.
+    #[gpui::test]
+    fn item_window_copies_while_the_vault_is_in_a_task(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, _) = setup(dir.path(), cx);
+        let board = crate::clipboard::fake::FakePasteboard::default();
+        state.update(cx, |s, _| s.set_pasteboard(Box::new(board.clone())));
+        let handle = open(&state, plain, cx);
+        let view = item_view(handle, cx);
+        let field = state.read_with(cx, |s, _| {
+            s.unlocked_vault().unwrap().get(plain).unwrap().fields[0].id
+        });
+        state.update(cx, |s, cx| {
+            s.fake_work_time = Duration::from_secs(2);
+            s.security.calibration_target = Duration::ZERO;
+            s.recalibrate_kdf(SecretString::new("pw".into()), cx);
+            s.fake_work_time = Duration::ZERO;
+        });
+        cx.run_until_parked();
+        assert!(state.read_with(cx, |s, _| s.is_frozen()));
+        assert!(cx.update(|cx| cx.windows().contains(&handle)), "still open");
+        view.update(cx, |v, cx| v.copy(CopyTarget::Field(field), cx));
+        assert_eq!(board.contents().as_deref(), Some("hunter2"));
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert!(!s.has_snapshot() && s.vault.is_some()));
     }
 
     /// The item window's copy-by-index skips a section, even with a planted value.

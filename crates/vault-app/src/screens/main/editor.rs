@@ -27,7 +27,9 @@ use super::generator::GeneratorView;
 use super::prompts;
 use crate::actions::{CancelEdit, SaveItem};
 use crate::audit::{self, FieldIssue, Issue, strength_bits};
-use crate::state::{ADDABLE_KINDS, AppState, EditBuffer, GeneratorTarget, Mode, kind_name};
+use crate::state::{
+    ADDABLE_KINDS, AppState, DeletedElsewhere, EditBuffer, GeneratorTarget, Mode, kind_name,
+};
 use crate::text;
 use crate::ui::{self, Clickable as _};
 
@@ -1270,9 +1272,11 @@ impl Editor {
             .min_w_0()
             .gap(px(super::detail::ISSUE_STRIP_GAP))
             .child(content)
-            .when(buffer.remote_fields.contains(&key), |col| {
-                col.child(remote_badge(("remote", key)))
-            })
+            // While the item is deleted elsewhere only the form's notice shows.
+            .when(
+                buffer.remote_fields.contains(&key) && s.edit_deleted_elsewhere().is_none(),
+                |col| col.child(remote_badge(("remote", key), cx)),
+            )
             .when(buffer.row_limited(key), |col| {
                 col.child(limit_note(
                     ("field-limit", key),
@@ -1490,11 +1494,20 @@ fn tags_row(
 /// Text of the "changed remotely" badge (05 §3).
 pub const REMOTE_BADGE: &str = "changed remotely \u{2014} your edit will win on save";
 
-/// Small amber badge on a row the user edited that another device also changed.
-fn remote_badge(id: impl Into<gpui::ElementId>) -> impl IntoElement {
+/// Small orange badge on a row the user edited that another device also changed, in the
+/// notice colours (black on orange in light mode, white on darker orange in dark mode).
+fn remote_badge(id: impl Into<gpui::ElementId>, cx: &App) -> impl IntoElement {
     div()
         .id(id)
-        .child(Tag::warning().small().child(REMOTE_BADGE))
+        .flex()
+        .child(ui::notice_badge(REMOTE_BADGE, cx).debug_selector(|| "remote-badge".into()))
+}
+
+/// The notice over the edit form while its item is deleted on another device, with the
+/// text in its debug selector (tests read it there).
+fn deleted_notice(kind: DeletedElsewhere, cx: &App) -> impl IntoElement {
+    let text = kind.notice();
+    ui::notice_banner(text, cx).debug_selector(move || format!("deleted-notice {text}"))
 }
 
 fn value_placeholder(kind: FieldKind) -> &'static str {
@@ -1587,6 +1600,7 @@ impl Render for Editor {
             Mode::New(kind, _) => Some(kind),
             _ => None,
         };
+        let deleted = s.edit_deleted_elsewhere();
         // History sits under its row as in read mode (under its own password or PIN row;
         // a removed field's under the first password, else the first PIN), with per-entry
         // remove buttons (edit mode only; a new item has no history).
@@ -1694,7 +1708,8 @@ impl Render for Editor {
                     fields,
                     row: at,
                 },
-                Some(removed),
+                // Purged elsewhere: Save drops the history, so no remove controls.
+                (deleted != Some(DeletedElsewhere::Purged)).then_some(removed),
                 s,
                 &self.state,
                 text::now_millis(),
@@ -1764,12 +1779,13 @@ impl Render for Editor {
             .px(pad_x)
             // Read mode's gap: with the tags row's height, the rows stay put on Edit.
             .gap(px(12.))
+            .when_some(deleted, |col, kind| col.child(deleted_notice(kind, cx)))
             .when_some(new_kind, |col, kind| {
                 col.child(ui::muted(format!("New {}", kind.label()), cx))
             })
             .child(header)
-            .when(buffer.remote_title, |col| {
-                col.child(remote_badge("remote-title"))
+            .when(buffer.remote_title && deleted.is_none(), |col| {
+                col.child(remote_badge("remote-title", cx))
             })
             .when(buffer.limited_title, |col| {
                 col.child(limit_note(

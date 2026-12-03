@@ -4,12 +4,16 @@
 //! "Replace…". Their confirm button can sit where the trigger was, so the second click of
 //! a double-click (or a key repeat) would confirm at once. Each request arms the guard;
 //! each confirm action ignores activation, mouse or keyboard, until [`CONFIRM_GUARD`] has
-//! passed, and leaves the confirm up. The armed state itself is cleared on lock, vault
-//! switch, Settings close and backup-list reload by the owners of each confirm.
+//! passed, and leaves the confirm up. Meanwhile the confirm button is drawn disabled
+//! (neutral grey, no hover, arrow cursor, out of the Tab order, announced as disabled) and
+//! turns into the red danger button the moment it acts (owner decision 2026-12-04;
+//! `ui::guarded_confirm`, fed by [`AppState::confirm_settled`]): a timer redraws then. The
+//! armed state itself is cleared on lock, vault switch, Settings close and backup-list
+//! reload by the owners of each confirm.
 
 use std::time::Duration;
 
-use gpui::App;
+use gpui::{App, Context};
 
 use super::AppState;
 
@@ -18,14 +22,26 @@ pub const CONFIRM_GUARD: Duration = Duration::from_millis(500);
 
 impl AppState {
     /// An inline destructive confirm just appeared. Times on the executor's clock, which
-    /// is the fake clock in tests.
-    pub(super) fn arm_confirm(&mut self, cx: &App) {
+    /// is the fake clock in tests; redraws when the guard ends so the button turns red.
+    pub(super) fn arm_confirm(&mut self, cx: &mut Context<Self>) {
         self.confirm_armed_at = Some(cx.background_executor().now());
+        let guard = self.confirm_guard;
+        self.confirm_redraw = (!guard.is_zero()).then(|| {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(guard).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            })
+        });
     }
 
     /// Whether a confirm button may act now: not within [`Self::confirm_guard`] of the last
-    /// arm.
-    pub(super) fn confirm_settled(&self, cx: &App) -> bool {
+    /// arm, and the vault not inside a task (frozen view: every guarded confirm keeps its
+    /// disabled look and refuses, alike). Views draw the confirm button disabled until it
+    /// holds.
+    pub fn confirm_settled(&self, cx: &App) -> bool {
+        if self.is_frozen() {
+            return false;
+        }
         self.confirm_armed_at.is_none_or(|at| {
             cx.background_executor().now().saturating_duration_since(at) >= self.confirm_guard
         })

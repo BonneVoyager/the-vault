@@ -59,14 +59,11 @@ fn banner(
 pub fn discard(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<AnyElement> {
     s.discard_prompt.as_ref()?;
     let (keep, drop) = (state.clone(), state.clone());
+    let discard = Button::new("discard-confirm").small().label("Discard");
     Some(banner(
         "Discard changes?",
         None,
-        Button::new("discard-confirm")
-            .danger()
-            .small()
-            .label("Discard")
-            .clickable()
+        ui::guarded_confirm(discard, "discard-confirm", s.confirm_settled(cx))
             .on_click(move |_, _, cx| drop.update(cx, |s, cx| s.discard_changes(cx))),
         Button::new("discard-keep")
             .ghost()
@@ -81,7 +78,7 @@ pub fn discard(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<AnyEl
 /// The delete confirm for the selected item.
 pub fn delete(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<AnyElement> {
     let id = s.delete_confirm?;
-    let item = s.viewed_item().filter(|i| i.id == id)?;
+    let item = s.shown_item().filter(|i| i.id == id)?;
     let title = if item.title.trim().is_empty() {
         "this item".to_owned()
     } else {
@@ -94,15 +91,12 @@ pub fn delete(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<AnyEle
         (format!("Delete {title}?"), Some(DELETE_RECOVERABLE))
     };
     let (yes, no) = (state.clone(), state.clone());
+    let delete = Button::new("delete-confirm").small().label("Delete");
+    let ready = s.confirm_settled(cx);
     Some(banner(
         message,
         detail,
-        Button::new("delete-confirm")
-            .debug_selector(|| "delete-confirm".into())
-            .danger()
-            .small()
-            .label("Delete")
-            .clickable()
+        ui::guarded_confirm(delete, "delete-confirm", ready)
             .on_click(move |_, _, cx| yes.update(cx, |s, cx| s.confirm_delete(cx))),
         Button::new("delete-cancel")
             .ghost()

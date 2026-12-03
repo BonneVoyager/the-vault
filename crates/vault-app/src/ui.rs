@@ -611,6 +611,77 @@ pub fn icon_button(id: impl Into<gpui::ElementId>, icon: IconName, label: &str) 
         .clickable()
 }
 
+/// The confirm button of an inline destructive confirm (I-21 guard, owner decision
+/// 2026-12-04): the neutral disabled button while the guard holds (`ready` false: grey,
+/// no hover or press, arrow cursor, out of the Tab order, announced as disabled), the red
+/// danger button once it acts. Same size, label and place in both: the danger variant
+/// gets the 1 px border (in its own colour) that the default variant draws. Every guarded
+/// confirm goes through here; `ready` is `AppState::confirm_settled`. `key` is the
+/// button's debug selector (tests find it, held or ready, by it).
+pub fn guarded_confirm(button: Button, key: &'static str, ready: bool) -> Button {
+    let button = button.debug_selector(move || key.into());
+    if ready {
+        button.danger().border_1().clickable()
+    } else {
+        button.disabled(true).clickable_when(false)
+    }
+}
+
+/// Tests: the guarded confirm `key` on screen now (just shown, guard on): drawn in the
+/// neutral disabled style and inert to a click until [`crate::state::CONFIRM_GUARD`]
+/// has passed, then, with no input in between, the red danger button at the same bounds,
+/// and a click acts. `acted` tells whether the confirm did its work.
+#[cfg(test)]
+pub fn check_guarded_confirm(
+    key: &'static str,
+    vcx: &mut gpui::VisualTestContext,
+    acted: impl Fn(&mut gpui::VisualTestContext) -> bool,
+) {
+    use std::time::Duration;
+
+    let fill = |vcx: &mut gpui::VisualTestContext| {
+        let area = vcx.debug_bounds(key).expect(key);
+        vcx.update(|window, _| {
+            let area = area.scale(window.scale_factor());
+            window
+                .painted_quads()
+                .into_iter()
+                .filter(|q| area.intersect(&q.bounds) == q.bounds)
+                .filter_map(|q| Some((q.bounds.size, q.background.as_solid()?)))
+                .filter(|(_, c)| c.a > 0.)
+                .max_by(|a, b| {
+                    (a.0.width.0 * a.0.height.0).total_cmp(&(b.0.width.0 * b.0.height.0))
+                })
+                .map(|(_, c)| c)
+                .expect("the confirm paints a fill")
+        })
+    };
+    let neutral = vcx.update(|_, cx| cx.theme().input_background().opacity(0.5));
+    let click = |vcx: &mut gpui::VisualTestContext| {
+        let at = vcx.debug_bounds(key).expect(key).center();
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.run_until_parked();
+    };
+    vcx.run_until_parked();
+    let held = vcx.debug_bounds(key).expect(key);
+    assert_eq!(fill(vcx), neutral, "{key}: disabled look while guarded");
+    click(vcx);
+    assert!(!acted(vcx), "{key}: a click during the guard does nothing");
+    vcx.executor()
+        .advance_clock(crate::state::CONFIRM_GUARD - Duration::from_millis(10));
+    vcx.run_until_parked();
+    assert_eq!(fill(vcx), neutral, "{key}: still disabled at 490 ms");
+    vcx.executor().advance_clock(Duration::from_millis(10));
+    vcx.run_until_parked();
+    let ready = fill(vcx);
+    // The danger fill (a tint of the theme's danger red), not the neutral grey.
+    let red = ready != neutral && (ready.h < 0.05 || ready.h > 0.95) && ready.s > 0.4;
+    assert!(red, "{key}: the danger button at 500 ms, got {ready:?}");
+    assert_eq!(vcx.debug_bounds(key), Some(held), "{key}: no layout shift");
+    click(vcx);
+    assert!(acted(vcx), "{key}: a click after the guard confirms");
+}
+
 /// A 1 px horizontal rule.
 pub fn divider(cx: &App) -> Div {
     gpui::div().h(px(1.)).w_full().bg(cx.theme().border)
@@ -658,6 +729,55 @@ pub fn danger_pill(message: impl Into<SharedString>, cx: &App) -> Div {
         } else {
             danger
         })
+}
+
+/// The orange notice fill in dark mode: the warning colour #F5A524's hue and saturation
+/// at the highest lightness where white text reaches WCAG 4.5:1 (4.52:1). White on
+/// #F5A524 itself is 2.04:1 (owner report 2026-12-04: the "changed remotely" badge was
+/// unreadable in dark mode).
+pub const NOTICE_FILL_IN_DARK: u32 = 0xA66908;
+
+/// (fill, text) of the orange notices in the edit form: the warning colour with black text
+/// in light mode (10.29:1), [`NOTICE_FILL_IN_DARK`] with white text in dark mode.
+pub fn notice_colours(cx: &App) -> (gpui::Hsla, gpui::Hsla) {
+    if cx.theme().is_dark() {
+        (gpui::rgb(NOTICE_FILL_IN_DARK).into(), gpui::white())
+    } else {
+        (cx.theme().warning, gpui::black())
+    }
+}
+
+/// A small orange badge ("changed remotely"): `Tag::warning().small()`'s shape in
+/// [`notice_colours`], with no hover (it is not a button).
+pub fn notice_badge(text: impl Into<SharedString>, cx: &App) -> Div {
+    let (fill, fg) = notice_colours(cx);
+    gpui::div()
+        .flex()
+        .items_center()
+        .border_1()
+        .line_height(relative(1.25))
+        .text_size(gpui::rems(0.625))
+        .px_1p5()
+        .py_0p5()
+        .bg(fill)
+        .border_color(fill)
+        .rounded(cx.theme().radius / 2.)
+        .text_color(fg)
+        .child(text.into())
+}
+
+/// A full-width orange notice over the edit form, wrapping, in [`notice_colours`].
+pub fn notice_banner(text: impl Into<SharedString>, cx: &App) -> Div {
+    let (fill, fg) = notice_colours(cx);
+    gpui::div()
+        .w_full()
+        .px(px(10.))
+        .py(px(8.))
+        .rounded(cx.theme().radius)
+        .bg(fill)
+        .text_sm()
+        .text_color(fg)
+        .child(text.into())
 }
 
 /// Bits at which the strength bar is full: `strength_bits` (zxcvbn) never exceeds 64.
@@ -1925,7 +2045,9 @@ mod pill_tests {
     use gpui::{Hsla, Styled as _, TestAppContext};
     use gpui_component::{ActiveTheme as _, Theme, ThemeMode};
 
-    use super::{danger_pill, pill};
+    use super::{
+        NOTICE_FILL_IN_DARK, danger_pill, notice_badge, notice_banner, notice_colours, pill,
+    };
     use crate::theme::VaultTheme;
 
     /// (fill, border, text) as set on the built pill's style.
@@ -2039,6 +2161,35 @@ mod pill_tests {
     fn contrast(a: Hsla, b: Hsla) -> f32 {
         let (a, b) = (luminance(a), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Owner report 2026-12-04: the edit form's orange notices (the "changed remotely"
+    /// badge and the "deleted on another device" notice) stay orange, with black text in
+    /// light mode and white text in dark mode, at WCAG 4.5:1 or more.
+    #[gpui::test]
+    fn notice_text_contrast(cx: &mut TestAppContext) {
+        for (mode, fill, text) in [
+            (ThemeMode::Light, hex(0xF5A524), gpui::black()),
+            (ThemeMode::Dark, hex(NOTICE_FILL_IN_DARK), gpui::white()),
+        ] {
+            set_mode(mode, cx);
+            cx.update(|cx| {
+                Theme::global_mut(cx).warning = VaultTheme::for_appearance(mode.is_dark()).warning;
+                assert_eq!(notice_colours(cx), (fill, text), "{mode:?}");
+                let ratio = contrast(text, fill);
+                assert!(ratio >= 4.5, "{mode:?}: {ratio}");
+                for el in [notice_badge("x", cx), notice_banner("x", cx)] {
+                    let mut el = el;
+                    let style = el.style();
+                    let bg = style.background.as_ref().and_then(|f| f.color());
+                    let bg = bg.and_then(|b| b.as_solid()).expect("solid fill");
+                    assert_eq!((bg, style.text.color), (fill, Some(text)), "{mode:?}");
+                }
+            });
+        }
+        // The old dark-mode pairing would fail: white on the light fill.
+        assert!(contrast(gpui::white(), hex(0xF5A524)) < 4.5);
+        assert_eq!(hex(NOTICE_FILL_IN_DARK), hex(0xA66908));
     }
 
     /// Bug hunt 2026-11-21 N6: the danger pill's text reaches WCAG 4.5:1 on its fill

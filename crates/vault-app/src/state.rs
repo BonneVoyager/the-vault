@@ -27,8 +27,10 @@ use crate::{cloud, persist};
 
 mod attachments;
 mod confirm;
+mod deleted_edit;
 pub mod diagnostics;
 mod edit;
+mod frozen;
 mod generator;
 mod icon_images;
 mod local;
@@ -45,10 +47,13 @@ mod transfer;
 mod trash;
 mod viewer;
 
+#[cfg(test)]
+pub(crate) use attachments::fake::FakeStore;
 pub use attachments::{
     AttachmentStore, AttachmentsUi, PreviewContent, PreviewKind, preview_kind, state_label,
 };
-use confirm::CONFIRM_GUARD;
+pub use confirm::CONFIRM_GUARD;
+pub use deleted_edit::DeletedElsewhere;
 pub use edit::{ADDABLE_KINDS, EditBuffer, Navigation, kind_name};
 pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
@@ -694,6 +699,8 @@ pub struct AppState {
 
     pub screen: Screen,
     pub busy: Option<Busy>,
+    /// What the windows show while the vault is inside a background task (`frozen.rs`).
+    frozen: Option<frozen::Frozen>,
     /// Pending request for the choose screen; the root view hands it over and clears it.
     /// Set even when the choose screen is already showing.
     pub choose_request: Option<ChooseIntent>,
@@ -730,6 +737,8 @@ pub struct AppState {
     /// tests unless one opts in (I-21, see `confirm.rs`).
     confirm_armed_at: Option<Instant>,
     pub(crate) confirm_guard: Duration,
+    /// Redraws when the guard ends, so the confirm button turns red without input.
+    confirm_redraw: Option<Task<()>>,
     /// Tests: fake-clock time every background task takes before its work runs.
     #[cfg(test)]
     pub(crate) fake_work_time: Duration,
@@ -851,6 +860,7 @@ impl AppState {
             biometrics: biometric::fake::FakeBiometrics::new(),
             screen: Screen::Choose,
             busy: None,
+            frozen: None,
             choose_request: None,
             vault_path: None,
             error: None,
@@ -869,6 +879,7 @@ impl AppState {
                 MIN_UNLOCK_HOLD
             },
             confirm_armed_at: None,
+            confirm_redraw: None,
             confirm_guard: if cfg!(test) {
                 Duration::ZERO
             } else {
@@ -1320,7 +1331,7 @@ impl AppState {
         if self.busy.is_some() || !self.locked {
             return;
         }
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         local_backups::unclaimed(&mut vault);
@@ -1511,11 +1522,16 @@ impl AppState {
                 if outcome != Outcome::Closed {
                     this.busy = None;
                 }
+                // The frozen view goes before `finish` puts the vault back (or not).
+                let stale = this.thaw((epoch, lock_gen));
                 // Over with the result; a lock already cleared it, a later one has another id.
                 if ending.is_some() && this.unlock_finish == ending {
                     this.unlock_finish = None;
                 }
                 finish(this, result, outcome, cx);
+                if stale {
+                    this.vault_changed();
+                }
                 cx.notify();
             })
             .ok();
@@ -1813,7 +1829,9 @@ impl AppState {
 
     /// The auto-lock limit while an unlocked vault is open and auto-lock is on.
     fn idle_limit(&self) -> Option<Duration> {
-        if self.locked || self.vault.is_none() {
+        // While a task holds the vault the frozen view is on screen: it locks like the
+        // live one (review 2026-12-03).
+        if self.locked || (self.vault.is_none() && self.frozen.is_none()) {
             return None;
         }
         self.settings

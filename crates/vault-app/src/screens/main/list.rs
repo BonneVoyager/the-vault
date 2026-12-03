@@ -107,9 +107,12 @@ pub(crate) fn item_row_height(cx: &App) -> gpui::Pixels {
 /// 56 px slot, the 32 px tile, title and subtitle, favourite star, issue badge and the
 /// selection and hover fills. `selected` draws the selection, `active` its focused
 /// (accent) form; `images` resolves custom icon images (`None`: the automatic tile).
+/// `inert` rows (the main list while the vault is in a task) take no clicks: arrow
+/// cursor, no hover fill.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn item_row(
     ix: usize,
+    inert: bool,
     item: &Item,
     images: Option<&AppState>,
     issues: &[FieldIssue],
@@ -141,10 +144,11 @@ pub(crate) fn item_row(
                 .px(px(8.))
                 .gap(px(10.))
                 .rounded(theme.radius_lg)
-                .clickable()
+                .clickable_when(!inert)
                 .map(|row| match (selected, active) {
                     (true, true) => row.bg(theme.primary),
                     (true, false) => row.bg(theme.primary.opacity(0.14)),
+                    _ if inert => row,
                     _ => row.hover(|st| st.bg(theme.accent)),
                 })
                 .child(item_tile(item, images, AVATAR, cx))
@@ -177,7 +181,7 @@ pub(crate) fn item_row(
                     ))
                 })
                 .children(badge)
-                .on_click(on_click),
+                .when(!inert, |row| row.on_click(on_click)),
         )
         .into_any_element()
 }
@@ -209,7 +213,7 @@ fn render_row(
         Some(Row::Header(label)) => group_header(label.clone(), cx),
         Some(Row::Item(id)) => {
             let s = state.read(cx);
-            let Some(item) = s.unlocked_vault().and_then(|v| v.get(*id)) else {
+            let Some(item) = s.shown_row(*id) else {
                 return div().h(item_row_height(cx)).into_any_element();
             };
             let selected = s.selection == Some(*id);
@@ -234,6 +238,7 @@ fn render_row(
             };
             item_row(
                 ix,
+                s.is_frozen(),
                 item,
                 Some(s),
                 s.listing.issues(id),

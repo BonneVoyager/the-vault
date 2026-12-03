@@ -2,8 +2,8 @@
 //! decrypted copy, remove.
 //!
 //! Sealing a new file needs `&mut SyncedVault`, so adds go through `run_bg` like every
-//! other vault-moving task: the vault is inside the task meanwhile and the detail column
-//! renders a snapshot of the item (`held`). Reading a blob that is on disk does not move
+//! other vault-moving task: the vault is inside the task meanwhile and the windows render
+//! the frozen view (`frozen.rs`). Reading a blob that is on disk does not move
 //! the vault: `open_attachment` runs on the main thread and the returned reader (it owns
 //! its file and key) decrypts on the background executor. An evicted blob may take up to
 //! 30 s to download, so that read moves the vault through `run_bg` instead.
@@ -265,8 +265,6 @@ pub struct AttachmentsUi {
     /// Attachment whose Preview or Save is decrypting.
     pub reading: Option<Uuid>,
     pub preview: Option<Preview>,
-    /// The selected item and its blob states while the vault is inside an attachment task.
-    pub(super) held: Option<(Item, Vec<(Uuid, AttachmentState)>)>,
     /// Bumped by `clear`; a read started under an older ticket is dropped.
     ticket: u64,
     /// Set by `clear`: an in-flight "Save decrypted copy" stops and deletes its temp file.
@@ -316,26 +314,12 @@ struct ReadTarget {
 }
 
 impl AppState {
-    /// The selected item (live, or trashed while Recently Deleted shows) for the detail
-    /// column, including while an attachment task holds
-    /// the vault (then a snapshot taken when it started).
-    pub fn shown_item(&self) -> Option<&Item> {
-        self.viewed_item().or_else(|| {
-            let (item, _) = self.attachments.held.as_ref()?;
-            (Some(item.id) == self.selection && !self.locked).then_some(item)
-        })
-    }
-
     /// Whether `id`'s blob is here, evicted or missing. Cheap (a `stat`), no download.
     pub fn attachment_state(&self, id: Uuid) -> AttachmentState {
         if let Some(vault) = self.vault.as_ref() {
             return self.attach_store.state(vault, id);
         }
-        self.attachments
-            .held
-            .as_ref()
-            .and_then(|(_, states)| states.iter().find(|(a, _)| *a == id))
-            .map_or(AttachmentState::Present, |(_, s)| *s)
+        self.frozen_state(id).unwrap_or(AttachmentState::Present)
     }
 
     /// Whether files can be added to the selected item now (read or edit mode, not a new
@@ -418,10 +402,8 @@ impl AppState {
                 size: *size,
             })
             .collect();
-        self.hold_selected();
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             self.attachments.pending.clear();
-            self.attachments.held = None;
             return;
         };
         let store = self.attach_store.clone();
@@ -449,7 +431,6 @@ impl AppState {
             },
             move |this, (mut vault, store, added, failed), outcome, cx| {
                 this.attachments.pending.clear();
-                this.attachments.held = None;
                 if outcome != Outcome::Fresh {
                     // Locked or switched before the user saw the result: take the new
                     // references out again (the blobs go with orphan cleanup).
@@ -484,18 +465,6 @@ impl AppState {
                 }
             },
         );
-    }
-
-    /// Snapshot of the selected item and its blob states, shown while the vault is away.
-    pub(super) fn hold_selected(&mut self) {
-        self.attachments.held = self.selected_item().cloned().map(|item| {
-            let states = item
-                .attachments
-                .iter()
-                .map(|a| (a.id, self.attachment_state(a.id)))
-                .collect();
-            (item, states)
-        });
     }
 
     /// Puts the vault back after an attachment task. After a lock or vault switch it does
@@ -638,7 +607,11 @@ impl AppState {
 
     /// "Save decrypted copy…": the save panel, then the confirm sheet.
     pub fn save_attachment_copy(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if !self.main_active() || self.busy.is_some() || self.attachments.reading.is_some() {
+        if self.main_active() && self.busy.is_some() {
+            self.show_toast("Wait for the current task to finish", cx);
+            return;
+        }
+        if !self.main_active() || self.attachments.reading.is_some() {
             return;
         }
         let (Some(item), Some((name, _))) = (self.selection, self.shown_attachment(id)) else {
@@ -758,6 +731,11 @@ impl AppState {
         if !self.main_active() || self.attachments.reading.is_some() {
             return;
         }
+        // Frozen view: the button is disabled; a shortcut or menu gets the busy toast.
+        if self.is_frozen() {
+            self.show_toast("Wait for the current task to finish", cx);
+            return;
+        }
         let Some((item, size)) = self
             .selected_item()
             .and_then(|i| Some((i.id, i.attachments.iter().find(|a| a.id == id)?.size)))
@@ -809,8 +787,7 @@ impl AppState {
                     return;
                 }
                 // `open_attachment` waits for the download: move the vault off the main thread.
-                self.hold_selected();
-                let Some(vault) = self.vault.take() else {
+                let Some(vault) = self.take_vault() else {
                     return;
                 };
                 self.attachments.reading = Some(id);
@@ -826,7 +803,6 @@ impl AppState {
                         (vault, result)
                     },
                     move |this, (vault, result), outcome, cx| {
-                        this.attachments.held = None;
                         this.return_vault(vault, outcome, cx);
                         this.read_finished(target, result, cx);
                     },

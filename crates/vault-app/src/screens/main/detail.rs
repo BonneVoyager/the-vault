@@ -16,7 +16,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::progress::ProgressCircle;
 use gpui_component::tag::Tag;
-use gpui_component::{ActiveTheme as _, Icon, Sizable as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit_assets::IconName;
 use vault_core::{ExposeSecret, Field, FieldKind, HistoryEntry, Item, Uuid};
 
@@ -109,7 +109,7 @@ pub(crate) enum ItemSource<'a> {
 /// True when the selected item shows a TOTP code (the view then re-renders every second).
 pub fn shows_totp(s: &AppState) -> bool {
     s.main_active()
-        && s.viewed_item()
+        && s.shown_item()
             .is_some_and(|item| item.fields.iter().any(|f| f.kind == FieldKind::Totp))
 }
 
@@ -482,7 +482,8 @@ fn mono(text: impl Into<SharedString>, cx: &App) -> gpui::Div {
 }
 
 /// Under a trashed item's title (pinned header): when it goes, and Delete (permanently) / Recover.
-fn trash_card(deleted_at: u64, now: u64, cx: &App) -> impl IntoElement {
+/// Both are disabled while `frozen` (the vault is inside a task).
+fn trash_card(deleted_at: u64, now: u64, frozen: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let message = expiry_text(deleted_at, now);
     ui::v_flex()
@@ -512,7 +513,8 @@ fn trash_card(deleted_at: u64, now: u64, cx: &App) -> impl IntoElement {
                         .label("Delete")
                         .text_color(theme.danger)
                         .tooltip("Delete permanently  \u{2318}\u{232b}")
-                        .clickable()
+                        .disabled(frozen)
+                        .clickable_when(!frozen)
                         .on_click(|_, window, cx| window.dispatch_action(Box::new(DeleteItem), cx)),
                 )
                 .child(
@@ -522,7 +524,8 @@ fn trash_card(deleted_at: u64, now: u64, cx: &App) -> impl IntoElement {
                         .small()
                         .label("Recover")
                         .tooltip("Recover  \u{2318}\u{21e7}Z")
-                        .clickable()
+                        .disabled(frozen)
+                        .clickable_when(!frozen)
                         .on_click(|_, window, cx| {
                             window.dispatch_action(Box::new(RecoverItem), cx)
                         }),
@@ -535,7 +538,7 @@ pub const SELECT_AN_ITEM: &str = "Select an item";
 
 /// The placeholder the detail column shows when no item is open, if any.
 pub fn detail_placeholder(s: &AppState) -> Option<&'static str> {
-    if s.is_editing() || s.viewed_item().is_some() {
+    if s.is_editing() || s.shown_item().is_some() {
         None
     } else if s.onboarding_visible() {
         Some(ONBOARDING_TITLE)
@@ -770,6 +773,8 @@ impl ReadDetail<'_> {
             "header_buttons is for standalone windows; the main column has its own"
         );
         let header_buttons = self.header_buttons.take();
+        // The vault is inside a task (frozen view): what would write to it is disabled.
+        let frozen = !backup && s.is_frozen();
 
         let favorite = ui::icon_button(
             "favorite",
@@ -785,6 +790,8 @@ impl ReadDetail<'_> {
             },
         )
         .when(item.favorite, |b| b.text_color(theme.warning))
+        .disabled(frozen)
+        .clickable_when(!frozen)
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFavorite), cx));
 
         let header = ui::h_flex()
@@ -812,16 +819,20 @@ impl ReadDetail<'_> {
                         .gap(px(14.))
                         .child(favorite)
                         .child(
-                            ui::icon_button("delete", IconName::Trash, "Delete  ⌘⌫").on_click(
-                                |_, window, cx| window.dispatch_action(Box::new(DeleteItem), cx),
-                            ),
+                            ui::icon_button("delete", IconName::Trash, "Delete  ⌘⌫")
+                                .disabled(frozen)
+                                .clickable_when(!frozen)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(DeleteItem), cx)
+                                }),
                         )
                         .child(
                             Button::new("edit")
                                 .small()
                                 .label("Edit")
                                 .tooltip("Edit  ⌘E")
-                                .clickable()
+                                .disabled(frozen)
+                                .clickable_when(!frozen)
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(EditItem), cx)
                                 }),
@@ -866,7 +877,7 @@ impl ReadDetail<'_> {
             .children(
                 item.deleted_at
                     .filter(|_| !self.standalone)
-                    .map(|at| ui::no_window_drag(div()).child(trash_card(at, now, cx))),
+                    .map(|at| ui::no_window_drag(div()).child(trash_card(at, now, frozen, cx))),
             )
             .when(!self.standalone, |col| {
                 col.children(

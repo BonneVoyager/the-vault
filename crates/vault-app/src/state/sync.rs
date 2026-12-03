@@ -776,7 +776,7 @@ impl AppState {
         if self.busy.is_some() || self.locked || !self.sync.key_mismatch {
             return;
         }
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         // The file on disk may be another file with this vault id: its save on the thread
@@ -975,7 +975,7 @@ impl AppState {
             cx.notify();
             return;
         }
-        let Some(mut vault) = self.vault.take() else {
+        let Some(mut vault) = self.take_vault() else {
             return;
         };
         let task_backup = backup.clone();
