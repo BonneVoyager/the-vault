@@ -22,8 +22,9 @@ TEST_DIR_B="/path/to/Dropbox/vault-two-mac-test"
 #CLI_B="cargo run -q -p vault-cli --"
 
 # Timeouts and pacing (seconds).
-#SYNC_TIMEOUT=180   # wait for convergence before a scenario fails
-#STABLE_SECS=8      # vault.bin must be equal on both Macs and unchanged this long
+#SYNC_TIMEOUT=300   # wait for convergence before a scenario fails (minimum 120 and 4 x STABLE_SECS)
+#STABLE_SECS=15     # vault.bin must be equal on both Macs and unchanged this long (minimum 10)
+#MAX_ATTEMPTS=6     # a scenario whose put-back produced no conflict is retried up to this many times (1-20)
 #POLL_SECS=3
 #ORDER_GAP=10       # pause between two actions whose order matters (S3, S4); keep >= 10
 #CLOCK_SKEW_MAX=5   # refuse to run if the clocks differ by more than this

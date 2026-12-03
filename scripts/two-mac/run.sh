@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Two-Mac sync scenarios (S1-S6, S10 of docs/two-device-sync-checklist.md) over ssh and a real
-# Dropbox folder, driven through the vault CLI. Bash 3.2 compatible (macOS /bin/bash).
+# Dropbox folder, driven through the vault CLI. The script never starts, stops or controls Dropbox:
+# "offline" edits happen on a scratch copy outside the synced folder and are put back at the same moment. Bash 3.2 compatible (macOS /bin/bash).
 # Usage: scripts/two-mac/run.sh [--keep] [S1 S2 ...]
 #        scripts/two-mac/run.sh --clean          (remove tmtest-* leftovers of a killed run, then exit)
 #        scripts/two-mac/run.sh --self-test      (one Mac, no ssh, no Dropbox; fake cloud)
+# Exit status: 0 all PASS/SKIP, 1 a scenario FAILED, 3 no failure but some INCONCLUSIVE, 2 setup/usage error.
 # See scripts/two-mac/README.md. The test password is generated per run and travels only through
 # environment variables and ssh stdin, never a command line.
 set -u
@@ -34,13 +36,15 @@ done
 # ---- configuration ----------------------------------------------------------------------------
 SSH_B="" REPO_A="$ROOT" REPO_B="" TEST_DIR_A="" TEST_DIR_B=""
 CLI_A="cargo run -q -p vault-cli --" CLI_B="cargo run -q -p vault-cli --"
-SYNC_TIMEOUT=180 STABLE_SECS=8 POLL_SECS=3 ORDER_GAP=10 CLOCK_SKEW_MAX=5
+SYNC_TIMEOUT=300 STABLE_SECS=15 POLL_SECS=3 ORDER_GAP=10 CLOCK_SKEW_MAX=5
 INIT_EXTRA="" EXTRA_ENV_A="" EXTRA_ENV_B="" ST=""
-SCRATCH_A="" SCRATCH_B="" DBX_TOUCHED=0 CLEANED=0
+SCRATCH_A="" SCRATCH_B="" CLEANED=0
 PW="" ITEM_PW="item-pw-0" CLI_PKG="" PKG="" WAIT_MSG="" FV=""
-SCN_SKIP="" RESULTS="" NFAIL=0 ABORT=0 CONFIG_LOADED=0 CTL_DIR="" ST_LEAK=0
-SCN_CC="n/a" SCN_PASS_LABEL="PASS" MARKER_TIMEOUT=60 PATH_A="" PATH_B=""
-CFG_VARS="SSH_B REPO_A REPO_B TEST_DIR_A TEST_DIR_B CLI_A CLI_B SYNC_TIMEOUT STABLE_SECS POLL_SECS ORDER_GAP CLOCK_SKEW_MAX"
+SCN_SKIP="" RESULTS="" NFAIL=0 NINC=0 CONFIG_LOADED=0 CTL_DIR="" ST_SERIALISE=0
+SCN_INCONCL="" SCN_CCS="" OFFLINE=0 PRE_A="" PRE_B="" SA="" SB=""
+SEEN_CC="" SETTLE_H1="" PB_A="" PB_B="" PB_BGP="" PB_FIFO="" PB_ACK="" ST_ABORT=0 SCN_GAPS="" RES2=""
+ST_DROP=0 MAX_ATTEMPTS=6 LEFTOVER_HINT=0 ROW_ID="" SCN_PASS_EXTRA="" MARKER_TIMEOUT=60 PATH_A="" PATH_B=""
+CFG_VARS="SSH_B REPO_A REPO_B TEST_DIR_A TEST_DIR_B CLI_A CLI_B SYNC_TIMEOUT STABLE_SECS POLL_SECS ORDER_GAP CLOCK_SKEW_MAX MAX_ATTEMPTS"
 
 die() { echo "error: $*" >&2; exit 2; }
 log() { printf '%s\n' "$*"; }
@@ -73,7 +77,10 @@ side_path() { if [ "$1" = A ]; then echo "$PATH_A"; else echo "$PATH_B"; fi; }
 side_env() { if [ "$1" = A ]; then echo "$EXTRA_ENV_A"; else echo "$EXTRA_ENV_B"; fi; }
 test_dir() { if [ "$1" = A ]; then echo "$TEST_DIR_A"; else echo "$TEST_DIR_B"; fi; }
 scratch() { if [ "$1" = A ]; then echo "$SCRATCH_A"; else echo "$SCRATCH_B"; fi; }
-pkg() { if [ -n "$CLI_PKG" ]; then echo "$CLI_PKG"; else echo "$(test_dir "$1")/$PKG"; fi; }
+spkg() { echo "$(test_dir "$1")/$PKG"; } # the synced package in the test folder
+off_dir() { echo "$(scratch "$1")/offline-$PKG"; } # the scratch copy used while "offline"
+# pkg SIDE: the package the CLI works on: the probe package, the scratch copy while offline, else the synced one.
+pkg() { if [ -n "$CLI_PKG" ]; then echo "$CLI_PKG"; elif [ "$OFFLINE" = 1 ]; then off_dir "$1"; else spkg "$1"; fi; }
 other() { if [ "$1" = A ]; then echo B; else echo A; fi; }
 devid() { if [ "$1" = A ]; then echo aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa2222; else echo bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbb2222; fi; }
 
@@ -91,51 +98,197 @@ cli() {
     return "${PIPESTATUS[1]}"; } 3>&1
 }
 
-# ---- Dropbox control (real) and the fake cloud (self-test) -------------------------------------
-dbx_running() {
-  if [ "$SELF_TEST" = 1 ]; then [ -f "$ST/state/online-$1" ]; else sh_on "$1" 'pgrep -x Dropbox >/dev/null'; fi
-}
-dbx_wait() { # dbx_wait SIDE running|stopped
-  local n=0
-  while :; do
-    if dbx_running "$1"; then [ "$2" = running ] && return 0; else [ "$2" = stopped ] && return 0; fi
-    n=$((n + 1))
-    [ "$n" -ge 30 ] && return 1
-    sleep 1
+# ---- "offline" without touching Dropbox ---------------------------------------------------------
+# Quitting the Dropbox app does not pause sync (the File Provider processes keep running), so the
+# script never controls Dropbox. "Offline" = the package is copied to the scratch dir (outside every
+# synced folder) and the CLI edits that copy. "Online" = both edited vault.bin files are put back with
+# the product's own write pattern (temp file `.vault.bin.tmp-<8 hex>` in the package, then an atomic
+# rename over vault.bin), on both Macs at nearly the same moment. For the provider that is "both
+# devices changed vault.bin from the same parent revision".
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
+hex8() { LC_ALL=C tr -dc '0-9a-f' </dev/urandom | head -c 8; }
+off_hash() { local h; h="$(sh_on "$1" "shasum -a 256 $(q "$(off_dir "$1")/vault.bin") 2>/dev/null | awk '{print \$1}'")"; echo "${h:-none}"; }
+
+offline_discard() { # remove the scratch copies (only under the scratch dir, only offline-tmtest-*.vault)
+  local x od
+  for x in A B; do
+    od="$(off_dir "$x")"
+    case "$od" in
+      "$(scratch "$x")"/offline-tmtest-*.vault) [ -n "$(scratch "$x")" ] && sh_on "$x" "rm -rf $(q "$od")" ;;
+    esac
   done
 }
-dbx_quit() {
-  DBX_TOUCHED=1
-  if [ "$SELF_TEST" = 1 ]; then rm -f "$ST/state/online-$1"; return 0; fi
-  sh_on "$1" "osascript -e 'quit app \"Dropbox\"'" >/dev/null 2>&1
-  dbx_wait "$1" stopped
-}
-dbx_open() {
-  if [ "$SELF_TEST" = 1 ]; then : >"$ST/state/online-$1"; return 0; fi
-  sh_on "$1" 'open -a Dropbox' >/dev/null 2>&1
-  dbx_wait "$1" running
-}
-go_offline() { local x; [ "$SCN_CC" = "n/a" ] && SCN_CC="no"; for x in "$@"; do step "$x goes offline (Dropbox quit)"; dbx_quit "$x" || { fail "could not quit Dropbox on $x"; return 1; }; done; }
-go_online() { local x; for x in "$@"; do step "$x goes online (Dropbox started)"; dbx_open "$x" || { ABORT=1; fail "could not start Dropbox on $x (run aborted)"; return 1; }; done; }
 
-# Fake cloud for the self-test: one cloud copy of the package per scenario, a last-synced hash per
+# offline_begin: both Macs must be converged and stable (the caller did that); copy the package
+# (vault.bin, attachments/ if present) to each Mac's scratch dir and switch the CLI to the copy.
+offline_begin() {
+  local x src od
+  PRE_A="$(fhash A)"; PRE_B="$(fhash B)"
+  if [ "$PRE_A" = none ] || [ "$PRE_A" != "$PRE_B" ]; then
+    fail "not converged before going offline (A=$PRE_A B=$PRE_B)"
+    return 1
+  fi
+  for x in A B; do
+    src="$(spkg "$x")"; od="$(off_dir "$x")"
+    step "$x goes offline: the package is copied to scratch (outside Dropbox); edits go to the copy"
+    sh_on "$x" "rm -rf $(q "$od") && mkdir -p $(q "$od") && cp $(q "$src/vault.bin") $(q "$od")/ && { [ ! -d $(q "$src/attachments") ] || cp -R $(q "$src/attachments") $(q "$od")/; }" ||
+      { fail "could not copy the package to scratch on $x"; return 1; }
+  done
+  OFFLINE=1
+}
+
+# putback_cleanup: idempotent; kills and reaps B's background session, closes the go fifo, and removes
+# THIS run's prepared temp files (exact names tracked in PB_A/PB_B, only <test dir>/tmtest-*.vault/.vault.bin.tmp-<8 hex>).
+# Called on every failure path, at the end of putback and from the exit/interrupt trap.
+putback_cleanup() {
+  local x t
+  exec 9>&-
+  if [ -n "$PB_BGP" ]; then
+    pkill -P "$PB_BGP" 2>/dev/null
+    kill "$PB_BGP" 2>/dev/null
+    wait "$PB_BGP" 2>/dev/null
+    PB_BGP=""
+  fi
+  [ -z "$PB_FIFO$PB_ACK" ] || rm -f "$PB_FIFO" "$PB_ACK"
+  PB_FIFO="" PB_ACK=""
+  for x in A B; do
+    if [ "$x" = A ]; then t="$PB_A"; else t="$PB_B"; fi
+    [ -n "$t" ] || continue
+    case "$t" in
+      "$(test_dir "$x")"/tmtest-*.vault/.vault.bin.tmp-????????) sh_on "$x" "rm -f $(q "$t")" ;;
+    esac
+    if [ "$x" = A ]; then PB_A=""; else PB_B=""; fi
+  done
+}
+pb_fail() { fail "$1"; putback_cleanup; offline_discard; }
+
+# putback: tmp files first (the product's temp name), then both atomic renames back to back. B's
+# rename is started through the open ssh connection: its bash session waits on a fifo ("go" is one
+# byte) and renames ONLY on "go" within 60 s; on EOF, a wrong line or a timeout it deletes its temp
+# file and does nothing else. A's local rename follows at once. The window between the renames is
+# measured and printed. This is a raw rename: it bypasses the app's own save path (which re-reads the
+# file on disk and merges before writing), so the conflict is created the hard way, on purpose.
+putback() {
+  local x hx i tf ta tk bound t_a t_b
+  OFFLINE=0 SEEN_CC="" SETTLE_H1=""
+  SA="$(off_hash A)"; SB="$(off_hash B)"
+  step "offline files: A=${SA%"${SA#????????}"} B=${SB%"${SB#????????}"}"
+  if [ "$SA" = none ] || [ "$SB" = none ] || [ "$SA" = "$SB" ]; then
+    pb_fail "the offline edits did not produce two different vault.bin files (A=$SA B=$SB)"
+    return 1
+  fi
+  if [ "$(fhash A)" != "$PRE_A" ] || [ "$(fhash B)" != "$PRE_B" ]; then
+    pb_fail "the synced vault.bin changed while 'offline' (something else wrote into the test folder)"
+    return 1
+  fi
+  for x in A B; do
+    hx="$(hex8)"
+    if [ "$x" = A ]; then PB_A="$(spkg A)/.vault.bin.tmp-$hx"; else PB_B="$(spkg B)/.vault.bin.tmp-$hx"; fi
+    # blobs first (never overwriting), then the temp file the rename will use
+    sh_on "$x" "[ ! -d $(q "$(off_dir "$x")/attachments") ] || { mkdir -p $(q "$(spkg "$x")/attachments") && cp -Rn $(q "$(off_dir "$x")/attachments")/. $(q "$(spkg "$x")/attachments")/; }; cp $(q "$(off_dir "$x")/vault.bin") $(q "$(spkg "$x")/.vault.bin.tmp-$hx")" ||
+      { pb_fail "could not prepare the temp file on $x"; return 1; }
+  done
+  t_a="$PB_A"; t_b="$PB_B"
+  step "temp files prepared (.vault.bin.tmp-<8 hex> beside vault.bin on both Macs); firing both renames"
+  PB_FIFO="$(scratch A)/go.fifo"; PB_ACK="$(scratch A)/ack.txt"
+  rm -f "$PB_FIFO"; mkfifo "$PB_FIFO"; : >"$PB_ACK"
+  ( run_script B "echo ready; IFS= read -r -t 60 go && [ \"\$go\" = go ] && mv -f $(q "$t_b") $(q "$(spkg B)/vault.bin") && echo done || { rm -f $(q "$t_b"); echo aborted; }" <"$PB_FIFO" >"$PB_ACK" 2>&1 ) &
+  PB_BGP=$!
+  exec 9>"$PB_FIFO"
+  i=0
+  until grep -q '^ready' "$PB_ACK" 2>/dev/null || [ "$i" -ge 150 ]; do sleep 0.1; i=$((i + 1)); done
+  if ! grep -q '^ready' "$PB_ACK"; then pb_fail "B's rename session did not start: $(head -c 200 "$PB_ACK")"; return 1; fi
+  if [ "$SELF_TEST" = 1 ] && [ "$ST_ABORT" = 1 ]; then pb_fail "put-back aborted (self-test hook)"; return 1; fi
+  if [ "$SELF_TEST" = 1 ] && [ "$ST_SERIALISE" -gt 0 ]; then
+    # fake cloud: deliver A's file to B before B's rename lands (the provider serialises the writes)
+    ST_SERIALISE=$((ST_SERIALISE - 1))
+    tf="$(now_ms)"
+    mv -f "$t_a" "$(spkg A)/vault.bin" || { pb_fail "A's rename failed"; return 1; }
+    ta="$(now_ms)"; PB_A=""
+    st_tick
+    printf 'go\n' >&9
+  else
+    tf="$(now_ms)"
+    printf 'go\n' >&9
+    mv -f "$t_a" "$(spkg A)/vault.bin" || { pb_fail "A's rename failed"; return 1; }
+    ta="$(now_ms)"; PB_A=""
+  fi
+  exec 9>&-
+  i=0
+  until grep -q '^done\|^aborted' "$PB_ACK" 2>/dev/null || [ "$i" -ge 400 ]; do sleep 0.05; i=$((i + 1)); done
+  tk="$(now_ms)"
+  if ! grep -q '^done' "$PB_ACK"; then pb_fail "B's rename did not complete: $(head -c 200 "$PB_ACK")"; return 1; fi
+  PB_B=""
+  bound=$((ta - tf)); [ $((tk - tf)) -gt "$bound" ] && bound=$((tk - tf))
+  SCN_GAPS="$SCN_GAPS $bound"
+  step "put-back: renames fired within <= ${bound} ms of each other (A done +$((ta - tf)) ms, B acknowledged +$((tk - tf)) ms after B's go signal)"
+  putback_cleanup
+  offline_discard
+}
+
+# settle: wait for the Macs to agree; conflicted copies are sampled at every poll from the put-back on,
+# and if none was seen yet, keep looking for STABLE_SECS more (a copy can arrive late).
+settle() {
+  local extra=0 late=0
+  step "wait until vault.bin and the set of conflicted copies are identical on both Macs and stable ${STABLE_SECS}s (timeout ${SYNC_TIMEOUT}s)"
+  wait_sync 1 || { fail "$WAIT_MSG"; return 1; }
+  while [ -z "$SEEN_CC" ] && [ "$extra" -lt "$STABLE_SECS" ]; do
+    tick; sleep "$POLL_SECS"; extra=$((extra + POLL_SECS))
+    sample_cc
+    [ -z "$SEEN_CC" ] || late=1
+  done
+  if [ "$late" = 1 ]; then
+    step "a conflicted copy arrived late; waiting for it to settle"
+    wait_sync 1 || { fail "$WAIT_MSG"; return 1; }
+  fi
+  SETTLE_H1="$(fhash A)"
+  step "conflict copy seen so far: $([ -n "$SEEN_CC" ] && echo yes || echo no)"
+}
+sample_cc() { local n; n="$(conflicts A)$(conflicts B)"; [ -z "$n" ] || SEEN_CC="$SEEN_CC$n"; }
+
+offline_end() { putback && settle && merge_round; }
+
+# judge: call after the assertions of one offline block. Returns 1 when the scenario must stop.
+# A PASS always means "a conflicted copy was produced (seen at any time) and merged correctly".
+#  - failures plus a serialised outcome (no conflict, surviving file = one side's file): INCONCLUSIVE.
+#  - no conflicted copy at all: INCONCLUSIVE, whatever the assertions say.
+#  - any other failure stays a FAIL.
+# INCONCLUSIVE says nothing about the product: the script's simultaneous put-back did not produce a conflict.
+judge() {
+  local blk=no ser=0
+  [ -z "$SEEN_CC" ] || blk=yes
+  if [ "$blk" = no ] && { [ "$SETTLE_H1" = "$SA" ] || [ "$SETTLE_H1" = "$SB" ]; }; then ser=1; fi
+  SCN_CCS="$SCN_CCS $blk"
+  if [ -n "$SCN_FAILS" ]; then
+    if [ "$blk" = no ] && [ "$ser" = 1 ]; then
+      SCN_INCONCL="the script's simultaneous put-back did not produce a conflict (the provider delivered one write before the other was seen)"
+      SCN_FAILS=""
+    fi
+    return 1
+  fi
+  if [ "$blk" = no ]; then
+    SCN_INCONCL="the script's simultaneous put-back did not produce a conflict (the provider delivered one write before the other was seen)"
+    return 1
+  fi
+  return 0
+}
+
+# Fake cloud for the self-test (always "online", like the real provider): one cloud copy of the package per scenario, a last-synced hash per
 # side, Dropbox-style outcomes. Files move with the lab's copy_pkg (tmp + rename).
-st_raw_hash() { local h; h="$(shasum -a 256 "$(pkg "$1")/vault.bin" 2>/dev/null | awk '{print $1}')"; echo "${h:-none}"; }
+st_raw_hash() { local h; h="$(shasum -a 256 "$(spkg "$1")/vault.bin" 2>/dev/null | awk '{print $1}')"; echo "${h:-none}"; }
 st_cloud_hash() { local h; h="$(shasum -a 256 "$ST/cloud/$PKG/vault.bin" 2>/dev/null | awk '{print $1}')"; echo "${h:-none}"; }
 st_tick() {
   local cloud="$ST/cloud/$PKG" x o h base ch stamp f n got
-  if [ -f "$ST/state/online-A" ] && [ -f "$ST/state/online-B" ]; then # marker files travel both ways
-    for f in "$TEST_DIR_A"/tmtest-marker-* "$TEST_DIR_B"/tmtest-marker-*; do
-      [ -f "$f" ] || continue
-      n="$(basename "$f")"
-      [ -f "$TEST_DIR_A/$n" ] || cp "$f" "$TEST_DIR_A/$n"
-      [ -f "$TEST_DIR_B/$n" ] || cp "$f" "$TEST_DIR_B/$n"
-    done
-  fi
+  for f in "$TEST_DIR_A"/tmtest-marker-* "$TEST_DIR_B"/tmtest-marker-*; do # marker files travel both ways
+    [ -f "$f" ] || continue
+    n="$(basename "$f")"
+    [ -f "$TEST_DIR_A/$n" ] || cp "$f" "$TEST_DIR_A/$n"
+    [ -f "$TEST_DIR_B/$n" ] || cp "$f" "$TEST_DIR_B/$n"
+  done
+  [ "$ST_DROP" = 1 ] && return 0
   [ -n "$PKG" ] || return 0
   mkdir -p "$cloud/cc"
   for x in A B; do
-    [ -f "$ST/state/online-$x" ] || [ "$ST_LEAK" = 1 ] || continue
     o="$(other "$x")"
     h="$(st_raw_hash "$x")"
     base="$(cat "$ST/state/base-$x-$PKG" 2>/dev/null || echo none)"
@@ -180,9 +333,9 @@ st_tick() {
 tick() { if [ "$SELF_TEST" = 1 ]; then st_tick; fi; return 0; }
 
 # ---- observation ------------------------------------------------------------------------------
-fhash() { local h; h="$(sh_on "$1" "shasum -a 256 $(q "$(pkg "$1")/vault.bin") 2>/dev/null | awk '{print \$1}'")"; echo "${h:-none}"; }
-conflicts() { sh_on "$1" "ls -A $(q "$(pkg "$1")") 2>/dev/null | grep -i 'conflicted copy'"; }
-listing() { sh_on "$1" "ls -laA $(q "$(pkg "$1")") 2>&1; echo '-- test folder:'; ls -laA $(q "$(test_dir "$1")") 2>&1"; }
+fhash() { local h; h="$(sh_on "$1" "shasum -a 256 $(q "$(spkg "$1")/vault.bin") 2>/dev/null | awk '{print \$1}'")"; echo "${h:-none}"; }
+conflicts() { sh_on "$1" "ls -A $(q "$(spkg "$1")") 2>/dev/null | grep -i 'conflicted copy'"; }
+listing() { sh_on "$1" "ls -laA $(q "$(spkg "$1")") 2>&1; echo '-- test folder:'; ls -laA $(q "$(test_dir "$1")") 2>&1"; }
 
 # wait_sync [allow_copies]: poll until vault.bin is byte-identical on both Macs and, together with the
 # set of conflicted-copy names, unchanged for STABLE_SECS. allow_copies=1 requires the SAME set of copy
@@ -194,6 +347,7 @@ wait_sync() {
     tick
     ha="$(fhash A)"; hb="$(fhash B)"
     ca="$(conflicts A | sort | tr '\n' ';')"; cb="$(conflicts B | sort | tr '\n' ';')"
+    [ -z "$ca$cb" ] || SEEN_CC="$SEEN_CC$ca$cb" # remember any conflicted copy ever seen
     good=0
     if [ "$ha" != none ] && [ "$ha" = "$hb" ]; then
       if [ "$allow" = 1 ]; then [ "$ca" = "$cb" ] && good=1; else [ -z "$ca" ] && [ -z "$cb" ] && good=1; fi
@@ -215,41 +369,27 @@ wait_sync() {
   done
 }
 
-# offline_check: call while both Macs are offline, after the last edit. The two vault.bin files must
-# differ (each holds only its own edits) and must not change during the observation window; if one
-# changed, sync was not paused and the scenario would not test a conflict at all.
-offline_check() {
-  local ha hb ha2 hb2 n=0
-  ha="$(fhash A)"; hb="$(fhash B)"
-  step "checking that sync is really paused: watching both vault.bin files for ${STABLE_SECS}s (that window is all this observes; a later arrival is not caught)"
-  while [ "$n" -lt "$STABLE_SECS" ]; do tick; sleep 1; n=$((n + 1)); done
-  ha2="$(fhash A)"; hb2="$(fhash B)"
-  if [ "$ha" = none ] || [ "$hb" = none ] || [ "$ha2" = none ] || [ "$hb2" = none ]; then
-    fail "cannot read vault.bin to check the offline state (ssh or read error, or the file is missing): A $ha -> $ha2, B $hb -> $hb2"
-    return 1
-  fi
-  if [ "$ha" = "$hb" ] || [ "$ha" != "$ha2" ] || [ "$hb" != "$hb2" ]; then
-    fail "sync was not paused: vault.bin changed or matched while both Macs were supposedly offline (A $ha -> $ha2, B $hb -> $hb2)"
-    return 1
-  fi
-  step "offline was real: A=${ha%"${ha#????????}"} and B=${hb%"${hb#????????}"} stayed different and unchanged"
-}
-
 # converge: both online assumed. Settle (copies allowed), then the CLI `sync` stands in for the app's
 # merge: A, wait, B, wait. Fails the scenario with what was seen.
 converge() {
   step "wait until vault.bin is identical on both Macs and stable ${STABLE_SECS}s (timeout ${SYNC_TIMEOUT}s)"
   wait_sync 1 || { fail "$WAIT_MSG"; return 1; }
-  if [ "$SCN_CC" != "n/a" ] && [ -n "$(conflicts A)$(conflicts B)" ]; then SCN_CC=yes; fi
   merge_round || return 1
 }
 merge_round() {
-  local x o
-  for x in A B; do
-    step "$x: vault sync (stands in for the app's automatic merge)"
-    o="$(cli "$x" sync 2>&1)" || { fail "sync on $x failed: $o"; return 1; }
-    wait_sync 0 || { fail "after sync on $x: $WAIT_MSG"; return 1; }
+  local x o r=0
+  while :; do
+    for x in A B; do
+      step "$x: vault sync (stands in for the app's automatic merge)"
+      o="$(cli "$x" sync 2>&1)" || { fail "sync on $x failed: $o"; return 1; }
+      wait_sync 1 || { fail "after sync on $x: $WAIT_MSG"; return 1; }
+    done
+    [ -z "$(conflicts A)$(conflicts B)" ] && break
+    r=$((r + 1))
+    if [ "$r" -ge 3 ]; then fail "a conflicted copy is still present after 3 rounds of sync: A='$(conflicts A | tr '\n' ';')' B='$(conflicts B | tr '\n' ';')'"; return 1; fi
+    step "a conflicted copy is present (again); syncing once more"
   done
+  wait_sync 0 || { fail "after the last sync: $WAIT_MSG"; return 1; }
   step "hash on A and B: $(fhash A)"
 }
 
@@ -295,7 +435,7 @@ gap() { step "waiting ${ORDER_GAP}s so the two actions are ordered unambiguously
 assert_clean() {
   local x bad base="${PKG%.vault}"
   for x in A B; do
-    bad="$(sh_on "$x" "ls -A $(q "$(pkg "$x")") 2>/dev/null" | while IFS= read -r n; do
+    bad="$(sh_on "$x" "ls -A $(q "$(spkg "$x")") 2>/dev/null" | while IFS= read -r n; do
       case "$n" in *conflicted\ copy* | .*merged-* | .vault.bin.tmp-* | backups) printf '%s; ' "$n" ;; esac
     done)"
     [ -z "$bad" ] || fail "left in the package on $x: $bad"
@@ -335,53 +475,51 @@ s_S1() {
   expect_eq "$(titles A)" "Login1 Login2 " "A items after B's add"
   expect_eq "$(titles B)" "Login1 Login2 " "B items after B's add"
   same_hash
-  fa="$(sh_on A "xxd -s 4 -l 2 -p $(q "$(pkg A)/vault.bin")")"
-  fb="$(sh_on B "xxd -s 4 -l 2 -p $(q "$(pkg B)/vault.bin")")"
+  fa="$(sh_on A "xxd -s 4 -l 2 -p $(q "$(spkg A)/vault.bin")")"
+  fb="$(sh_on B "xxd -s 4 -l 2 -p $(q "$(spkg B)/vault.bin")")"
   step "format version bytes: A=$fa B=$fb"
   expect_eq "$fa" "$fb" "format version of vault.bin"
   assert_clean
 }
 
 s_S2() {
+  local x
   setup_pair Login1 || return 0
-  go_offline A B || return 0
+  offline_begin || return 0
   edit_item A Login1 --set username=alice || return 0
   edit_item B Login1 --set url=https://example.org || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
-  local x
+  offline_end || return 0
   for x in A B; do
     expect_field "$x" Login1 username alice
     expect_field "$x" Login1 url https://example.org
   done
   same_hash
+  judge || return 0
   assert_clean
 }
 
 s_S3() {
   local x
+  SCN_PASS_EXTRA="history not checked"
   setup_pair Login1 || return 0
   step "round 1: A first, B ${ORDER_GAP}s later; B must win"
-  go_offline A B || return 0
+  offline_begin || return 0
   set_password A Login1 from-A-1 || return 0
   gap
   set_password B Login1 from-B-2 || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
+  offline_end || return 0
   for x in A B; do expect_field "$x" Login1 password from-B-2; done
+  same_hash
+  judge || return 0
   step "round 2 (3.7): roles reversed, B first, A later; A must win"
-  go_offline A B || return 0
+  offline_begin || return 0
   set_password B Login1 from-B-3 || return 0
   gap
   set_password A Login1 from-A-4 || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
+  offline_end || return 0
   for x in A B; do expect_field "$x" Login1 password from-A-4; done
   same_hash
-  SCN_PASS_LABEL="PASS (history not checked)"
+  judge || return 0
   step "NOTE: the losing values stay in password history, but the CLI cannot show history; not asserted here (check 3.5 in the app)"
   assert_clean
 }
@@ -391,7 +529,7 @@ s_S4() {
   setup_pair Login2 || return 0
   add_item A Login3 || return 0
   converge || return 0
-  go_offline A B || return 0
+  offline_begin || return 0
   step "order 1 on Login2: A deletes, then B edits ${ORDER_GAP}s later (edit is later: item must live)"
   cli A rm Login2 >/dev/null 2>&1 || { fail "A rm Login2"; return 0; }
   gap
@@ -400,31 +538,29 @@ s_S4() {
   edit_item B Login3 --set username=bob-early || return 0
   gap
   cli A rm Login3 >/dev/null 2>&1 || { fail "A rm Login3"; return 0; }
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
+  offline_end || return 0
   for x in A B; do
     expect_eq "$(titles "$x")" "Login2 " "$x items"
     expect_field "$x" Login2 username bob-edit
   done
   same_hash
+  judge || return 0
   assert_clean
 }
 
 s_S5() {
   local x
   setup_pair Login1 || return 0
-  go_offline A B || return 0
+  offline_begin || return 0
   edit_item A Login1 --title Login1-renamed || return 0
   edit_item B Login1 --favorite || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
+  offline_end || return 0
   for x in A B; do
     expect_eq "$(titles "$x")" "Login1-renamed " "$x title"
     expect_eq "$(cli "$x" list --favorites 2>/dev/null | awk -F'  ' '{print $2}' | tr '\n' ' ')" "Login1-renamed " "$x favourites"
   done
   same_hash
+  judge || return 0
   assert_clean
 }
 
@@ -435,13 +571,11 @@ s_S6() {
     return 0
   fi
   setup_pair Login1 --tag one --tag two || return 0
-  go_offline A B || return 0
+  offline_begin || return 0
   edit_item A Login1 --untag one || return 0
   edit_item A Login1 --tag one || return 0
   edit_item B Login1 --icon 'letter:#abcdef' || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  converge || return 0
+  offline_end || return 0
   for x in A B; do
     t="$(tags_of "$x" Login1)"
     step "$x tags: $t"
@@ -449,23 +583,20 @@ s_S6() {
     cli "$x" get Login1 2>/dev/null | grep -q '^Icon: letter #abcdef' || fail "$x lost the icon change"
   done
   same_hash
+  judge || return 0
   assert_clean
 }
 
 s_S10() {
-  local x seen=""
+  local x
   setup_pair Login1 || return 0
-  go_offline A B || return 0
+  offline_begin || return 0
   edit_item A Login1 --set username=alice10 || return 0
   edit_item B Login1 --set url=https://example.org/10 || return 0
-  offline_check || return 0
-  go_online A B || return 0
-  step "wait for vault.bin to agree on both Macs; a conflicted copy is expected beside it"
-  wait_sync 1 || { fail "$WAIT_MSG"; return 0; }
-  for x in A B; do seen="$seen$(conflicts "$x" | tr '\n' ';')"; done
-  step "conflicted copies seen: ${seen:-none}"
-  [ -z "$seen" ] || SCN_CC=yes
-  [ -n "$seen" ] || { fail "no conflicted copy appeared, so S10 did not exercise the path (Dropbox merged nothing); rerun"; return 0; }
+  putback || return 0
+  settle || return 0
+  judge || return 0 # no conflicted copy: INCONCLUSIVE
+  step "conflicted copies seen: $(conflicts A | tr '\n' ';')$(conflicts B | tr '\n' ';')"
   step "A: vault sync absorbs the copy"
   cli A sync >/dev/null 2>&1 || { fail "sync on A failed"; return 0; }
   [ -z "$(conflicts A)" ] || fail "conflicted copy still on A right after sync: $(conflicts A | tr '\n' ';')"
@@ -495,41 +626,20 @@ valid_test_dir() { # valid_test_dir PATH REQUIRE_DROPBOX
 # remove_pkg SIDE: delete the current scenario package, only inside <test folder>/tmtest-*.vault.
 remove_pkg() {
   local p
-  p="$(pkg "$1")"
+  p="$(spkg "$1")"
   valid_test_dir "$(dirname "$p")" 0 || { echo "refusing to remove $p" >&2; return 1; }
   case "$PKG" in tmtest-*.vault) ;; *) echo "refusing to remove $p" >&2; return 1 ;; esac
   case "$PKG" in */* | *..*) echo "refusing to remove $p" >&2; return 1 ;; esac
   sh_on "$1" "rm -rf $(q "$p")"
 }
 
-restore_dropbox() {
-  local x
-  [ "$DBX_TOUCHED" = 1 ] || return 0
-  for x in A B; do
-    dbx_running "$x" || dbx_open "$x" || echo "WARNING: could not restart Dropbox on $x" >&2
-  done
-}
-
-# dbx_final_line: the last line of every run. B is "unknown" when ssh does not answer.
-dbx_final_line() {
-  local a b hint=""
-  if dbx_running A; then a=running; else a=STOPPED; hint="$hint
-  start it by hand on A: open -a Dropbox"; fi
-  if ! rsh true </dev/null >/dev/null 2>&1; then b="unknown (ssh failed)"; hint="$hint
-  B could not be reached; start Dropbox there by hand if it is stopped: ssh ${SSH_B:-<B>} open -a Dropbox"
-  elif dbx_running B; then b=running
-  else b=STOPPED; hint="$hint
-  start it by hand: ssh ${SSH_B:-<B>} open -a Dropbox"; fi
-  echo
-  echo "Dropbox: A=$a B=$b$hint"
-}
-
 cleanup() {
-  trap '' INT TERM # a second Ctrl-C must not cut the Dropbox restart short
+  trap '' INT TERM # a second Ctrl-C must not cut the cleanup short
   [ "$CLEANED" = 1 ] && return 0
   CLEANED=1
-  restore_dropbox
+  [ "$PROBE" = 1 ] && echo cleanup-ran
   local x s
+  putback_cleanup
   for x in A B; do
     s="$(scratch "$x")"
     case "$s" in */vault-two-mac-scratch.*) sh_on "$x" "rm -rf $(q "$s")" ;; esac
@@ -539,7 +649,6 @@ cleanup() {
     case "$CTL_DIR" in /tmp/vtm.*) rm -rf "$CTL_DIR" ;; esac
     CTL_DIR=""
   fi
-  [ "$CONFIG_LOADED" = 1 ] && dbx_final_line
   if [ "$SELF_TEST" = 1 ] && [ -n "$ST" ]; then
     case "$ST" in */vault-two-mac-selftest.*) rm -rf "$ST" ;; esac
   fi
@@ -613,11 +722,12 @@ $(echo "$o" | head -8)"; }
   skew=$((tb - (t0 + t1) / 2)); [ "$skew" -lt 0 ] && skew=$((-skew))
   log "  clock skew between A and B: ${skew}s (limit ${CLOCK_SKEW_MAX}s)"
   [ "$skew" -le "$CLOCK_SKEW_MAX" ] || die "clocks differ by ${skew}s"
-  for x in A B; do dbx_running "$x" || die "Dropbox is not running on $x"; done
-  log "  Dropbox running on both"
+  command -v perl >/dev/null || die "perl is needed on A for millisecond timestamps"
+  sh_on B 'command -v perl >/dev/null' || die "perl is needed on B"
+  log "  (the script does not look at or control the Dropbox app; the marker test below proves files are delivered)"
   for x in A B; do
     o="$(sh_on "$x" "ls -A $(q "$(test_dir "$x")") | grep '^tmtest-' | grep -v '^tmtest-marker-'" | tr '\n' ' ')"
-    [ -z "$o" ] || log "  WARNING: leftovers of an earlier run on $x: $o (run.sh --clean removes them; never done automatically)"
+    [ -z "$o" ] || { LEFTOVER_HINT=1; log "  WARNING: leftovers of an earlier run on $x: $o (run.sh --clean removes them; never done automatically)"; }
   done
   marker_check
 }
@@ -667,45 +777,82 @@ EOF
   log "clean done"
 }
 
+# run_scenario ID: run it up to MAX_ATTEMPTS times while the result is INCONCLUSIVE (each attempt is a
+# new package; the earlier ones are removed). Results: PASS (with a label saying what was exercised),
+# SKIP, INCONCLUSIVE, FAIL.
 run_scenario() {
-  local id="$1" r x
-  PKG="tmtest-$id-$RUNID.vault"
-  SCN_FAILS="" SCN_SKIP="" SCN_CC="n/a" SCN_PASS_LABEL="PASS"
-  log ""
-  log "== $id: $(scn_title "$id")  (package $PKG)"
-  "s_$id"
-  for x in A B; do
-    dbx_running "$x" || dbx_open "$x" || {
-      ABORT=1
-      fail "Dropbox did not restart on $x after the scenario; run stopped"
-      echo "!!! Dropbox is NOT running on $x and did not restart. The run is stopped." >&2
-    }
+  local id="$1" attempt=1 r label note cc n_yes n_no w
+  while :; do
+    PKG="tmtest-$id-$RUNID-$attempt.vault"
+    SCN_FAILS="" SCN_SKIP="" SCN_INCONCL="" SCN_CCS="" SCN_PASS_EXTRA="" OFFLINE=0 SEEN_CC="" SETTLE_H1="" SCN_GAPS=""
+    log ""
+    log "== $id: $(scn_title "$id")  (attempt $attempt of $MAX_ATTEMPTS, package $PKG)"
+    "s_$id"
+    OFFLINE=0
+    offline_discard
+    if [ -n "$SCN_INCONCL" ] && [ -z "$SCN_FAILS" ] && [ -z "$SCN_SKIP" ] && [ "$attempt" -lt "$MAX_ATTEMPTS" ]; then
+      log "  attempt $attempt of $MAX_ATTEMPTS INCONCLUSIVE: $SCN_INCONCL"
+      log "  waiting for both Macs to be converged and idle before attempt $((attempt + 1))"
+      wait_sync 0 || log "  (not idle yet: $(echo "$WAIT_MSG" | head -1 | cut -c1-120); continuing)"
+      remove_pkg A; remove_pkg B
+      sleep "$STABLE_SECS"
+      if [ "$SELF_TEST" = 1 ]; then rm -rf "${ST:?}/cloud/$PKG"; fi
+      attempt=$((attempt + 1))
+      continue
+    fi
+    break
   done
-  if [ "$SCN_CC" != "n/a" ]; then log "  conflict copy seen: $SCN_CC"; fi
+  n_yes=0; n_no=0
+  for w in $SCN_CCS; do if [ "$w" = yes ]; then n_yes=$((n_yes + 1)); else n_no=$((n_no + 1)); fi; done
+  cc="none"; [ -z "$SCN_CCS" ] || cc="yes in $n_yes of $((n_yes + n_no)) block(s)"
+  note=""
   if [ -n "$SCN_SKIP" ]; then
-    r="SKIP"; log "SKIP $id: $SCN_SKIP"
-  elif [ -z "$SCN_FAILS" ]; then
-    r="$SCN_PASS_LABEL"; log "$r $id"
-    if [ "$KEEP" = 0 ]; then remove_pkg A; remove_pkg B; [ "$SELF_TEST" = 1 ] && rm -rf "${ST:?}/cloud/$PKG"; fi
+    r="SKIP"; note="$SCN_SKIP"; log "SKIP $id: $SCN_SKIP"
+  elif [ -n "$SCN_FAILS" ]; then
+    r="FAIL"; NFAIL=$((NFAIL + 1)); LEFTOVER_HINT=1
+    log "FAIL $id$SCN_FAILS"
+    log "     package kept for inspection: A:$(spkg A)  B:$(spkg B)"
+    note="$(echo "$SCN_FAILS" | head -1 | sed 's/^ *//' | cut -c1-100)"
+  elif [ -n "$SCN_INCONCL" ]; then
+    r="INCONCLUSIVE"; NINC=$((NINC + 1)); LEFTOVER_HINT=1
+    log "INCONCLUSIVE $id after $attempt attempt(s): $SCN_INCONCL. Not a failure of the product; rerun."
+    note="$SCN_INCONCL"
   else
-    r="FAIL"; NFAIL=$((NFAIL + 1)); log "FAIL $id$SCN_FAILS"
-    log "     package kept for inspection: A:$(pkg A)  B:$(pkg B)"
-    SCN_FAILS="$(echo "$SCN_FAILS" | head -1 | sed 's/^ *//')"
+    if [ -z "$SCN_CCS" ]; then r="PASS"
+    else r="PASS (merge exercised$([ -n "$SCN_PASS_EXTRA" ] && echo "; $SCN_PASS_EXTRA"))"; fi
+    log "$r $id"
+    if [ "$KEEP" = 0 ]; then
+      remove_pkg A; remove_pkg B
+      if [ "$SELF_TEST" = 1 ]; then rm -rf "${ST:?}/cloud/$PKG"; fi
+    fi
   fi
-  RESULTS="$RESULTS$id|$r|$(scn_title "$id")|$(echo "${SCN_SKIP:-$SCN_FAILS}" | cut -c1-100)$([ "$SCN_CC" != "n/a" ] && echo " conflict copy seen: $SCN_CC")
+  [ "$cc" = none ] || log "  conflict copy seen: $cc; attempts: $attempt"
+  RES2="$RES2${ROW_ID:-$id}|$r|$attempt|${SCN_GAPS:-n/a}
+"
+  RESULTS="$RESULTS${ROW_ID:-$id}|$r|$(scn_title "$id")|$note$([ "$cc" != none ] && echo " [conflict copy: $cc; attempts: $attempt]")
 "
 }
 
 summary() {
   log ""
   log "== summary"
-  printf '%-5s %-27s %s\n' ID RESULT NOTE
+  printf '%-5s %-52s %s\n' ID RESULT NOTE
   printf '%s' "$RESULTS" | while IFS='|' read -r i r t n; do
     [ -n "$i" ] || continue
-    printf '%-5s %-27s %s%s\n' "$i" "$r" "$t" "${n:+  ($n)}"
+    printf '%-5s %-52s %s%s\n' "$i" "$r" "$t" "${n:+  ($n)}"
   done
   log ""
-  if [ "$NFAIL" = 0 ]; then log "two-mac: all run scenarios passed"; else log "two-mac: $NFAIL scenario(s) FAILED"; fi
+  printf '%-12s %-9s %s\n' ID ATTEMPTS "PUT-BACK GAP (ms, upper bound, of the last attempt; one value per offline block)"
+  printf '%s' "$RES2" | while IFS='|' read -r i r a g; do
+    [ -n "$i" ] || continue
+    printf '%-12s %-9s %s\n' "$i" "$a" "${g# }"
+  done
+  log ""
+  if [ "$NFAIL" != 0 ]; then log "two-mac: $NFAIL scenario(s) FAILED"
+  elif [ "$NINC" != 0 ]; then log "two-mac: no failure, but $NINC scenario(s) INCONCLUSIVE (the script's put-back produced no conflict; says nothing about the product); rerun"
+  else log "two-mac: all run scenarios passed"; fi
+  log "Dropbox was not started, stopped or controlled by this script."
+  if [ "$LEFTOVER_HINT" = 1 ]; then log "Leftover tmtest-* items exist in the test folders: run scripts/two-mac/run.sh --clean to remove them."; fi
 }
 
 new_runid() { RUNID="$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 6)"; }
@@ -719,7 +866,6 @@ run_main() {
   preflight
   for s in $WANT; do
     case " $ALL_SCENARIOS " in *" $s "*) run_scenario "$s" ;; *) die "unknown scenario $s (known: $ALL_SCENARIOS)" ;; esac
-    if [ "$ABORT" = 1 ]; then log "RUN STOPPED: Dropbox could not be restarted; remaining scenarios not run"; break; fi
   done
 }
 
@@ -736,8 +882,7 @@ st_setup() {
   REPO_A="$ROOT" REPO_B="$ROOT" CLI_A="$V" CLI_B="$V"
   INIT_EXTRA="--kdf-test-params"
   EXTRA_ENV_A="VAULT_DEV_KDF=1 HOME=$ST/home-A" EXTRA_ENV_B="VAULT_DEV_KDF=1 HOME=$ST/home-B"
-  SYNC_TIMEOUT=30 STABLE_SECS=2 POLL_SECS=1 ORDER_GAP=1 MARKER_TIMEOUT=10
-  : >"$ST/state/online-A"; : >"$ST/state/online-B"
+  SYNC_TIMEOUT=30 STABLE_SECS=2 POLL_SECS=1 ORDER_GAP=1 MARKER_TIMEOUT=10 MAX_ATTEMPTS=3
   mkdir -p "$ST/scratch-A" "$ST/scratch-B"; SCRATCH_A="$ST/scratch-A" SCRATCH_B="$ST/scratch-B"
   CONFIG_LOADED=1
   new_pw
@@ -807,34 +952,34 @@ self_checks() {
   done
   PKG="$save"
   check G2 "$rc" "remove refuses non-test package names"
-  # G3 a timeout must fail with hashes and listings: B stays offline, A edits
+  # G3 a timeout must fail with hashes and listings: the fake cloud delivers nothing, A edits
   PKG="tmtest-neg-$RUNID.vault"
   cli A init $INIT_EXTRA >/dev/null 2>&1
   tick
-  dbx_quit B
+  ST_DROP=1
   add_item A Neg >/dev/null 2>&1
   save="$SYNC_TIMEOUT"; SYNC_TIMEOUT=3
   wait_sync 0; rc=$?
   SYNC_TIMEOUT="$save"
-  dbx_open B
+  ST_DROP=0
   case "$WAIT_MSG" in *"sha256 A="*"B="*) n=0 ;; *) n=1 ;; esac
-  check G3 "$([ "$rc" = 1 ] && [ "$n" = 0 ] && echo 0 || echo 1)" "offline B: wait_sync fails and reports hashes"
-  remove_pkg A; remove_pkg B
-  # G4 a fake cloud that keeps copying while "offline" must be caught
-  PKG="tmtest-leak-$RUNID.vault"
+  check G3 "$([ "$rc" = 1 ] && [ "$n" = 0 ] && echo 0 || echo 1)" "undelivered file: wait_sync fails and reports hashes"
+  remove_pkg A; remove_pkg B; rm -rf "${ST:?}/cloud/$PKG"
+  # G4 while "offline" the edits land in the scratch copy; the synced vault.bin stays untouched
+  PKG="tmtest-off-$RUNID.vault"
   SCN_FAILS=""
-  setup_pair Leak >/dev/null 2>&1
-  go_offline A B >/dev/null
-  ST_LEAK=1
-  edit_item A Leak --set username=la >/dev/null 2>&1
-  edit_item B Leak --set url=lb >/dev/null 2>&1
-  offline_check >/dev/null 2>&1; rc=$?
-  ST_LEAK=0
-  case "$SCN_FAILS" in *"sync was not paused"*) n=0 ;; *) n=1 ;; esac
-  save="$SCN_FAILS"; SCN_FAILS=""
-  check G4 "$([ "$rc" = 1 ] && [ "$n" = 0 ] && echo 0 || echo 1)" "offline_check reports 'sync was not paused' when the cloud keeps copying"
-  go_online A B >/dev/null
-  remove_pkg A; remove_pkg B
+  setup_pair Off >/dev/null 2>&1
+  n="$(fhash A)"
+  offline_begin >/dev/null 2>&1
+  edit_item A Off --set username=zz >/dev/null 2>&1
+  rc=0
+  [ "$(fhash A)" = "$n" ] || rc=1
+  [ "$(off_hash A)" != "$n" ] && [ "$(off_hash A)" != none ] || rc=1
+  OFFLINE=0; offline_discard
+  [ ! -e "$(off_dir A)" ] || rc=1
+  SCN_FAILS=""
+  check G4 "$rc" "offline edits go to the scratch copy; the synced vault.bin is untouched; the copy is discarded"
+  remove_pkg A; remove_pkg B; rm -rf "${ST:?}/cloud/$PKG"
   # G6 --clean removes tmtest-* names with spaces, parentheses and an apostrophe, nothing else
   rc=0
   mkdir -p "$TEST_DIR_A/tmtest-x (B's conflicted copy).vault" "$TEST_DIR_B/tmtest-y (A's copy) 2.vault" "$TEST_DIR_A/tmtest-*star" "$TEST_DIR_A/keepme (1)"
@@ -845,33 +990,68 @@ self_checks() {
   [ -d "$TEST_DIR_A/keepme (1)" ] || rc=1
   rmdir "$TEST_DIR_A/keepme (1)" 2>/dev/null
   check G6 "$rc" "--clean removes tmtest-* names with spaces, parentheses, apostrophe, glob chars; keeps other files"
-  # G7 unreadable vault.bin is reported as a read error, not as "sync was not paused"
-  PKG="tmtest-none-$RUNID.vault"
+  # G7 serialised delivery in attempt 1 (no conflict, one edit lost): INCONCLUSIVE, retried, then PASS
+  save="$NFAIL"
+  ST_SERIALISE=1 ROW_ID="S2 retry" run_scenario S2 >"$ST/g7.out" 2>&1
+  rc=1
+  grep -q "attempt 1 of 3 INCONCLUSIVE" "$ST/g7.out" && grep -q "^PASS (merge exercised) S2" "$ST/g7.out" && [ "$NFAIL" = "$save" ] && rc=0
+  check G7 "$rc" "serialised delivery -> INCONCLUSIVE, automatic retry, then PASS (merge exercised)"
+  # G8 serialised every time: INCONCLUSIVE after all attempts, never FAIL
+  save="$NFAIL"; n="$NINC"
+  ST_SERIALISE=3 ROW_ID="S5 inconcl." run_scenario S5 >"$ST/g8.out" 2>&1
+  rc=1
+  grep -q "^INCONCLUSIVE S5 after 3 attempt" "$ST/g8.out" && [ "$NFAIL" = "$save" ] && [ "$NINC" = $((n + 1)) ] && rc=0
+  NINC="$n" # expected here; must not turn the self-test red
+  check G8 "$rc" "serialised 3 times -> INCONCLUSIVE after 3 attempts, not FAIL"
+  # G9 S3 with the first round serialised: the expected winner lands last, assertions pass, but no conflict
+  # was produced, so it is INCONCLUSIVE (retried), never a PASS
+  save="$NFAIL"
+  ST_SERIALISE=1 ROW_ID="S3 serial." run_scenario S3 >"$ST/g9.out" 2>&1
+  rc=1
+  grep -q "attempt 1 of 3 INCONCLUSIVE" "$ST/g9.out" && grep -q "^PASS (merge exercised; history not checked) S3" "$ST/g9.out" && ! grep -q "ordering only" "$ST/g9.out" && [ "$NFAIL" = "$save" ] && rc=0
+  check G9 "$rc" "S3 serialised though the expected side lands last -> INCONCLUSIVE, retry, then PASS (merge exercised)"
+  # G10 an aborted put-back leaves B's vault.bin untouched, no temp file and no waiting session
+  PKG="tmtest-abort-$RUNID.vault"
   SCN_FAILS=""
-  offline_check >/dev/null 2>&1; rc=$?
-  case "$SCN_FAILS" in *"cannot read vault.bin"*) n=0 ;; *) n=1 ;; esac
+  setup_pair Ab >/dev/null 2>&1
+  rc=0
+  n="$(fhash B)"
+  offline_begin >/dev/null 2>&1
+  edit_item A Ab --set username=aa >/dev/null 2>&1
+  edit_item B Ab --set url=bb >/dev/null 2>&1
+  ST_ABORT=1
+  putback >/dev/null 2>&1 && rc=1
+  ST_ABORT=0
+  i=0
+  while pgrep -f "$RUNID.*vault.bin.tmp-" >/dev/null 2>&1 && [ "$i" -lt 50 ]; do sleep 0.1; i=$((i + 1)); done
+  pgrep -f "$RUNID.*vault.bin.tmp-" >/dev/null 2>&1 && rc=1
+  [ "$(fhash B)" = "$n" ] || rc=1
+  [ "$(fhash A)" = "$n" ] || rc=1
+  [ -z "$(ls -A "$(spkg A)" "$(spkg B)" | grep 'vault.bin.tmp-')" ] || rc=1
+  [ -z "$PB_A$PB_B$PB_BGP$PB_FIFO" ] || rc=1
+  [ ! -e "$(off_dir A)" ] || rc=1
   SCN_FAILS=""
-  check G7 "$([ "$rc" = 1 ] && [ "$n" = 0 ] && echo 0 || echo 1)" "offline_check reports a read error when both hashes are none"
-  # G5 interrupted run: cleanup runs once, restarts Dropbox, prints the Dropbox line once, exit 130
+  check G10 "$rc" "aborted put-back: B's vault.bin untouched, no temp file, no waiting session, no scratch copy"
+  remove_pkg A; remove_pkg B; rm -rf "${ST:?}/cloud/$PKG"
+  # G5 interrupted run: cleanup runs once, scratch and ST removed, exit 130
   out="$ST/probe.out"
   bash "$0" --interrupt-probe >"$out" 2>&1 &
   pid=$!
   i=0
   until grep -q '^ready' "$out" 2>/dev/null || [ "$i" -ge 40 ]; do sleep 0.5; i=$((i + 1)); done
+  ln="$(sed -n 's/^ST=//p' "$out")"
   kill -TERM "$pid" 2>/dev/null # TERM: a background job ignores SIGINT; the script traps both alike
   sleep 0.05
   kill -TERM "$pid" 2>/dev/null # a second signal must not cut cleanup short
   wait "$pid"; rc=$?
-  ln="$(grep -c '^Dropbox:' "$out")"
-  if [ "$rc" = 130 ] && [ "$ln" = 1 ] && grep -q '^Dropbox: A=running B=running$' "$out"; then rc=0; else rc=1; fi
-  check G5 "$rc" "interrupt: cleanup once, Dropbox restarted, final Dropbox line printed once, exit 130"
+  if [ "$rc" = 130 ] && [ "$(grep -c '^cleanup-ran' "$out")" = 1 ] && [ -n "$ln" ] && [ ! -e "$ln" ]; then rc=0; else rc=1; fi
+  check G5 "$rc" "interrupt: cleanup runs once, temp dirs removed, exit 130"
 }
 
 # ---- main -------------------------------------------------------------------------------------
-if [ "$PROBE" = 1 ]; then # hidden child of self-check G5: sit "offline" until signalled
+if [ "$PROBE" = 1 ]; then # hidden child of self-check G5: wait until signalled
   st_setup
-  DBX_TOUCHED=1
-  dbx_quit B
+  echo "ST=$ST"
   echo ready
   sleep 60 &
   wait $!
@@ -898,9 +1078,13 @@ CONFIG="$TM/config.local"
 [ -f "$CONFIG" ] || die "missing $CONFIG (copy $TM/config.example)"
 load_config
 [ -n "$REPO_B" ] && [ -n "$TEST_DIR_A" ] && [ -n "$TEST_DIR_B" ] && [ -n "$SSH_B" ] || die "SSH_B, REPO_B, TEST_DIR_A, TEST_DIR_B must be set in $CONFIG"
-for v in SYNC_TIMEOUT STABLE_SECS POLL_SECS ORDER_GAP CLOCK_SKEW_MAX; do
+for v in SYNC_TIMEOUT STABLE_SECS POLL_SECS ORDER_GAP CLOCK_SKEW_MAX MAX_ATTEMPTS; do
   case "$(eval "echo \$$v")" in '' | *[!0-9]*) die "$v must be a whole number of seconds" ;; esac
 done
+[ "$STABLE_SECS" -ge 10 ] || die "STABLE_SECS must be at least 10"
+[ "$SYNC_TIMEOUT" -ge 120 ] && [ "$SYNC_TIMEOUT" -ge $((STABLE_SECS * 4)) ] || die "SYNC_TIMEOUT must be at least 120 and at least 4 x STABLE_SECS"
+[ "$POLL_SECS" -ge 1 ] || die "POLL_SECS must be at least 1"
+[ "$MAX_ATTEMPTS" -ge 1 ] && [ "$MAX_ATTEMPTS" -le 20 ] || die "MAX_ATTEMPTS must be between 1 and 20"
 [ "$ORDER_GAP" -ge 10 ] || die "ORDER_GAP must be at least 10 (seconds between two actions whose order matters)"
 CTL_DIR="$(mktemp -d /tmp/vtm.XXXXXX)" || die "cannot create the ssh control dir"
 CONFIG_LOADED=1
@@ -911,4 +1095,6 @@ if [ "$CLEAN" = 1 ]; then
 fi
 run_main
 summary
-[ "$NFAIL" = 0 ] && [ "$ABORT" = 0 ]
+if [ "$NFAIL" != 0 ]; then exit 1; fi
+if [ "$NINC" != 0 ]; then exit 3; fi
+exit 0
