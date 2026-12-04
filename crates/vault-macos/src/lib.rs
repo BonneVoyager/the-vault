@@ -48,7 +48,8 @@ mod qr;
 #[cfg(feature = "test-support")]
 pub use qr::test_image_decoder_calls;
 pub use qr::{
-    MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, decode_qr_from_gray, scan_qr_from_image_file,
+    MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, decode_qr_from_gray,
+    scan_qr_from_image_file,
 };
 
 mod appearance;

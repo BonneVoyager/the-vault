@@ -5,7 +5,7 @@ mod model;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -799,7 +799,7 @@ fn push_field(
 }
 
 /// `202912` -> `12/2029`. Anything unparseable is kept as given.
-fn format_month_year(v: &serde_json::Value) -> Option<String> {
+fn format_month_year(v: &model::FieldVal) -> Option<String> {
     let n = v
         .as_i64()
         .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))?;
@@ -834,10 +834,11 @@ fn section_value(
     name: &str,
 ) -> Option<(String, FieldKind, Zeroizing<String>)> {
     let (key, v) = value.0.as_ref()?;
-    let text = |v: &serde_json::Value| {
+    let text = |v: &model::FieldVal| {
         Zeroizing::new(match v {
-            serde_json::Value::String(s) => s.clone(),
-            other => other.to_string(),
+            model::FieldVal::Str(s) => s.expose_secret().clone(),
+            model::FieldVal::Bool(b) => b.to_string(),
+            model::FieldVal::Number(n) => n.expose_secret().clone(),
         })
     };
     let (name, kind, val) = match key.as_str() {
@@ -965,9 +966,9 @@ fn convert_1pux_item(
 
     // `Hist` already holds only the ten newest values.
     for (replaced_at, v) in &details.password_history.0 {
-        budget.charge_history(v)?;
+        budget.charge_history(v.expose_secret())?;
         item.history.push(HistoryEntry {
-            value: SecretString::new(v.clone()),
+            value: SecretString::new(v.expose_secret().clone()),
             replaced_at: *replaced_at,
             // Imported history is not tied to a field id (lead decision: importers only
             // gain ids through `Field::new`, nothing else changes).
@@ -1116,7 +1117,9 @@ pub fn import_1pux(bytes: &[u8], device_id: Uuid, now: Millis) -> Result<Vec<Ite
     let file = zip
         .by_index(index)
         .map_err(|_| malformed("cannot read export.data"))?;
-    let mut data = Zeroizing::new(Vec::new());
+    // Sized up front from the (already bounded) declared size, so reading does not grow the
+    // buffer by reallocation and leave unwiped, freed copies of the JSON behind.
+    let mut data = Zeroizing::new(Vec::with_capacity(declared as usize));
     file.take(MAX_EXPORT_DATA + 1)
         .read_to_end(&mut data)
         .map_err(|_| malformed("cannot read export.data"))?;
@@ -1126,7 +1129,9 @@ pub fn import_1pux(bytes: &[u8], device_id: Uuid, now: Millis) -> Result<Vec<Ite
     // The JSON is read into typed structs that name only the keys used (see `model`), item by
     // item: nothing the importer does not read is built, one item's tree is alive at a time,
     // and that tree is bounded while it is read by the per-item caps and the budget's room.
-    // (Strings in it cannot be zeroized on drop, as before; the raw buffer is wiped.)
+    // Text the item model keeps secret is held in `SecretString`s from the moment it leaves
+    // the parser, and the raw buffer is wiped. serde_json's own scratch buffer for strings
+    // with escapes is not (see the security note on `model`).
     SINK.with(|cell| {
         let sink = Sink {
             budget: ImportBudget::new(MAX_IMPORT_ITEMS, MAX_IMPORT_BYTES),

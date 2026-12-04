@@ -846,6 +846,80 @@ fn weak_kdf_warns_once_per_unlock(cx: &mut TestAppContext) {
     assert_eq!(toast(&state, cx), None);
 }
 
+/// Scan 2026-12-04 C: settings.json was unreadable and reset at launch. The notice waits
+/// until the vault is unlocked and no other toast is up: WEAK_KDF of the same unlock is seen
+/// first, a danger toast is not replaced, and it shows once per session, not per vault.
+#[gpui::test]
+fn settings_reset_toasts_once_when_the_slot_is_free(cx: &mut TestAppContext) {
+    assert_eq!(
+        SETTINGS_RESET,
+        "This Mac's saved settings could not be read and were reset. Touch ID and the \
+         check for an older vault file start fresh."
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let toast = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+        state.read_with(cx, |s, _| s.toast.as_ref().map(|t| t.message.to_string()))
+    };
+    let tick = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+        state.update(cx, |s, cx| s.tick(0.0, cx));
+        cx.run_until_parked();
+    };
+    let state =
+        cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false).with_settings_reset(true));
+    // Not on the unlock screen: nothing was judged yet.
+    state.update(cx, |s, cx| s.open_vault(path.clone(), cx));
+    cx.run_until_parked();
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx), None);
+    state.update(cx, |s, cx| s.unlock(SecretString::new(PW.into()), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        toast(&state, cx).as_deref(),
+        Some(WEAK_KDF),
+        "WEAK_KDF first"
+    );
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx).as_deref(), Some(WEAK_KDF), "not replaced");
+    // WEAK_KDF over; a danger toast up: refused, still pending.
+    state.update(cx, |s, _| {
+        s.toast = Some(Toast::danger("Edits were not saved."))
+    });
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx).as_deref(), Some("Edits were not saved."));
+    state.update(cx, |s, _| s.toast = None);
+    tick(&state, cx);
+    assert_eq!(
+        toast(&state, cx).as_deref(),
+        Some(SETTINGS_RESET),
+        "shown later"
+    );
+    state.update(cx, |s, _| s.toast = None);
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx), None, "once");
+    state.update(cx, |s, cx| {
+        s.lock(cx);
+        s.toast = None;
+        s.unlock(SecretString::new(PW.into()), cx);
+    });
+    cx.run_until_parked();
+    state.update(cx, |s, _| s.toast = None);
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx), None, "once per session");
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = create(other_dir.path()).path().to_owned();
+    open_and_unlock(&state, &other, cx);
+    state.update(cx, |s, _| s.toast = None);
+    tick(&state, cx);
+    assert_eq!(toast(&state, cx), None, "not per vault");
+
+    let control = new_state(cx);
+    open_and_unlock(&control, &path, cx);
+    control.update(cx, |s, _| s.toast = None);
+    tick(&control, cx);
+    assert_eq!(toast(&control, cx), None);
+}
+
 fn kdf_seen(state: &Entity<AppState>, cx: &mut TestAppContext) -> Option<KdfSeen> {
     state.read_with(cx, |s, _| {
         s.settings.kdf_seen.get(&s.vault_id?).map(|t| t.value)

@@ -26,7 +26,6 @@ use super::{
     AppState, Busy, FreshnessSeen, Mode, Navigation, Outcome, SyncStatus, TOAST_TTL, Toast,
     ToastPlace,
 };
-use crate::persist;
 use crate::text;
 
 /// Index of the Sync & Backup tab in the settings sheet.
@@ -297,8 +296,8 @@ impl AppState {
         } else {
             local::remove_owned(stale, id, Some(owner.tag))
         };
-        if changed && self.persist_recent {
-            persist::save_settings(&self.settings);
+        if changed {
+            self.write_settings();
         }
     }
 
@@ -420,9 +419,7 @@ impl AppState {
         let raised = base.raised_within(&file, now);
         if raised != current || !map.contains_key(&id) {
             local::put(map, id, owner, raised);
-            if self.persist_recent {
-                persist::save_settings(&self.settings);
-            }
+            self.write_settings();
         }
     }
 
@@ -575,6 +572,20 @@ impl AppState {
             && self.vault.as_ref().is_some_and(SyncedVault::is_dirty);
         if needs_save {
             self.schedule_autosave(cx);
+        }
+    }
+
+    /// Before the vault is dropped (close, switch) or the process ends (quit): the events
+    /// still queued, those of the lock's own save included, are handled for
+    /// `PasswordChangedElsewhere` only, so its requirement is recorded for this vault. The
+    /// rest would be dropped with the receiver anyway; their toasts mean nothing now.
+    pub(super) fn handle_queued_password_change(&mut self, cx: &mut Context<Self>) {
+        let adopted = self.sync_events.as_ref().is_some_and(|rx| {
+            rx.try_iter()
+                .any(|e| e == SyncEvent::PasswordChangedElsewhere)
+        });
+        if adopted {
+            self.handle_sync_event(SyncEvent::PasswordChangedElsewhere, cx);
         }
     }
 

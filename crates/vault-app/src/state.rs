@@ -748,6 +748,9 @@ pub struct AppState {
     /// ([`local_backups::BACKUPS`]) and the Unsaved folder of earlier builds; `None` when
     /// `persist_recent` is off (tests get a temporary one).
     local_dir: Option<PathBuf>,
+    /// Where settings.json is written ([`Self::write_settings`]): the support folder, or
+    /// `None` when `persist_recent` is off (a test may set a temporary one).
+    settings_dir: Option<PathBuf>,
     /// Tests: the folder behind `local_dir`, removed with the state.
     #[cfg(test)]
     _local_tmp: tempfile::TempDir,
@@ -770,6 +773,10 @@ pub struct AppState {
     /// A toast for the next unlock of this vault: the result of a key replacement that
     /// ended while the vault was locked (`rotation.rs`). Dropped with the vault.
     pending_unlock_toast: Option<Toast>,
+    /// settings.json could not be read at launch and was reset (scan 2026-12-04 C): the
+    /// rollback anchors and flags are gone, so the session says so once, unlocked, when no
+    /// other toast is up ([`SETTINGS_RESET`]). Cleared once shown.
+    settings_reset_notice: bool,
     /// The toast up is that held key-replacement result, released by the unlock now
     /// finishing: the unlock's own later toasts do not replace it (danger ones are
     /// appended, others dropped). Cleared at the end of that unlock and on lock.
@@ -892,6 +899,7 @@ impl AppState {
                 .then(persist::support_dir)
                 .flatten()
                 .or(test_local),
+            settings_dir: persist_recent.then(persist::support_dir).flatten(),
             #[cfg(test)]
             _local_tmp: local_tmp,
             persist_recent,
@@ -908,6 +916,7 @@ impl AppState {
             toast_dismiss: None,
             toast_held: false,
             pending_unlock_toast: None,
+            settings_reset_notice: false,
             protect_toast: false,
         }
     }
@@ -915,6 +924,24 @@ impl AppState {
     /// Starts with persisted settings (`main`); tests keep the defaults.
     pub fn with_settings(mut self, settings: Settings) -> Self {
         self.settings = settings;
+        self
+    }
+
+    /// Writes settings.json (not in tests, unless one set [`Self::settings_dir`]).
+    pub(crate) fn write_settings(&self) {
+        if let Some(dir) = &self.settings_dir {
+            persist::save_settings_to(dir, &self.settings);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_settings_dir_for_tests(&mut self, dir: PathBuf) {
+        self.settings_dir = Some(dir);
+    }
+
+    /// `reset`: settings.json was unreadable and reset (`persist::load_settings_checked`).
+    pub fn with_settings_reset(mut self, reset: bool) -> Self {
+        self.settings_reset_notice = reset;
         self
     }
 
@@ -936,9 +963,7 @@ impl AppState {
             if self.persist_recent && self.settings.show_in_dock != before.show_in_dock {
                 prefs::apply_dock_icon(self.settings.show_in_dock, cx);
             }
-            if self.persist_recent {
-                persist::save_settings(&self.settings);
-            }
+            self.write_settings();
             cx.notify();
         }
     }
@@ -1596,6 +1621,30 @@ impl AppState {
         self.sweep_plain_temps(cx);
         // Last in here, and protected from the unlock's later toasts.
         self.release_unlock_toast();
+        self.show_settings_reset_if_free(cx);
+    }
+
+    /// The settings-reset notice (scan 2026-12-04 C) once the vault is unlocked and the toast
+    /// slot is free: after the unlock's own toasts (WEAK_KDF, a format upgrade, a held
+    /// result, a danger toast) had their time, never in place of one. Pending until shown;
+    /// the tick retries.
+    fn show_settings_reset_if_free(&mut self, cx: &mut Context<Self>) {
+        if !self.settings_reset_notice
+            || self.locked
+            || self.screen != Screen::Main
+            || self.toast.is_some()
+            || self.protect_toast
+        {
+            return;
+        }
+        self.toast_at(SETTINGS_RESET, ToastPlace::Window, TOAST_TTL, cx);
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message == SETTINGS_RESET)
+        {
+            self.settings_reset_notice = false;
+        }
     }
 
     /// Shows the unlocked vault. Returns how many trashed items the sweep stripped (the
@@ -1703,6 +1752,9 @@ impl AppState {
         self.pending_unlock_toast = None;
         self.security.replacing = None;
         self.lock(cx);
+        // While `vault_id` and `local` still name this vault: its save may have adopted a
+        // password change (scan 2026-12-04 A).
+        self.handle_queued_password_change(cx);
         self.forget_icon_drops();
         if let Some(vault) = self.vault.as_mut() {
             vault.stop_watching();
@@ -1753,6 +1805,14 @@ impl AppState {
         cx.notify();
     }
 
+    /// The quit hook (every quit path): wait for background work, lock (saves pending
+    /// edits), then record a password change that save adopted, before the process ends.
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        self.wait_for_background();
+        self.lock(cx);
+        self.handle_queued_password_change(cx);
+    }
+
     /// Quit hook: block until in-flight background work (unlock, re-verify, restore) has
     /// returned, so its writes (re-verify saves the pending edits) reach the disk before
     /// the process exits. gpui gives async quit handlers only 200 ms, less than Argon2.
@@ -1796,6 +1856,7 @@ impl AppState {
             self.toast = None;
             cx.notify();
         }
+        self.show_settings_reset_if_free(cx);
         self.poll_sync(cx);
     }
 
@@ -1929,6 +1990,10 @@ pub fn test_backups_root(vault: &mut SyncedVault) {
 pub fn attachments_fake() -> Arc<attachments::fake::FakeStore> {
     attachments::fake::FakeStore::new()
 }
+
+/// The first unlock after an unreadable settings.json was reset (scan 2026-12-04 C).
+pub const SETTINGS_RESET: &str = "This Mac's saved settings could not be read and were reset. \
+    Touch ID and the check for an older vault file start fresh.";
 
 /// Toast after an unlock of a vault whose Argon2 costs are under the recommended floor
 /// (security review 2026-11-26 L-20; `KdfParams::below_recommended`). It names

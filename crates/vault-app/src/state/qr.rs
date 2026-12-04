@@ -80,31 +80,79 @@ pub fn is_png_or_jpeg(head: &[u8]) -> bool {
     head.starts_with(b"\x89PNG\r\n\x1a\n") || head.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
-/// Reads the first bytes of the regular file at `path` and checks them with
-/// [`is_png_or_jpeg`]. `Ok(false)` for a non-image or a non-regular file. A symlink is
-/// not followed and counts as non-regular, like the icon picker's regular-file check
-/// (`symlink_metadata`); the descriptor actually opened is checked again (fstat), so a
-/// path swapped to a directory or device meanwhile is not read.
-fn has_image_magic(path: &Path) -> std::io::Result<bool> {
-    use std::io::Read as _;
-    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
-        return Ok(false);
-    }
-    let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Ok(false);
-    }
-    let mut head = Vec::with_capacity(8);
-    file.take(8).read_to_end(&mut head)?;
-    Ok(is_png_or_jpeg(&head))
+/// Largest image the scan hands to the decoder, in pixels (scan 2026-12-04 B): a full-screen
+/// shot of a 6K display (6016 × 3384) fits. Each side is also capped at
+/// [`crate::icon_image::MAX_SIDE`], the icon picker's limit. vault-macos refuses above 50 Mpx.
+pub const MAX_SCAN_PIXELS: u64 = 24_000_000;
+
+/// What the scan makes of the chosen file before the decoder sees it.
+#[derive(Debug, PartialEq, Eq)]
+enum ImageCheck {
+    /// PNG or JPEG within the caps: decode it.
+    Decode,
+    /// Not PNG or JPEG, or not a regular file: "No TOTP QR code found".
+    NotImage,
+    /// Over [`MAX_SCAN_PIXELS`] or a side over `MAX_SIDE`, or a header that does not
+    /// parse: "Could not read the image".
+    Refused,
 }
 
-/// [`QrScanner::scan_file`] behind the magic-byte check: a file that is not PNG or JPEG
-/// gives no payloads ("No TOTP QR code found") without the scanner seeing it.
+/// Checks the regular file at `path`: the first bytes with [`is_png_or_jpeg`], then the
+/// size from its header against the caps. A symlink is not followed and counts as
+/// non-regular, like the icon picker's regular-file check (`symlink_metadata`); the
+/// descriptor actually opened is checked again (fstat) and is the one whose header is
+/// read, so a path swapped to a directory or device meanwhile is not read.
+fn check_image(path: &Path) -> std::io::Result<ImageCheck> {
+    use std::io::{Read as _, Seek as _};
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Ok(ImageCheck::NotImage);
+    }
+    let mut file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Ok(ImageCheck::NotImage);
+    }
+    let mut head = Vec::with_capacity(8);
+    (&mut file).take(8).read_to_end(&mut head)?;
+    if !is_png_or_jpeg(&head) {
+        return Ok(ImageCheck::NotImage);
+    }
+    file.rewind()?;
+    Ok(if within_scan_caps(file) {
+        ImageCheck::Decode
+    } else {
+        ImageCheck::Refused
+    })
+}
+
+/// Width and height from the header only (allocation bounded like the icon picker's
+/// header read), within `MAX_SIDE` per side and [`MAX_SCAN_PIXELS`] in all.
+fn within_scan_caps(file: std::fs::File) -> bool {
+    use crate::icon_image::{HEADER_ALLOC, MAX_SIDE};
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(HEADER_ALLOC);
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file));
+    reader.limits(limits);
+    let dims = reader
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    dims.is_some_and(|(w, h)| {
+        w > 0
+            && h > 0
+            && w <= MAX_SIDE
+            && h <= MAX_SIDE
+            && u64::from(w) * u64::from(h) <= MAX_SCAN_PIXELS
+    })
+}
+
+/// [`QrScanner::scan_file`] behind [`check_image`]: a file that is not PNG or JPEG gives no
+/// payloads ("No TOTP QR code found") and one over the caps an error ("Could not read the
+/// image"), without the scanner seeing either.
 fn scan_checked(scanner: &dyn QrScanner, path: &Path) -> Result<Vec<SecretString>, MacError> {
-    match has_image_magic(path) {
-        Ok(true) => scanner.scan_file(path),
-        Ok(false) => Ok(Vec::new()),
+    match check_image(path) {
+        Ok(ImageCheck::Decode) => scanner.scan_file(path),
+        Ok(ImageCheck::NotImage) => Ok(Vec::new()),
+        Ok(ImageCheck::Refused) => Err(MacError::Other("image too large or unreadable".into())),
         Err(e) => Err(MacError::Other(format!("could not read image: {e}"))),
     }
 }
@@ -367,11 +415,15 @@ mod tests {
         (state, key)
     }
 
-    /// A file in `dir` that starts with the PNG signature (the fake scanner decodes it).
-    fn png(dir: &Path) -> PathBuf {
-        let path = dir.join("qr.png");
-        std::fs::write(&path, b"\x89PNG\r\n\x1a\nnot really an image").unwrap();
+    /// A PNG header of `w × h` with no pixels, in `dir` (the fake scanner decodes it).
+    fn png_sized(dir: &Path, w: u32, h: u32) -> PathBuf {
+        let path = dir.join(format!("qr-{w}x{h}.png"));
+        std::fs::write(&path, crate::icon_image::test_images::png_header_only(w, h)).unwrap();
         path
+    }
+
+    fn png(dir: &Path) -> PathBuf {
+        png_sized(dir, 200, 200)
     }
 
     fn field_value(state: &Entity<AppState>, cx: &mut TestAppContext) -> String {
@@ -439,7 +491,7 @@ mod tests {
         }
 
         let jpeg = dir.path().join("qr.jpg");
-        std::fs::write(&jpeg, [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10]).unwrap();
+        std::fs::write(&jpeg, crate::icon_image::test_images::jpeg(8, 8)).unwrap();
         for path in [jpeg, png(dir.path())] {
             let fake = FakeScanner::returning(Ok(Vec::new()));
             state.update(cx, |st, cx| {
@@ -719,13 +771,18 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(1));
         state.read_with(cx, |st, _| assert!(!st.qr_scanning, "button usable again"));
         assert_eq!(toast(&state, cx), "No TOTP QR code found in the image");
-        // The abandoned decode still runs: a second scan is refused, not queued.
-        state.update(cx, |st, cx| {
-            st.toast = None;
-            st.scan_totp_qr_image(key, png(dir.path()), cx);
-            assert!(!st.qr_scanning);
-        });
-        assert_eq!(toast(&state, cx), STILL_SCANNING);
+        // The abandoned decode still runs: a second scan is refused, not queued, however
+        // often it is asked for (scan 2026-12-04 B: no decode piles up behind it).
+        for _ in 0..5 {
+            state.update(cx, |st, cx| {
+                st.toast = None;
+                st.scan_totp_qr_image(key, png(dir.path()), cx);
+                assert!(!st.qr_scanning);
+            });
+            cx.run_until_parked();
+            assert_eq!(toast(&state, cx), STILL_SCANNING);
+            assert!(fake.last_file.lock().unwrap().is_none(), "no second decode");
+        }
         // Its late result is discarded.
         release.send(()).unwrap();
         cx.run_until_parked();
@@ -738,6 +795,57 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(field_value(&state, cx), VALID);
+    }
+
+    /// Scan 2026-12-04 B: an image over the pixel cap (or a side over 8192 px, the icon
+    /// picker's cap) never reaches the decoder: "Could not read the image" at once, the
+    /// button usable, the next scan decodes. At the cap (a 6K full-screen shot) it does.
+    #[gpui::test]
+    fn oversized_images_never_reach_the_decoder(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, key) = editing(dir.path(), cx);
+        let jpeg_big = dir.path().join("big.jpg");
+        std::fs::write(&jpeg_big, jpeg_header_only(7000, 7000)).unwrap();
+        for path in [
+            png_sized(dir.path(), 7000, 7000),
+            png_sized(dir.path(), 6000, 4001),
+            png_sized(dir.path(), 8193, 10),
+            png_sized(dir.path(), 10, 100_000),
+            jpeg_big,
+        ] {
+            let fake = FakeScanner::returning(Ok(vec![s(VALID)]));
+            state.update(cx, |st, cx| {
+                st.set_qr_scanner(fake.clone());
+                st.scan_totp_qr_image(key, path.clone(), cx);
+            });
+            cx.run_until_parked();
+            assert!(fake.last_file.lock().unwrap().is_none(), "{path:?}");
+            assert_eq!(toast(&state, cx), "Could not read the image", "{path:?}");
+            assert_eq!(field_value(&state, cx), "");
+            state.read_with(cx, |st, _| assert!(!st.qr_scanning));
+        }
+        let fake = FakeScanner::returning(Ok(vec![s(VALID)]));
+        let path = png_sized(dir.path(), 6000, 4000);
+        state.update(cx, |st, cx| {
+            st.set_qr_scanner(fake.clone());
+            st.scan_totp_qr_image(key, path.clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(fake.last_file.lock().unwrap().as_deref(), Some(&*path));
+        assert_eq!(field_value(&state, cx), VALID);
+    }
+
+    /// A baseline JPEG with only SOI and an SOF0 of `w × h` (3 components), then EOI.
+    fn jpeg_header_only(w: u16, h: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        out.extend_from_slice(&h.to_be_bytes());
+        out.extend_from_slice(&w.to_be_bytes());
+        out.push(3);
+        for id in 1..=3 {
+            out.extend_from_slice(&[id, 0x11, 0]);
+        }
+        out.extend_from_slice(&[0xFF, 0xD9]);
+        out
     }
 
     /// L-35: a lock or a vault switch resets the scanning flag at once, before the decode

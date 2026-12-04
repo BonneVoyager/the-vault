@@ -256,9 +256,7 @@ impl AppState {
     }
 
     pub(super) fn save_policy(&self) {
-        if self.persist_recent {
-            crate::persist::save_settings(&self.settings);
-        }
+        self.write_settings();
     }
 
     /// Re-reads availability and enrollment for the current vault. Cheap: no prompt.
@@ -1669,6 +1667,108 @@ mod tests {
         // The enclave slot still opens the vault (same key): Touch ID works again.
         lock(&state, cx);
         state.read_with(cx, |s, _| assert_eq!(s.touch_policy(), Ok(())));
+    }
+
+    /// An edit the autosave has not written yet, so the next lock saves (and pre-merges).
+    fn dirty_edit(state: &Entity<AppState>, cx: &mut TestAppContext) {
+        state.update(cx, |s, _| {
+            let id = s.unlocked_vault().unwrap().items().next().unwrap().id;
+            s.vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| {
+                    v.update(id, crate::text::now_millis(), |it| {
+                        it.title = "Edited".into()
+                    })
+                })
+                .unwrap()
+                .unwrap();
+        });
+    }
+
+    /// The entry recorded for `id`, with the tag it carries.
+    fn mark_of(state: &Entity<AppState>, id: Uuid, cx: &mut TestAppContext) -> Option<LocalTag> {
+        state.read_with(cx, |s, _| {
+            s.settings.password_changed.get(&id).map(|m| m.tag.unwrap())
+        })
+    }
+
+    /// Scan 2026-12-04 A: the quit's save pre-merges the other Mac's password change. The
+    /// event it queues is handled before the process ends: recorded for this vault, and a
+    /// relaunch asks for the password, no Touch ID.
+    #[gpui::test]
+    fn password_change_adopted_by_the_quit_save_is_recorded(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, path) = setup(dir.path(), cx);
+        enable(&state, cx);
+        dirty_edit(&state, cx);
+        other_mac_changes_password(&path);
+        let (id, tag) = state.read_with(cx, |s, _| (s.vault_id.unwrap(), s.local_tag()));
+        // The state writes settings.json here, as the app does to its support folder.
+        let support = tempfile::tempdir().unwrap();
+        let dir = support.path().to_owned();
+        state.update(cx, |s, _| s.set_settings_dir_for_tests(dir));
+        state.update(cx, |s, cx| s.quit(cx));
+        assert_eq!(mark_of(&state, id, cx), tag, "recorded, this file's tag");
+        // Only what quit wrote: a new state over the same folder.
+        let on_disk = crate::persist::load_settings_from(support.path());
+        assert_eq!(
+            on_disk.password_changed.get(&id).and_then(|m| m.tag),
+            tag,
+            "written by quit"
+        );
+        let again = relaunch(
+            crate::persist::load_settings_from(support.path()),
+            &bio,
+            &path,
+            cx,
+        );
+        again.update(cx, |s, cx| {
+            assert!(s.unlock_notice().is_some(), "notice after relaunch");
+            assert!(s.touch_policy().is_err(), "no Touch ID after relaunch");
+            s.auto_touch_unlock(false, cx);
+            s.touch_unlock(cx);
+            assert!(s.busy.is_none(), "no Touch ID prompt");
+        });
+        assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unlock(..))));
+        password_unlock(&again, PW2, cx);
+        again.read_with(cx, |s, _| assert!(!s.locked, "the new password opens it"));
+    }
+
+    /// Scan 2026-12-04 A: the same adoption inside the save of a vault switch is recorded
+    /// for the vault being closed (its id and tag), not the one opened next.
+    #[gpui::test]
+    fn password_change_adopted_by_a_vault_switch_is_recorded_for_the_closed_vault(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, path) = setup(dir.path(), cx);
+        enable(&state, cx);
+        dirty_edit(&state, cx);
+        other_mac_changes_password(&path);
+        let (a, a_tag) = state.read_with(cx, |s, _| (s.vault_id.unwrap(), s.local_tag()));
+        let other_dir = tempfile::tempdir().unwrap();
+        let other_path = make_vault(other_dir.path());
+        state.update(cx, |s, cx| s.open_vault(other_path.clone(), cx));
+        cx.run_until_parked();
+        password_unlock(&state, PW, cx);
+        let (b, b_tag) = state.read_with(cx, |s, _| (s.vault_id.unwrap(), s.local_tag()));
+        assert_ne!(a, b);
+        assert_eq!(mark_of(&state, a, cx), a_tag, "the closed vault's entry");
+        assert_ne!(a_tag, b_tag);
+        assert_eq!(
+            mark_of(&state, b, cx),
+            None,
+            "the other vault is unaffected"
+        );
+        state.read_with(cx, |s, _| assert!(s.unlock_notice().is_none() && !s.locked));
+        // Back to the first vault: the requirement holds (and after a relaunch too).
+        let settings = state.read_with(cx, |s, _| s.settings.clone());
+        let again = relaunch(settings, &bio, &path, cx);
+        again.read_with(cx, |s, _| {
+            assert!(s.unlock_notice().is_some());
+            assert!(s.touch_policy().is_err());
+        });
     }
 
     /// While a task holds the vault the event waits in the queue; the lock comes as soon as

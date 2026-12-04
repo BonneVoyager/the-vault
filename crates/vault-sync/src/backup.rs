@@ -205,8 +205,52 @@ pub(crate) fn parse_stamp(s: &str) -> Option<SystemTime> {
 // Names and paths
 
 const UNSAVED_TAG: &str = "-unsaved";
+/// Highest same-second `-N` suffix [`write_snapshot`] tries.
+const MAX_SEQ: u32 = 1000;
+/// Length of the longest `-N` suffix, `-1000`.
+const MAX_SEQ_LEN: usize = 5;
+/// Longest file name, in bytes, any volume the backups may live on accepts (APFS measured
+/// 2026-12-04: 255 UTF-16 units, which a 255-byte UTF-8 name never exceeds).
+pub(crate) const NAME_MAX: usize = 255;
+/// Longest name part of a backup file name, in bytes: room for the longest tail
+/// (`-<stamp>-unsaved-1000.vault.bin`, 44 bytes) and the hidden temp name the atomic writer
+/// uses meanwhile (`.<file name>.tmp-<8 hex>`, 14 more): 197.
+const MAX_NAME_PART: usize = NAME_MAX
+    - crate::atomic::TMP_NAME_OVERHEAD
+    - (1 + STAMP_LEN + UNSAVED_TAG.len() + MAX_SEQ_LEN + SNAPSHOT_EXT.len());
+/// Name part used when the package name leaves nothing (only possible when the cut removes a
+/// single combining sequence longer than [`MAX_NAME_PART`]).
+const FALLBACK_NAME: &str = "vault";
+
+/// The package name as used in backup file names: at most [`MAX_NAME_PART`] bytes, cut on a
+/// character boundary and never inside a combining sequence (a base character goes with its
+/// marks), [`FALLBACK_NAME`] if nothing is left. Listing reads names from the end, so a cut
+/// name lists, restores and prunes like any other; it need not be unique (the folder is keyed
+/// by vault id).
+fn name_part(name: &str) -> &str {
+    if name.len() <= MAX_NAME_PART {
+        return if name.is_empty() { FALLBACK_NAME } else { name };
+    }
+    let mut end = MAX_NAME_PART;
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    while name[end..]
+        .chars()
+        .next()
+        .is_some_and(unicode_normalization::char::is_combining_mark)
+    {
+        end = name[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+    if end == 0 {
+        FALLBACK_NAME
+    } else {
+        &name[..end]
+    }
+}
 
 fn snapshot_file_name(name: &str, stamp: &str, kind: BackupKind, seq: u32) -> String {
+    let name = name_part(name);
     let tag = if kind == BackupKind::Unsaved {
         UNSAVED_TAG
     } else {
@@ -855,7 +899,7 @@ pub(crate) fn write_snapshot(
     crate::synced::check_vault_size(bytes)?;
     ensure_backups_dir(dir)?;
     let stamp = format_stamp(now);
-    for seq in 1..=1000 {
+    for seq in 1..=MAX_SEQ {
         let path = dir.join(snapshot_file_name(name, &stamp, kind, seq));
         match write_atomic_stat(&path, bytes, Mode::NoReplace) {
             Ok(written) => {
@@ -1130,6 +1174,56 @@ mod tests {
         ] {
             assert_eq!(parse_backup_name(bad), None, "{bad}");
         }
+    }
+
+    /// External scan 2026-12-04: the longest backup name (Unsaved, `-1000`) and its temp name
+    /// fit in [`NAME_MAX`] bytes for any package name, and still parse.
+    #[test]
+    fn long_names_are_cut_to_fit() {
+        assert_eq!(MAX_NAME_PART, 197);
+        assert_eq!(format!("-{MAX_SEQ}").len(), MAX_SEQ_LEN);
+        let t = at(1_793_196_191);
+        let stamp = "2026-10-28T14-03-11Z";
+        let combining = format!("{}e\u{301}\u{302}{}", "a".repeat(195), "b".repeat(60));
+        let lone = format!("e{}", "\u{301}".repeat(200));
+        for name in [
+            "p".repeat(196),
+            "p".repeat(197),
+            "p".repeat(198),
+            "p".repeat(249),
+            "日".repeat(249),
+            "\u{1F600}".repeat(124),
+            combining.clone(),
+            lone.clone(),
+            ".".repeat(249),
+            String::new(),
+        ] {
+            let part = name_part(&name);
+            assert!(part.len() <= MAX_NAME_PART && !part.is_empty(), "{name}");
+            for kind in [BackupKind::Snapshot, BackupKind::Unsaved] {
+                for seq in [1, 2, MAX_SEQ] {
+                    let f = snapshot_file_name(&name, stamp, kind, seq);
+                    assert!(
+                        f.len() + crate::atomic::TMP_NAME_OVERHEAD <= NAME_MAX,
+                        "{f}"
+                    );
+                    assert_eq!(parse_backup_name(&f), Some((t, seq, kind)), "{f}");
+                }
+            }
+        }
+        let max = snapshot_file_name(&"p".repeat(300), stamp, BackupKind::Unsaved, MAX_SEQ);
+        assert_eq!(max.len() + crate::atomic::TMP_NAME_OVERHEAD, NAME_MAX);
+        // Short names are untouched; cuts land on character boundaries and keep a base
+        // character with its marks.
+        assert_eq!(name_part(&"p".repeat(197)), "p".repeat(197));
+        assert_eq!(name_part(&"p".repeat(198)), "p".repeat(197));
+        assert_eq!(name_part(&"日".repeat(249)), "日".repeat(65));
+        assert_eq!(name_part(&"\u{1F600}".repeat(124)), "\u{1F600}".repeat(49));
+        assert_eq!(name_part(&combining), "a".repeat(195));
+        assert_eq!(name_part(&lone), FALLBACK_NAME);
+        assert_eq!(name_part(""), FALLBACK_NAME);
+        assert_eq!(name_part(&".".repeat(249)), ".".repeat(197));
+        assert_eq!(name_part("."), ".");
     }
 
     /// Owner decision 2026-12-01: once an hour, nothing else.

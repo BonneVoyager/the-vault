@@ -118,10 +118,7 @@ fn register_actions(state: &Entity<AppState>, cx: &mut App) {
     // Covers every quit path (⌘Q, Dock, logout): save pending edits and drop the keys.
     let s = state.clone();
     cx.on_app_quit(move |cx| {
-        s.update(cx, |s, cx| {
-            s.wait_for_background();
-            s.lock(cx);
-        });
+        s.update(cx, |s, cx| s.quit(cx));
         async {}
     })
     .detach();
@@ -139,7 +136,7 @@ fn main() {
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
         actions::bind_keys(cx);
-        let settings = persist::load_settings();
+        let (settings, settings_reset) = persist::load_settings();
         // Read while gpui runs this closure inside applicationDidFinishLaunching, the
         // only time the current Apple Event is the launch event (04 §5d).
         let background = status_item::start_in_background(
@@ -154,6 +151,7 @@ fn main() {
         let state = cx.new(|_| {
             AppState::new(vault_macos::device_id(), persist::load_recent(), true)
                 .with_settings(settings)
+                .with_settings_reset(settings_reset)
         });
         cx.set_global(RunningVault(state.clone()));
         register_actions(&state, cx);

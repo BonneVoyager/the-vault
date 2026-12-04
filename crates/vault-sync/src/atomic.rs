@@ -19,6 +19,10 @@ pub(crate) fn parent_dir(path: &Path) -> &Path {
     }
 }
 
+/// Bytes [`tmp_path`] adds to a file name: `.` and `.tmp-<8 hex>`. Names written atomically
+/// must leave this much room under the 255-byte limit (`backup::NAME_MAX`).
+pub(crate) const TMP_NAME_OVERHEAD: usize = 1 + ".tmp-".len() + 8;
+
 /// `<dir>/.<file name>.tmp-<8 hex>`, e.g. `<name>.vault/.vault.bin.tmp-<8 hex>` (03 §1).
 fn tmp_path(path: &Path) -> PathBuf {
     let name = path

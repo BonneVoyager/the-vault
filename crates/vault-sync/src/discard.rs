@@ -139,12 +139,7 @@ fn discard_at(dir: BorrowedFd<'_>, name: &OsStr, merged: &[u8; 32]) -> io::Resul
         Err(e) if e == Errno::NOENT => return Ok(Discarded::Gone),
         Err(e) => return Err(e.into()),
     }
-    // Hidden (the watcher ignores dot names), random, and created without replacing.
-    let private = format!(
-        ".{}{PRIVATE_TAG}{:016x}",
-        name.to_string_lossy(),
-        rand::rngs::OsRng.next_u64()
-    );
+    let private = private_name(name, rand::rngs::OsRng.next_u64());
     match rename_to_private(dir, name, OsStr::new(&private)) {
         Ok(()) => {}
         Err(e) if e == Errno::NOENT => return Ok(Discarded::Gone),
@@ -174,6 +169,28 @@ fn discard_at(dir: BorrowedFd<'_>, name: &OsStr, merged: &[u8; 32]) -> io::Resul
 const PRIVATE_TAG: &str = ".merged-";
 /// Hex digits of the random part of a private name.
 const PRIVATE_HEX: usize = 16;
+
+/// Stands in for an original name too long to fit in a private name: a Dropbox pattern, so
+/// [`recover_leftovers`] still puts such a leftover back as a provider copy (under this name,
+/// or the next free `vault N.bin`).
+const LONG_NAME_STAND_IN: &str = "vault (conflicted copy).bin";
+
+/// `.<name>.merged-<16 hex>`: hidden (the watcher ignores dot names), random, in the same
+/// directory. A name that would push it past [`backup::NAME_MAX`] bytes (a provider's
+/// conflicted-copy name can be up to that long itself) is replaced by
+/// [`LONG_NAME_STAND_IN`]; the rename back after a failed check still uses the real name.
+///
+/// [`backup::NAME_MAX`]: crate::backup::NAME_MAX
+fn private_name(name: &OsStr, random: u64) -> String {
+    let name = name.to_string_lossy();
+    let fixed = 1 + PRIVATE_TAG.len() + PRIVATE_HEX;
+    let original = if name.len() + fixed <= crate::backup::NAME_MAX {
+        &*name
+    } else {
+        LONG_NAME_STAND_IN
+    };
+    format!(".{original}{PRIVATE_TAG}{random:016x}")
+}
 
 /// The original name inside a private name `.<original>.merged-<16 lowercase hex>`, matched
 /// strictly; `None` for anything else.
@@ -459,6 +476,7 @@ fn after_vault_bin_hook() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::watch::{ConflictKind, classify_inner};
     use vault_core::Uuid;
     use vault_core::attachment::blob_file_name;
 
@@ -538,6 +556,56 @@ mod tests {
         ] {
             assert_eq!(private_original(bad), None, "{bad}");
         }
+    }
+
+    /// A conflicted-copy name too long to carry into a private name (external scan
+    /// 2026-12-04): the private name uses a stand-in, the copy is still deleted, a changed one
+    /// goes back under its real name, and a stranded one is recovered as a provider copy.
+    #[test]
+    fn long_copy_names_get_a_private_name_that_fits() {
+        let fixed = 1 + PRIVATE_TAG.len() + PRIVATE_HEX;
+        let at_limit = format!("vault ({} conflicted copy).bin", "m".repeat(255 - 28));
+        assert_eq!(at_limit.len(), 255);
+        for (name, kept) in [
+            ("vault 2.bin".to_owned(), true),
+            (
+                format!("vault ({}).bin", "m".repeat(255 - fixed - 12)),
+                true,
+            ),
+            (
+                format!("vault ({}).bin", "m".repeat(255 - fixed - 11)),
+                false,
+            ),
+            (at_limit.clone(), false),
+        ] {
+            let private = private_name(OsStr::new(&name), u64::MAX);
+            assert!(private.len() <= crate::backup::NAME_MAX, "{name}");
+            let original = private_original(&private).unwrap();
+            assert_eq!(original == name, kept, "{name}");
+            if !kept {
+                assert_eq!(original, LONG_NAME_STAND_IN);
+                assert_eq!(classify_inner(original), Some(ConflictKind::Dropbox));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join(&at_limit);
+        fs::write(&copy, b"merged").unwrap();
+        let merged = hash_of(&copy);
+        assert_eq!(discard_file(&copy, &merged).unwrap(), Discarded::Gone);
+        assert!(names(dir.path()).is_empty());
+        fs::write(&copy, b"newer").unwrap();
+        assert_eq!(discard_file(&copy, &merged).unwrap(), Discarded::Replaced);
+        assert_eq!(names(dir.path()), std::slice::from_ref(&at_limit));
+
+        // A leftover under the stand-in (a crash between rename and check) comes back as a
+        // provider copy.
+        let pkg = dir.path().join("test.vault");
+        fs::create_dir(&pkg).unwrap();
+        fs::write(pkg.join(private_name(OsStr::new(&at_limit), 7)), b"x").unwrap();
+        let r = recover_leftovers(&pkg);
+        assert!(r.failed.is_empty(), "{:?}", r.failed);
+        assert_eq!(r.restored, [pkg.join(LONG_NAME_STAND_IN)]);
     }
 
     /// Leftovers of ours go back (never replacing) where the candidate scan finds them as

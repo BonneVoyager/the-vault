@@ -15,6 +15,18 @@
 //! `SecretString`. Payloads are never logged or `Debug`-printed. Our file and
 //! gray buffers are wrapped in `Zeroizing`.
 //!
+//! Open limitation (security review 2026-11-28 L-35): the decode is NOT time-bounded.
+//! `PreparedImage::detect_grids` does capstone search, grouping (one full image copy per
+//! candidate group of three finder patterns) and alignment search in one call, with no
+//! public hook to count or stop the work (`capstones_from_image`, `ImageBuffer` and the
+//! grouping are crate-private). Measured on an M1 Pro, release: a grid of 2025 fake
+//! finder patterns in 637 x 637 px takes 32 s; vertical 1-3 px stripes that thrash rqrr's
+//! 251-entry region cache take 55 s at 2048 x 2048 px with no finder pattern at all, and
+//! grow with the cube of the side. Downscaling or a capstone count cannot bound both.
+//! The size caps below only keep the worst case finite; a hard bound needs a work budget
+//! inside rqrr (a fork) or a killable helper process. The `#[ignore]`d `hostile_*` tests
+//! in `tests/qr.rs` reproduce it.
+//!
 //! Accepted limitation, pending an owner decision on the `rqrr-zeroize` fork:
 //! these copies of image or payload data are NOT wiped on drop:
 //! - the `NSData` copy of the file bytes and the decoded bitmap held by
@@ -30,8 +42,14 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::MacError;
 
-/// Largest image accepted by [`scan_qr_from_image_file`], in pixels.
-pub const MAX_IMAGE_PIXELS: usize = 50_000_000;
+/// Largest image decoded by [`scan_qr_from_image_file`] and [`decode_qr_from_gray`], in
+/// pixels. Same limit as the app's own pre-check (vault-app `MAX_SCAN_PIXELS`): a full
+/// screenshot of a 6K display (6016 x 3384) fits.
+pub const MAX_IMAGE_PIXELS: usize = 24_000_000;
+
+/// Longest side, in pixels, decoded by [`scan_qr_from_image_file`] and
+/// [`decode_qr_from_gray`]. Same limit as the app's (vault-app `icon_image::MAX_SIDE`).
+pub const MAX_IMAGE_SIDE: usize = 8192;
 
 /// Largest image file accepted by [`scan_qr_from_image_file`], in bytes.
 pub const MAX_IMAGE_FILE_BYTES: u64 = 100 * 1024 * 1024;
@@ -48,8 +66,14 @@ pub const MAX_IMAGE_FILE_BYTES: u64 = 100 * 1024 * 1024;
 /// Errors with `MacError::Other("could not read image: ...")` when the file
 /// cannot be read, is not a regular file, is larger than
 /// [`MAX_IMAGE_FILE_BYTES`], has the PNG or JPEG magic but does not decode, or
-/// has more than [`MAX_IMAGE_PIXELS`] pixels. Off macOS this always returns
-/// `MacError::NotAvailable`.
+/// has more than [`MAX_IMAGE_PIXELS`] pixels or a side over [`MAX_IMAGE_SIDE`]. Both the
+/// header size and the size of the bitmap that is actually drawn and decoded are checked.
+/// Off macOS this always returns `MacError::NotAvailable`.
+///
+/// Not time-bounded (security review L-35, open): `rqrr` 0.11 does all its work inside
+/// one call that cannot be interrupted, and crafted images within the caps keep it busy
+/// for minutes to hours. Callers must run this off the UI thread and must not wait on it
+/// without a deadline.
 pub fn scan_qr_from_image_file(path: &Path) -> Result<Vec<SecretString>, MacError> {
     imp::scan_file(path)
 }
@@ -91,8 +115,11 @@ pub fn test_image_decoder_calls() -> u64 {
 /// Decode every QR code in an 8-bit grayscale image (0 = black, 255 = white).
 ///
 /// `pixels` is row-major, top row first, with `width * height` bytes and no
-/// row padding. If the slice length does not match, the result is empty.
+/// row padding. If the slice length does not match, or the image is over
+/// [`MAX_IMAGE_PIXELS`] or has a side over [`MAX_IMAGE_SIDE`], the result is empty.
 /// Payloads are deduplicated and ordered top-to-bottom then left-to-right.
+///
+/// Not time-bounded; see [`scan_qr_from_image_file`].
 pub fn decode_qr_from_gray(width: usize, height: usize, pixels: &[u8]) -> Vec<SecretString> {
     let mut out = Vec::new();
     decode_into(width, height, pixels, &mut out);
@@ -114,9 +141,22 @@ fn no_code_on_panic<T>(decode: impl FnOnce() -> Vec<T>) -> Vec<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).unwrap_or_default()
 }
 
+/// Whether a `w` x `h` image is non-empty and within [`MAX_IMAGE_SIDE`] and
+/// [`MAX_IMAGE_PIXELS`].
+fn within_caps(w: usize, h: usize) -> bool {
+    w > 0
+        && h > 0
+        && w <= MAX_IMAGE_SIDE
+        && h <= MAX_IMAGE_SIDE
+        && w.checked_mul(h).is_some_and(|n| n <= MAX_IMAGE_PIXELS)
+}
+
 /// Decode `pixels` and append payloads not already in `out`.
+///
+/// The size caps are checked here too, on the dimensions of the buffer that is decoded,
+/// so they hold for every caller whatever an image header claimed.
 fn decode_into(width: usize, height: usize, pixels: &[u8], out: &mut Vec<SecretString>) {
-    if width == 0 || height == 0 || width.checked_mul(height) != Some(pixels.len()) {
+    if !within_caps(width, height) || width.checked_mul(height) != Some(pixels.len()) {
         return;
     }
     let mut found: Vec<((i32, i32), SecretString)> = no_code_on_panic(|| {
@@ -180,6 +220,22 @@ mod tests {
     }
 
     #[test]
+    fn decode_refuses_buffers_over_the_caps() {
+        assert!(within_caps(1, 1));
+        assert!(within_caps(
+            MAX_IMAGE_SIDE,
+            MAX_IMAGE_PIXELS / MAX_IMAGE_SIDE
+        ));
+        assert!(!within_caps(MAX_IMAGE_SIDE + 1, 1));
+        assert!(!within_caps(1, MAX_IMAGE_SIDE + 1));
+        assert!(!within_caps(6000, 4001));
+        assert!(!within_caps(0, 1));
+        // A side over the cap is refused before rqrr sees the (all-white) buffer.
+        let wide = vec![255u8; MAX_IMAGE_SIDE + 1];
+        assert!(decode_qr_from_gray(MAX_IMAGE_SIDE + 1, 1, &wide).is_empty());
+    }
+
+    #[test]
     fn non_panicking_decode_passes_through() {
         let found = no_code_on_panic(|| vec![1, 2]);
         assert_eq!(found, vec![1, 2]);
@@ -202,7 +258,7 @@ mod imp {
     use secrecy::SecretString;
     use zeroize::Zeroizing;
 
-    use super::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS};
+    use super::{MAX_IMAGE_FILE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE};
     use crate::MacError;
 
     #[cfg(feature = "test-support")]
@@ -220,14 +276,17 @@ mod imp {
         MacError::Other(format!("could not read image: {reason}"))
     }
 
-    /// Refuse empty images and images over [`MAX_IMAGE_PIXELS`].
+    /// Refuse empty images and images over [`MAX_IMAGE_PIXELS`] or [`MAX_IMAGE_SIDE`].
     fn check_dimensions(w: usize, h: usize) -> Result<(), MacError> {
-        match w.checked_mul(h) {
-            Some(0) => Err(read_error("image is empty")),
-            Some(n) if n <= MAX_IMAGE_PIXELS => Ok(()),
-            _ => Err(read_error(format_args!(
-                "image is too large ({w}x{h} pixels, limit {MAX_IMAGE_PIXELS})"
-            ))),
+        if w == 0 || h == 0 {
+            Err(read_error("image is empty"))
+        } else if super::within_caps(w, h) {
+            Ok(())
+        } else {
+            Err(read_error(format_args!(
+                "image is too large ({w}x{h} pixels, limit {MAX_IMAGE_PIXELS} pixels and \
+                 {MAX_IMAGE_SIDE} per side)"
+            )))
         }
     }
 
@@ -298,10 +357,14 @@ mod imp {
         let image = rep
             .CGImage()
             .ok_or_else(|| read_error("image has no bitmap data"))?;
-        // The CGImage size is what gray_pixels allocates for; check it too.
+        // The CGImage size is what gray_pixels allocates and draws into, so it is the size
+        // of the decoded bitmap whatever the header said; check it too (EXIF orientation,
+        // for one, can make it differ from pixelsWide/High). decode_into checks the gray
+        // buffer it is handed once more.
         check_dimensions(CGImage::width(Some(&image)), CGImage::height(Some(&image)))?;
         let (w, h, gray) =
             gray_pixels(&image).ok_or_else(|| read_error("could not convert to grayscale"))?;
+        check_dimensions(w, h)?;
         let mut out = Vec::new();
         super::decode_into(w, h, &gray, &mut out);
         Ok(out)
@@ -399,10 +462,20 @@ mod imp {
 
         #[test]
         fn check_dimensions_bounds() {
-            let max = super::MAX_IMAGE_PIXELS;
-            assert!(super::check_dimensions(max, 1).is_ok());
+            let (max, side) = (super::MAX_IMAGE_PIXELS, super::MAX_IMAGE_SIDE);
             assert!(super::check_dimensions(1, 1).is_ok());
-            for (w, h) in [(0, 10), (10, 0), (max + 1, 1), (usize::MAX, 2)] {
+            assert!(super::check_dimensions(side, max / side).is_ok());
+            assert!(super::check_dimensions(max / side, side).is_ok());
+            assert!(super::check_dimensions(6016, 3384).is_ok(), "6K screenshot");
+            for (w, h) in [
+                (0, 10),
+                (10, 0),
+                (side + 1, 1),
+                (1, side + 1),
+                (side, max / side + 1),
+                (6000, 4001),
+                (usize::MAX, 2),
+            ] {
                 assert!(
                     matches!(super::check_dimensions(w, h), Err(MacError::Other(_))),
                     "{w}x{h}"

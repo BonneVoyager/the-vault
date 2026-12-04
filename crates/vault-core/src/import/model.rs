@@ -26,15 +26,34 @@
 //! already converted from it, see `super::sink_rollback`), so a repeated list never holds more
 //! than one list's worth. A cap failure is a serde error carrying [`LIMIT_PREFIX`] and the text
 //! of the `TooLarge` message.
+//!
+//! Secrets (security scan 2026-12-04): every text the item model keeps as a `Field.value`
+//! or history value (login values, the password, notes, the URL, section field values, history
+//! values), numbers that become field values included (held as their decimal text), is a
+//! `SecretString` from the visitor on and wiped when the tree drops. `Debug` of every type here
+//! prints no imported content: secrets are redacted and the plain strings (titles, tags, field
+//! names) show only their lengths or counts.
+//!
+//! Plain copies that remain, because the libraries cannot avoid them:
+//!
+//! - serde_json's scratch `Vec<u8>` takes every string with escapes (multi-line notes, PEM
+//!   keys): it is reused for the next string and freed, unwiped, when parsing ends. A string
+//!   without escapes is lent to the visitor from the input slice, with no copy.
+//! - the CSV path's `csv::StringRecord`, owned by the importer, is reallocated as rows grow
+//!   and freed unwiped (wiping it would need `csv-core` as a direct dependency), as are the
+//!   csv reader's own buffers.
+//! - the zip inflate window of the archive reader.
+//! - booleans, and the key names of section values, are plain (not secret).
 
 use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
 
+use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
-use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::{MAX_FIELDS_PER_ITEM, MAX_HISTORY, MAX_TAGS_PER_ITEM};
 
@@ -243,6 +262,13 @@ macro_rules! absent_scalars {
 #[derive(Default)]
 pub(super) struct OStr(Option<String>);
 
+/// Length only: a plain string read from the input is never printed.
+impl fmt::Debug for OStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OStr(len {})", self.as_str().len())
+    }
+}
+
 impl OStr {
     pub(super) fn as_str(&self) -> &str {
         self.0.as_deref().unwrap_or("")
@@ -287,8 +313,57 @@ impl<'de> Deserialize<'de> for OStr {
     }
 }
 
+/// Like [`OStr`], for a value the item model keeps secret (a login value, the password, the
+/// notes, a history value): held in a `SecretString`, wiped on drop, `Debug` redacted.
+#[derive(Debug, Default)]
+pub(super) struct SStr(Option<SecretString>);
+
+impl SStr {
+    pub(super) fn as_str(&self) -> &str {
+        self.0.as_ref().map_or("", |s| s.expose_secret().as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SStr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = SStr;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<SStr, E> {
+                charge_text(v.len())?;
+                Ok(SStr(Some(SecretString::new(v.to_owned()))))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<SStr, E> {
+                Ok(SStr(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<SStr, E> {
+                Ok(SStr(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<SStr, E> {
+                Ok(SStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<SStr, E> {
+                Ok(SStr(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<SStr, E> {
+                Ok(SStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<SStr, A::Error> {
+                drain_seq(a).map(|()| SStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<SStr, A::Error> {
+                drain_map(a).map(|()| SStr(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// A non-negative JSON integer; anything else reads as absent (`Value::as_u64`).
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct OU64(pub(super) Option<u64>);
 
 impl<'de> Deserialize<'de> for OU64 {
@@ -329,7 +404,7 @@ impl<'de> Deserialize<'de> for OU64 {
 }
 
 /// A JSON object read as `T`; anything else reads as `T::default()`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct LStruct<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de> + Default> Deserialize<'de> for LStruct<T> {
@@ -367,6 +442,7 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjVisitor<T> {
 /// A JSON array whose object elements are kept as `T`. Every element, object or not, counts
 /// toward the item's cap of kind `KIND` before it is kept; non-objects are skipped. Anything
 /// but an array reads as an empty list.
+#[derive(Debug)]
 pub(super) struct List<T, const KIND: u8>(pub(super) Vec<T>);
 
 impl<T, const KIND: u8> Default for List<T, KIND> {
@@ -405,6 +481,13 @@ impl<'de, T: Deserialize<'de>, const KIND: u8> Deserialize<'de> for List<T, KIND
 #[derive(Default)]
 pub(super) struct Tags(pub(super) Vec<String>);
 
+/// Count only.
+impl fmt::Debug for Tags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Tags({} tags)", self.0.len())
+    }
+}
+
 impl<'de> Deserialize<'de> for Tags {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct V;
@@ -432,6 +515,7 @@ impl<'de> Deserialize<'de> for Tags {
 
 /// A JSON array whose elements are read for their side effect (items reaching the sink) and
 /// dropped one by one; it keeps nothing, so a million empty accounts or vaults cost nothing.
+#[derive(Debug)]
 struct Each<T>(PhantomData<T>);
 
 impl<T> Default for Each<T> {
@@ -464,12 +548,12 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Each<T> {
 /// The ten newest `(replaced_at millis, value)` password-history entries, newest first, ties
 /// in document order, kept while the array streams past: a million entries cost ten strings.
 /// An entry that is not kept, or is pushed out later, gives its charge back.
-#[derive(Default)]
-pub(super) struct Hist(pub(super) Vec<(u64, String)>);
+#[derive(Debug, Default)]
+pub(super) struct Hist(pub(super) Vec<(u64, SecretString)>);
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PHist {
-    value: OStr,
+    value: SStr,
     time: OU64,
 }
 
@@ -483,7 +567,7 @@ impl<'de> Deserialize<'de> for Hist {
             }
             absent_scalars!();
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Hist, A::Error> {
-                let mut kept: Vec<(u64, String, Cost)> = Vec::new();
+                let mut kept: Vec<(u64, SecretString, Cost)> = Vec::new();
                 loop {
                     let before = spent();
                     let Some(LObj(entry)) = a.next_element::<LObj<PHist>>()? else {
@@ -491,7 +575,7 @@ impl<'de> Deserialize<'de> for Hist {
                     };
                     let cost = spent().minus(before);
                     let Some(PHist {
-                        value: OStr(Some(value)),
+                        value: SStr(Some(value)),
                         time,
                     }) = entry.filter(|e| !e.value.as_str().is_empty())
                     else {
@@ -528,15 +612,58 @@ impl<'de> Deserialize<'de> for Hist {
 /// kept as its compact JSON text with every object's keys in that same order, so a field keeps
 /// one string, never a tree; the key and that text are charged to the item. Nothing here goes
 /// through `serde_json::Map`, so the result does not depend on serde_json's features.
-#[derive(Default)]
-pub(super) struct FieldValue(pub(super) Option<(String, Value)>);
+#[derive(Debug, Default)]
+pub(super) struct FieldValue(pub(super) Option<(String, FieldVal)>);
+
+/// The kept entry of a field value. Text, which is where passwords, card numbers and TOTP
+/// secrets live, is a `SecretString`; `Debug` prints no content, not even a number.
+pub(super) enum FieldVal {
+    Bool(bool),
+    /// The number's decimal text, as `serde_json::Number` prints it.
+    Number(SecretString),
+    Str(SecretString),
+}
+
+impl fmt::Debug for FieldVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            FieldVal::Bool(_) => "FieldVal::Bool(..)",
+            FieldVal::Number(_) => "FieldVal::Number(..)",
+            FieldVal::Str(_) => "FieldVal::Str(..)",
+        })
+    }
+}
+
+impl FieldVal {
+    pub(super) fn as_i64(&self) -> Option<i64> {
+        match self {
+            FieldVal::Number(n) => n.expose_secret().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_f64(&self) -> Option<f64> {
+        match self {
+            FieldVal::Number(n) => n.expose_secret().parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_str(&self) -> Option<&str> {
+        match self {
+            FieldVal::Str(s) => Some(s.expose_secret().as_str()),
+            _ => None,
+        }
+    }
+}
 
 /// One JSON node of a field value, objects as ordered entry lists.
 enum Node {
     Null,
     Bool(bool),
-    Number(serde_json::Number),
-    String(String),
+    /// Decimal text, as `serde_json::Number` prints it.
+    Number(SecretString),
+    String(SecretString),
     Array(Vec<Node>),
     Object(Vec<(String, Node)>),
 }
@@ -547,41 +674,74 @@ impl Node {
     }
 
     /// Compact JSON text, as `serde_json::Value`'s `Display` writes it, keys in entry order.
-    fn write(&self, out: &mut String) {
+    fn write<W: fmt::Write>(&self, out: &mut W) -> fmt::Result {
         match self {
-            Node::Null => out.push_str("null"),
-            Node::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Node::Number(n) => out.push_str(&n.to_string()),
-            Node::String(s) => write_json_str(s, out),
+            Node::Null => out.write_str("null"),
+            Node::Bool(b) => out.write_str(if *b { "true" } else { "false" }),
+            Node::Number(n) => out.write_str(n.expose_secret()),
+            Node::String(s) => write_json_str(s.expose_secret(), out),
             Node::Array(items) => {
-                out.push('[');
+                out.write_char('[')?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_char(',')?;
                     }
-                    item.write(out);
+                    item.write(out)?;
                 }
-                out.push(']');
+                out.write_char(']')
             }
             Node::Object(entries) => {
-                out.push('{');
+                out.write_char('{')?;
                 for (i, (k, v)) in entries.iter().enumerate() {
                     if i > 0 {
-                        out.push(',');
+                        out.write_char(',')?;
                     }
-                    write_json_str(k, out);
-                    out.push(':');
-                    v.write(out);
+                    write_json_str(k, out)?;
+                    out.write_char(':')?;
+                    v.write(out)?;
                 }
-                out.push('}');
+                out.write_char('}')
             }
         }
+    }
+
+    /// Length of [`Node::write`]'s text.
+    fn text_len(&self) -> Result<usize, fmt::Error> {
+        struct Count(usize);
+        impl fmt::Write for Count {
+            fn write_str(&mut self, s: &str) -> fmt::Result {
+                self.0 += s.len();
+                Ok(())
+            }
+        }
+        let mut c = Count(0);
+        self.write(&mut c)?;
+        Ok(c.0)
     }
 }
 
 /// A JSON string literal with serde_json's escaping.
-fn write_json_str(s: &str, out: &mut String) {
-    out.push_str(&Value::String(s.to_owned()).to_string());
+///
+/// Written straight into `out` through the serializer: no intermediate copy of `s` is made
+/// (a `Value::String(s.to_owned()).to_string()` would leave two plain ones).
+fn write_json_str<W: fmt::Write>(s: &str, out: &mut W) -> fmt::Result {
+    struct Sink<'a, W>(&'a mut W);
+    impl<W: fmt::Write> std::io::Write for Sink<'_, W> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // serde_json writes whole `&str` pieces and escape sequences, so each write is
+            // valid UTF-8 on its own.
+            let text = std::str::from_utf8(buf)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            self.0
+                .write_str(text)
+                .map_err(|_| std::io::Error::other("sink refused text"))?;
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    serde_json::to_writer(Sink(out), s).map_err(|_| fmt::Error)
 }
 
 /// Fold repeated keys the way an insertion-ordered map does: each key stays at its first
@@ -634,19 +794,21 @@ impl<'de> Visitor<'de> for Bounded<'_> {
     }
     fn visit_i64<E: de::Error>(self, v: i64) -> Result<Node, E> {
         self.spend()?;
-        Ok(Node::Number(v.into()))
+        Ok(Node::Number(SecretString::new(v.to_string())))
     }
     fn visit_u64<E: de::Error>(self, v: u64) -> Result<Node, E> {
         self.spend()?;
-        Ok(Node::Number(v.into()))
+        Ok(Node::Number(SecretString::new(v.to_string())))
     }
     fn visit_f64<E: de::Error>(self, v: f64) -> Result<Node, E> {
         self.spend()?;
-        Ok(serde_json::Number::from_f64(v).map_or(Node::Null, Node::Number))
+        Ok(serde_json::Number::from_f64(v).map_or(Node::Null, |n| {
+            Node::Number(SecretString::new(n.to_string()))
+        }))
     }
     fn visit_str<E: de::Error>(self, v: &str) -> Result<Node, E> {
         self.spend()?;
-        Ok(Node::String(v.to_owned()))
+        Ok(Node::String(SecretString::new(v.to_owned())))
     }
     fn visit_unit<E: de::Error>(self) -> Result<Node, E> {
         self.spend()?;
@@ -700,17 +862,25 @@ impl<'de> Deserialize<'de> for FieldValue {
                     return Ok(FieldValue(None));
                 };
                 let value = match node {
-                    Node::Bool(b) => Value::Bool(b),
-                    Node::Number(n) => Value::Number(n),
-                    Node::String(s) => Value::String(s),
+                    Node::Bool(b) => FieldVal::Bool(b),
+                    Node::Number(n) => FieldVal::Number(n),
+                    Node::String(s) => FieldVal::Str(s),
                     composite => {
-                        let mut text = String::new();
-                        composite.write(&mut text);
-                        Value::String(text)
+                        // Measured first, so the text (an `sshKey` private key, say) is built
+                        // in one allocation that never reallocates and leaves pieces behind.
+                        let render = || -> Result<_, fmt::Error> {
+                            let mut text =
+                                Zeroizing::new(String::with_capacity(composite.text_len()?));
+                            composite.write(&mut *text)?;
+                            Ok(text)
+                        };
+                        let mut text = render()
+                            .map_err(|_| de::Error::custom("a field value cannot be rendered"))?;
+                        FieldVal::Str(SecretString::new(std::mem::take(&mut *text)))
                     }
                 };
                 let text = match &value {
-                    Value::String(s) => s.len(),
+                    FieldVal::Str(s) => s.expose_secret().len(),
                     _ => 0,
                 };
                 charge_text(key.len().saturating_add(text))?;
@@ -805,7 +975,7 @@ lenient_struct!(PHist {
     time = "time",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PField {
     pub(super) title: OStr,
     pub(super) id: OStr,
@@ -817,7 +987,7 @@ lenient_struct!(PField {
     value = "value",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PSection {
     pub(super) title: OStr,
     pub(super) fields: List<PField, FIELDS>,
@@ -827,9 +997,9 @@ lenient_struct!(PSection {
     fields = "fields",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PLogin {
-    pub(super) value: OStr,
+    pub(super) value: SStr,
     pub(super) designation: OStr,
 }
 lenient_struct!(PLogin {
@@ -837,11 +1007,11 @@ lenient_struct!(PLogin {
     designation = "designation",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PDetails {
     pub(super) login_fields: List<PLogin, FIELDS>,
-    pub(super) password: OStr,
-    pub(super) notes_plain: OStr,
+    pub(super) password: SStr,
+    pub(super) notes_plain: SStr,
     pub(super) sections: List<PSection, SECTIONS>,
     pub(super) password_history: Hist,
 }
@@ -853,10 +1023,10 @@ lenient_struct!(PDetails {
     password_history = "passwordHistory",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct POverview {
     pub(super) title: OStr,
-    pub(super) url: OStr,
+    pub(super) url: SStr,
     pub(super) tags: Tags,
 }
 lenient_struct!(POverview {
@@ -865,7 +1035,7 @@ lenient_struct!(POverview {
     tags = "tags",
 });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct PItem {
     pub(super) state: OStr,
     pub(super) category_uuid: OStr,
@@ -885,7 +1055,7 @@ lenient_struct!(PItem {
 
 /// The `items` array of a vault: each element is handed to `super::sink_item` as it is read,
 /// and the per-item accounting starts over for the next one.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Items;
 
 impl<'de> Deserialize<'de> for Items {
@@ -917,14 +1087,14 @@ impl<'de> Deserialize<'de> for Items {
 }
 
 // The three structs below are read only for the side effect of their `items`.
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[allow(dead_code)]
 struct PVault {
     items: Items,
 }
 lenient_struct!(PVault { items = "items" });
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[allow(dead_code)]
 struct PAccount {
     vaults: Each<LStruct<PVault>>,
@@ -932,7 +1102,7 @@ struct PAccount {
 lenient_struct!(PAccount { vaults = "vaults" });
 
 /// The whole `export.data`. Reading it runs `super::sink_item` for every item.
-#[derive(Default)]
+#[derive(Debug, Default)]
 #[allow(dead_code)]
 pub(super) struct PRoot {
     accounts: Each<LStruct<PAccount>>,
@@ -956,9 +1126,10 @@ mod tests {
         let numbers = format!("[{}]", vec!["0"; 9_990].join(","));
         let json = format!(r#"{{"title":"a","value":{{"string":{numbers},"z":[1]}}}}"#);
         let f: PField = serde_json::from_str(&json).unwrap();
-        let Some((key, Value::String(text))) = f.value.0 else {
+        let Some((key, FieldVal::Str(text))) = f.value.0 else {
             panic!("expected one string entry");
         };
+        let text = text.expose_secret().clone();
         // Document order: `string` comes first.
         assert_eq!(key, "string");
         assert_eq!(spent().text, 1 + key.len() + text.len());
@@ -974,7 +1145,9 @@ mod tests {
         assert_eq!(h.0.len(), MAX_HISTORY);
         assert_eq!(
             spent().text,
-            h.0.iter().map(|(_, v)| v.len()).sum::<usize>()
+            h.0.iter()
+                .map(|(_, v)| v.expose_secret().len())
+                .sum::<usize>()
         );
     }
 
@@ -995,5 +1168,100 @@ mod tests {
                 tags: 0
             }
         );
+    }
+
+    /// The escaping of `write_json_str` is serde_json's own, byte for byte.
+    #[test]
+    fn json_string_escaping_matches_serde_json() {
+        for text in [
+            "plain",
+            "quo\"te",
+            "back\\slash",
+            "\u{0}\u{1}\u{8}\t\n\u{c}\r\u{1f}\u{7f}",
+            "caf\u{e9} \u{4e2d}\u{6587} \u{1f512} \u{2028}",
+            "-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+            "",
+        ] {
+            let mut ours = String::new();
+            write_json_str(text, &mut ours).unwrap();
+            assert_eq!(ours, serde_json::Value::String(text.to_owned()).to_string());
+        }
+    }
+
+    #[test]
+    fn a_composite_value_renders_like_serde_json_in_one_allocation() {
+        fresh();
+        let json = r#"{"title":"k","value":{"string":["a\"b",1,2.50,-3,true,null,{"k":"\n"}]}}"#;
+        let f: PField = serde_json::from_str(json).unwrap();
+        let (_, FieldVal::Str(text)) = f.value.0.unwrap() else {
+            panic!("expected text");
+        };
+        let text = text.expose_secret();
+        assert_eq!(text, r#"["a\"b",1,2.5,-3,true,null,{"k":"\n"}]"#);
+        assert_eq!(text.len(), text.capacity());
+    }
+
+    #[test]
+    fn numbers_keep_their_text_and_conversions() {
+        fresh();
+        for (json, i, f) in [
+            ("202912", Some(202_912), Some(202_912.0)),
+            ("-5", Some(-5), Some(-5.0)),
+            ("1.5", None, Some(1.5)),
+            ("18446744073709551615", None, Some(18446744073709551615.0)),
+        ] {
+            let p: PField =
+                serde_json::from_str(&format!(r#"{{"value":{{"n":{json}}}}}"#)).unwrap();
+            let (_, v) = p.value.0.unwrap();
+            assert_eq!((v.as_i64(), v.as_f64()), (i, f), "{json}");
+        }
+    }
+
+    const MARK: &str = "S3CR3T-MARKER-7f3a";
+
+    fn is_secret<T: 'static>() -> bool {
+        use std::any::TypeId;
+        let t = TypeId::of::<T>();
+        t == TypeId::of::<SStr>() || t == TypeId::of::<SecretString>()
+    }
+
+    /// Compile-time shape: the secret fields of the model are the secret types.
+    #[test]
+    fn secret_fields_have_secret_types() {
+        fn of<T: 'static>(_: &T) -> bool {
+            is_secret::<T>()
+        }
+        let (l, d, h, f) = (
+            PLogin::default(),
+            PDetails::default(),
+            PHist::default(),
+            FieldValue::default(),
+        );
+        assert!(of(&l.value) && of(&d.password) && of(&d.notes_plain) && of(&h.value));
+        let _: &Vec<(u64, SecretString)> = &Hist::default().0;
+        let _: Option<&(String, FieldVal)> = f.0.as_ref();
+        let _ = FieldVal::Str(SecretString::new(String::new()));
+    }
+
+    #[test]
+    fn debug_of_the_model_never_prints_a_secret() {
+        fresh();
+        let json = format!(
+            r#"{{"state":"active","overview":{{"title":"t"}},"details":{{
+                "loginFields":[{{"value":"{MARK}-login","designation":"password"}}],
+                "password":"{MARK}-pw","notesPlain":"{MARK}-note",
+                "passwordHistory":[{{"value":"{MARK}-old","time":1}}],
+                "sections":[{{"title":"s","fields":[
+                    {{"title":"a","value":{{"concealed":"{MARK}-c"}}}},
+                    {{"title":"b","value":{{"creditCardNumber":4111111111111111}}}},
+                    {{"title":"c","value":{{"string":["{MARK}-arr",{{"k":"{MARK}-obj"}}]}}}}]}}]}}}}"#
+        );
+        let item: PItem = serde_json::from_str(&json).unwrap();
+        let shown = format!("{item:?} {:#?}", item.details);
+        assert!(!shown.contains(MARK), "{shown}");
+        assert!(!shown.contains("4111111111111111"), "{shown}");
+        assert!(shown.contains("REDACTED"));
+        // The text really was read.
+        assert_eq!(item.details.0.password.as_str(), format!("{MARK}-pw"));
     }
 }

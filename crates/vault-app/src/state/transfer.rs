@@ -197,8 +197,8 @@ impl AppState {
         let Some(dir) = plain_temps::dir_of(target) else {
             return;
         };
-        if plain_temps::remember(&mut self.settings.plain_temp_dirs, dir) && self.persist_recent {
-            crate::persist::save_settings(&self.settings);
+        if plain_temps::remember(&mut self.settings.plain_temp_dirs, dir) {
+            self.write_settings();
         }
     }
 

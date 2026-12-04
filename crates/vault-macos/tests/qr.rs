@@ -24,6 +24,11 @@ fn rendered_side(data: &str) -> usize {
 
 /// Draw `data` as a QR code with its quiet zone at pixel (`ox`, `oy`).
 fn draw(buf: &mut [u8], stride: usize, ox: usize, oy: usize, data: &str) {
+    draw_scaled(buf, stride, ox, oy, data, SCALE);
+}
+
+/// [`draw`] with `scale` pixels per module.
+fn draw_scaled(buf: &mut [u8], stride: usize, ox: usize, oy: usize, data: &str, scale: usize) {
     let code = QrCode::new(data).unwrap();
     let n = code.width();
     let colors = code.to_colors();
@@ -32,10 +37,10 @@ fn draw(buf: &mut [u8], stride: usize, ox: usize, oy: usize, data: &str) {
             if colors[my * n + mx] != Color::Dark {
                 continue;
             }
-            for dy in 0..SCALE {
-                for dx in 0..SCALE {
-                    let x = ox + (QUIET + mx) * SCALE + dx;
-                    let y = oy + (QUIET + my) * SCALE + dy;
+            for dy in 0..scale {
+                for dx in 0..scale {
+                    let x = ox + (QUIET + mx) * scale + dx;
+                    let y = oy + (QUIET + my) * scale + dy;
                     buf[y * stride + x] = 0;
                 }
             }
@@ -102,6 +107,111 @@ fn wrong_buffer_length_returns_empty() {
     draw(&mut buf, side, 0, 0, URI);
     buf.pop();
     assert!(decode_qr_from_gray(side, side, &buf).is_empty());
+}
+
+/// Codes of several versions and module sizes, at the corners and the middle of a canvas.
+#[test]
+fn codes_of_several_sizes_and_positions_decode() {
+    let long = "otpauth://totp/Example%20Corp:someone.with.a.long.name%40example.com\
+                ?secret=JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP\
+                &issuer=Example%20Corp&algorithm=SHA256&digits=8&period=60";
+    let (w, h) = (900usize, 700usize);
+    for (data, scale) in [(URI, 2), (URI, 6), (long, 3), ("x", 5)] {
+        let side = (QrCode::new(data).unwrap().width() + 2 * QUIET) * scale;
+        for (ox, oy) in [
+            (0, 0),
+            (w - side, 0),
+            (0, h - side),
+            (w - side, h - side),
+            ((w - side) / 2, (h - side) / 2),
+        ] {
+            let mut buf = canvas(w, h);
+            draw_scaled(&mut buf, w, ox, oy, data, scale);
+            let got = decode_qr_from_gray(w, h, &buf);
+            assert_eq!(exposed(&got), vec![data], "scale {scale} at ({ox}, {oy})");
+        }
+    }
+}
+
+/// A small code (3 px per module, ~130 px wide) in a full 6K-screenshot-sized image.
+#[test]
+fn small_code_in_large_image_decodes() {
+    let (w, h) = (6016usize, 3384usize);
+    let mut buf = canvas(w, h);
+    draw_scaled(&mut buf, w, 4100, 2700, URI, 3);
+    let t = std::time::Instant::now();
+    let got = decode_qr_from_gray(w, h, &buf);
+    eprintln!("6016x3384 with one small code: {:?}", t.elapsed());
+    assert_eq!(exposed(&got), vec![URI]);
+}
+
+/// L-35 repro, kept `#[ignore]`d because it FAILS today: rqrr 0.11 has no way to stop
+/// `detect_grids`, and the decode of this image takes ~15 s in release (much longer in a
+/// dev build); 2025 patterns in 637 px take 32 s, and the cost grows ~9x per doubling. Run with
+/// `cargo test --release -p vault-macos --test qr hostile -- --ignored --nocapture`
+/// once a work budget lands (rqrr fork or helper process).
+#[test]
+#[ignore = "L-35 open: rqrr decode is not time-bounded"]
+fn hostile_finder_pattern_grid_is_time_bounded() {
+    let (side, buf) = finder_grid(40, 1, 7);
+    assert_decodes_within_budget(side, side, &buf, "1600 finder patterns, 567 px");
+}
+
+/// L-35 repro (see above): no finder pattern at all, only thin vertical stripes whose
+/// 1:1:3:1:1 runs make rqrr look up more regions than its 251-entry cache holds, so every
+/// lookup flood-fills a full-height stripe again. ~5.8 s at 1024 px in release, ~55 s at
+/// 2048 px; the cost grows with the cube of the side.
+#[test]
+#[ignore = "L-35 open: rqrr decode is not time-bounded"]
+fn hostile_stripes_are_time_bounded() {
+    let (w, h) = (1024usize, 1024usize);
+    let pattern = [0u8, 255, 0, 0, 0, 255];
+    let mut buf = canvas(w, h);
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            buf[y * w + x] = pattern[x % pattern.len()];
+        }
+    }
+    assert_decodes_within_budget(w, h, &buf, "stripes, 1024 px");
+}
+
+/// Upper bound for the hostile images: generous against a 2 s target so a loaded machine
+/// does not flake.
+const HOSTILE_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn assert_decodes_within_budget(w: usize, h: usize, buf: &[u8], what: &str) {
+    let t = std::time::Instant::now();
+    let got = decode_qr_from_gray(w, h, buf);
+    let took = t.elapsed();
+    eprintln!("{what}: {took:?}, {} payload(s)", got.len());
+    assert!(took <= HOSTILE_BUDGET, "{what} took {took:?}");
+}
+
+/// A `k` x `k` grid of finder patterns (7 x 7 modules of `m` px), `gap` px apart.
+fn finder_grid(k: usize, m: usize, gap: usize) -> (usize, Vec<u8>) {
+    let pitch = 7 * m + gap;
+    let side = k * pitch + gap;
+    let mut buf = canvas(side, side);
+    for gy in 0..k {
+        for gx in 0..k {
+            let (ox, oy) = (gap + gx * pitch, gap + gy * pitch);
+            for my in 0..7 {
+                for mx in 0..7 {
+                    let ring = my == 0 || my == 6 || mx == 0 || mx == 6;
+                    let stone = (2..=4).contains(&my) && (2..=4).contains(&mx);
+                    if !(ring || stone) {
+                        continue;
+                    }
+                    for dy in 0..m {
+                        for dx in 0..m {
+                            buf[(oy + my * m + dy) * side + ox + mx * m + dx] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (side, buf)
 }
 
 /// xorshift64, so the malformed image below is the same on every run.
@@ -423,10 +533,42 @@ mod image_file {
     /// real, highly compressible image is encoded here instead.)
     #[test]
     fn oversized_image_is_refused() {
-        let (w, h) = (10_000usize, vault_macos::MAX_IMAGE_PIXELS / 10_000 + 1);
+        // Both sides within MAX_IMAGE_SIDE, one row over MAX_IMAGE_PIXELS.
+        let w = vault_macos::MAX_IMAGE_SIDE;
+        let h = vault_macos::MAX_IMAGE_PIXELS / w + 1;
+        assert!(h <= vault_macos::MAX_IMAGE_SIDE);
         let png = encode(w, h, canvas(w, h), NSBitmapImageFileType::PNG);
         let dir = tempfile::tempdir().unwrap();
         let path = write(dir.path(), "huge.png", &png);
         assert_read_error(scan_qr_from_image_file(&path), "too large");
+    }
+
+    /// One pixel over the side cap is refused even though the image is tiny in area.
+    #[test]
+    fn overlong_side_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let side = vault_macos::MAX_IMAGE_SIDE + 1;
+        for (name, w, h) in [("wide.png", side, 8), ("tall.png", 8, side)] {
+            let png = encode(w, h, canvas(w, h), NSBitmapImageFileType::PNG);
+            let path = write(dir.path(), name, &png);
+            assert_read_error(scan_qr_from_image_file(&path), "too large");
+        }
+        // Exactly at the cap is accepted.
+        let w = vault_macos::MAX_IMAGE_SIDE;
+        let png = encode(w, 8, canvas(w, 8), NSBitmapImageFileType::PNG);
+        let path = write(dir.path(), "edge.png", &png);
+        assert!(scan_qr_from_image_file(&path).unwrap().is_empty());
+    }
+
+    /// A small code in a PNG the size of a 6K-display screenshot.
+    #[test]
+    fn small_code_in_large_png_decodes() {
+        let (w, h) = (6016usize, 3384usize);
+        let mut buf = canvas(w, h);
+        super::draw_scaled(&mut buf, w, 300, 2900, URI, 3);
+        let png = encode(w, h, buf, NSBitmapImageFileType::PNG);
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(dir.path(), "screen.png", &png);
+        assert_eq!(exposed(&scan_qr_from_image_file(&path).unwrap()), vec![URI]);
     }
 }

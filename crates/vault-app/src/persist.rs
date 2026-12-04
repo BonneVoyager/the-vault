@@ -1,7 +1,9 @@
 //! Small JSON files in `~/Library/Application Support/<bundle id>/` (specs/05-ui.md §1, §2.1).
 //!
 //! Nothing here is secret: window geometry, vault paths and General settings only. Every failure is
-//! non-fatal: a missing or corrupt file means "use defaults", a failed write is logged.
+//! non-fatal: a missing or corrupt file means "use defaults", a failed write is logged. An
+//! unreadable settings.json is moved aside first and the app says so once
+//! ([`load_settings_checked`]): it holds the per-vault rollback anchor and stale flags.
 //!
 //! Not secret, but private (security review 2026-11-26 L-09): vault paths, vault and slot ids
 //! and the lock settings. The folder is kept 0700 and every file is written 0600 through
@@ -76,8 +78,13 @@ fn make_private_dir(dir: &Path) -> io::Result<()> {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return;
         };
-        // Never chmod through a link; only a real file or folder of ours.
-        let ours = meta.is_dir() || meta.is_file();
+        // Never chmod through a link; only our folder, and our files only as files (a
+        // folder planted under a file name is left alone).
+        let ours = if path == dir {
+            meta.is_dir()
+        } else {
+            meta.is_file()
+        };
         if ours
             && meta.permissions().mode() & 0o777 != mode
             && let Err(e) = fs::set_permissions(path, Permissions::from_mode(mode))
@@ -134,10 +141,116 @@ pub fn save_recent(vaults: &[PathBuf]) {
 
 /// Settings from `dir/settings.json`; defaults if missing or unreadable, and any value
 /// outside the General tab's choices snapped back to its default.
+#[cfg(test)]
 pub fn load_settings_from(dir: &Path) -> Settings {
-    read_json::<Settings>(&dir.join(SETTINGS_FILE))
-        .unwrap_or_default()
-        .sanitized()
+    load_settings_checked(dir).0
+}
+
+/// An unreadable settings.json is moved aside under this prefix plus the unix seconds.
+const CORRUPT_PREFIX: &str = "settings.json.corrupt-";
+/// How many moved-aside files are kept, newest first.
+const CORRUPT_KEEP: usize = 3;
+
+/// [`load_settings_from`], and whether a settings.json that exists could not be read as
+/// settings (scan 2026-12-04 C): not JSON, not an object, a key of the wrong type, or a
+/// read error. The defaults are returned. A regular file is moved aside as
+/// `settings.json.corrupt-<unix secs>`, 0600 (never overwritten by the defaults' next save;
+/// the 3 newest kept). A directory or symlink is left in place: the saves refuse to write
+/// over either (`write_private` refuses a symlink; a rename onto a directory fails), so
+/// this session's settings are not saved, and each failed save is logged.
+/// A malformed per-vault entry is not this: the lenient maps drop it alone.
+pub fn load_settings_checked(dir: &Path) -> (Settings, bool) {
+    let path = dir.join(SETTINGS_FILE);
+    let error = match fs::read(&path) {
+        Ok(bytes) => match parse_settings(&bytes) {
+            Ok(settings) => return (settings.sanitized(), false),
+            Err(e) => LoadError::Parse(e),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), false),
+        Err(e) => LoadError::Read(e.kind()),
+    };
+    eprintln!("{}", reset_log_line(&error));
+    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+        set_aside(dir);
+    } else {
+        eprintln!("vault: settings.json is not a regular file: left in place, not saved over");
+    }
+    (Settings::default(), true)
+}
+
+/// Why settings.json was reset.
+enum LoadError {
+    Read(io::ErrorKind),
+    Parse(serde_json::Error),
+}
+
+/// The log line for a reset: the error's kind and position only. serde_json's message
+/// can quote values from the file (vault ids, wrapped Touch ID material), so it is never
+/// printed.
+fn reset_log_line(error: &LoadError) -> String {
+    match error {
+        LoadError::Read(kind) => {
+            format!("vault: settings.json read error ({kind:?}); defaults for this launch")
+        }
+        LoadError::Parse(e) => format!(
+            "vault: settings.json does not parse ({:?} error at line {}, column {}); \
+             defaults for this launch",
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
+    }
+}
+
+fn parse_settings(bytes: &[u8]) -> serde_json::Result<Settings> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)?;
+    if !value.is_object() {
+        return Err(serde::de::Error::custom("not a JSON object"));
+    }
+    // From the bytes again, so a type error carries its line and column.
+    serde_json::from_slice(bytes)
+}
+
+/// Renames `dir/settings.json` to a free `settings.json.corrupt-<secs>[-n]`, then removes
+/// all but the [`CORRUPT_KEEP`] newest of those. Failures are logged.
+fn set_aside(dir: &Path) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut to = dir.join(format!("{CORRUPT_PREFIX}{secs}"));
+    for n in 1.. {
+        if fs::symlink_metadata(&to).is_err() {
+            break;
+        }
+        to = dir.join(format!("{CORRUPT_PREFIX}{secs}-{n}"));
+    }
+    if let Err(e) = fs::rename(dir.join(SETTINGS_FILE), &to) {
+        eprintln!("vault: could not move settings.json aside: {e}");
+        return;
+    }
+    // It may hold the policies and anchors; an older build may have left it 0644.
+    if let Err(e) = fs::set_permissions(&to, Permissions::from_mode(0o600)) {
+        eprintln!("vault: could not restrict {}: {e}", to.display());
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    // (secs, n) of each moved-aside file; a name that does not parse is not ours.
+    let mut aside: Vec<((u64, u64), PathBuf)> = entries
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let name = e.file_name();
+            let rest = name.to_str()?.strip_prefix(CORRUPT_PREFIX)?;
+            let (s, n) = rest.split_once('-').unwrap_or((rest, "0"));
+            Some(((s.parse().ok()?, n.parse().ok()?), e.path()))
+        })
+        .collect();
+    aside.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
+    for (_, old) in aside.iter().skip(CORRUPT_KEEP) {
+        if let Err(e) = fs::remove_file(old) {
+            eprintln!("vault: could not remove {}: {e}", old.display());
+        }
+    }
 }
 
 pub fn save_settings_to(dir: &Path, settings: &Settings) {
@@ -145,17 +258,12 @@ pub fn save_settings_to(dir: &Path, settings: &Settings) {
     log_write(&path, write_json(&path, settings));
 }
 
-/// Settings next to window.json, loaded once at launch.
-pub fn load_settings() -> Settings {
+/// Settings next to window.json, loaded once at launch, and whether an unreadable file
+/// was reset ([`load_settings_checked`]).
+pub fn load_settings() -> (Settings, bool) {
     support_dir()
-        .map(|dir| load_settings_from(&dir))
+        .map(|dir| load_settings_checked(&dir))
         .unwrap_or_default()
-}
-
-pub fn save_settings(settings: &Settings) {
-    if let Some(dir) = support_dir() {
-        save_settings_to(&dir, settings);
-    }
 }
 
 /// Moves `path` to the front of `list`, dropping duplicates and trimming to [`RECENT_MAX`].
@@ -322,6 +430,221 @@ mod tests {
         assert!(sidebar.onboarding_dismissed);
         fs::write(dir.path().join(SETTINGS_FILE), "not json").unwrap();
         assert_eq!(load_settings_from(dir.path()), Settings::default());
+    }
+
+    /// Every file in `dir` with its bytes.
+    fn files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let mut out: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Scan 2026-12-04 C: an unparsable settings.json (truncated, garbage, empty, not an
+    /// object, a key of the wrong type) is moved aside byte for byte, reported as reset,
+    /// and the defaults' next save writes a new file beside it, never over it.
+    #[test]
+    fn unparsable_settings_are_preserved() {
+        let id = vault_core::Uuid::new_v4();
+        let truncated =
+            format!(r#"{{"freshness_seen": {{"{id}": {{"max_item_modified_at": 5, "slots_mod"#);
+        let bad: [&[u8]; 9] = [
+            truncated.as_bytes(),
+            b"not json",
+            b"\xff\xfe\x00garbage",
+            b"",
+            b"[]",
+            b"[false, 5]",
+            b"\"settings\"",
+            b"null",
+            br#"{"lock_on_sleep": "yes"}"#,
+        ];
+        for bytes in bad {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SETTINGS_FILE), bytes).unwrap();
+            let (settings, reset) = load_settings_checked(dir.path());
+            let shown = String::from_utf8_lossy(bytes);
+            assert!(reset, "{shown}");
+            assert_eq!(settings, Settings::default(), "{shown}");
+            let after = files(dir.path());
+            assert_eq!(after.len(), 1, "{shown}: {after:?}");
+            assert!(after[0].0.starts_with(CORRUPT_PREFIX), "{after:?}");
+            assert_eq!(after[0].1, bytes, "{shown}: kept as it was");
+            save_settings_to(dir.path(), &settings);
+            let after = files(dir.path());
+            assert_eq!(after.len(), 2, "{shown}: {after:?}");
+            assert!(after.iter().any(|(_, b)| b == bytes), "{shown}");
+            // The new file reads back with no reset; the moved one is not read again.
+            assert_eq!(
+                load_settings_checked(dir.path()),
+                (Settings::default(), false)
+            );
+        }
+    }
+
+    /// The moved-aside copy is 0600 even when the bad file was 0644 (it can hold the
+    /// Touch ID policies and anchors).
+    #[test]
+    fn moved_aside_settings_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::write(&path, "{").unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        assert!(load_settings_checked(dir.path()).1);
+        let (name, _) = files(dir.path()).remove(0);
+        assert!(name.starts_with(CORRUPT_PREFIX));
+        assert_eq!(mode(&dir.path().join(name)), 0o600);
+    }
+
+    /// The reset log line names the error kind and position, never a value from the file.
+    #[test]
+    fn reset_log_line_quotes_nothing_from_the_file() {
+        const MARKER: &str = "SECRET-MARKER-c0ffee";
+        for json in [
+            format!(r#"{{"lock_on_sleep": "{MARKER}"}}"#),
+            format!(r#"{{"auto_lock_minutes": "{MARKER}"}}"#),
+            format!(r#"{{"{MARKER}": tru"#),
+            format!(r#""{MARKER}""#),
+            format!(r#"{{"touch_id": {{"x": 1}}, "appearance": {MARKER}}}"#),
+        ] {
+            let e = parse_settings(json.as_bytes()).unwrap_err();
+            // Control: serde_json's own message would leak it in at least the first case.
+            let line = reset_log_line(&LoadError::Parse(e));
+            assert!(!line.contains(MARKER), "{line}");
+            assert!(line.contains("error at line "), "{line}");
+        }
+        let e = parse_settings(br#"{"lock_on_sleep": "SECRET-MARKER-c0ffee"}"#).unwrap_err();
+        assert!(
+            e.to_string().contains(MARKER),
+            "the control: serde quotes values"
+        );
+        let line = reset_log_line(&LoadError::Read(io::ErrorKind::PermissionDenied));
+        assert!(line.contains("read error (PermissionDenied)"), "{line}");
+    }
+
+    /// A settings.json that is a directory, or a symlink to garbage, is a reset but is left
+    /// in place, and a save does not write over it.
+    #[test]
+    fn non_regular_settings_are_left_in_place_and_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("inside"), "kept").unwrap();
+        assert_eq!(
+            load_settings_checked(dir.path()),
+            (Settings::default(), true)
+        );
+        save_settings_to(dir.path(), &Settings::default());
+        assert!(path.is_dir());
+        assert_eq!(fs::read_to_string(path.join("inside")).unwrap(), "kept");
+        assert_eq!(files_named(dir.path()), [SETTINGS_FILE]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let target = dir.path().join("target");
+        fs::write(&target, "garbage").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(
+            load_settings_checked(dir.path()),
+            (Settings::default(), true)
+        );
+        save_settings_to(dir.path(), &Settings::default());
+        assert!(
+            fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "garbage");
+        assert_eq!(files_named(dir.path()), [SETTINGS_FILE, "target"]);
+    }
+
+    fn files_named(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A missing file and a file with one malformed per-vault entry are not a reset: the
+    /// entry is dropped alone (today's lenient maps), nothing is moved.
+    #[test]
+    fn missing_or_partly_valid_settings_are_not_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            load_settings_checked(dir.path()),
+            (Settings::default(), false)
+        );
+        assert!(files(dir.path()).is_empty(), "nothing created");
+        let (good, bad) = (vault_core::Uuid::new_v4(), vault_core::Uuid::new_v4());
+        let json = format!(
+            r#"{{"lock_on_sleep": false, "stale_vaults": {{"{good}": {{}}, "{bad}": 7}},
+                "freshness_seen": {{"{good}": {{"max_item_modified_at": 5,
+                    "slots_modified_at": 7}}, "{bad}": {{"max_item_modified_at": -1}}}}}}"#
+        );
+        fs::write(dir.path().join(SETTINGS_FILE), &json).unwrap();
+        let (s, reset) = load_settings_checked(dir.path());
+        assert!(!reset);
+        assert!(!s.lock_on_sleep);
+        assert_eq!(s.stale_vaults.keys().collect::<Vec<_>>(), [&good]);
+        assert_eq!(s.freshness_seen.keys().collect::<Vec<_>>(), [&good]);
+        assert_eq!(
+            files(dir.path()),
+            [(SETTINGS_FILE.to_owned(), json.into_bytes())]
+        );
+    }
+
+    /// The moved-aside files: a name already taken gets `-n`; only the 3 newest are kept;
+    /// other files in the folder are never touched.
+    #[test]
+    fn moved_aside_settings_keep_the_three_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for (name, body) in [
+            (format!("{CORRUPT_PREFIX}100"), "oldest"),
+            (format!("{CORRUPT_PREFIX}200"), "older"),
+            (format!("{CORRUPT_PREFIX}notanumber"), "not ours"),
+            ("window.json".to_owned(), "{}"),
+        ] {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        for round in ["one", "two"] {
+            fs::write(dir.path().join(SETTINGS_FILE), round).unwrap();
+            assert!(load_settings_checked(dir.path()).1);
+        }
+        let names: Vec<String> = files(dir.path()).into_iter().map(|(n, _)| n).collect();
+        let aside: Vec<&String> = names
+            .iter()
+            .filter(|n| n.starts_with(CORRUPT_PREFIX) && !n.ends_with("notanumber"))
+            .collect();
+        assert_eq!(aside.len(), CORRUPT_KEEP, "{names:?}");
+        assert!(
+            !names.contains(&format!("{CORRUPT_PREFIX}100")),
+            "{names:?}"
+        );
+        assert!(names.contains(&format!("{CORRUPT_PREFIX}200")), "{names:?}");
+        assert!(names.contains(&format!("{CORRUPT_PREFIX}notanumber")));
+        assert!(names.contains(&"window.json".to_owned()));
+        // Both rounds kept, even within one second.
+        let kept: Vec<Vec<u8>> = files(dir.path()).into_iter().map(|(_, b)| b).collect();
+        assert!(kept.contains(&b"one".to_vec()) && kept.contains(&b"two".to_vec()));
+        assert!(aside.iter().all(|n| {
+            let rest = n.strip_prefix(CORRUPT_PREFIX).unwrap();
+            rest == "200" || rest.split('-').next().unwrap().parse::<u64>().unwrap() >= now
+        }));
     }
 
     fn mode(path: &Path) -> u32 {

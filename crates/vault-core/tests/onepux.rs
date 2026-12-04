@@ -1252,3 +1252,54 @@ fn per_item_caps_are_exact_for_any_element_type() {
         }
     }
 }
+
+/// Security scan 2026-12-04: no import error, shown with `Display` or `Debug`, carries a
+/// secret value from the input.
+#[test]
+fn import_errors_never_carry_secret_text() {
+    const MARK: &str = "S3CR3T-MARKER-7f3a";
+    let shown = |e: ImportError| format!("{e} | {e:?}");
+    // Truncated JSON with the marker in a password, then invalid JSON after it.
+    let broken = format!(
+        r#"{{"accounts":[{{"vaults":[{{"items":[{{"details":{{"password":"{MARK}"}}}} oops"#
+    );
+    let e = import_1pux(
+        &zip_with(&[("export.data", broken.as_bytes())]),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(!shown(e).contains(MARK));
+    // A cap error raised inside an item that holds the marker: 10 001 login fields.
+    let fields: Vec<Value> = (0..10_001)
+        .map(|_| json!({"value": MARK, "designation": "password"}))
+        .collect();
+    let item = json!({"state":"active","overview":{"title":"t"},
+        "details":{"loginFields": fields, "password": MARK}});
+    let e = import_1pux(&archive(&export(vec![item])), Uuid::nil(), NOW).unwrap_err();
+    let text = shown(e);
+    assert!(text.contains("10000 fields"), "{text}");
+    assert!(!text.contains(MARK));
+    // CSV with invalid UTF-8 in the row that holds the marker.
+    let mut bad = format!("title,password\nt,{MARK}").into_bytes();
+    bad.extend_from_slice(b"\xff\n");
+    let e = vault_core::import::import_csv(
+        &bad,
+        &vault_core::import::CsvMapping::default(),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(!shown(e).contains(MARK));
+    let e = vault_core::import::import_csv(
+        format!("title,password\nt,{MARK}\n").as_bytes(),
+        &vault_core::import::CsvMapping {
+            title: "nope".into(),
+            ..Default::default()
+        },
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap_err();
+    assert!(!shown(e).contains(MARK));
+}
