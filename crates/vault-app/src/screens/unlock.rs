@@ -315,6 +315,16 @@ fn status_line(key: String, text: impl Into<gpui::SharedString>, cx: &gpui::App)
         .child(text.into())
 }
 
+/// An informational line under the password field: the status line's size, muted.
+fn notice_line(text: &'static str, cx: &gpui::App) -> gpui::Div {
+    div()
+        .w_full()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .debug_selector(move || format!("unlock-notice {text}"))
+        .child(text)
+}
+
 /// All frames are in one decoded image; the first is pixel-identical to the icon.
 fn wheel_strip() -> gpui::Img {
     img(crate::assets::APP_ICON_WHEEL_STRIP)
@@ -509,6 +519,10 @@ impl Render for UnlockScreen {
             if let Some(notice) = state.unlock_notice() {
                 let key = format!("unlock-status {notice}");
                 controls = controls.child(status_line(key, notice, cx));
+            }
+            // A file below the current format: informational, muted (I-27).
+            if let Some(notice) = state.unlock_upgrade_notice() {
+                controls = controls.child(notice_line(notice, cx));
             }
             // A failed unlock that says more than "wrong password" (L-01, I-15).
             if let Some(status) = state.unlock_status() {
@@ -1182,6 +1196,77 @@ mod tests {
         assert!(state.read_with(&vcx, |s, _| s.unlock_notice().is_none()));
     }
 
+    /// I-27: a file below the current format shows one informational line under the field,
+    /// at the status line's size in the muted colour (not the danger colour), above Unlock,
+    /// and no Touch ID button or hint although Touch ID is set up; relabelled current again,
+    /// the button is back.
+    #[gpui::test]
+    fn old_format_line_under_the_field_in_the_muted_colour(cx: &mut TestAppContext) {
+        use crate::biometric::fake::FakeBiometrics;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        let bio = FakeBiometrics::new();
+        state.update(&mut vcx, |s, cx| {
+            s.set_biometrics(bio.clone());
+            s.unlock(SecretString::new("pw".into()), cx);
+        });
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| s.enable_touch_id(cx));
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("unlock-touch-id").is_some(),
+            "Touch ID set up and offered"
+        );
+        let file = state.read_with(&vcx, |s, _| {
+            s.vault_path
+                .clone()
+                .unwrap()
+                .join(vault_sync::VAULT_FILE_NAME)
+        });
+        let relabel = |version: u16, vcx: &mut VisualTestContext| {
+            let mut bytes = std::fs::read(&file).unwrap();
+            bytes[4..6].copy_from_slice(&version.to_be_bytes());
+            std::fs::write(&file, bytes).unwrap();
+            state.update(vcx, |s, cx| {
+                s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        };
+        relabel(3, &mut vcx);
+        let notice = state.read_with(&vcx, |s, _| s.unlock_upgrade_notice());
+        assert_eq!(
+            notice,
+            Some("Enter your master password once to upgrade this vault.")
+        );
+        let notice = notice.unwrap();
+        let key: &'static str = Box::leak(format!("unlock-notice {notice}").into());
+        let line = vcx.debug_bounds(key).expect("the line");
+        let field = vcx.debug_bounds("unlock-password").unwrap();
+        let button = vcx.debug_bounds("unlock-button").unwrap();
+        assert!(line.top() >= field.bottom() && line.bottom() <= button.top());
+        assert!(vcx.debug_bounds("unlock-touch-id").is_none(), "no button");
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.touch_policy()),
+            Err(TouchDenied::NotEnrolled),
+            "no hint"
+        );
+        relabel(vault_core::FORMAT_VERSION, &mut vcx);
+        assert!(vcx.debug_bounds("unlock-touch-id").is_some(), "back");
+        assert!(vcx.debug_bounds(key).is_none());
+        vcx.update(|_, cx| {
+            let mut el = notice_line(notice, cx);
+            let style = gpui::Styled::style(&mut el);
+            assert_eq!(style.text.color, Some(cx.theme().muted_foreground));
+            assert_ne!(style.text.color, Some(crate::theme::danger_text(cx)));
+            let mut status = status_line(String::new(), notice, cx);
+            let size = gpui::Styled::style(&mut status).text.font_size;
+            assert_eq!(style.text.font_size, size, "the status line's size");
+        });
+    }
+
     #[gpui::test]
     fn lock_does_not_replay_the_shake(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1839,6 +1924,104 @@ mod tests {
             field.read(cx).focus_handle(cx).is_focused(window)
         });
         assert!(focused, "the password field takes focus");
+    }
+
+    /// Owner eye check 2026-12-05: the backup rows fit the card at the app's own rem (16
+    /// times the text size step; these tests otherwise run at the toolkit's 13): every row
+    /// inside the list, the sizes on one right edge inside the row's padding, dates (short
+    /// form, option C: "Times in UTC" said once under the heading) and sizes never
+    /// squeezed. At Default the tag shows whole; at Larger it is readable (its first four
+    /// characters and the ellipsis) or not drawn, never a sliver.
+    #[gpui::test]
+    fn restore_rows_fit_the_card(cx: &mut TestAppContext) {
+        for scale in [1.0, crate::state::TextSize::Larger.scale()] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _, mut vcx) = open(dir.path(), cx);
+            with_backup(&state, &mut vcx);
+            // An "Unsaved edits" copy of the snapshot, same time and size.
+            let snapshot = state.read_with(&vcx, |s, _| s.sync.backups[0].path.clone());
+            let name = snapshot.file_name().unwrap().to_str().unwrap();
+            let unsaved = name.replace(".vault.bin", "-unsaved.vault.bin");
+            std::fs::copy(&snapshot, snapshot.with_file_name(unsaved)).unwrap();
+            wrong_password(&state, &mut vcx);
+            vcx.update(|window, cx| {
+                gpui_component::Theme::global_mut(cx).font_size = px(16. * scale);
+                window.refresh();
+            });
+            state.update(&mut vcx, |s, cx| s.open_unlock_restore(cx));
+            vcx.run_until_parked();
+            let at = |key: String, vcx: &mut VisualTestContext| {
+                let key: &'static str = Box::leak(key.into_boxed_str());
+                vcx.debug_bounds(key).expect(key)
+            };
+            // "Times in UTC", 4 pt under the heading, left-aligned with it.
+            let heading = at("unlock-restore-text choose".into(), &mut vcx);
+            let utc = at("unlock-restore-text utc".into(), &mut vcx);
+            assert_eq!(utc.left(), heading.left());
+            assert!((utc.top() - heading.bottom() - px(4.)).abs() <= px(0.5));
+            let list = vcx.debug_bounds("unlock-restore-list").unwrap();
+            assert!(list.top() > utc.bottom());
+            let listed: Vec<(&str, String)> = state.read_with(&vcx, |s, _| {
+                s.unlock_restore_backups()
+                    .iter()
+                    .map(|b| {
+                        let tag = match b.kind {
+                            vault_sync::BackupKind::Unsaved => "Unsaved edits",
+                            _ => "",
+                        };
+                        let long = crate::text::date_time(b.taken_at);
+                        (tag, long.strip_suffix(" UTC").unwrap().to_owned())
+                    })
+                    .collect()
+            });
+            assert_eq!(listed.len(), 2);
+            assert!(listed.iter().any(|(t, _)| t.is_empty()));
+            let (full, least) = vcx.update(|window, cx| {
+                (
+                    restore::badge_width("Unsaved edits", window, cx),
+                    restore::tag_min_width(window, cx),
+                )
+            });
+            let mut ends = Vec::new();
+            let mut widths = Vec::new();
+            for (ix, (tag, time)) in listed.iter().enumerate() {
+                let row = at(format!("unlock-restore-row {ix}: {tag}"), &mut vcx);
+                let date = at(format!("unlock-restore-date {ix}: {time}"), &mut vcx);
+                let size = at(format!("unlock-restore-size {ix}"), &mut vcx);
+                let what =
+                    format!("scale {scale}, row {ix}: {row:?} {date:?} {size:?} in {list:?}");
+                assert!(
+                    row.left() >= list.left() && row.right() <= list.right(),
+                    "{what}"
+                );
+                assert!(size.left() > date.right(), "{what}");
+                assert!(
+                    (row.right() - px(8.) - size.right()).abs() <= px(0.5),
+                    "the row's right padding: {what}"
+                );
+                if !tag.is_empty() {
+                    let zone = at(format!("unlock-restore-tagzone {ix}"), &mut vcx);
+                    let badge = at(format!("unlock-restore-tag {ix}"), &mut vcx);
+                    assert!(zone.left() >= date.right() && zone.right() <= size.left());
+                    let shown = badge.top() < zone.bottom();
+                    if shown {
+                        assert!(badge.right() <= zone.right() && badge.bottom() <= zone.bottom());
+                        assert!(badge.size.width >= least - px(0.5), "no sliver: {what}");
+                    }
+                    if scale == 1.0 {
+                        assert!(shown, "Default: the tag shows");
+                        assert!(
+                            (badge.size.width - full).abs() <= px(0.5),
+                            "Default: the tag whole, {badge:?} vs {full:?}"
+                        );
+                    }
+                }
+                ends.push(size.right());
+                widths.push((date.size.width, size.size.width));
+            }
+            assert_eq!(ends[0], ends[1], "scale {scale}: one right edge");
+            assert_eq!(widths[0], widths[1], "scale {scale}: date and size whole");
+        }
     }
 
     /// Esc in the focused backup list leaves the flow for the card's field.

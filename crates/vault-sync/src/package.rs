@@ -220,6 +220,48 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+/// The plaintext format version of a package's `vault.bin` as it is on disk right now (see
+/// [`SyncedVault::disk_format`](crate::SyncedVault::disk_format)).
+///
+/// This is an UNAUTHENTICATED plaintext label: anyone who can write the file can set it.
+/// Use it for UI hints only, never for a security decision that the unlock does not repeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiskFormat {
+    /// A regular file starting with [`vault_core::MAGIC`]; the big-endian u16 after it, as
+    /// read (0 and versions above [`vault_core::FORMAT_VERSION`] included).
+    Version(u16),
+    /// A regular file shorter than 6 bytes or not starting with the magic.
+    NotAVault,
+    /// Missing, a symlink or other non-regular entry, a cloud placeholder (not downloaded),
+    /// or an I/O or permission error.
+    Unavailable,
+}
+
+/// Read the 6-byte magic + version prefix of `file` (see [`DiskFormat`]). Never follows a
+/// final symlink, never blocks on a FIFO, never asks `hooks` for a download: an entry
+/// `hooks.is_evicted` reports is `Unavailable` without being opened.
+pub(crate) fn disk_format(file: &Path, hooks: &dyn crate::CloudHooks) -> DiskFormat {
+    use std::io::Read;
+    // Asked before the open so a placeholder is never even opened (a read would materialise
+    // it). A symlink or FIFO is still refused by `open_regular` below.
+    if hooks.is_evicted(file) {
+        return DiskFormat::Unavailable;
+    }
+    let Ok(f) = open_regular(file) else {
+        return DiskFormat::Unavailable;
+    };
+    let mut head = Vec::with_capacity(6);
+    if f.take(6).read_to_end(&mut head).is_err() {
+        return DiskFormat::Unavailable;
+    }
+    match head.as_slice() {
+        [m0, m1, m2, m3, v0, v1] if [*m0, *m1, *m2, *m3] == vault_core::MAGIC => {
+            DiskFormat::Version(u16::from_be_bytes([*v0, *v1]))
+        }
+        _ => DiskFormat::NotAVault,
+    }
+}
+
 /// Whether `e` (from [`open_regular`], [`check_regular`] or an `O_NOFOLLOW` open) means the
 /// entry is a symlink or not a regular file.
 pub(crate) fn is_unsafe_entry(e: &io::Error) -> bool {

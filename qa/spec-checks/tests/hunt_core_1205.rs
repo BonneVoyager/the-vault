@@ -706,38 +706,21 @@ fn hc09_duplicate_id_manifest_is_malformed() {
 // L-52 and password slots
 // ---------------------------------------------------------------------------------------------
 
-/// 01 §2 (L-52): "A password whose slot holds another key is `WrongPassword`." The only password
-/// slot re-wrapped (correct KEK, correct AAD) around a random key, on a v4 vault, a stamped v1
-/// fixture and an unstamped v1 fixture.
+// 01 §2 aligned to code 2026-12-05 (bug hunt L1, owner decision)
+/// A password whose slot holds
+/// another key (re-wrapped under the correct KEK and slot AAD) is NOT `WrongPassword`: the key
+/// "verifies" as the slot's, the first record in id order fails its tag, so unlock returns
+/// `Tampered(Item(<smallest item id>))`; an empty vault has no record to fail and no manifest
+/// probe runs on the password path, so it returns `Tampered(Manifest)` (asserted below).
 #[test]
-fn hc10_finding_l1_password_slot_with_another_key_is_wrong_password() {
-    let mut bad = vec![];
-    let mut v = new_vault();
-    login(&mut v, "A", "a", 1_000);
-    for (label, bytes, pass) in [
-        ("fresh v4".to_string(), v.serialize(), P.to_string()),
-        (
-            "v1-basic".into(),
-            fixture("v1-basic.vault"),
-            FIXTURE_PW.into(),
-        ),
-        (
-            "v1-stamped".into(),
-            fixture("v1-stamped.vault"),
-            FIXTURE_PW.into(),
-        ),
-        (
-            "v3-basic".into(),
-            fixture("v3-basic.vault"),
-            FIXTURE_PW.into(),
-        ),
-    ] {
-        let raw = split(&bytes);
+fn hc10_slot_holding_another_key_is_tampered_not_wrong_password() {
+    fn rewrap(bytes: &[u8], pass: &str) -> Result<(), VaultError> {
+        let raw = split(bytes);
         let mut h = raw.header.clone();
         let vid = bytes_of(get(&h, "vault_id").unwrap());
         let kdf = get(&h, "kdf").unwrap().clone();
         let kek = indep::kek_password(
-            &pass,
+            pass,
             &bytes_of(get(&kdf, "salt").unwrap()),
             u64_of(get(&kdf, "m_cost").unwrap()) as u32,
             u64_of(get(&kdf, "t_cost").unwrap()) as u32,
@@ -767,12 +750,35 @@ fn hc10_finding_l1_password_slot_with_another_key_is_wrong_password() {
             set(s, "wrapped_key", ciborium::Value::Bytes(wk));
         }
         let file = join(raw.version, &h, &raw.body);
-        let r = LockedVault::parse(&file).and_then(|l| l.unlock(&pw(&pass)));
-        if !matches!(r, Err(VaultError::WrongPassword)) {
-            bad.push(format!(
-                "{label}: {:?}",
-                r.map(|_| ()).map_err(|e| format!("{e:?}"))
-            ));
+        LockedVault::parse(&file)
+            .and_then(|l| l.unlock(&pw(pass)))
+            .map(|_| ())
+    }
+    use vault_core::TamperKind;
+    let mut bad = vec![];
+    let mut v = new_vault();
+    let ids = [
+        login(&mut v, "A", "a", 1_000),
+        login(&mut v, "B", "b", 1_001),
+        login(&mut v, "C", "c", 1_002),
+    ];
+    let first = *ids.iter().min().unwrap();
+    let r = rewrap(&v.serialize(), P);
+    eprintln!("INFO hc10 v4 with items: {r:?}");
+    if !matches!(&r, Err(VaultError::Tampered(TamperKind::Item(id))) if *id == first) {
+        bad.push(format!("v4 with 3 items (want Item({first})): {r:?}"));
+    }
+    let empty = new_vault();
+    let r = rewrap(&empty.serialize(), P);
+    eprintln!("INFO hc10 v4 empty: {r:?}");
+    if !matches!(&r, Err(VaultError::Tampered(TamperKind::Manifest))) {
+        bad.push(format!("v4 empty: {r:?}"));
+    }
+    for name in ["v1-basic", "v1-stamped", "v3-basic"] {
+        let r = rewrap(&fixture(&format!("{name}.vault")), FIXTURE_PW);
+        eprintln!("INFO hc10 {name}: {r:?}");
+        if !matches!(&r, Err(VaultError::Tampered(TamperKind::Item(_)))) {
+            bad.push(format!("{name}: {r:?}"));
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");

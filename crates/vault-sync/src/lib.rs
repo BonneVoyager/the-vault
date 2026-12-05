@@ -56,7 +56,7 @@ pub use event::{Freshness, MergeEvent, SyncEvent};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use lock::shorten_lock_timeout_for_tests;
-pub use package::VAULT_FILE_NAME;
+pub use package::{DiskFormat, VAULT_FILE_NAME};
 pub use synced::{
     BeforeWrite, CLOCK_AHEAD_LIMIT, DOWNLOAD_TIMEOUT, LastWritten, LockOutcome, LockedSummary,
     MAX_VAULT_FILE_SIZE, ResealControl, ResealProgress, RestoreMode, RestoreOutcome, RotateOutcome,

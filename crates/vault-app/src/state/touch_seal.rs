@@ -205,11 +205,7 @@ pub(super) fn unix_now() -> u64 {
 impl AppState {
     /// The boot time sealed into the entry; `None` when sysctl failed.
     pub(super) fn boot_secs(&self) -> Option<u64> {
-        self.boot_time
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_secs())
-            .filter(|&s| s > 0)
+        crate::clock::boot_secs(self.boot_time)
     }
 
     /// A seal for a password proof at `at` by `vault`, if it is unlocked.

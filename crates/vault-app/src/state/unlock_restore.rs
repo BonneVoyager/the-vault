@@ -430,5 +430,7 @@ impl AppState {
                 }
             }
         }
+        // The file may now be the backup's format (I-27); the vault is back by now.
+        self.refresh_format();
     }
 }

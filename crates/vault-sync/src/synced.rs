@@ -1654,6 +1654,15 @@ impl SyncedVault {
         self.device_id
     }
 
+    /// The format version label of `vault.bin` as on disk NOW (not the version this handle
+    /// last read), from its first 6 bytes only: no link followed, no blocking open, no
+    /// download asked of the cloud provider (an evicted file is
+    /// [`DiskFormat::Unavailable`](crate::DiskFormat)). Locked or unlocked; takes no lock,
+    /// changes no state, emits nothing. Unauthenticated: a UI hint only.
+    pub fn disk_format(&self) -> crate::DiskFormat {
+        crate::package::disk_format(&self.file, self.hooks.as_ref())
+    }
+
     /// Header facts of the on-disk vault, available while locked.
     pub fn locked_summary(&self) -> LockedSummary {
         LockedSummary {

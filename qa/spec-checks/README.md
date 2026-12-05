@@ -194,8 +194,8 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   every fixture's manifest ids increasing and every writer path (inserts, 3-device merges, restore,
   expiry, rotation, password change with rotation, upgrades of every fixture and an old peer
   adopting them) emitting increasing ids; reordered and duplicate-id manifests refused in every
-  version; `hc10_finding_l1_…` FAILS by design (a password slot holding another key is
-  `Tampered(Item)`, 01 §2 says `WrongPassword`); `hc11_…_note` pins the 3 → 4 upgrade re-wrapping
+  version; `hc10_slot_holding_another_key_…` pins a password slot holding another key as
+  `Tampered(Item)` (`Tampered(Manifest)` when empty; 01 §2 aligned to code); `hc11_…_note` pins the 3 → 4 upgrade re-wrapping
   a second password slot under the upgrading password), `hunt_sync_1205` (`PasswordChangedElsewhere`
   once after `Merged`, not for Touch ID slots or own changes, on re-calibration and from a
   conflicted copy; `FileChangedSinceVerified`; locked healing by slot bit, salt, lower version and

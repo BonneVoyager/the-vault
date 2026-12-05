@@ -10,13 +10,13 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use common::*;
 use proptest::prelude::*;
 use vault_core::vault::merge::item_eq;
-use vault_core::vault::{FIELD_TOMBSTONE_CAP, MergeReport};
+use vault_core::vault::{FIELD_TOMBSTONE_CAP, HISTORY_CAP, MergeReport};
 use vault_core::{
     ExposeSecret, Field, FieldKind, Item, ItemIcon, LockedVault, SecretVec, TamperKind,
     UnlockedVault, Uuid, VaultError,
@@ -25,6 +25,9 @@ use vault_core::{
 // ---------------------------------------------------------------------------------------
 // Scripts
 // ---------------------------------------------------------------------------------------
+
+/// The item and field selectors of a wide-script op (`wide_steps`).
+type At = (u8, u8);
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -38,6 +41,24 @@ enum Op {
     RemoveField { item: u8, field: u8 },
     Delete { item: u8 },
     Merge { from: u8 },
+    // The next three occur in history scripts only (`history_steps`, `wide_steps`).
+    // Change the item's password: through `set_field`, which leaves a history entry, or
+    // (`quiet`) through `update`, which leaves none.
+    SetSecret { item: u8, v: u8, quiet: bool },
+    // `remove_history_entry` of one of the item's entries.
+    RemoveHistory { item: u8, entry: u8 },
+    // `clear_history`.
+    ClearHistory { item: u8 },
+    // The rest occur in wide history scripts only (`wide_steps`); `at` picks an item and
+    // any field of it. Write a value: through `set_field`, or (`quiet`) through `update`.
+    Secret { at: At, v: u8, quiet: bool },
+    // Rename the field through `update`.
+    Rename { at: At, n: u8 },
+    // Move the field to a section, or out of one, through `update`.
+    Section { at: At, s: Option<u8> },
+    // Change the field's kind (password, pin or text) through `update`, with or without
+    // a new value in the same save.
+    Kind { at: At, kind: u8, v: Option<u8> },
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +101,242 @@ fn steps_strategy(n: u8, allow_merge: bool) -> impl Strategy<Value = Vec<Step>> 
         }),
         0..=30,
     )
+}
+
+/// A script that is mostly password changes and history deletions on the first three items
+/// (security scan 2026-12-05 finding 46), for `n` devices. Separate from [`op_strategy`] so
+/// the seeds pinned in `merge_props.proptest-regressions` keep their meaning. `quiet` allows
+/// password changes through `update`, which leave no history entry.
+fn history_steps(n: u8, allow_merge: bool, quiet: bool) -> impl Strategy<Value = Vec<Step>> {
+    let quiet = prop::bool::weighted(if quiet { 0.25 } else { 0.0 });
+    let op = prop_oneof![
+        6 => (0u8..3, 0u8..4, quiet).prop_map(|(item, v, quiet)| Op::SetSecret { item, v, quiet }),
+        4 => (0u8..3, any::<u8>()).prop_map(|(item, entry)| Op::RemoveHistory { item, entry }),
+        1 => (0u8..3).prop_map(|item| Op::ClearHistory { item }),
+        1 => (0u8..3, 0u8..4).prop_map(|(item, t)| Op::Title { item, t }),
+        1 => (0u8..3, any::<u8>()).prop_map(|(item, field)| Op::RemoveField { item, field }),
+        1 => (0u8..3).prop_map(|item| Op::Delete { item }),
+        if allow_merge { 3 } else { 0 } => any::<u8>().prop_map(|from| Op::Merge { from }),
+    ];
+    prop::collection::vec(
+        (0..n, -30i16..120, op).prop_map(|(dev, dt, op)| Step { dev, dt, op }),
+        0..=40,
+    )
+}
+
+/// The widest history script (security review 2026-12-05): on two items that each hold two
+/// passwords, a PIN and a text field, any field is written through `set_field` or through
+/// `update`, renamed, moved between sections or changed in kind (with or without a new
+/// value in the same save); history entries are deleted; devices merge. Never changes
+/// favorite or icon, deletes an item or removes a field: see the exemptions of
+/// `no_current_secret_value_is_lost`.
+fn wide_steps(n: u8) -> impl Strategy<Value = Vec<Step>> {
+    let (item, at) = (0u8..2, (0u8..2, 0u8..4));
+    let op = prop_oneof![
+        6 => (at.clone(), 0u8..6, prop::bool::weighted(0.2))
+            .prop_map(|(at, v, quiet)| Op::Secret { at, v, quiet }),
+        2 => (at.clone(), 0u8..3).prop_map(|(at, n)| Op::Rename { at, n }),
+        1 => (at.clone(), prop::option::of(0u8..2)).prop_map(|(at, s)| Op::Section { at, s }),
+        2 => (at, 0u8..3, prop::option::of(0u8..6))
+            .prop_map(|(at, kind, v)| Op::Kind { at, kind, v }),
+        4 => (item.clone(), any::<u8>()).prop_map(|(item, entry)| Op::RemoveHistory { item, entry }),
+        1 => item.clone().prop_map(|item| Op::ClearHistory { item }),
+        1 => (item, 0u8..4).prop_map(|(item, t)| Op::Title { item, t }),
+        3 => any::<u8>().prop_map(|from| Op::Merge { from }),
+    ];
+    prop::collection::vec(
+        (0..n, -30i16..120, op).prop_map(|(dev, dt, op)| Step { dev, dt, op }),
+        0..=40,
+    )
+}
+
+/// `n` devices for [`wide_steps`], each holding the same two items: two passwords, a PIN
+/// and a text field, every field stamped with the item's insert stamp (so any later write
+/// of a field is stamped above the item's attribute stamps).
+fn wide_devs(n: usize) -> Vec<UnlockedVault> {
+    let mut first = new_vault();
+    first.set_device_id(dev_id(0));
+    for i in 0..2u128 {
+        let mut item = Item::new(format!("Wide {i}"), Uuid::nil(), 1_000);
+        item.id = Uuid::from_u128(0xE000 + i);
+        let kinds = [
+            ("password", FieldKind::Password),
+            ("password 2", FieldKind::Password),
+            ("pin", FieldKind::Pin),
+            ("username", FieldKind::Text),
+        ];
+        for (j, (name, kind)) in kinds.into_iter().enumerate() {
+            let mut f = Field::new(name, kind, secret(format!("base-{i}-{j}")), 1_000);
+            f.id = Uuid::from_u128(((i + 1) << 32) | 0x100 | j as u128);
+            item.fields.push(f);
+        }
+        first.insert(item, 1_000);
+    }
+    let mut devs = vec![];
+    for d in 1..n {
+        let mut v = unlock(&first.serialize()).unwrap();
+        v.set_device_id(dev_id(d));
+        devs.push(v);
+    }
+    devs.insert(0, first);
+    devs
+}
+
+fn keeps_history(kind: FieldKind) -> bool {
+    matches!(kind, FieldKind::Password | FieldKind::Pin)
+}
+
+/// What `no_current_secret_value_is_lost` needs to know about a run: which values the
+/// password and PIN fields held, and which of the law's exemptions apply to them.
+#[derive(Default)]
+struct Secrets {
+    /// `(item, field, value)` a password or PIN field held as its current value on some
+    /// device, with the field stamps it carried while holding it.
+    held: BTreeMap<(Uuid, Uuid, String), BTreeSet<u64>>,
+    /// Every history entry any device ever held: `(item, value, replaced_at)`.
+    seen: BTreeSet<(Uuid, String, u64)>,
+    /// History stamps a user removed (`remove_history_entry`, `clear_history`), per item.
+    removed: BTreeSet<(Uuid, u64)>,
+    /// `(item, field, value)` that a device overwrote without a history entry, or that
+    /// the field held on some device while its kind kept none.
+    unrecorded: BTreeSet<(Uuid, Uuid, String)>,
+    /// The device that wrote `(item, field)` at a stamp, to find two devices writing one
+    /// field at the same stamp.
+    writes: BTreeMap<(Uuid, Uuid, u64), usize>,
+    tied: BTreeSet<(Uuid, Uuid)>,
+    /// Items whose history reached the cap on some device.
+    capped: BTreeSet<Uuid>,
+}
+
+impl Secrets {
+    /// Record device `dev` after a step. `local` is the step's op and the device's items
+    /// before it, for a step that was not a merge.
+    fn observe(&mut self, dev: usize, local: Option<(&Op, &[Item])>, after: &UnlockedVault) {
+        for item in after.items_including_deleted() {
+            if item.history.len() >= HISTORY_CAP {
+                self.capped.insert(item.id);
+            }
+            for h in &item.history {
+                self.seen
+                    .insert((item.id, h.value.expose_secret().clone(), h.replaced_at));
+            }
+            for f in &item.fields {
+                let key = (item.id, f.id, f.value.expose_secret().clone());
+                if keeps_history(f.kind) {
+                    self.held.entry(key).or_default().insert(f.modified_at);
+                } else {
+                    self.unrecorded.insert(key);
+                }
+            }
+        }
+        let Some((op, before)) = local else { return };
+        for b in before {
+            let a = after.get(b.id).expect("no step removes an item");
+            if matches!(op, Op::RemoveHistory { .. } | Op::ClearHistory { .. }) {
+                for h in &b.history {
+                    if !a.history.iter().any(|x| x.replaced_at == h.replaced_at) {
+                        self.removed.insert((b.id, h.replaced_at));
+                    }
+                }
+            }
+            for bf in &b.fields {
+                let af = a.field_by_id(bf.id).expect("no step removes a field");
+                if af.modified_at != bf.modified_at
+                    && self
+                        .writes
+                        .insert((b.id, bf.id, af.modified_at), dev)
+                        .is_some_and(|other| other != dev)
+                {
+                    self.tied.insert((b.id, bf.id));
+                }
+                let old = bf.value.expose_secret();
+                let recorded = a.history.iter().any(|h| {
+                    h.field_id == Some(bf.id)
+                        && h.replaced_at == af.modified_at
+                        && h.value.expose_secret() == old
+                });
+                if old != af.value.expose_secret() && !recorded {
+                    self.unrecorded.insert((b.id, bf.id, old.clone()));
+                }
+            }
+        }
+    }
+
+    /// The law, on a device after convergence.
+    fn check(&self, v: &UnlockedVault) -> Result<(), TestCaseError> {
+        for ((item, field, value), stamps) in &self.held {
+            let removed = |at: &u64| self.removed.contains(&(*item, *at));
+            let exempt = self.capped.contains(item)
+                || self.tied.contains(&(*item, *field))
+                || self.unrecorded.contains(&(*item, *field, value.clone()))
+                || stamps.iter().any(removed)
+                || self
+                    .seen
+                    .iter()
+                    .any(|(i, val, at)| i == item && val == value && removed(at));
+            if exempt {
+                continue;
+            }
+            let it = v.get(*item).expect("no step removes an item");
+            let current = it.field_by_id(*field).expect("no step removes a field");
+            prop_assert!(
+                current.value.expose_secret() == value
+                    || it.history.iter().any(|h| h.value.expose_secret() == value),
+                "{:?} was the current value of field {} of item {} (at {:?}) and is gone; \
+                 history {:?}, removed {:?}",
+                value,
+                field,
+                item,
+                stamps,
+                history_entries(v),
+                it.removed_history
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Laws 2 and 1 on copies of the first two devices: a second merge of the same peer
+/// changes nothing; one exchange makes the two equal up to `modified_at` (|delta| <= 1),
+/// a second one fully equal.
+fn pairwise_laws(devs: &[UnlockedVault]) -> Result<(), TestCaseError> {
+    let (mut a, mut b) = (dup(&devs[0]), dup(&devs[1]));
+    a.merge_from(&devs[1]).unwrap();
+    let after_first = snaps(&a);
+    prop_assert!(!a.merge_from(&devs[1]).unwrap().changed());
+    prop_assert_eq!(snaps(&a), after_first);
+    b.merge_from(&devs[0]).unwrap();
+    same_but_bump(&a, &b)?;
+    let a_snap = dup(&a);
+    a.merge_from(&b).unwrap();
+    b.merge_from(&a_snap).unwrap();
+    same(&a, &b)
+}
+
+/// Law 3: N rounds of pairwise merges in the generated orders make all devices equal, and
+/// a further pass changes nothing.
+fn converge(devs: &mut [UnlockedVault], keys: &[Vec<u32>]) -> Result<(), TestCaseError> {
+    let n = devs.len();
+    for k in keys.iter().take(n) {
+        round(devs, &ordered(n, k));
+    }
+    all_same(devs)?;
+    for (i, j) in pairs(n) {
+        let (dst, src) = two(devs, i, j);
+        prop_assert!(!dst.merge_from(src).unwrap().changed());
+    }
+    Ok(())
+}
+
+/// Every history entry of every item, as `(item, value, replaced_at)`.
+fn history_entries(v: &UnlockedVault) -> Vec<(Uuid, String, u64)> {
+    v.items_including_deleted()
+        .flat_map(|i| {
+            i.history
+                .iter()
+                .map(|h| (i.id, h.value.expose_secret().clone(), h.replaced_at))
+        })
+        .collect()
 }
 
 /// Device count, skews, and a script (merges optional).
@@ -527,6 +784,27 @@ fn two(devs: &mut [UnlockedVault], i: usize, j: usize) -> (&mut UnlockedVault, &
     }
 }
 
+/// The id of the `sel`-th field of item `id` (modulo the field count), if it has any.
+fn nth_field(v: &UnlockedVault, id: Uuid, sel: u8) -> Option<Uuid> {
+    let fields = &v.get(id)?.fields;
+    (!fields.is_empty()).then(|| fields[usize::from(sel) % fields.len()].id)
+}
+
+/// Change one field through `update`, the path that writes no history.
+fn edit_field(
+    v: &mut UnlockedVault,
+    id: Uuid,
+    field: Uuid,
+    now: u64,
+    f: impl FnOnce(&mut Field),
+) -> Result<(), VaultError> {
+    v.update(id, now, |item| {
+        if let Some(found) = item.fields.iter_mut().find(|x| x.id == field) {
+            f(found);
+        }
+    })
+}
+
 struct Sim {
     devs: Vec<UnlockedVault>,
     clocks: Vec<u64>,
@@ -683,6 +961,82 @@ impl Sim {
                     v.remove_field(id, fid, now)
                 }),
                 Op::Delete { item } => pick(*item).map_or(Ok(()), |id| v.delete(id, now)),
+                Op::SetSecret {
+                    item,
+                    v: val,
+                    quiet,
+                } => pick(*item).map_or(Ok(()), |id| {
+                    let password = |f: &&Field| f.kind == FieldKind::Password;
+                    let Some(fid) = v
+                        .get(id)
+                        .unwrap()
+                        .fields
+                        .iter()
+                        .find(password)
+                        .map(|f| f.id)
+                    else {
+                        return Ok(());
+                    };
+                    let value = secret(format!("pw{val}"));
+                    if *quiet {
+                        v.update(id, now, |i| {
+                            if let Some(f) = i.fields.iter_mut().find(|f| f.id == fid) {
+                                f.value = value;
+                            }
+                        })
+                    } else {
+                        v.set_field(id, fid, value, now)
+                    }
+                }),
+                Op::RemoveHistory { item, entry } => pick(*item).map_or(Ok(()), |id| {
+                    let history = &v.get(id).unwrap().history;
+                    if history.is_empty() {
+                        return Ok(());
+                    }
+                    let at = history[usize::from(*entry) % history.len()].replaced_at;
+                    v.remove_history_entry(id, at, now)
+                }),
+                Op::ClearHistory { item } => {
+                    pick(*item).map_or(Ok(()), |id| v.clear_history(id, now))
+                }
+                Op::Secret { at, v: val, quiet } => pick(at.0).map_or(Ok(()), |id| {
+                    let Some(fid) = nth_field(v, id, at.1) else {
+                        return Ok(());
+                    };
+                    let value = secret(format!("pw{val}"));
+                    if *quiet {
+                        edit_field(v, id, fid, now, |f| f.value = value)
+                    } else {
+                        v.set_field(id, fid, value, now)
+                    }
+                }),
+                Op::Rename { at, n } => pick(at.0).map_or(Ok(()), |id| {
+                    let Some(fid) = nth_field(v, id, at.1) else {
+                        return Ok(());
+                    };
+                    edit_field(v, id, fid, now, |f| f.name = format!("name{n}"))
+                }),
+                Op::Section { at, s } => pick(at.0).map_or(Ok(()), |id| {
+                    let Some(fid) = nth_field(v, id, at.1) else {
+                        return Ok(());
+                    };
+                    edit_field(v, id, fid, now, |f| {
+                        f.section = s.map(|s| format!("section{s}"));
+                    })
+                }),
+                Op::Kind { at, kind, v: val } => pick(at.0).map_or(Ok(()), |id| {
+                    let Some(fid) = nth_field(v, id, at.1) else {
+                        return Ok(());
+                    };
+                    edit_field(v, id, fid, now, |f| {
+                        f.kind = [FieldKind::Password, FieldKind::Pin, FieldKind::Text]
+                            [usize::from(*kind) % 3];
+                        f.kind_raw = None;
+                        if let Some(val) = val {
+                            f.value = secret(format!("pw{val}"));
+                        }
+                    })
+                }),
                 Op::Merge { .. } => {
                     merged = true;
                     Ok::<(), VaultError>(())
@@ -970,6 +1324,132 @@ proptest! {
         let mut sim = Sim::new(usize::from(n), &skews, base);
         sim.check = true;
         sim.run(&steps)?;
+    }
+
+    /// Laws 1 to 4 again over scripts that are mostly password changes (through `set_field`
+    /// and through `update`) and history deletions, with merges in between: the rule that
+    /// keeps a deleted history value from returning as a conflict loser (03 §5, security
+    /// scan 2026-12-05 finding 46) reads `history` and `removed_history` of both sides, which
+    /// the scripts of the laws above never fill with deletions.
+    #[test]
+    fn laws_hold_with_history_deletions(
+        (n, steps) in prop_oneof![Just(2u8), Just(3u8)]
+            .prop_flat_map(|n| (Just(n), history_steps(n, true, true))),
+        skews in prop::collection::vec(0u64..2_000, 3),
+        base in 1u64..=3,
+        keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
+    ) {
+        let n = usize::from(n);
+        // Law 4, per step.
+        let mut sim = Sim::new(n, &skews, base);
+        sim.check = true;
+        sim.run(&steps)?;
+        pairwise_laws(&sim.devs)?;
+        converge(&mut sim.devs, &keys)?;
+    }
+
+    /// No value of a password or PIN is lost by a merge (03 §5 "nothing is lost"; security
+    /// review 2026-12-05 of the finding 46 fix). Over [`wide_steps`], with laws 1 to 4
+    /// checked on the way: every value that a field held as its current value on some
+    /// device while its kind was password or pin is, on every device after N rounds of
+    /// merges, either that field's current value or the value of a history entry of the
+    /// item. Exemptions, each a loss that is by design or a listed limit:
+    ///
+    /// 1. a device overwrote the value without a history entry (through `update`), or the
+    ///    field also held it, on some device, while its kind kept no history: such a copy
+    ///    is written and merged without history (02: only `set_field` on a password or
+    ///    PIN writes history; 03 §5: only a password or PIN loser is recorded);
+    /// 2. a user removed a history stamp under which the value was recorded, or the stamp
+    ///    the field carried while holding it (markers hold stamps, not values; the second
+    ///    half is finding 46b, a conflict loser recorded onto the stamp of the deleted
+    ///    entry that its own `set_field` made);
+    /// 3. the item's history reached the cap of 10 on some device;
+    /// 4. two devices wrote that field at the same stamp (03 §5 accepted residual: the
+    ///    entry the ancestor rule looks for can then be another device's twin).
+    ///
+    /// The scripts never change favorite or icon, so no `update` write can sit at or below
+    /// all eight attribute stamps (the other accepted residual, pinned in
+    /// `history_ancestor.rs`), and they never delete an item or remove a field (a tombstone
+    /// or a field removal takes the values with it, 03 §5).
+    #[test]
+    fn no_current_secret_value_is_lost(
+        (n, steps) in prop_oneof![Just(2u8), Just(3u8)]
+            .prop_flat_map(|n| (Just(n), wide_steps(n))),
+        skews in prop::collection::vec(0u64..2_000, 3),
+        keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
+    ) {
+        let n = usize::from(n);
+        let mut sim = Sim::with_devs(wide_devs(n), &skews, false);
+        sim.check = true;
+        let mut log = Secrets::default();
+        for (d, v) in sim.devs.iter().enumerate() {
+            log.observe(d, None, v);
+        }
+        for step in &steps {
+            let d = usize::from(step.dev);
+            let before: Vec<Item> = sim.devs[d].items_including_deleted().cloned().collect();
+            sim.apply(step)?;
+            let local = (!matches!(step.op, Op::Merge { .. })).then_some((&step.op, &before[..]));
+            log.observe(d, local, &sim.devs[d]);
+        }
+        pairwise_laws(&sim.devs)?;
+        converge(&mut sim.devs, &keys)?;
+        for (d, v) in sim.devs.iter().enumerate() {
+            log.observe(d, None, v);
+        }
+        for v in &sim.devs {
+            log.check(v)?;
+        }
+    }
+
+    /// An older copy of a vault is an ancestor, not a conflict: merging it mints no history
+    /// entry (03 §5, security scan 2026-12-05 finding 46). One device runs a script of
+    /// password changes (`set_field`, as the app does) and history deletions; a copy saved
+    /// at `cut` is merged afterwards, in both directions. Every entry either side then
+    /// holds was held by one of the two before the merge, so no value the user deleted
+    /// comes back under the stale field's stamp. When the copy is the starting state
+    /// (`cut` is 0) the merge changes nothing. Exempt: an item whose history or removal
+    /// stamps reached the cap of 10 on the device (the entry that shows the copy to be an
+    /// ancestor, or the marker that covers it, may be gone, and the copy's value is then
+    /// recorded; 03 §5 limits). The scripts hold the other limits off: fields are written
+    /// by `set_field` only and never renamed.
+    #[test]
+    fn an_older_copy_mints_no_history_entry(
+        steps in history_steps(1, false, false),
+        cut in 0usize..=40,
+        base in 1u64..=3,
+    ) {
+        let mut sim = Sim::new(1, &[0], base);
+        let cut = cut.min(steps.len());
+        let mut old = None;
+        let mut capped = BTreeSet::new();
+        for (i, step) in steps.iter().enumerate() {
+            if i == cut {
+                old = Some(dup(&sim.devs[0]));
+            }
+            sim.apply(step)?;
+            let full = |i: &&Item| {
+                i.history.len() >= HISTORY_CAP || i.removed_history.len() >= HISTORY_CAP
+            };
+            capped.extend(sim.devs[0].items_including_deleted().filter(full).map(|i| i.id));
+        }
+        let mut old = old.unwrap_or_else(|| dup(&sim.devs[0]));
+        let dev = &mut sim.devs[0];
+        let mut known = history_entries(dev);
+        known.extend(history_entries(&old));
+        let current = dup(dev);
+        let report = dev.merge_from(&old).unwrap();
+        prop_assert!(!(cut == 0 && report.changed()), "{:?}", report);
+        old.merge_from(&current).unwrap();
+        for v in [&*dev, &old] {
+            for e in history_entries(v) {
+                prop_assert!(
+                    known.contains(&e) || capped.contains(&e.0),
+                    "minted by the merge: {:?}",
+                    e
+                );
+            }
+        }
     }
 
     /// Law 6, the two-merge law (02 guarantee 6 from format version 4; security review

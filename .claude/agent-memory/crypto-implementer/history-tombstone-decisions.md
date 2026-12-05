@@ -28,8 +28,9 @@ those — accepted by lead. `insert`/`try_insert`/`update` normalise the list (n
 history entries there; only merge drops).
 
 **Merge (live+live):** union both stamp lists, normalise, then `history.retain(stamp not in
-set)` applied AFTER conflict-loser entries are pushed (a loser carrying a removed stamp is
-dropped too), then the usual normalize_history. Item-tombstone cases clone wholesale as
+set)` + normalize BEFORE the conflict-loser by-value dedupe and again AFTER the losers are
+pushed (a loser carrying a removed stamp is dropped too); since 2026-12-05 a stale ancestor
+copy is not pushed at all, see [[history-ancestor-decisions]]. Item-tombstone cases clone wholesale as
 before (a tombstone keeps its history and empty list).
 
 **Which kinds keep history (2026-11-15):** `vault::merge::keeps_history(kind)` = `Password | Pin`

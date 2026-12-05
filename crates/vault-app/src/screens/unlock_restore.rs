@@ -231,9 +231,8 @@ impl UnlockScreen {
                     } else {
                         (theme.foreground, theme.muted_foreground)
                     };
-                    crate::screens::settings::backup_line("unlock-restore-row", ix, b, cx)
+                    backup_row(ix, b, muted, window, cx)
                         .id(("unlock-restore-row", ix))
-                        .px(px(8.))
                         .rounded(theme.radius)
                         .text_color(fg)
                         .map(|row| match (chosen, active) {
@@ -243,12 +242,6 @@ impl UnlockScreen {
                             _ => row.hover(|r| r.bg(theme.accent)),
                         })
                         .clickable_when(!inert)
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(muted)
-                                .child(crate::text::file_size(b.size)),
-                        )
                         .when(!inert, |row| {
                             row.on_click(cx.listener(move |this, _, _, cx| {
                                 let path = path.clone();
@@ -258,7 +251,19 @@ impl UnlockScreen {
                         })
                 });
                 col = col
-                    .child(line(CHOOSE_BACKUP, "choose"))
+                    // The rows' times drop " UTC" (owner decision 2026-12-05, option C):
+                    // said once, 4 pt under the heading.
+                    .child(
+                        ui::v_flex()
+                            .w_full()
+                            .gap(px(4.))
+                            .child(line(CHOOSE_BACKUP, "choose"))
+                            .child(
+                                ui::muted(TIMES_IN_UTC, cx)
+                                    .w_full()
+                                    .debug_selector(|| "unlock-restore-text utc".into()),
+                            ),
+                    )
                     .child(
                         // One Tab stop (05 §6), with the item list's key context: ↓/↑
                         // move the selection, Enter chooses it; Esc reaches the column.
@@ -345,4 +350,150 @@ impl UnlockScreen {
 /// restore, the lock's save, a key replacement).
 fn list_inert(s: &AppState) -> bool {
     s.busy.is_some() || super::inert(s)
+}
+
+/// The Settings backups list's tag text (`screens/settings.rs`, private there).
+const UNSAVED_TAG: &str = "Unsaved edits";
+
+/// The line under the list's heading: the rows' times are UTC (they drop the suffix).
+const TIMES_IN_UTC: &str = "Times in UTC";
+
+/// Padding at both ends of a backup row, selected or not.
+const ROW_PAD_X: f32 = 8.;
+/// Space between the date and the tag (the Settings row's 8 px gap).
+const TAG_GAP: f32 = 8.;
+/// The least space a gap shrinks to when the line is tight.
+const MIN_GAP: f32 = 4.;
+/// Characters of the tag that must show (with the ellipsis) for it to be drawn at all.
+const TAG_MIN_CHARS: usize = 4;
+
+/// A row's time without the " UTC" the Settings list adds: `YYYY-MM-DD HH:MM`, from the
+/// same timestamp and the same date formatter.
+fn short_time(t: std::time::SystemTime) -> String {
+    let ms = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    let mins = (ms / 60_000) % (24 * 60);
+    format!(
+        "{} {:02}:{:02}",
+        crate::text::date(ms),
+        mins / 60,
+        mins % 60
+    )
+}
+
+/// The drawn width of a `ui::notice_badge` holding `text` at the window's rem: the text
+/// shaped at the badge's 0.625 rem in the theme font, its 0.375 rem padding each side and
+/// 1 px border each side.
+pub(super) fn badge_width(text: &str, window: &Window, cx: &gpui::App) -> gpui::Pixels {
+    let rem = window.rem_size();
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(cx.theme().font_family.clone()),
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(text.to_owned().into(), rem * 0.625, &[run], None)
+        .width;
+    shaped + rem * 0.75 + px(2.)
+}
+
+/// The least width the tag is drawn at: its first [`TAG_MIN_CHARS`] characters and the
+/// ellipsis, rounded up.
+pub(super) fn tag_min_width(window: &Window, cx: &gpui::App) -> gpui::Pixels {
+    let head: String = UNSAVED_TAG.chars().take(TAG_MIN_CHARS).collect();
+    (badge_width(&format!("{head}\u{2026}"), window, cx) + px(1.)).ceil()
+}
+
+/// One row of the backup list, the Settings row's structure (date, the "Unsaved edits"
+/// tag, a spacer, the size), fitted to the card (owner eye check 2026-12-05: with the tag
+/// the size ran past the row's right edge at the app's rem). Exactly the list's width;
+/// the date (short form, [`short_time`]) and the size never shrink, and the size is the
+/// last child, so its right edge is the row's padding on every row. When the line does
+/// not fit (the larger text sizes) the gaps shrink first (to [`MIN_GAP`]), then the tag
+/// truncates with an ellipsis, down to [`tag_min_width`]; below that it is not drawn: its
+/// zone wraps it onto a second line that the zone's one-line height clips (flex lines
+/// break on the item's basis, the minimum here, so a fitting tag stays on the first).
+/// The caller adds the id, fills and click. Tests find it as `unlock-restore-row <ix>:
+/// <tag>`, its parts as `unlock-restore-date <ix>: <time>`, `-tagzone <ix>`, `-tag <ix>`,
+/// `-size <ix>`.
+fn backup_row(
+    ix: usize,
+    b: &vault_sync::BackupInfo,
+    muted: gpui::Hsla,
+    window: &Window,
+    cx: &gpui::App,
+) -> gpui::Div {
+    let tag = (b.kind == vault_sync::BackupKind::Unsaved).then_some(UNSAVED_TAG);
+    let time = short_time(b.taken_at);
+    let rem = window.rem_size();
+    // A notice badge's height: 1.25 line at 0.625 rem, 0.125 rem padding each side, 1 px
+    // border each side.
+    let badge_h = (rem * 1.03125 + px(2.)).ceil();
+    let zone = tag.map(|t| {
+        ui::h_flex()
+            .flex_1()
+            .min_w_0()
+            .h(badge_h)
+            .flex_wrap()
+            .overflow_hidden()
+            .debug_selector(move || format!("unlock-restore-tagzone {ix}"))
+            // Holds the first line, so a tag that does not fit wraps to the clipped one.
+            .child(div().w(px(0.)).h(badge_h))
+            .child(
+                ui::h_flex()
+                    .flex_basis(tag_min_width(window, cx) + px(MIN_GAP))
+                    .flex_grow(1.)
+                    .min_w_0()
+                    .h(badge_h)
+                    .overflow_hidden()
+                    .child(
+                        // The gap gives way first (its huge shrink factor).
+                        div().w(px(TAG_GAP)).flex_shrink(1000.).min_w(px(MIN_GAP)),
+                    )
+                    .child(
+                        ui::notice_badge(t, cx)
+                            .min_w_0()
+                            .truncate()
+                            .debug_selector(move || format!("unlock-restore-tag {ix}")),
+                    ),
+            )
+    });
+    ui::h_flex()
+        .w_full()
+        .min_w_0()
+        .px(px(ROW_PAD_X))
+        .py(px(6.))
+        .overflow_hidden()
+        .debug_selector(move || format!("unlock-restore-row {ix}: {}", tag.unwrap_or("")))
+        .child(
+            div()
+                .flex_none()
+                .text_sm()
+                .whitespace_nowrap()
+                .debug_selector({
+                    let time = time.clone();
+                    move || format!("unlock-restore-date {ix}: {time}")
+                })
+                .child(time),
+        )
+        .map(|row| match zone {
+            Some(zone) => row.child(zone),
+            None => row.child(div().flex_1().min_w_0()),
+        })
+        .child(div().flex_none().w(px(MIN_GAP)))
+        .child(
+            div()
+                .flex_none()
+                .text_sm()
+                .text_right()
+                .whitespace_nowrap()
+                .text_color(muted)
+                .debug_selector(move || format!("unlock-restore-size {ix}"))
+                .child(crate::text::file_size(b.size)),
+        )
 }

@@ -524,6 +524,16 @@ impl AppState {
     pub fn set_pasteboard(&mut self, board: Box<dyn crate::clipboard::Pasteboard>) {
         self.clipboard = crate::clipboard::Clipboard::new(board);
     }
+
+    /// [`Self::set_pasteboard`] plus the ownership mark at `mark` (scan 2026-12-05, 55).
+    #[cfg(test)]
+    pub fn set_pasteboard_with_mark(
+        &mut self,
+        board: Box<dyn crate::clipboard::Pasteboard>,
+        mark: crate::clipboard::ClipboardMark,
+    ) {
+        self.clipboard = crate::clipboard::Clipboard::new(board).with_mark(Some(mark));
+    }
 }
 
 #[cfg(test)]
@@ -939,6 +949,48 @@ mod tests {
         // A second lock has nothing of ours left to clear.
         state.update(cx, |s, cx| s.lock(cx));
         assert_eq!(board.clear_calls().len(), 1);
+    }
+
+    /// Scan 2026-12-05 (55): the ownership mark lives exactly as long as our entry, through
+    /// the app's timer, lock and quit paths.
+    #[gpui::test]
+    fn clipboard_mark_follows_timer_lock_and_quit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, [gh, ..]) = state_with_items(dir.path(), cx);
+        let board = FakePasteboard::default();
+        let path = dir.path().join(crate::persist::CLIPBOARD_FILE);
+        let boot = std::time::UNIX_EPOCH + Duration::from_secs(1_765_000_000);
+        state.update(cx, |s, cx| {
+            let mark = crate::clipboard::ClipboardMark::new(path.clone(), boot);
+            s.set_pasteboard_with_mark(Box::new(board.clone()), mark);
+            s.settings.clipboard_clear_secs = 30;
+            s.select(gh, cx);
+            s.copy(CopyTarget::Password, cx);
+        });
+        assert!(path.exists(), "recorded on copy");
+        cx.executor().advance_clock(Duration::from_secs(31));
+        cx.run_until_parked();
+        assert!(!path.exists(), "timer");
+
+        state.update(cx, |s, cx| s.copy(CopyTarget::Password, cx));
+        assert!(path.exists());
+        state.update(cx, |s, cx| s.lock(cx));
+        assert!(!path.exists(), "lock");
+        assert_eq!(board.contents(), None);
+
+        state.update(cx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx);
+        });
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            assert!(!s.locked);
+            s.select(gh, cx);
+            s.copy(CopyTarget::Password, cx);
+        });
+        assert!(path.exists());
+        state.update(cx, |s, cx| s.quit(cx));
+        assert!(!path.exists(), "quit");
+        assert_eq!(board.contents(), None);
     }
 
     /// The generator's preview is often the newest saved password: lock drops it.

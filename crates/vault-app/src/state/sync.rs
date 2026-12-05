@@ -18,7 +18,8 @@ use std::time::SystemTime;
 use gpui::{Context, SharedString};
 use vault_core::{Item, RestoreRefusal, SecretString, VaultError};
 use vault_sync::{
-    BackupInfo, Freshness, RestoreOutcome, SaveBlocked, SyncError, SyncEvent, SyncedVault,
+    BackupInfo, DiskFormat, Freshness, RestoreOutcome, SaveBlocked, SyncError, SyncEvent,
+    SyncedVault,
 };
 
 use super::local::{self, LocalSession};
@@ -564,6 +565,15 @@ impl AppState {
             self.sync.waiting_for_cloud = false;
             cx.notify();
         }
+        // A file not readable as a vault (missing, evicted, being replaced): re-read every
+        // tick until it is, so the Touch ID offer returns once vault-sync has it (I-27).
+        if self.locked && !matches!(self.touch.disk_format, Some(DiskFormat::Version(_))) {
+            let before = self.touch.disk_format;
+            self.refresh_format();
+            if self.touch.disk_format != before {
+                cx.notify();
+            }
+        }
         // Dirty with nothing scheduled: a corrupt file to rewrite, or work deferred to
         // unlock. A save that keeps failing (key mismatch, blocked) is not retried here;
         // the next edit schedules one and shows its error.
@@ -654,8 +664,9 @@ impl AppState {
                     self.clear_save_blocked();
                 }
             }
-            // vault-sync re-reads the file at the next unlock.
-            SyncEvent::ChangedWhileLocked => {}
+            // vault-sync re-reads the file at the next unlock; its format version decides
+            // the Touch ID offer now (I-27).
+            SyncEvent::ChangedWhileLocked => self.refresh_format(),
             SyncEvent::ConflictAbsorbed { report, .. } => {
                 self.conflict_merged(report.changed(), cx);
             }

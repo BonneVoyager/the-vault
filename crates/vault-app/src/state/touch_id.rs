@@ -28,7 +28,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use vault_core::{SecretString, SecretVec, SlotKind, Uuid, VaultError};
 use vault_macos::MacError;
-use vault_sync::{SyncError, SyncEvent, SyncedVault};
+use vault_sync::{DiskFormat, SyncError, SyncEvent, SyncedVault};
 
 use super::local::{self, Claim, LocalSession, LocalTag, claim};
 use super::security::Failure;
@@ -53,6 +53,19 @@ pub const SLOT_GONE: &str = "Another device changed this vault's keys, so Touch 
 /// Toast when Touch ID is temporarily unavailable (lid closed, ...); the enrollment stays.
 pub const TOUCH_UNAVAILABLE: &str =
     "Touch ID isn't available right now; enter your master password";
+
+/// The unlock card's line for a file below the current format (I-27): informational.
+pub const UPGRADE_NOTICE: &str = "Enter your master password once to upgrade this vault.";
+
+/// Settings ▸ Security: an open vault still below the current format (its upgrade failed).
+pub const UPGRADE_FIRST: &str = "Touch ID is available after this vault is upgraded. Lock Vault \
+                                 and unlock it with your master password.";
+
+/// A supported version below [`vault_core::FORMAT_VERSION`] (newer and damaged files are
+/// handled elsewhere).
+fn below_current(version: u16) -> bool {
+    (vault_core::format::MIN_FORMAT_VERSION..vault_core::FORMAT_VERSION).contains(&version)
+}
 
 /// Persisted per vault in `settings.json` under `touch_id.<vault_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -185,6 +198,11 @@ pub struct TouchUi {
     /// An automatic prompt came due while the lock's save ran (L-55): it runs when the
     /// save is done, if the policy allows then.
     pub auto_after_lock: bool,
+    /// The vault file's format label as last read while locked (`SyncedVault::disk_format`:
+    /// on open, at lock, when the file changed while locked, every tick while unknown).
+    /// Touch ID is offered only for a known current version (I-27, owner decision
+    /// 2026-12-05). `None`: not read yet.
+    pub disk_format: Option<DiskFormat>,
 }
 
 /// The Touch ID sheet's reason line for the vault whose package stem is `name`: a file
@@ -320,6 +338,9 @@ impl AppState {
 
     /// Re-reads availability and enrollment for the current vault. Cheap: no prompt.
     pub(super) fn refresh_touch(&mut self) {
+        if self.locked {
+            self.refresh_format();
+        }
         self.touch.available = self.biometrics.available();
         // `is_enrolled` reports any Keychain error as "not enrolled". That self-heals: the
         // policy entry then counts as stale and the next password unlock removes the slot,
@@ -330,8 +351,44 @@ impl AppState {
         };
     }
 
+    /// Re-reads the vault file's format label while locked (vault-sync's 6-byte read: no
+    /// link followed, never blocks, never downloads). Unlocked, the header decides; a vault
+    /// inside a task keeps the last value until it is back.
+    pub(super) fn refresh_format(&mut self) {
+        if !self.locked {
+            return;
+        }
+        if let Some(vault) = self.vault.as_ref() {
+            self.touch.disk_format = Some(vault.disk_format());
+        }
+    }
+
+    /// The format version that decides Touch ID: the open vault's header while unlocked,
+    /// else the file's label as last read (`None`: unknown, unreadable, not a vault file).
+    fn format_version(&self) -> Option<u16> {
+        match self.unlocked_vault() {
+            Some(v) => Some(v.header().format_version),
+            None => match self.touch.disk_format {
+                Some(DiskFormat::Version(v)) => Some(v),
+                _ => None,
+            },
+        }
+    }
+
+    /// The vault is below the current format: no Touch ID until a master-password unlock
+    /// upgrades it (I-27); the card says so.
+    pub fn upgrade_required(&self) -> bool {
+        self.format_version().is_some_and(below_current)
+    }
+
     /// Whether the unlock screen may offer Touch ID now.
     pub fn touch_policy(&self) -> Result<(), TouchDenied> {
+        // Only for a file known to be at the current format (I-27). Before anything else,
+        // so no hint either: an old file has the card's own line, and an unknown, newer or
+        // damaged one keeps its existing handling.
+        if self.format_version() != Some(vault_core::FORMAT_VERSION) {
+            return Err(TouchDenied::NotEnrolled);
+        }
         let policy = self.policy().ok_or(TouchDenied::NotEnrolled)?;
         if policy.stale || self.touch.suspect || self.touch.biometry_changed {
             return Err(TouchDenied::Stale);
@@ -370,6 +427,8 @@ impl AppState {
             Some("Touch ID is not available on this Mac")
         } else if self.locked {
             Some("Unlock the vault first")
+        } else if self.upgrade_required() {
+            Some(UPGRADE_FIRST)
         } else if self.unlocked_with_password_at.is_none() {
             Some("Lock and unlock once with your master password first")
         } else if self.local_foreign() {
@@ -582,29 +641,51 @@ impl AppState {
             cx,
             move || {
                 let mut refused = None;
+                let mut old = None;
                 let result = bio.unlock(vault_id, &reason).map(|(slot, kek)| {
                     // 04 §2: judged on exactly the vault this unlock opened, before
                     // vault-sync merges a conflicted copy, cleans up, writes or announces
                     // anything; refused, the session stays locked.
-                    let check = |v: &vault_core::UnlockedVault| match touch_seal::judge(
-                        entry.as_ref(),
-                        v,
-                    ) {
-                        Ok(()) => true,
-                        Err(owner) => {
-                            refused = Some(owner);
-                            false
+                    let check = |v: &vault_core::UnlockedVault| {
+                        // The file turned old-format after the card's check (I-27).
+                        let version = v.header().format_version;
+                        if below_current(version) {
+                            old = Some(version);
+                            return false;
+                        }
+                        match touch_seal::judge(entry.as_ref(), v) {
+                            Ok(()) => true,
+                            Err(owner) => {
+                                refused = Some(owner);
+                                false
+                            }
                         }
                     };
                     match vault.unlock_with_kek_checked(slot, &kek, check) {
-                        Err(SyncError::UnlockRefused) if refused.is_some() => Ok(()),
+                        Err(SyncError::UnlockRefused) if refused.is_some() || old.is_some() => {
+                            Ok(())
+                        }
                         other => other,
                     }
                 });
-                (vault, result, refused)
+                (vault, result, refused, old)
             },
-            |(_, result, refused)| refused.is_none() && matches!(result, Ok(Ok(()))),
-            move |this, (mut vault, result, refused), outcome, cx| {
+            |(_, result, refused, old)| {
+                refused.is_none() && old.is_none() && matches!(result, Ok(Ok(())))
+            },
+            move |this, (mut vault, result, refused, old), outcome, cx| {
+                if let Some(version) = old {
+                    // Never unlocked; nothing counted, nothing removed: the card now asks
+                    // for the password that upgrades the file.
+                    if outcome != Outcome::Closed {
+                        this.vault = Some(vault);
+                        if this.vault_id == Some(vault_id) {
+                            this.touch.disk_format = Some(DiskFormat::Version(version));
+                            this.touch.auto = TouchAuto::Off;
+                        }
+                    }
+                    return;
+                }
                 if let Some(owner) = refused {
                     // Never unlocked: nothing of it was merged, written or shown.
                     if outcome != Outcome::Closed {

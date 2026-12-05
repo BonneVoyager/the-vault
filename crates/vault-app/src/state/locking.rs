@@ -232,6 +232,8 @@ impl AppState {
             }
             // An automatic Touch ID prompt that came due while the save ran (05 §2.2);
             // never inside quit, and only if the policy allows it now.
+            // The file as the lock left it decides the Touch ID offer (I-27).
+            self.refresh_format();
             let held = std::mem::take(&mut self.touch.auto_after_lock);
             if held && !quitting && self.touch_policy().is_ok() {
                 self.auto_touch_unlock(true, cx);

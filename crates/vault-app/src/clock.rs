@@ -8,7 +8,18 @@
 //! delta still runs). Moving it forward reads like sleep and can lock early, which is
 //! the safe direction.
 
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// A boot time (`vault_macos::boot_time()`) in whole unix seconds, `None` when sysctl
+/// failed (`UNIX_EPOCH`). Shared by the Touch ID reboot rule (`AppState::boot_secs`) and
+/// the clipboard ownership mark; both compare it exactly, and unknown never matches.
+pub fn boot_secs(boot_time: SystemTime) -> Option<u64> {
+    boot_time
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+        .filter(|&s| s > 0)
+}
 
 /// Wall-clock jump beyond the monotonic delta between two ticks that counts as sleep.
 /// Ticks are 1 s apart; scheduling jitter stays far below this.

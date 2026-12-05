@@ -187,6 +187,14 @@ impl AppState {
             .then_some(super::sync::PASSWORD_CHANGED_ELSEWHERE)
     }
 
+    /// The unlock card's informational line for a file below the current format (I-27):
+    /// the password unlock upgrades it. The password-changed notice, when due, is the only
+    /// one (it already asks for the password).
+    pub fn unlock_upgrade_notice(&self) -> Option<&'static str> {
+        (!self.password_unlock_required() && self.upgrade_required())
+            .then_some(super::touch_id::UPGRADE_NOTICE)
+    }
+
     fn unlock_error_status(&self) -> Option<SharedString> {
         self.error
             .clone()

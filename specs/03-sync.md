@@ -218,7 +218,7 @@ pub trait CloudHooks: Send + Sync {
 
 Default impl (non-macOS, tests): `is_evicted → false`, `ensure_downloaded → Ok`.
 
-`vault-sync` calls `ensure_downloaded` before every read of the primary or a conflict copy, and `pin` after the first successful open. If `ensure_downloaded` times out (default 30 s) → `SyncEvent::CloudUnavailable`; the app shows a banner and retries on the next watcher event.
+`vault-sync` calls `ensure_downloaded` before every read of the primary or a conflict copy, and `pin` after the first successful open. One exception: `disk_format` (§8, 2026-12-05) asks `is_evicted` first and reports an evicted file as `Unavailable` without requesting a download, because the app calls it on the main thread while locked. If `ensure_downloaded` times out (default 30 s) → `SyncEvent::CloudUnavailable`; the app shows a banner and retries on the next watcher event.
 
 ## 8. Public API
 
@@ -250,6 +250,7 @@ impl SyncedVault {
     pub fn delete_backup(&mut self, backup: &Path) -> Result<(), SyncError>;   // user-initiated; path must be a regular file in the local folder `<root>/<vault id>/` (§4); refuses the primary; any kind incl. Unsaved; name match is NFC-insensitive
     pub fn set_backups_dir(&mut self, root: Option<PathBuf>);   // local backups root outside the sync location (§4, 2026-12-01); default None
     pub fn backups_vault_dir(&self) -> Option<PathBuf>;         // <root>/<vault id>
+    pub fn disk_format(&self) -> DiskFormat;                    // 2026-12-05 (05 §2.2, I-27): the plaintext format label of vault.bin as on disk now. DiskFormat { Version(u16) (magic present; any u16 as read, 0 and values above FORMAT_VERSION included), NotAVault (a regular file shorter than 6 bytes or without the magic), Unavailable (missing, a symlink, FIFO, directory or other non-regular entry, an I/O error, or a file the hooks report as evicted) }. Opened no-follow and non-blocking, regular file only after fstat (§2), at most 6 bytes read; no download requested (§7), no lock taken, no state changed, no event; works locked, unlocked and on a handle that never unlocked. Unauthenticated: for UI hints only, every decision that matters is repeated inside the unlock
     pub fn rotate_key(&mut self, old: &SecretString, new: Option<&SecretString>, kdf: Option<KdfParams>, now: Millis, progress: &mut dyn FnMut(ResealProgress) -> ResealControl) -> Result<RotateOutcome, SyncError>;   // §1.2: re-seal every attachment, rotate (and optionally change the password) in one save, delete the old blobs
     pub fn repair_package(&mut self) -> Result<Vec<PathBuf>, SyncError>;   // quarantine-only: renames a non-directory attachments entry (a `backups` entry is left alone since 2026-12-01) to <name>.quarantined-<secs>; never deletes, never touches vault.bin; returns what moved
 

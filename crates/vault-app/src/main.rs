@@ -136,6 +136,9 @@ fn main() {
     app.run(|cx: &mut App| {
         gpui_component::init(cx);
         actions::bind_keys(cx);
+        // A secret copied by a run that crashed or lost power inside the clear window
+        // (scan 2026-12-05, 55): before any window, without a vault.
+        clipboard::clear_leftover_at_launch();
         let (settings, settings_reset) = persist::load_settings();
         // Read while gpui runs this closure inside applicationDidFinishLaunching, the
         // only time the current Apple Event is the launch event (04 §5d).

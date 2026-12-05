@@ -941,8 +941,14 @@ impl AppState {
             _local_tmp: local_tmp,
             persist_recent,
             // Tests never touch the real pasteboard.
+            // The owned change count also goes to clipboard.json (scan 2026-12-05, 55).
             #[cfg(not(test))]
-            clipboard: Clipboard::new(Box::new(SystemPasteboard)),
+            clipboard: Clipboard::new(Box::new(SystemPasteboard)).with_mark(
+                persist_recent
+                    .then(persist::support_dir)
+                    .flatten()
+                    .map(|dir| crate::clipboard::ClipboardMark::in_support_dir(&dir)),
+            ),
             #[cfg(test)]
             clipboard: Clipboard::new(Box::new(crate::clipboard::fake::FakePasteboard::default())),
             clipboard_clear: None,
@@ -1803,6 +1809,7 @@ impl AppState {
         self.end_unlock_restore();
         self.reset_security_forms();
         self.clear_session();
+        self.refresh_format();
         self.clipboard_clear = None;
         self.clipboard_deadline = None;
         self.clipboard.clear_if_ours();
@@ -2253,6 +2260,7 @@ impl AppState {
                         self.locked = true;
                         self.unlocked_with_password_at = None;
                         self.clear_session();
+                        self.refresh_format();
                         if self.screen == Screen::Main {
                             self.screen = Screen::Unlock;
                         }

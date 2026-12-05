@@ -43,8 +43,8 @@ impl Clipboard {
         imp::read_string()
     }
 
-    /// True if the pasteboard currently declares the concealed type. Test helper only.
-    #[doc(hidden)]
+    /// True if the pasteboard currently declares the concealed type. vault-app's launch
+    /// check uses it to clear a secret a previous run left behind (scan 2026-12-05, 55).
     pub fn has_concealed_type() -> bool {
         imp::has_type(CONCEALED_TYPE)
     }

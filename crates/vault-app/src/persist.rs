@@ -23,6 +23,8 @@ use crate::state::{Settings, write_private};
 const WINDOW_FILE: &str = "window.json";
 const RECENT_FILE: &str = "recent.json";
 const SETTINGS_FILE: &str = "settings.json";
+/// "We own pasteboard change count N" for the launch clear (`clipboard::ClipboardMark`).
+pub const CLIPBOARD_FILE: &str = "clipboard.json";
 /// How many recent vaults the choose-vault screen lists.
 pub const RECENT_MAX: usize = 8;
 
@@ -61,7 +63,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
 
 /// Write 0600 via a random sibling temp file + rename so a crash never leaves half a JSON
 /// file, into a 0700 folder.
-fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+pub(crate) fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         make_private_dir(dir)?;
     }
@@ -93,7 +95,7 @@ fn make_private_dir(dir: &Path) -> io::Result<()> {
         }
     };
     narrow(dir, 0o700);
-    for name in [WINDOW_FILE, RECENT_FILE, SETTINGS_FILE] {
+    for name in [WINDOW_FILE, RECENT_FILE, SETTINGS_FILE, CLIPBOARD_FILE] {
         narrow(&dir.join(name), 0o600);
     }
     Ok(())
