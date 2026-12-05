@@ -148,6 +148,23 @@ fn read_backup(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
         })
 }
 
+/// Reads the backup at `path` (capped, never through a link, like every vault-file read,
+/// 03 §2), parses it and unlocks it with `password`; nothing is written. `Err(None)`: wrong
+/// password; `Err(Some(text))`: any other failure, worded for the viewer, without the path.
+/// The viewer opens backups with it; the unlock card's restore flow checks the password
+/// with it before its confirm (L-47).
+pub(crate) fn unlock_backup(
+    path: &Path,
+    password: &SecretString,
+) -> Result<UnlockedVault, Option<String>> {
+    let bytes = read_backup(path).map_err(Some)?;
+    let locked = LockedVault::parse(&bytes).map_err(|e| Some(crate::state::error_text(&e)))?;
+    locked.unlock(password).map_err(|e| match e {
+        vault_core::VaultError::WrongPassword => None,
+        other => Some(crate::state::error_text(&other)),
+    })
+}
+
 /// Left padding of the strip: past the traffic lights with a 24 px gap (owner eye check
 /// 2026-11-22: the list header's 12 px gap read as cramped next to the name).
 const STRIP_PAD_LEFT: f32 = ui::TRAFFIC_LIGHTS_RIGHT + 24.;
@@ -370,16 +387,9 @@ impl BackupWindow {
         let path = self.path.clone();
         let started = self.state.read(cx).session_gen();
         // `Err(None)`: wrong password (a shake); `Err(Some(text))`: any other failure.
-        let task = cx.background_executor().spawn(async move {
-            // Capped and never through a link, like every vault-file read (03 §2).
-            let bytes = read_backup(&path).map_err(Some)?;
-            let locked =
-                LockedVault::parse(&bytes).map_err(|e| Some(crate::state::error_text(&e)))?;
-            locked.unlock(&password).map_err(|e| match e {
-                vault_core::VaultError::WrongPassword => None,
-                other => Some(crate::state::error_text(&other)),
-            })
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { unlock_backup(&path, &password) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {

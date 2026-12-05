@@ -1069,6 +1069,111 @@ secs=$(awk '/ real / {print $1}' "$T/o")
 if [ "${rss:-99999}" -lt 300 ]; then ok "c30-15 a 30 MiB conflict copy with repeated record keys: peak ${rss} MB"; else bad "c30-15 a 30 MiB conflict copy with repeated record keys parses into a value tree before refusal" "peak ${rss} MB, ${secs} s, rc $rc"; fi
 rm -rf "$T/d30.vault"
 
+
+# ---- 2026-12-05 (bug hunt on the waves since 2026-11-30) ----------------------------------
+# 03 §1 "Each Mac keeps its own backups of a vault in a local folder"; §4 "Take a snapshot only
+# when ... the newest snapshot ... is at least 1 hour old or none exists".
+export VAULT_FILE="$T/hr05.vault"
+v init --kdf-test-params >/dev/null 2>&1
+for k in 1 2 3 4 5; do v add --title "hr05-$k" >/dev/null 2>&1; done
+idd="$VAULT_BACKUPS_DIR/$(python3 -I - "$VAULT_FILE/vault.bin" <<'PY'
+import sys, struct, uuid
+b = open(sys.argv[1], 'rb').read(); hl = struct.unpack('>I', b[6:10])[0]; h = b[10:10+hl]
+i = h.find(b'vault_id') + 8 + 1
+print(uuid.UUID(bytes=h[i:i+16]))
+PY
+)"
+ns=$(ls "$idd" 2>/dev/null | grep -v -- '-unsaved' | grep -v -- '-damaged' | grep -c '\.vault\.bin$')
+if [ "$ns" = 1 ] && [ ! -e "$VAULT_FILE/backups" ]; then ok "c5-01 five adds within the hour: one snapshot, in the local folder only"; else bad "c5-01 hourly rule through the CLI" "snapshots=$ns; $(ls -la "$idd" "$VAULT_FILE" 2>&1 | head -12)"; fi
+[ "$(mode "$idd")" = "700" ] && [ "$(stat -f %Lp "$idd"/*.vault.bin | sort -u)" = "600" ] && ok "c5-02 local backups folder 0700, files 0600" || bad "c5-02 backups modes" "$(ls -la "$idd")"
+
+# 03 §6 discard rule through `vault sync`: provider copies (vault N.bin with N >= 2, Dropbox
+# "(… conflicted copy …)", "<name> N.vault") merged then deleted; "vault 1.bin" and a user copy kept.
+# own directory: other vaults beside it would be reported as foreign siblings
+mkdir -p "$T/dr05"; export VAULT_FILE="$T/dr05/hr05.vault"
+v init --kdf-test-params >/dev/null 2>&1; v add --title dr05-base >/dev/null 2>&1
+mk_copy() { # $1 = title, $2 = destination file (vault.bin bytes)
+  rm -rf "$T/stage05.vault"; cp -R "$VAULT_FILE" "$T/stage05.vault"
+  v --vault "$T/stage05.vault" add --title "$1" >/dev/null 2>&1
+  cp "$T/stage05.vault/vault.bin" "$2"
+}
+mk_copy "dr05-a" "$VAULT_FILE/vault 2.bin"
+mk_copy "dr05-b" "$VAULT_FILE/vault (Other Mac's conflicted copy 2026-12-05).bin"
+mk_copy "dr05-c" "$VAULT_FILE/vault 1.bin"
+rm -rf "$T/stage05.vault"; cp -R "$VAULT_FILE" "$T/stage05.vault"; rm -f "$T/stage05.vault/vault "*.bin
+v --vault "$T/stage05.vault" add --title "dr05-d" >/dev/null 2>&1
+mv "$T/stage05.vault" "$T/dr05/hr05 2.vault"
+v sync >"$T/o" 2>&1; rc=$?
+v list >"$T/l" 2>&1
+miss=""; for x in a b c d; do grep -q "dr05-$x" "$T/l" || miss="$miss $x"; done
+left="$(ls "$VAULT_FILE" | tr '\n' '|')"
+if [ -z "$miss" ] && [ ! -e "$VAULT_FILE/vault 2.bin" ] && [ ! -e "$VAULT_FILE/vault (Other Mac's conflicted copy 2026-12-05).bin" ] && [ -e "$VAULT_FILE/vault 1.bin" ] && [ ! -e "$T/dr05/hr05 2.vault/vault.bin" ] && [ $rc = 0 ]; then ok "c5-03 vault sync: provider copies merged and deleted, vault 1.bin kept (rc $rc)"; else bad "c5-03 discard rule via vault sync" "rc=$rc missing:$miss left:$left $(head -3 "$T/o")"; fi
+echo "INFO c5-03 second sync rc: $(v sync >/dev/null 2>&1; echo $?) (vault 1.bin is a Generic copy, merged silently after a restart)"
+
+# 03 §8: "A fresh process has verified nothing and never heals": a one-bit slot flip makes every
+# CLI command fail, the file stays as it is and nothing is written as -damaged.
+export VAULT_FILE="$T/fh05.vault"
+v init --kdf-test-params >/dev/null 2>&1; v add --title fh05 >/dev/null 2>&1
+python3 -I - "$VAULT_FILE/vault.bin" <<'PY'
+import sys
+p = sys.argv[1]; b = bytearray(open(p, 'rb').read())
+i = b.find(b'wrapped_key') + 11 + 2 + 3
+b[i] ^= 1; open(p, 'wb').write(b)
+PY
+before=$(shasum "$VAULT_FILE/vault.bin")
+v list >"$T/o" 2>&1; rc1=$?
+v add --title fh05-2 >"$T/o2" 2>&1; rc2=$?
+after=$(shasum "$VAULT_FILE/vault.bin")
+ndmg=$(ls "$VAULT_BACKUPS_DIR"/*/ 2>/dev/null | grep -c -- '-damaged')
+if [ $rc1 -ne 0 ] && [ $rc2 -ne 0 ] && [ "$before" = "$after" ] && [ "$ndmg" = 0 ] && ! grep -q "$MPW" "$T/o" "$T/o2"; then ok "c5-04 fresh CLI process over a slot flip: refuses, writes nothing"; else bad "c5-04 slot flip through the CLI" "rc $rc1/$rc2 changed=$([ "$before" = "$after" ] && echo no || echo yes) damaged=$ndmg $(head -2 "$T/o")"; fi
+echo "INFO c5-04 message: $(head -1 "$T/o" | sed "s|$T|<tmp>|g" | cut -c1-200)"
+
+# 03 §2 + §4: concurrent writers on one vault: 8 adds and 2 syncs at once; every add kept, every
+# file in the local folder opens (a snapshot is "a complete, independently-openable" file).
+export VAULT_FILE="$T/cc05.vault"
+v init --kdf-test-params >/dev/null 2>&1
+for k in 1 2 3 4 5 6 7 8; do ( v add --title "cc05-$k" >/dev/null 2>"$T/cc05-$k.err" ) & done
+( v sync >/dev/null 2>&1 ) & ( v sync >/dev/null 2>&1 ) & wait
+n=$(v list 2>/dev/null | grep -c "cc05-")
+badf=0
+for f in "$VAULT_BACKUPS_DIR"/*/cc05-*.vault.bin; do
+  [ -e "$f" ] || continue
+  rm -rf "$T/chk05.vault"; mkdir "$T/chk05.vault"; cp "$f" "$T/chk05.vault/vault.bin"
+  VAULT_BACKUPS_DIR="$T/chkroot05" v --vault "$T/chk05.vault" list >/dev/null 2>&1 || badf=$((badf+1))
+done
+rm -rf "$T/chk05.vault" "$T/chkroot05"
+if [ "$n" = 8 ] && [ $badf = 0 ]; then ok "c5-05 8 concurrent adds + 2 syncs: all kept, every local backup opens"; else bad "c5-05 concurrent writers" "kept $n; unopenable backups $badf; $(cat "$T"/cc05-*.err | head -3)"; fi
+
+# 03 §4 (security scan 2026-12-04): "The <name> part of a backup file name is the package name cut
+# to at most 197 bytes" so every name stays within 255 bytes; a 230-character package works.
+LN="$(python3 -c 'print("n"*230)')"
+export VAULT_FILE="$T/$LN.vault"
+v init --kdf-test-params >"$T/o" 2>&1; v add --title ln05 >>"$T/o" 2>&1; rc=$?
+longest=$(ls "$VAULT_BACKUPS_DIR"/*/ | awk '{ if (length($0) > m) m = length($0) } END { print m+0 }')
+if [ $rc = 0 ] && [ "$longest" -le 255 ] && ! grep -q "backup failed" "$T/o"; then ok "c5-06 230-character package: add ok, backup names <= 255 bytes ($longest)"; else bad "c5-06 long package name" "rc=$rc longest=$longest $(head -3 "$T/o")"; fi
+rm -rf "$VAULT_FILE"
+
+# 03 §4: a symlinked local <vault id> folder is refused (UnsafePackageDir); 00 "every mutating
+# command ... prints each sync error raised by its save ... to stderr as a one-line `warning: …`
+# without changing the exit code".
+export VAULT_FILE="$T/sl05.vault"
+SLR="$T/slroot05"; mkdir -p "$SLR" "$T/elsewhere05"
+VAULT_BACKUPS_DIR="$SLR" v init --kdf-test-params >/dev/null 2>&1
+id05=$(ls "$SLR" 2>/dev/null | head -1)
+if [ -n "$id05" ]; then rm -rf "$SLR/$id05"; else id05=$(python3 -I - "$VAULT_FILE/vault.bin" <<'PY'
+import sys, struct, uuid
+b = open(sys.argv[1], 'rb').read(); hl = struct.unpack('>I', b[6:10])[0]; h = b[10:10+hl]
+i = h.find(b'vault_id') + 9
+print(uuid.UUID(bytes=h[i:i+16]))
+PY
+); fi
+ln -s "$T/elsewhere05" "$SLR/$id05"
+VAULT_BACKUPS_DIR="$SLR" v add --title sl05 >"$T/o" 2>&1; rc=$?
+nw=$(grep -c '^warning: backup failed' "$T/o")
+if [ $rc = 0 ] && [ "$nw" -ge 1 ] && [ -z "$(ls "$T/elsewhere05")" ]; then ok "c5-07 symlinked local backups folder: warning, rc 0, nothing written through the link"; else bad "c5-07 symlinked backups folder" "rc=$rc warnings=$nw elsewhere=$(ls "$T/elsewhere05" | head -3) $(head -2 "$T/o")"; fi
+echo "INFO c5-07 warning: $(grep '^warning: backup' "$T/o" | head -1 | sed "s|$T|<tmp>|g" | cut -c1-200)"
+export VAULT_FILE="$T/main.vault"
+
 echo
 echo "CLI checks: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]

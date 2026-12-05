@@ -10,6 +10,7 @@ pub(crate) mod settings;
 pub(crate) mod unlock;
 
 pub use backup::open_backup_window;
+pub(crate) use backup::unlock_backup;
 #[cfg(test)]
 pub(crate) use choose::AllForgetForTests;
 pub use choose::ChooseScreen;

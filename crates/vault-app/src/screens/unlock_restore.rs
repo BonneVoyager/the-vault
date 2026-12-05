@@ -86,7 +86,9 @@ impl UnlockScreen {
                 self.restore_scroll.scroll_to_item(0);
                 window.focus(&self.restore_list_focus, cx);
             }
-            Seen::Checking | Seen::Confirm => {}
+            // The column, so Esc reaches it (the password field is gone at the confirm).
+            Seen::Confirm => window.focus(&self.restore_focus, cx),
+            Seen::Checking => {}
         }
     }
 

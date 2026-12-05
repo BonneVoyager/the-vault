@@ -185,6 +185,30 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   and a `run_all.sh` 2026-11-30 section (`c30-01`..`c30-15`: export no-replace publish and
   leftovers, `vault upgrade` from 1 and on 4, no KeePass, a directory `.lock`, hostile files,
   concurrent adds on v4, a conflict copy with repeated record keys).
+- 2026-12-05 (bug hunt on the waves since 2026-11-30, baseline 326948f): `hunt_core_1205`
+  (`restore_content_from` as a change made now: stamps past both vaults, revive, trash, report
+  counts, header/key/epoch untouched, convergence with the pre-restore state both ways; typed
+  refusals `OtherVault`/`OtherKey`/`StampExhausted` changing nothing, an item at `u64::MAX` the
+  backup lacks; removed and re-sealed attachment references and the image icon under `SameKey`
+  and `OtherKey`; restored trash beating an earlier permanent delete with a new window; question 3:
+  every fixture's manifest ids increasing and every writer path (inserts, 3-device merges, restore,
+  expiry, rotation, password change with rotation, upgrades of every fixture and an old peer
+  adopting them) emitting increasing ids; reordered and duplicate-id manifests refused in every
+  version; `hc10_finding_l1_…` FAILS by design (a password slot holding another key is
+  `Tampered(Item)`, 01 §2 says `WrongPassword`); `hc11_…_note` pins the 3 → 4 upgrade re-wrapping
+  a second password slot under the upgrading password), `hunt_sync_1205` (`PasswordChangedElsewhere`
+  once after `Merged`, not for Touch ID slots or own changes, on re-calibration and from a
+  conflicted copy; `FileChangedSinceVerified`; locked healing by slot bit, salt, lower version and
+  slot id; `-damaged` copies capped at 5, deduplicated, unlisted, 0600; `unlock_with_kek_checked`
+  refusal touching nothing; the hourly rule; an old-key snapshot not holding off the hour (L-50);
+  the L-49 holder rule; `backup_now` own state only; a never-saved Mac listing no backup with an old
+  package `backups/` ignored; the discard rule by name incl. `vault 1.bin` / `<name> 1.vault`;
+  hidden `.merged-` leftovers put back; `AttachmentsChanged` rules; question 1 (a), (b), (c):
+  `ReplaceUnopenable` on one Mac against a second handle unlocked, locked, and after a key
+  replacement), and a `run_all.sh` 2026-12-05 section (`c5-01`..`c5-07`: hourly snapshots through
+  the CLI, local folder modes, the discard rule through `vault sync`, a fresh process over a slot
+  flip, concurrent adds and syncs with every local backup opening, a 230-character package name, a
+  symlinked local backups folder).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

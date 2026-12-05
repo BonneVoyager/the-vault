@@ -142,14 +142,21 @@ fn run_flow(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-/// The link, the first listed backup and `pw`, up to the confirm (the password's own
-/// unlock attempt failed first).
+/// The link, the first listed snapshot and `pw`, up to the confirm (the password's own
+/// unlock attempt failed first, then `pw` opened the backup). An Unsaved copy that an
+/// earlier restore kept is the planted file, which `pw` does not open: skipped.
 fn to_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     let failures = state.read_with(cx, |s, _| s.unlock_failures);
     state.update(cx, |s, cx| {
         assert!(s.unlock_restore_offered(), "the link");
         s.open_unlock_restore(cx);
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = s
+            .unlock_restore_backups()
+            .iter()
+            .find(|b| b.kind == BackupKind::Snapshot)
+            .unwrap()
+            .path
+            .clone();
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret(pw), cx);
         assert_eq!(
@@ -160,15 +167,50 @@ fn to_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
-        assert!(matches!(
-            s.unlock_restore.as_ref().unwrap().step,
-            UnlockRestoreStep::Confirm { .. }
-        ));
+        let flow = s.unlock_restore.as_ref().unwrap();
+        assert!(
+            matches!(flow.step, UnlockRestoreStep::Confirm { .. }),
+            "{:?} {:?} {:?}",
+            flow.step,
+            flow.error,
+            s.busy
+        );
         assert_eq!(
             s.unlock_failures, failures,
             "the check is not a card attempt"
         );
     });
+}
+
+/// The link, the first listed backup and `pw` submitted, run to the end of the check.
+fn submit_in_flow(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
+    state.update(cx, |s, cx| {
+        if s.unlock_restore.is_none() {
+            s.open_unlock_restore(cx);
+        }
+        let backup = s.unlock_restore_backups()[0].path.clone();
+        s.choose_unlock_restore_backup(&backup, cx);
+        s.submit_unlock_restore_password(secret(pw), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// Every file under `dir`, with its bytes (sorted; empty when `dir` is missing).
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries {
+        let path = entry.unwrap().path();
+        if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+            out.extend(tree(&path));
+        } else {
+            out.push((path.clone(), std::fs::read(&path).unwrap_or_default()));
+        }
+    }
+    out.sort();
+    out
 }
 
 /// Puts the flow at its confirm for the first listed backup and `pw` without the check:
@@ -397,28 +439,184 @@ fn restore_errors_show_no_file_names(cx: &mut TestAppContext) {
     });
 }
 
-/// A wrong backup password: the field's error and shake, nothing written anywhere, the
-/// handle without a root again.
+/// A wrong backup password (owner report 2026-12-05): checked on the backup before the
+/// confirm, so the confirm never shows; the password step again with the card's words, a
+/// shake (the flow's failure count), not a card attempt; nothing written anywhere (the
+/// package and this Mac's whole backups tree byte for byte), the handle without a root.
 #[gpui::test]
 fn wrong_backup_password_changes_nothing(cx: &mut TestAppContext) {
     let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (path, _) = owner(dir.path(), local.path(), cx);
-    let planted = tamper(&path, Form::Slot);
+    tamper(&path, Form::Slot);
     let state = new_state(local.path(), cx);
     open(&state, &path, cx);
     try_unlock(&state, PW, cx);
-    let before = owner_files(local.path(), &state, cx);
-    run_flow(&state, "not the backup's", cx);
+    let (package, backups) = (tree(&path), tree(local.path()));
+    let card_failures = state.read_with(cx, |s, _| s.unlock_failures);
+    state.update(cx, |s, cx| {
+        s.open_unlock_restore(cx);
+        let backup = s.unlock_restore_backups()[0].path.clone();
+        s.choose_unlock_restore_backup(&backup, cx);
+        s.submit_unlock_restore_password(secret("not the backup's"), cx);
+    });
+    // Every state the check passes through: never the confirm.
+    let mut confirm_seen = false;
+    while state.read_with(cx, |s, _| s.busy.is_some()) {
+        confirm_seen |= state.read_with(cx, |s, _| {
+            matches!(
+                s.unlock_restore.as_ref().map(|f| &f.step),
+                Some(UnlockRestoreStep::Confirm { .. })
+            )
+        });
+        cx.run_until_parked();
+    }
     state.read_with(cx, |s, _| {
         let flow = s.unlock_restore.as_ref().expect("still open");
         assert!(matches!(flow.step, UnlockRestoreStep::Password { .. }));
         assert_eq!(flow.error.as_deref(), Some("Wrong password. Try again."));
-        assert_eq!(flow.failures, 1);
-        assert!(s.locked && s.busy.is_none());
+        assert_eq!(flow.failures, 1, "shakes");
+        assert_eq!(s.unlock_failures, card_failures, "not a card attempt");
+        assert!(s.locked && s.busy.is_none() && s.confirm_armed_at.is_none());
     });
-    assert_eq!(std::fs::read(bin(&path)).unwrap(), planted);
-    assert_eq!(owner_files(local.path(), &state, cx), before);
+    assert!(!confirm_seen);
+    assert_eq!(tree(&path), package, "the package byte for byte");
+    assert_eq!(tree(local.path()), backups, "the backups byte for byte");
     assert_eq!(handle_root(&state, cx), None);
+}
+
+/// A backup that cannot be read or opened for another reason than the password (a link,
+/// too large, a newer format, gone): "Could not restore this backup.", no confirm, no
+/// shake, nothing written.
+#[gpui::test]
+fn an_unopenable_backup_never_reaches_the_confirm(cx: &mut TestAppContext) {
+    let newer = |b: &Path| {
+        let mut bytes = std::fs::read(b).unwrap();
+        let v = vault_core::format::FORMAT_VERSION + 1;
+        bytes[4..6].copy_from_slice(&v.to_be_bytes());
+        std::fs::write(b, bytes).unwrap();
+    };
+    let too_large = |b: &Path| {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(b)
+            .unwrap()
+            .set_len(vault_sync::MAX_VAULT_FILE_SIZE + 1)
+            .unwrap();
+    };
+    let link = |b: &Path| {
+        let target = b.with_extension("elsewhere");
+        std::fs::rename(b, &target).unwrap();
+        std::os::unix::fs::symlink(&target, b).unwrap();
+    };
+    let gone = |b: &Path| std::fs::remove_file(b).unwrap();
+    type Spoil<'a> = &'a dyn Fn(&Path);
+    let forms: [(&str, Spoil); 4] = [
+        ("newer format", &newer),
+        ("too large", &too_large),
+        ("a link", &link),
+        ("gone", &gone),
+    ];
+    for (name, spoil) in forms {
+        let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (path, backup) = owner(dir.path(), local.path(), cx);
+        tamper(&path, Form::Slot);
+        let state = new_state(local.path(), cx);
+        open(&state, &path, cx);
+        try_unlock(&state, PW, cx);
+        state.update(cx, |s, cx| {
+            s.open_unlock_restore(cx);
+            s.choose_unlock_restore_backup(&backup, cx);
+        });
+        // Spoiled after the listing validated it.
+        spoil(&backup);
+        let (package, backups) = (tree(&path), tree(local.path()));
+        state.update(cx, |s, cx| s.submit_unlock_restore_password(secret(PW), cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            let flow = s.unlock_restore.as_ref().expect(name);
+            assert!(
+                matches!(flow.step, UnlockRestoreStep::Password { .. }),
+                "{name}: {:?}",
+                flow.step
+            );
+            assert_eq!(
+                flow.error.as_deref(),
+                Some(unlock_restore::RESTORE_FAILED),
+                "{name}"
+            );
+            assert_eq!(flow.failures, 0, "{name}: no shake");
+            assert!(s.confirm_armed_at.is_none(), "{name}");
+        });
+        assert_eq!(tree(&path), package, "{name}");
+        assert_eq!(tree(local.path()), backups, "{name}");
+    }
+}
+
+/// A lock or a close while the backup is being checked: the flow and its password go,
+/// and the late result is dropped (no confirm, no error, the card as after any lock).
+/// Esc and Cancel are refused while the check runs (under "Unlocking…", as for the card's
+/// own unlock): the flow stays and finishes.
+#[gpui::test]
+fn lock_or_close_during_the_backup_check_drops_it(cx: &mut TestAppContext) {
+    let work = Duration::from_millis(100);
+    let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, _) = owner(dir.path(), local.path(), cx);
+    tamper(&path, Form::Slot);
+    let state = new_state(local.path(), cx);
+    open(&state, &path, cx);
+    try_unlock(&state, PW, cx);
+    // Up to the backup check: the file's unlock done (one `work`), the check running.
+    let checking = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+        state.update(cx, |s, cx| {
+            s.fake_work_time = work;
+            if s.unlock_restore.is_none() {
+                s.open_unlock_restore(cx);
+            }
+            let backup = s.unlock_restore_backups()[0].path.clone();
+            s.choose_unlock_restore_backup(&backup, cx);
+            s.submit_unlock_restore_password(secret(PW), cx);
+        });
+        cx.executor().advance_clock(work + work / 2);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert_eq!(
+                s.busy,
+                Some(Busy::Unlocking),
+                "the backup check runs: {:?} {:?}",
+                s.unlock_restore.as_ref().map(|f| (&f.step, &f.error)),
+                s.error
+            );
+            assert!(matches!(
+                s.unlock_restore.as_ref().unwrap().step,
+                UnlockRestoreStep::Checking { .. }
+            ));
+        });
+    };
+    checking(&state, cx);
+    state.update(cx, |s, cx| {
+        s.cancel_unlock_restore(cx);
+        assert!(s.unlock_restore.is_some(), "Esc/Cancel wait for the check");
+        s.lock(cx);
+        assert!(s.unlock_restore.is_none(), "the lock closes the flow");
+    });
+    cx.executor().advance_clock(work);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.locked && s.busy.is_none() && s.unlock_restore.is_none());
+        assert!(s.confirm_armed_at.is_none(), "the late result is dropped");
+    });
+    assert_eq!(handle_root(&state, cx), None);
+    // Closed while it runs: nothing comes back.
+    state.update(cx, |s, _| s.fake_work_time = Duration::ZERO);
+    try_unlock(&state, PW, cx);
+    checking(&state, cx);
+    state.update(cx, |s, cx| s.close_vault(cx));
+    cx.executor().advance_clock(work);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.vault.is_none() && s.unlock_restore.is_none());
+        assert!(s.confirm_armed_at.is_none());
+    });
 }
 
 /// A genuine password change on another Mac looks the same from here; the confirm says
@@ -579,7 +777,7 @@ fn look_alike(path: &Path, dir: &Path) -> PathBuf {
 
 /// A look-alike file with the owner's vault id, in a fresh app: the owner's list shows
 /// (dates and sizes). Its own password opens its own file, so the flow is a plain unlock
-/// of it; any other password reaches the confirm and is refused by the backup. Neither
+/// of it; any other password is refused by the backup check, before any confirm. Neither
 /// its file nor the owner's folder changes either way.
 #[gpui::test]
 fn a_look_alike_cannot_restore_without_the_backups_password(cx: &mut TestAppContext) {
@@ -591,10 +789,11 @@ fn a_look_alike_cannot_restore_without_the_backups_password(cx: &mut TestAppCont
     open(&state, &other, cx);
     try_unlock(&state, "a guess", cx);
     let before = owner_files(local.path(), &state, cx);
-    run_flow(&state, "another guess", cx);
+    submit_in_flow(&state, "another guess", cx);
     state.read_with(cx, |s, _| {
         assert!(s.locked);
         let flow = s.unlock_restore.as_ref().unwrap();
+        assert!(matches!(flow.step, UnlockRestoreStep::Password { .. }));
         assert_eq!(flow.error.as_deref(), Some("Wrong password. Try again."));
     });
     assert_eq!(std::fs::read(bin(&other)).unwrap(), theirs);

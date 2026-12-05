@@ -124,9 +124,14 @@ impl UnlockScreen {
                 this.seen_failures = s.unlock_failures;
                 let reduce_motion = s.reduce_motion;
                 let on_unlock_screen = s.screen == Screen::Unlock;
-                // A failed unlock brings the field back: put the cursor in it again.
+                // A failed unlock brings the field back: put the cursor in it again. The
+                // restore flow's check (an unlock) leaves focus to the flow's own field,
+                // which `restore_step_changed` focused.
+                let in_flow = restore::seen(s) != restore::Seen::Closed;
                 if this.was_unlocking && !unlocking && on_unlock_screen {
-                    ui::focus_input(&this.password, window, cx);
+                    if !in_flow {
+                        ui::focus_input(&this.password, window, cx);
+                    }
                     if !reduce_motion && failed {
                         let phase = this.wheel_phase.get().fract();
                         if phase > 0.01 {
@@ -1852,8 +1857,9 @@ mod tests {
         assert!(field_focused(&screen, &mut vcx), "back to the card's field");
     }
 
-    /// A wrong backup password: the password step again, the reason in the flow, the
-    /// field empty, enabled and focused; Esc then leaves the flow for the card's field.
+    /// A wrong backup password: no confirm, the password step again, the reason in the
+    /// flow, the field empty, enabled and focused; Esc then leaves the flow for the card's
+    /// field.
     #[gpui::test]
     fn restore_wrong_password_then_esc(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -1869,8 +1875,9 @@ mod tests {
         vcx.simulate_input("not it");
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
-        state.update(&mut vcx, |s, cx| s.confirm_unlock_restore(cx));
-        vcx.run_until_parked();
+        // Checked on the backup first: never the confirm (owner report 2026-12-05).
+        assert!(!shown("unlock-restore-text confirm", &mut vcx));
+        assert!(!shown("unlock-restore-confirm", &mut vcx));
         assert!(shown(
             "unlock-restore-error Wrong password. Try again.",
             &mut vcx

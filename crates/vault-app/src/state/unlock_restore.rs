@@ -180,8 +180,9 @@ impl AppState {
     }
 
     /// The password step's submit: an ordinary password unlock with it first. If it opens
-    /// the vault, that is all (a plain unlock; nothing is restored). If not, the guarded
-    /// danger confirm ([`Self::restore_check_failed`]).
+    /// the vault, that is all (a plain unlock; nothing is restored). If not, the password
+    /// is tried on the chosen backup ([`Self::restore_check_failed`]), and only a password
+    /// that opens the backup reaches the guarded danger confirm.
     pub fn submit_unlock_restore_password(
         &mut self,
         password: SecretString,
@@ -205,8 +206,9 @@ impl AppState {
     }
 
     /// The unlock of [`Self::submit_unlock_restore_password`] failed with `e`: true when
-    /// the flow took it. A file this password does not open goes on to the confirm; any
-    /// other failure is the flow's own fixed error. Not counted as a card attempt.
+    /// the flow took it. A file this password does not open goes on to the backup check
+    /// ([`Self::check_restore_backup`]); any other failure is the flow's own fixed error.
+    /// Not counted as a card attempt.
     pub(super) fn restore_check_failed(&mut self, e: &SyncError, cx: &mut Context<Self>) -> bool {
         let Some(flow) = self.unlock_restore.as_mut() else {
             return false;
@@ -216,11 +218,8 @@ impl AppState {
         };
         let backup = backup.clone();
         if offers_restore(e) {
-            flow.step = UnlockRestoreStep::Confirm {
-                backup,
-                password: password.clone(),
-            };
-            self.arm_confirm(cx);
+            let password = password.clone();
+            self.check_restore_backup(backup, password, cx);
         } else {
             eprintln!(
                 "vault: unlock before restore failed: {}",
@@ -230,6 +229,83 @@ impl AppState {
             flow.error = Some(RESTORE_FAILED.into());
         }
         true
+    }
+
+    /// The second half of the password step's check (owner report 2026-12-05: a wrong
+    /// password used to reach the confirm, refused only by "Replace with backup"): the
+    /// password must open the CHOSEN backup before the confirm shows. Read capped and never
+    /// through a link, parsed and unlocked on a background task as the backup viewer does
+    /// (`screens::unlock_backup`), under the card's "Unlocking…" (it runs as an
+    /// unlock); nothing is written and the unlocked backup is dropped there at once. The
+    /// flow stays at `Checking` (holding the password) meanwhile; a lock or close ends it.
+    fn check_restore_backup(
+        &mut self,
+        backup: PathBuf,
+        password: SecretString,
+        cx: &mut Context<Self>,
+    ) {
+        let (task_backup, task_password) = (backup.clone(), password);
+        self.run_bg_timed(
+            Busy::Unlocking,
+            cx,
+            move || crate::screens::unlock_backup(&task_backup, &task_password).map(drop),
+            |_| false,
+            move |this, result, outcome, cx| {
+                this.restore_backup_checked(&backup, result, outcome, cx);
+            },
+        );
+    }
+
+    /// The backup check's result. Opens: the guarded confirm. Wrong password: the password
+    /// step again with the card's wrong-password words and a shake. Anything else: the
+    /// flow's own fixed error. A flow closed or moved on meanwhile takes nothing.
+    fn restore_backup_checked(
+        &mut self,
+        backup: &Path,
+        result: Result<(), Option<String>>,
+        outcome: Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        if outcome != Outcome::Fresh {
+            return;
+        }
+        let Some(flow) = self.unlock_restore.as_mut() else {
+            return;
+        };
+        let UnlockRestoreStep::Checking {
+            backup: checking,
+            password,
+        } = &flow.step
+        else {
+            return;
+        };
+        if checking != backup {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                flow.step = UnlockRestoreStep::Confirm {
+                    backup: backup.to_owned(),
+                    password: password.clone(),
+                };
+                self.arm_confirm(cx);
+            }
+            Err(reason) => {
+                flow.step = UnlockRestoreStep::Password {
+                    backup: backup.to_owned(),
+                };
+                flow.error = Some(match reason {
+                    None => {
+                        flow.failures = flow.failures.wrapping_add(1);
+                        error_message(&SyncError::Vault(VaultError::WrongPassword)).into()
+                    }
+                    Some(reason) => {
+                        eprintln!("vault: the backup to restore did not open: {reason}");
+                        RESTORE_FAILED.into()
+                    }
+                });
+            }
+        }
     }
 
     /// Cancel or Esc anywhere in the flow: back to the card's password field.

@@ -87,8 +87,8 @@ Output goes to `target/package/` as `Vault.app`, a `.dmg`, and `Vault.app.dSYM` 
 
 - `<name>.vault/`: a macOS package (one Finder item) containing:
   - `vault.bin`: the encrypted vault file
-  - `backups/`: rotating snapshots of `vault.bin` and absorbed conflict copies
   - `attachments/`: encrypted attachment blobs, one immutable file each
+- Backups are not in the package: each Mac keeps its own rotating snapshots of `vault.bin` in `~/Library/Application Support/dev.vault.app/backups/<vault id>/`. A provider's conflicted copy is merged and then deleted.
 
 ## Known limitations
 
