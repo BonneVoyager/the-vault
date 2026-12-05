@@ -879,10 +879,15 @@ pub mod dev {
     }
     /// The test's backups root for the package at `pkg`: `<pkg parent>/.backups-root-<pkg name>`.
     pub fn backups_root(pkg: &Path) -> PathBuf {
+        use std::hash::{Hash, Hasher};
         let name = pkg.file_name().unwrap().to_string_lossy().into_owned();
+        // short and unique: a package name may be near the 255-byte limit itself
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut h);
+        let short: String = name.chars().take(24).collect();
         pkg.parent()
             .unwrap_or(Path::new("."))
-            .join(format!(".backups-root-{name}"))
+            .join(format!(".backups-root-{short}-{:016x}", h.finish()))
     }
     fn mkdir_700(d: &Path) {
         use std::os::unix::fs::PermissionsExt;

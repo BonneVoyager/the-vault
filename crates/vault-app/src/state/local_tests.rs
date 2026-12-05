@@ -531,6 +531,35 @@ fn rotation_elsewhere_resolved_in_the_prompt_reclaims(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| assert!(!s.local_foreign() && s.stale_strip()));
 }
 
+/// I-30's legitimate pre-format-4 case: a session on a version 3 vault (no `key_epoch`,
+/// so 0), and another Mac's rotation of the same version 3 file, which upgrades it to 4
+/// first and then raises the epoch to 1: the next password unlock still re-claims.
+#[gpui::test]
+fn rotation_elsewhere_of_a_version_3_file_reclaims(cx: &mut TestAppContext) {
+    const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
+    const V3_PW: &str = "correct horse battery staple";
+    let dir = tempfile::tempdir().unwrap();
+    let real = package(dir.path(), "v3.vault", V3_BASIC);
+    let elsewhere = package(dir.path(), "elsewhere.vault", V3_BASIC);
+    let (state, _bio) = new_state(cx);
+    open_and_unlock(&state, &real, V3_PW, cx);
+    let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+    let old = tag_of(&state, cx);
+    state.read_with(cx, |s, _| assert_eq!(s.local.map(|l| l.epoch), Some(0)));
+    assert_eq!(entry_tags(&state, id, cx)[1], Some(old));
+    state.update(cx, |s, cx| s.lock(cx));
+    rotate_elsewhere(&elsewhere, V3_PW);
+    std::fs::copy(elsewhere.join(VAULT_FILE_NAME), real.join(VAULT_FILE_NAME)).unwrap();
+    unlock(&state, V3_PW, cx);
+    let new = tag_of(&state, cx);
+    assert_ne!(new, old);
+    state.read_with(cx, |s, _| {
+        assert_eq!(s.local.map(|l| l.epoch), Some(1));
+        assert!(!s.local_foreign() && s.foreign_strip().is_none());
+    });
+    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(new); 2]);
+}
+
 /// Runs "Use this vault on this Mac" from the strip with `pw` (accepting the danger
 /// confirm when `rollback`).
 fn use_this_vault(state: &Entity<AppState>, pw: &str, rollback: bool, cx: &mut TestAppContext) {
@@ -1099,17 +1128,13 @@ fn impostor_at_an_equal_epoch_gets_the_ordinary_strip_and_the_confirm(cx: &mut T
     assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(real_tag); 2]);
 }
 
-/// Pinned weakness of the automatic in-session rule: a file of the same id and an EQUAL key
-/// epoch, put in place while this session is locked and opened with the same password, is
-/// re-claimed silently (no foreign strip). Built here as two independent rotations of one
-/// copy; the pre-version-4 case (two epoch-0 files, e.g. a rotation by an older build) is
-/// the same rule but cannot be built through the public API, whose rotation raises the
-/// epoch. The remaining signal: the stale-file strip, when the file's stamps are below the
-/// anchor (here its slot stamp is older).
+/// I-30 (security review 2026-12-04): a file of the same id and an EQUAL key epoch under
+/// another key, put in place while this session is locked and opened with the same
+/// password, is not re-claimed: a key replacement always raises the epoch, so it is another
+/// file. Foreign strip, entries untouched, Touch ID refused; "Use this vault on this Mac"
+/// still takes it over. Built as two independent rotations of one copy (both epoch 1).
 #[gpui::test]
-fn equal_epoch_file_swapped_in_session_is_reclaimed_and_the_stale_strip_remains(
-    cx: &mut TestAppContext,
-) {
+fn equal_epoch_file_swapped_in_session_is_foreign(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let real = make_real(dir.path());
     let bytes = std::fs::read(real.join(VAULT_FILE_NAME)).unwrap();
@@ -1117,28 +1142,31 @@ fn equal_epoch_file_swapped_in_session_is_reclaimed_and_the_stale_strip_remains(
     rotate_elsewhere(&sibling, PW);
     std::thread::sleep(std::time::Duration::from_millis(5));
     rotate_elsewhere(&real, PW);
-    let (state, _bio) = new_state(cx);
+    let (state, bio) = new_state(cx);
     open_and_unlock(&state, &real, PW, cx);
     let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+    let real_tag = tag_of(&state, cx);
     state.update(cx, |s, cx| s.lock(cx));
     std::fs::write(
         real.join(VAULT_FILE_NAME),
         std::fs::read(sibling.join(VAULT_FILE_NAME)).unwrap(),
     )
     .unwrap();
+    let before = settings_json(&state, cx);
     unlock(&state, PW, cx);
     let sibling_tag = tag_of(&state, cx);
-    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(sibling_tag); 2]);
+    assert_ne!(sibling_tag, real_tag);
+    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(real_tag); 2]);
+    assert_eq!(settings_json(&state, cx), before, "nothing written");
     state.read_with(cx, |s, _| {
-        assert!(
-            s.foreign_strip().is_none(),
-            "re-claimed by the in-session rule"
-        );
-        assert!(
-            s.stale_strip(),
-            "older than the anchor: the stale-file strip"
-        );
+        assert_eq!(s.local.map(|l| l.epoch), Some(1));
+        assert!(s.local_foreign());
+        assert_eq!(s.foreign_strip().map(|f| f.message()), Some(FOREIGN_STRIP));
+        assert_eq!(s.touch_enable_blocker(), Some(TOUCH_ID_FOREIGN));
     });
+    assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
+    use_this_vault(&state, PW, false, cx);
+    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(sibling_tag); 2]);
 }
 
 /// The confirm obeys the app's 500 ms guard for in-place destructive confirms.
@@ -1251,4 +1279,76 @@ fn key_mismatch_reentry_keeps_edits_in_the_judged_folder(cx: &mut TestAppContext
             assert!(files(&other).is_empty());
         }
     }
+}
+
+// I-31 (security review 2026-12-04): with no Touch ID entry of its own for a vault id, a
+// session never removes that id's Keychain item (and enclave key).
+
+const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
+const V3_PW: &str = "correct horse battery staple";
+
+/// settings.json lost or reset: every per-vault entry of `id` gone.
+fn forget_settings_of(state: &Entity<AppState>, id: Uuid, cx: &mut TestAppContext) {
+    state.update(cx, |s, _| {
+        let st = &mut s.settings;
+        st.touch_id.remove(&id);
+        st.kdf_seen.remove(&id);
+        st.freshness_seen.remove(&id);
+        st.stale_vaults.remove(&id);
+        st.password_changed.remove(&id);
+    });
+}
+
+fn unenrolled(bio: &FakeBiometrics) -> bool {
+    bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_)))
+}
+
+/// The report's path: the real vault enrolled, settings.json reset, then an older-format
+/// copy with the same vault id is opened with the password. Its upgrade to format 4 must
+/// not remove the real vault's Keychain item.
+#[gpui::test]
+fn upgrade_without_a_touch_id_entry_keeps_the_keychain_item(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = package(dir.path(), "real.vault", V3_BASIC);
+    let copy = package(dir.path(), "copy.vault", V3_BASIC);
+    let (state, bio) = new_state(cx);
+    open_and_unlock(&state, &real, V3_PW, cx);
+    state.update(cx, |s, cx| s.enable_touch_id(cx));
+    cx.run_until_parked();
+    let id = state.read_with(cx, |s, _| {
+        assert!(s.touch_enabled(), "{:?}", s.toast);
+        s.vault_id.unwrap()
+    });
+    state.update(cx, |s, cx| s.close_vault(cx));
+    forget_settings_of(&state, id, cx);
+    open_and_unlock(&state, &copy, V3_PW, cx);
+    state.read_with(cx, |s, _| {
+        assert_eq!(
+            s.unlocked_vault().unwrap().header().format_version,
+            vault_core::FORMAT_VERSION,
+            "upgraded"
+        );
+    });
+    assert!(!unenrolled(&bio), "{:?}", bio.calls());
+    assert!(bio.is_enrolled(id));
+}
+
+/// The same with this Mac's key replacement run on another file of that id: the file's
+/// enclave slots go with its old key, the real vault's Keychain item stays.
+#[gpui::test]
+fn key_replacement_without_a_touch_id_entry_keeps_the_keychain_item(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let real = make_real(dir.path());
+    let (state, bio) = new_state(cx);
+    let id = enrolled_real(&state, &real, cx);
+    state.update(cx, |s, cx| s.close_vault(cx));
+    forget_settings_of(&state, id, cx);
+    let impostor = make_impostor(&real, PW, dir.path());
+    open_and_unlock(&state, &impostor, IMPOSTOR_PW, cx);
+    let before = tag_of(&state, cx);
+    state.update(cx, |s, cx| s.rotate_key(secret(IMPOSTOR_PW), cx));
+    cx.run_until_parked();
+    assert_ne!(tag_of(&state, cx), before, "the replacement ran");
+    assert!(!unenrolled(&bio), "{:?}", bio.calls());
+    assert!(bio.is_enrolled(id));
 }

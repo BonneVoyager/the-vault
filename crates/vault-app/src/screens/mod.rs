@@ -6,7 +6,7 @@ pub(crate) mod help;
 mod item_window;
 mod main;
 mod security;
-mod settings;
+pub(crate) mod settings;
 pub(crate) mod unlock;
 
 pub use backup::open_backup_window;

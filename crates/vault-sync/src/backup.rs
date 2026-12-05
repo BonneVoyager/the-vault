@@ -20,7 +20,7 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vault_core::format::{FORMAT_VERSION, Header, MAGIC, MIN_FORMAT_VERSION, PREFIX_LEN};
@@ -58,6 +58,28 @@ const MAX_HEADER_LEN: usize = 16 * 1024;
 /// authentications at the 64 MiB read cap. Results are cached, so later passes only pay for
 /// new or changed files.
 pub(crate) const AUTH_BUDGET: u64 = 8 * crate::synced::MAX_VAULT_FILE_SIZE;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BUDGET_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: use `bytes` instead of [`AUTH_BUDGET`] for retention passes on this thread
+/// (`None` restores it).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_retention_budget_for_tests(bytes: Option<u64>) {
+    BUDGET_OVERRIDE.with(|b| b.set(bytes));
+}
+
+/// [`AUTH_BUDGET`], or the test override.
+fn retention_budget() -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(b) = BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return b;
+    }
+    AUTH_BUDGET
+}
 /// Most Unsaved copies per location the covering check finds authentic and compares before it
 /// writes a new copy (L-34). Copies that do not authenticate are skipped without counting,
 /// bounded by [`NEWEST_PROBES`] reads and the [`AUTH_BUDGET`] bytes of the pass.
@@ -250,12 +272,17 @@ fn name_part(name: &str) -> &str {
 }
 
 fn snapshot_file_name(name: &str, stamp: &str, kind: BackupKind, seq: u32) -> String {
-    let name = name_part(name);
     let tag = if kind == BackupKind::Unsaved {
         UNSAVED_TAG
     } else {
         ""
     };
+    tagged_file_name(name, stamp, tag, seq)
+}
+
+/// `<name part>-<stamp><tag>[-N].vault.bin`.
+fn tagged_file_name(name: &str, stamp: &str, tag: &str, seq: u32) -> String {
+    let name = name_part(name);
     if seq <= 1 {
         format!("{name}-{stamp}{tag}{SNAPSHOT_EXT}")
     } else {
@@ -464,9 +491,33 @@ pub(crate) struct Checks {
     pub(crate) truncation_noted: bool,
     /// Truncation reports made so far (test observability).
     pub(crate) truncation_notices: usize,
+    /// `local_state_tag` of the vault key the authentication verdicts were reached under.
+    key_tag: Option<[u8; 32]>,
 }
 
 impl Checks {
+    /// Authentication verdicts hold only for the key they were reached under (L-50): when the
+    /// session's key is another one (a key replacement here or adopted from another Mac), they
+    /// are forgotten (header verdicts and plaintext reads stay), and so is the own newest
+    /// snapshot of the hourly rule.
+    pub(crate) fn for_key(&mut self, tag: [u8; 32]) {
+        if self.key_tag == Some(tag) {
+            return;
+        }
+        for seen in self.seen.values_mut() {
+            if matches!(seen.verdict, Verdict::Authentic | Verdict::NotAuthentic) {
+                seen.verdict = Verdict::Header;
+                seen.fresh = Fresh::Unread;
+            }
+        }
+        // A snapshot this session wrote under the previous key no longer counts for the
+        // hourly rule (the first key seen keeps it: it was written under that key).
+        if self.key_tag.is_some() {
+            self.own_newest = None;
+        }
+        self.key_tag = Some(tag);
+    }
+
     /// Record a backup file this session has just written (L-27): it counts as validated
     /// (header check passed) for as long as it keeps its current stamp, even if its header is
     /// longer than [`MAX_HEADER_LEN`]; a [`BackupKind::Snapshot`] also becomes the newest own
@@ -663,6 +714,27 @@ impl Expect<'_> {
         fresh
     }
 
+    /// `(item id -> modified_at)` of every record (tombstones included) of `info`, an
+    /// [`Verdict::Authentic`] snapshot whose file is unchanged since it authenticated, so the
+    /// pairs (bound into each record's AAD) are authenticated too (L-49). `None` when it is
+    /// not, cannot be read, or the pass's byte `budget` would be exceeded.
+    fn pairs(&self, info: &BackupInfo, budget: &mut u64) -> Option<Pairs> {
+        let (Some(stamp), Some(seen)) = self.cached(&info.path) else {
+            return None;
+        };
+        if seen.verdict != Verdict::Authentic {
+            return None;
+        }
+        *budget = budget.checked_sub(stamp.len)?;
+        self.checks().freshness_reads += 1;
+        let bytes = crate::synced::read_package_entry_capped(&info.path).ok()?;
+        if FileStamp::of(&info.path) != Some(stamp) {
+            return None;
+        }
+        let locked = LockedVault::parse(&bytes).ok()?;
+        Some(Arc::new(locked.item_summaries().collect()))
+    }
+
     /// The first Unsaved entry of `list` (in its order: validated newest first) whose bytes
     /// `covers` reports as authentic and already holding the state to preserve (L-34). `covers`
     /// returns `None` when the bytes do not authenticate under the current key (remembered for
@@ -729,6 +801,17 @@ impl Expect<'_> {
     }
 }
 
+/// Item id -> `modified_at` of a snapshot's records (L-49).
+type Pairs = Arc<HashMap<Uuid, u64>>;
+
+/// Whether `holder` has every record of `lost` at the same or a later stamp (L-49). An id
+/// recorded twice keeps its greatest stamp (`collect` keeps the last; records are unique by
+/// id in a vault file).
+fn holds_all(holder: &HashMap<Uuid, u64>, lost: &HashMap<Uuid, u64>) -> bool {
+    lost.iter()
+        .all(|(id, at)| holder.get(id).is_some_and(|h| h >= at))
+}
+
 /// The prefix and header of the file at `path` name a supported version and `vault_id`.
 fn header_matches(path: &Path, vault_id: Uuid) -> bool {
     let Ok(mut file) = package::open_regular(path) else {
@@ -790,7 +873,12 @@ fn list_checked(
 /// it was written with, whatever its header and wherever it falls in the listing). A folder
 /// that cannot be listed counts only that own snapshot, so a listing error never makes every
 /// save take another one.
+///
+/// While unlocked (`expect.authenticate` set) a candidate counts only if it authenticates
+/// under the session's vault key (security review 2026-12-04 L-50: a same-id file under
+/// another key in the shared folder must not satisfy the rule), within [`AUTH_BUDGET`].
 pub(crate) fn newest_snapshot(dir: &Path, expect: &Expect, now: SystemTime) -> Option<SystemTime> {
+    let mut budget = AUTH_BUDGET;
     let listed = match scan(dir) {
         Ok((list, _)) => list
             .iter()
@@ -798,7 +886,10 @@ pub(crate) fn newest_snapshot(dir: &Path, expect: &Expect, now: SystemTime) -> O
             // shadow the real newest. Unsaved copies are not backups of the disk.
             .filter(|b| b.kind == BackupKind::Snapshot && b.taken_at <= now)
             .take(NEWEST_PROBES)
-            .find(|b| expect.admits(b))
+            .find(|b| match expect.authenticate {
+                Some(_) => expect.admits(b) && expect.authentic(b, &mut budget).is_some(),
+                None => expect.admits(b),
+            })
             .map(|b| b.taken_at),
         Err(e) => {
             tracing::warn!(error = %e, "could not list backups");
@@ -915,6 +1006,136 @@ pub(crate) fn write_snapshot(
     ))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Kept copies of a damaged primary (code review of L-47, 2026-12-05)
+
+/// Tag of a copy of a `vault.bin` that was classed as corrupt or tampered, kept right before
+/// the in-memory vault rewrote it: `<name>-<stamp>-damaged[-N].vault.bin`. Same length as
+/// [`UNSAVED_TAG`], so [`MAX_NAME_PART`] holds. The stamp check of [`parse_backup_name`]
+/// rejects such names, so they are never listed, restored from, counted for the hourly rule
+/// or touched by retention; only [`keep_damaged`] prunes them.
+const DAMAGED_TAG: &str = "-damaged";
+
+/// How many damaged copies a vault's backups folder keeps (the newest; anyone able to write
+/// the synced file can make the app keep one per edit).
+pub(crate) const MAX_DAMAGED_COPIES: usize = 5;
+
+/// `(taken_at, seq)` of a damaged copy's file name, `None` for anything else.
+fn parse_damaged_name(file: &str) -> Option<(SystemTime, u32)> {
+    let file = package::nfc(file);
+    let rest = file.strip_suffix(SNAPSHOT_EXT)?;
+    let (rest, seq) = match rest.rsplit_once('-') {
+        Some((head, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+            (head, n.parse().ok()?)
+        }
+        _ => (rest, 1),
+    };
+    let rest = rest.strip_suffix(DAMAGED_TAG)?;
+    let split = rest.len().checked_sub(STAMP_LEN)?;
+    rest.get(..split)?.strip_suffix('-')?;
+    Some((parse_stamp(rest.get(split..)?)?, seq))
+}
+
+/// The damaged copies in `dir` (regular files only), newest first by `(taken_at, seq)`:
+/// `((taken_at, seq), path, length)`.
+type Damaged = ((SystemTime, u32), PathBuf, u64);
+
+fn damaged_copies(dir: &Path) -> Result<Vec<Damaged>, SyncError> {
+    if !package::check_dir(dir)? {
+        return Ok(Vec::new());
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(SyncError::io(dir, e)),
+    };
+    let mut out = Vec::new();
+    for entry in entries.take(MAX_DIR_ENTRIES) {
+        let entry = entry.map_err(|e| SyncError::io(dir, e))?;
+        let Some((at, seq)) = entry.file_name().to_str().and_then(parse_damaged_name) else {
+            continue;
+        };
+        match entry.metadata() {
+            Ok(m) if m.is_file() => out.push(((at, seq), entry.path(), m.len())),
+            _ => continue,
+        }
+    }
+    out.sort_by_key(|(key, ..)| Reverse(*key));
+    Ok(out)
+}
+
+/// Keep `bytes` (a primary about to be rewritten because it was classed as corrupt or
+/// tampered) as a damaged copy in `dir`, unless one of the newest [`MAX_DAMAGED_COPIES`]
+/// already holds exactly these bytes (same size, same blake3): `Ok(None)` then. After a
+/// write, only damaged copies past the newest [`MAX_DAMAGED_COPIES`] are deleted (failures
+/// logged). Over the vault size cap: [`SyncError::VaultTooLarge`], nothing written.
+///
+/// `protect`: the first damaged copy this session kept (the first incident). It is never
+/// pruned while it exists and counts towards the cap, so repeated flips can push out only
+/// the copies after it.
+pub(crate) fn keep_damaged(
+    dir: &Path,
+    name: &str,
+    bytes: &[u8],
+    now: SystemTime,
+    protect: Option<&Path>,
+) -> Result<Option<PathBuf>, SyncError> {
+    crate::synced::check_vault_size(bytes)?;
+    let hash = blake3::hash(bytes);
+    let kept = damaged_copies(dir)?;
+    let duplicate = kept.iter().take(MAX_DAMAGED_COPIES).any(|(_, path, len)| {
+        *len == bytes.len() as u64
+            && crate::synced::read_package_entry_capped(path)
+                .is_ok_and(|b| blake3::hash(&b) == hash)
+    });
+    if duplicate {
+        return Ok(None);
+    }
+    ensure_backups_dir(dir)?;
+    let stamp = format_stamp(now);
+    // Past every copy of the same second, never into a number pruning freed: the newest
+    // copy must sort newest, or the next prune deletes it.
+    let first = parse_stamp(&stamp).map_or(1, |at| {
+        kept.iter()
+            .filter(|((t, _), ..)| *t == at)
+            .map(|((_, seq), ..)| seq + 1)
+            .max()
+            .unwrap_or(1)
+    });
+    let mut written = None;
+    for seq in first..=MAX_SEQ {
+        let path = dir.join(tagged_file_name(name, &stamp, DAMAGED_TAG, seq));
+        match write_atomic_stat(&path, bytes, Mode::NoReplace) {
+            Ok(w) => {
+                w.dir_sync?;
+                written = Some(path);
+                break;
+            }
+            Err(SyncError::AlreadyExists(_)) => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let path = written.ok_or_else(|| {
+        SyncError::AlreadyExists(dir.join(tagged_file_name(name, &stamp, DAMAGED_TAG, 1)))
+    })?;
+    tracing::warn!(path = %path.display(), size = bytes.len(), "kept a copy of the damaged vault file before rewriting it");
+    let all = damaged_copies(dir)?;
+    let protected = protect.filter(|p| all.iter().any(|(_, q, _)| q == p));
+    let room = MAX_DAMAGED_COPIES - usize::from(protected.is_some());
+    let others = all
+        .iter()
+        .filter(|(_, q, _)| Some(q.as_path()) != protected);
+    for (_, old, _) in others.skip(room) {
+        if *old == path {
+            continue;
+        }
+        if let Err(e) = fs::remove_file(old) {
+            tracing::warn!(path = %old.display(), error = %e, "could not prune an old damaged copy");
+        }
+    }
+    Ok(Some(path))
+}
+
 /// Run [`retain`] over this vault's backups folder `dir` and delete what it rejects, except `protect`
 /// (the snapshot just written). Individual delete failures are logged and skipped.
 ///
@@ -938,6 +1159,10 @@ pub(crate) fn apply_retention(
     multiplier: f32,
     protect: &Path,
 ) -> Result<usize, SyncError> {
+    // Locked: no key, nothing is deleted (cached verdicts from an earlier unlock included).
+    if expect.authenticate.is_none() {
+        return Ok(0);
+    }
     let (infos, truncated) = list_checked(dir, expect, true)?;
     // A partial listing could hide the snapshot that should hold a bucket: delete nothing. The
     // caller reports the truncation once per session (L-32).
@@ -948,12 +1173,17 @@ pub(crate) fn apply_retention(
         );
         return Ok(0);
     }
+    let mut budget = retention_budget();
+    // L-50: only snapshots that authenticate under this session's key take part. A same-id
+    // file under another key in the folder (the CLI shares one root for every package) holds
+    // no bucket and is never deleted; one not checked within the budget is kept this pass.
     let mut snaps: Vec<&BackupInfo> = infos
         .iter()
         .filter(|i| i.kind == BackupKind::Snapshot && i.validated)
+        .filter(|i| expect.authentic(i, &mut budget).is_some())
         .collect();
     snaps.sort_by_key(|a| a.order_key());
-    let mut budget = AUTH_BUDGET;
+    let mut pairs: HashMap<usize, Option<Pairs>> = HashMap::new();
     let mut deleted = 0;
     for (i, fate) in decide(&snaps, now, multiplier).into_iter().enumerate() {
         let Fate::Delete(holders) = fate else {
@@ -985,6 +1215,25 @@ pub(crate) fn apply_retention(
         };
         if !held.iter().all(|(h, _)| not_older(h, &loser)) {
             tracing::debug!(path = %path.display(), "kept a snapshot whose bucket holder is older");
+            continue;
+        }
+        // L-49: three summary numbers do not show a rolled-back holder (an old file plus one
+        // edit) lacking the loser's change: every record of the loser must be in each holder
+        // at the same or a later stamp.
+        let mut pairs_of = |k: usize, budget: &mut u64| {
+            pairs
+                .entry(k)
+                .or_insert_with(|| expect.pairs(snaps[k], budget))
+                .clone()
+        };
+        let Some(lost) = pairs_of(i, &mut budget) else {
+            continue;
+        };
+        let covered = holders
+            .iter()
+            .all(|&w| pairs_of(w, &mut budget).is_some_and(|h| holds_all(&h, &lost)));
+        if !covered {
+            tracing::debug!(path = %path.display(), "kept a snapshot holding records its bucket holder lacks");
             continue;
         }
         match fs::remove_file(path) {

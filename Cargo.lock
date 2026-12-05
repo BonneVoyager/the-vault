@@ -7256,6 +7256,7 @@ dependencies = [
 name = "vault-app"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
  "crossbeam-channel",
  "dirs 6.0.0",
  "env_logger",
@@ -7303,6 +7304,7 @@ dependencies = [
  "ciborium",
  "csv",
  "hkdf",
+ "hmac",
  "proptest",
  "rand 0.8.8",
  "secrecy",

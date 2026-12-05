@@ -9,7 +9,7 @@ use vault_core::attachment::{MAX_ATTACHMENT_SIZE, new_ref};
 use vault_core::format::encode_item_plain;
 use vault_core::{
     AttachmentRef, AttachmentTombstone, ExposeSecret, Item, ItemIcon, KdfParams, LockedVault,
-    SecretString, SecretVec, SlotKind, TamperKind, UnlockedVault, Uuid, VaultError,
+    ResealRefusal, SecretString, SecretVec, SlotKind, TamperKind, UnlockedVault, Uuid, VaultError,
 };
 
 const T0: u64 = 1_000;
@@ -825,10 +825,11 @@ fn swapped_item_carries_the_swapping_device_id() {
     assert_eq!(b.get(item).unwrap().device_id, dev_b());
     assert_eq!(reopen(&b, dev_a()).get(item).unwrap().device_id, dev_b());
 
-    // The combined call stamps the same way.
+    // The combined call stamps the same way (it must name every reference, I-35).
     let mut c = reopen(&a, Uuid::from_u128(0xCCCC));
-    let swap = (item, refs[1].id, resealed(&refs[1]));
-    c.replace_attachment_refs_and_rotate(&[swap], &pw(), None, None, T_SWAP)
+    let swaps = refs.iter().map(|r| (item, r.id, resealed(r)));
+    let swaps: Vec<_> = swaps.collect();
+    c.replace_attachment_refs_and_rotate(&swaps, &pw(), None, None, T_SWAP)
         .unwrap();
     assert_eq!(c.get(item).unwrap().device_id, Uuid::from_u128(0xCCCC));
 }
@@ -1186,7 +1187,22 @@ fn swap_and_rotate_changes_the_password_when_new_and_kdf_are_given() {
 #[test]
 fn swap_and_rotate_with_no_swaps_is_the_rotation_alone() {
     for change in [false, true] {
-        let mut fx = phase3();
+        // No reference anywhere: an empty swap set is then the complete one (I-35).
+        let mut v = new_vault();
+        v.set_device_id(dev_a());
+        let live = v.insert(sample_item(1, T0), T0);
+        let trashed = v.insert(sample_item(2, T0), T0);
+        v.delete(trashed, 1_500).unwrap();
+        let kek = SecretVec::new(vec![0x42; 32]);
+        let slot = v.add_enclave_slot(&kek, T0);
+        let mut fx = Phase3 {
+            v,
+            live,
+            trashed,
+            swaps: Vec::new(),
+            enclave: (slot, kek),
+        };
+        assert_eq!(fx.v.attachment_refs().count(), 0);
         let before = fx.v.serialize();
         let items = items_of(&fx.v);
         let kdf = fresh_kdf(0x33);
@@ -1234,6 +1250,19 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
         Option<KdfParams>,
         Option<&'a str>,
     );
+    // A swap set that does not fit the vault is a typed refusal (I-35), checked after the
+    // argument combination and before everything else. `bad_swap` names a reference the
+    // item does not hold; an empty set misses the first reference the vault lists.
+    let unknown_attachment = "a swap names attachment";
+    let missing = "no swap names attachment";
+    assert!(
+        ResealRefusal::Unknown {
+            item: fx.live,
+            attachment: bad_swap[3].1
+        }
+        .to_string()
+        .contains(unknown_attachment)
+    );
     let old = pw();
     let cases: Vec<Case> = vec![
         ("wrong password, keep", &good, &wrong, None, None, None),
@@ -1245,14 +1274,21 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
             Some(fresh_kdf(1)),
             None,
         ),
-        ("wrong password, no swaps", &[], &wrong, None, None, None),
+        (
+            "no swaps before a wrong password",
+            &[],
+            &wrong,
+            None,
+            None,
+            Some(missing),
+        ),
         (
             "bad swap, keep",
             &bad_swap,
             &old,
             None,
             None,
-            Some("unknown attachment"),
+            Some(unknown_attachment),
         ),
         (
             "bad swap, change",
@@ -1260,7 +1296,7 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
             &old,
             Some(&new),
             Some(fresh_kdf(2)),
-            Some("unknown attachment"),
+            Some(unknown_attachment),
         ),
         (
             "invalid new ref",
@@ -1332,7 +1368,7 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
             &old,
             Some(&new),
             Some(stale),
-            Some("unknown attachment"),
+            Some(unknown_attachment),
         ),
         // Precedence: the combination, then the swaps, then the password.
         (
@@ -1349,7 +1385,7 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
             &wrong,
             None,
             None,
-            Some("unknown attachment"),
+            Some(unknown_attachment),
         ),
     ];
     for (name, swaps, old, new, kdf, needle) in cases {
@@ -1357,6 +1393,12 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
             fx.v.replace_attachment_refs_and_rotate(swaps, old, new, kdf, T_SWAP)
                 .unwrap_err();
         match needle {
+            Some(needle) if needle == unknown_attachment || needle == missing => {
+                assert!(
+                    matches!(&err, VaultError::ResealRefused(r) if r.to_string().contains(needle)),
+                    "{name}: {err:?}"
+                );
+            }
             Some(needle) => assert!(
                 matches!(&err, VaultError::Malformed(m) if m.contains(needle)),
                 "{name}: {err:?}"
@@ -1383,4 +1425,518 @@ fn swap_and_rotate_failures_leave_the_vault_unchanged() {
     fx.v.replace_attachment_refs_and_rotate(&good, &pw(), None, None, T_SWAP)
         .unwrap();
     assert_swapped(&fx.v, &fx);
+}
+
+// ---------------------------------------------------------------------------------------
+// Security review 2026-12-04 I-35: a rotation's swap set must be complete
+// ---------------------------------------------------------------------------------------
+
+/// Runs the combined call in both forms (password kept, password changed) and returns the
+/// refusal, asserting that the vault is exactly as before and that the key did not move.
+fn refused_reseal(fx: &mut Phase3, swaps: &[(Uuid, Uuid, AttachmentRef)]) -> ResealRefusal {
+    let before = snapshot(&fx.v);
+    let tag = fx.v.local_state_tag();
+    let mut seen = Vec::new();
+    for change in [false, true] {
+        let new = new_pw();
+        let (new, kdf) = match change {
+            true => (Some(&new), Some(fresh_kdf(0x51))),
+            false => (None, None),
+        };
+        let err =
+            fx.v.replace_attachment_refs_and_rotate(swaps, &pw(), new, kdf, T_SWAP)
+                .unwrap_err();
+        let VaultError::ResealRefused(refusal) = err else {
+            panic!("change {change}: {err:?}");
+        };
+        assert_eq!(snapshot(&fx.v), before, "change {change}");
+        assert_eq!(fx.v.local_state_tag(), tag, "change {change}: key");
+        assert_eq!(fx.v.key_epoch(), 0, "change {change}: epoch");
+        seen.push(refusal);
+    }
+    assert_eq!(
+        seen[0], seen[1],
+        "the same refusal with and without a password change"
+    );
+    seen[0]
+}
+
+/// A swap set that leaves out any one reference is refused as `Missing`, naming that
+/// reference, whether it sits on a live item, is the one the image icon names, or is held
+/// by an item in the trash; so is the empty set, which names the first reference
+/// `attachment_refs` lists. Nothing changes, and the complete set then goes through.
+#[test]
+fn a_rotation_whose_swap_set_misses_a_reference_is_refused() {
+    let mut fx = phase3();
+    let complete = fx.swaps.clone();
+    for left_out in 0..complete.len() {
+        let mut partial = complete.clone();
+        let (item, attachment, _) = partial.remove(left_out);
+        assert_eq!(
+            refused_reseal(&mut fx, &partial),
+            ResealRefusal::Missing { item, attachment },
+            "without swap {left_out}"
+        );
+    }
+    let (item, first) = fx.v.attachment_refs().next().unwrap();
+    let first = ResealRefusal::Missing {
+        item,
+        attachment: first.id,
+    };
+    assert_eq!(refused_reseal(&mut fx, &[]), first);
+    // Only the trashed item's reference named: the first missing one is still reported in
+    // `attachment_refs` order, not in the order of the swaps.
+    let only_trashed = complete.iter().filter(|s| s.0 == fx.trashed).cloned();
+    let only_trashed: Vec<_> = only_trashed.collect();
+    assert!(matches!(
+        refused_reseal(&mut fx, &only_trashed),
+        ResealRefusal::Missing { item, .. } if item == fx.live
+    ));
+    // The text names the pair and nothing else of the vault.
+    let ResealRefusal::Missing { attachment, .. } = first else {
+        unreachable!()
+    };
+    assert_eq!(
+        VaultError::ResealRefused(first).to_string(),
+        format!("re-seal refused: no swap names attachment {attachment} on item {item}")
+    );
+
+    fx.v.replace_attachment_refs_and_rotate(&complete, &pw(), None, None, T_SWAP)
+        .unwrap();
+    assert_swapped(&fx.v, &fx);
+    assert_eq!(fx.v.key_epoch(), 1);
+}
+
+/// A swap that names something the vault does not hold is refused as `Unknown`: an item
+/// that does not exist, an attachment id the named item does not hold, another item's
+/// attachment, a reference already removed (its marker is not a reference), and a
+/// reference of an item whose tombstone was stripped. The complete set beside it does not
+/// help, and the first such swap in call order is the one named.
+#[test]
+fn a_rotation_whose_swap_set_names_a_reference_the_vault_does_not_hold_is_refused() {
+    let mut fx = phase3();
+    let complete = fx.swaps.clone();
+    let spare = |name: &str| new_ref(name, 3, T0).unwrap();
+    let ghost_item = Uuid::from_u128(0x6057);
+    let ghost_ref = Uuid::from_u128(0x6058);
+    let on_trashed = complete[1].1;
+    let extras = [
+        ("unknown item", ghost_item, complete[0].1),
+        ("unknown attachment", fx.live, ghost_ref),
+        ("another item's attachment", fx.live, on_trashed),
+        ("both unknown", ghost_item, ghost_ref),
+    ];
+    for (what, item, attachment) in extras {
+        let expected = ResealRefusal::Unknown { item, attachment };
+        let extra = (item, attachment, spare("extra.bin"));
+        // Alone, after the complete set, before it, and in its middle.
+        let alone = vec![extra.clone()];
+        let mut last = complete.clone();
+        last.push(extra.clone());
+        let mut first = complete.clone();
+        first.insert(0, extra.clone());
+        let mut middle = complete.clone();
+        middle.insert(1, extra);
+        for (place, swaps) in [
+            ("alone", alone),
+            ("last", last),
+            ("first", first),
+            ("middle", middle),
+        ] {
+            assert_eq!(refused_reseal(&mut fx, &swaps), expected, "{what}, {place}");
+        }
+    }
+    // Two unknown swaps: the first in call order is reported.
+    let two = [
+        (fx.live, ghost_ref, spare("a.bin")),
+        (ghost_item, ghost_ref, spare("b.bin")),
+    ];
+    assert_eq!(
+        refused_reseal(&mut fx, &two),
+        ResealRefusal::Unknown {
+            item: fx.live,
+            attachment: ghost_ref
+        }
+    );
+
+    // A removed reference leaves a marker, and a marker is not a reference: the swap set
+    // for the remaining ones is complete, and one that still names the removed id is not.
+    let (removed_item, removed, _) = complete[2].clone();
+    fx.v.remove_attachment_ref(removed_item, removed, 1_900)
+        .unwrap();
+    assert_eq!(
+        refused_reseal(&mut fx, &complete),
+        ResealRefusal::Unknown {
+            item: removed_item,
+            attachment: removed
+        }
+    );
+    // A stripped tombstone holds no reference: naming its former one is refused too.
+    let (stripped_item, stripped, _) = complete[1].clone();
+    fx.v.delete_permanently(stripped_item, 1_950).unwrap();
+    assert_eq!(
+        refused_reseal(&mut fx, &complete[..2]),
+        ResealRefusal::Unknown {
+            item: stripped_item,
+            attachment: stripped
+        }
+    );
+    fx.v.replace_attachment_refs_and_rotate(&complete[..1], &pw(), None, None, T_SWAP)
+        .unwrap();
+    assert_eq!(ref_ids(&fx.v, fx.live), [complete[0].2.id]);
+    assert_eq!(fx.v.attachment_refs().count(), 1);
+}
+
+/// Two swaps for one reference are refused as `Duplicate` at the second of them, whether
+/// the two new references are the same or differ, and wherever the pair stands. An
+/// unknown swap standing before the repeat is reported instead (call order).
+#[test]
+fn a_rotation_whose_swap_set_names_a_reference_twice_is_refused() {
+    let mut fx = phase3();
+    let complete = fx.swaps.clone();
+    for (i, (item, attachment, new)) in complete.iter().enumerate() {
+        let expected = ResealRefusal::Duplicate {
+            item: *item,
+            attachment: *attachment,
+        };
+        for again in [new.clone(), new_ref("other.bin", 4, T0).unwrap()] {
+            let repeat = (*item, *attachment, again);
+            let mut at_end = complete.clone();
+            at_end.push(repeat.clone());
+            assert_eq!(
+                refused_reseal(&mut fx, &at_end),
+                expected,
+                "swap {i} at the end"
+            );
+            let mut adjacent = complete.clone();
+            adjacent.insert(i, repeat.clone());
+            assert_eq!(
+                refused_reseal(&mut fx, &adjacent),
+                expected,
+                "swap {i} adjacent"
+            );
+            // Nothing but the same swap twice: the repeat is found before what is missing.
+            let twice = [repeat.clone(), repeat];
+            assert_eq!(
+                refused_reseal(&mut fx, &twice),
+                expected,
+                "swap {i} twice, alone"
+            );
+        }
+    }
+    let ghost = (Uuid::from_u128(0x6059), Uuid::from_u128(0x605A));
+    let mut mixed = complete.clone();
+    mixed.push((ghost.0, ghost.1, new_ref("g.bin", 1, T0).unwrap()));
+    mixed.push(complete[0].clone());
+    assert_eq!(
+        refused_reseal(&mut fx, &mixed),
+        ResealRefusal::Unknown {
+            item: ghost.0,
+            attachment: ghost.1
+        }
+    );
+    // Two swaps to one NEW id for two different references stay the swap error they were.
+    let mut same_new = complete.clone();
+    same_new[2].2 = same_new[0].2.clone();
+    let err =
+        fx.v.replace_attachment_refs_and_rotate(&same_new, &pw(), None, None, T_SWAP)
+            .unwrap_err();
+    assert!(
+        matches!(&err, VaultError::Malformed(m) if m.contains("duplicate attachment")),
+        "{err:?}"
+    );
+    fx.v.replace_attachment_refs_and_rotate(&complete, &pw(), None, None, T_SWAP)
+        .unwrap();
+    assert_swapped(&fx.v, &fx);
+}
+
+/// The rule belongs to the rotation. `replace_attachment_refs` keeps the key, so the
+/// references it leaves alone stay readable and a partial set is what it is for; its
+/// refusals of an unknown item or attachment stay `Malformed` with their texts. The rule
+/// holds in every format version a rotation starts from (below 4 the rotation is also the
+/// upgrade), and a refusal leaves the version where it was.
+#[test]
+fn the_completeness_rule_is_the_rotations_only_and_holds_from_every_version() {
+    let mut fx = phase3();
+    let before = snapshot(&fx.v);
+    malformed(
+        fx.v.replace_attachment_refs(
+            &[(Uuid::from_u128(1), fx.swaps[0].1, resealed(&fx.swaps[0].2))],
+            T_SWAP,
+        ),
+        "unknown item",
+    );
+    malformed(
+        fx.v.replace_attachment_refs(
+            &[(fx.live, Uuid::from_u128(2), resealed(&fx.swaps[0].2))],
+            T_SWAP,
+        ),
+        "unknown attachment",
+    );
+    assert_eq!(snapshot(&fx.v), before);
+    fx.v.replace_attachment_refs(&fx.swaps[..1], T_SWAP)
+        .unwrap();
+    assert_eq!(
+        fx.v.attachment_refs().count(),
+        3,
+        "a partial swap without a rotation"
+    );
+
+    for (version, bytes) in [
+        (1, include_bytes!("fixtures/v1-attach.vault").to_vec()),
+        (3, {
+            let mut v = v3_vault();
+            let item = v.insert(sample_item(1, T0), T0);
+            add_refs(&mut v, item, 2, T0 + 100);
+            v.serialize()
+        }),
+    ] {
+        let mut v = unlock(&bytes).unwrap();
+        v.set_device_id(dev_a());
+        assert_eq!(v.header().format_version, version);
+        let refs: Vec<_> = v.attachment_refs().map(|(i, r)| (i, r.clone())).collect();
+        assert_eq!(refs.len(), 2, "version {version}");
+        let complete: Vec<_> = refs.iter().map(|(i, r)| (*i, r.id, resealed(r))).collect();
+        let before = snapshot(&v);
+        for partial in [&complete[..1], &complete[1..], &[]] {
+            let err = v
+                .replace_attachment_refs_and_rotate(partial, &pw(), None, None, T_SWAP)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    VaultError::ResealRefused(ResealRefusal::Missing { .. })
+                ),
+                "version {version}: {err:?}"
+            );
+            assert_eq!(snapshot(&v), before, "version {version}");
+            assert_eq!(
+                v.header().format_version,
+                version,
+                "no upgrade on a refusal"
+            );
+        }
+        v.replace_attachment_refs_and_rotate(&complete, &pw(), None, None, T_SWAP)
+            .unwrap();
+        assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+        assert_eq!(v.key_epoch(), 1);
+        let ids: Vec<Uuid> = v.attachment_refs().map(|(_, r)| r.id).collect();
+        assert!(
+            complete
+                .iter()
+                .all(|s| ids.contains(&s.2.id) && !ids.contains(&s.1))
+        );
+        unlock(&v.serialize()).unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// One item holding one attachment id twice (security review of the I-35 fix, 2026-12-05)
+// ---------------------------------------------------------------------------------------
+
+/// A saved vault whose item holds the reference `refs[0]` TWICE beside `refs[1]`, written
+/// by a key holder (no call of the crate writes it; the decoder accepts it). `later` moves
+/// the second copy's `added_at` ahead of everything else on the item.
+fn file_with_a_reference_held_twice(later: bool) -> (Vec<u8>, Uuid, Vec<AttachmentRef>) {
+    let (v, item, refs) = vault_with_refs(2);
+    let saved = v.serialize();
+    let mut doubled = v.get(item).unwrap().clone();
+    let mut copy = refs[0].clone();
+    if later {
+        copy.added_at = doubled.modified_at;
+    }
+    doubled.attachments.push(copy);
+    (reseal_item(&saved, &doubled), item, refs)
+}
+
+fn held(v: &UnlockedVault, item: Uuid, id: Uuid) -> usize {
+    let refs = &v.get(item).unwrap().attachments;
+    refs.iter().filter(|a| a.id == id).count()
+}
+
+/// The reviewer's reproduction. One swap for the doubled reference used to pass the
+/// completeness check (it compared sets), the rotation returned `Ok`, and the second copy
+/// stayed, with the old id and key, beside the first copy's removal marker; every `update`
+/// of the item then failed. Now such a vault opens, reads and saves as before, and every
+/// rotation is refused as `Duplicate` naming the reference, whatever the swaps say and
+/// before the password is looked at; the swap without a rotation refuses the doubled
+/// reference too. Nothing changes on a refusal.
+#[test]
+fn a_vault_holding_a_reference_twice_opens_and_reads_but_refuses_the_rotation() {
+    for later in [false, true] {
+        let (file, item, refs) = file_with_a_reference_held_twice(later);
+        let twice = refs[0].id;
+        let mut v = reopen_bytes(&file);
+        assert_eq!(held(&v, item, twice), 2, "the decoder is not tightened");
+        assert_eq!(v.attachment_refs().count(), 3);
+        assert_eq!(v.attachment_ids().filter(|id| *id == twice).count(), 2);
+        // A save keeps what was read, and the saved file opens again.
+        assert_eq!(held(&reopen_bytes(&v.serialize()), item, twice), 2);
+
+        let expected = VaultError::ResealRefused(ResealRefusal::Duplicate {
+            item,
+            attachment: twice,
+        });
+        let one = vec![(item, twice, resealed(&refs[0]))];
+        let both = vec![
+            (item, twice, resealed(&refs[0])),
+            (item, refs[1].id, resealed(&refs[1])),
+        ];
+        let named_twice = vec![
+            (item, twice, resealed(&refs[0])),
+            (item, twice, resealed(&refs[0])),
+            (item, refs[1].id, resealed(&refs[1])),
+        ];
+        let before = snapshot(&v);
+        let wrong = secret("not the password");
+        for (what, swaps) in [
+            ("the reviewer's single swap", &one),
+            ("a swap per id", &both),
+            ("the doubled one named twice", &named_twice),
+            ("no swap", &Vec::new()),
+        ] {
+            for old in [pw(), wrong.clone()] {
+                for change in [false, true] {
+                    let new = new_pw();
+                    let (new, kdf) = match change {
+                        true => (Some(&new), Some(fresh_kdf(0x52))),
+                        false => (None, None),
+                    };
+                    let err = v
+                        .replace_attachment_refs_and_rotate(swaps, &old, new, kdf, T_SWAP)
+                        .unwrap_err();
+                    assert_eq!(err, expected, "{what}, change {change}");
+                    assert_eq!(snapshot(&v), before, "{what}");
+                    assert_eq!(v.key_epoch(), 0, "{what}");
+                }
+            }
+        }
+        // The swap without a rotation: the doubled reference is refused, the other is not.
+        malformed(
+            v.replace_attachment_refs(&one, T_SWAP),
+            "duplicate attachment",
+        );
+        assert_eq!(snapshot(&v), before);
+        v.replace_attachment_refs(&both[1..], T_SWAP).unwrap();
+        assert_eq!(held(&v, item, twice), 2);
+    }
+}
+
+/// What such a vault can do, and the two repairs.
+///
+/// - An ordinary `update` (here a title change) still works and keeps both copies: the
+///   item stays editable. `update` only refuses to make it worse (a third copy).
+/// - Repair 1, keep the attachment: drop the extra copy inside `update`. No marker is
+///   written, the id is held once, and the rotation with a complete swap set goes through.
+/// - Repair 2, remove the attachment: `remove_attachment_ref` removes EVERY copy and
+///   leaves one marker that covers the newest of them, so nothing stays beside the marker
+///   and later updates work; the rotation then needs only the remaining reference.
+#[test]
+fn a_reference_held_twice_is_repaired_by_dropping_a_copy_or_removing_the_attachment() {
+    for later in [false, true] {
+        let (file, item, refs) = file_with_a_reference_held_twice(later);
+        let twice = refs[0].id;
+
+        let mut v = reopen_bytes(&file);
+        v.update(item, T_SWAP, |i| i.title = "still editable".into())
+            .unwrap();
+        assert_eq!(held(&v, item, twice), 2);
+        let before = snapshot(&v);
+        let third = refs[0].clone();
+        malformed(
+            v.update(item, T_SWAP + 1, |i| i.attachments.push(third)),
+            "duplicate attachment",
+        );
+        assert_eq!(snapshot(&v), before, "restored");
+
+        // Repair 1.
+        v.update(item, T_SWAP + 2, |i| {
+            let at = i.attachments.iter().rposition(|a| a.id == twice).unwrap();
+            i.attachments.remove(at);
+        })
+        .unwrap();
+        assert_eq!(held(&v, item, twice), 1);
+        assert!(v.get(item).unwrap().removed_attachments.is_empty());
+        let swaps: Vec<_> = refs.iter().map(|r| (item, r.id, resealed(r))).collect();
+        v.replace_attachment_refs_and_rotate(&swaps, &pw(), None, None, T_SWAP + 3)
+            .unwrap();
+        assert_eq!(ref_ids(&v, item), [swaps[0].2.id, swaps[1].2.id]);
+        v.update(item, T_SWAP + 4, |i| i.favorite = !i.favorite)
+            .unwrap();
+        assert_eq!(v.attachment_refs().count(), 2);
+        reopen_bytes(&v.serialize());
+
+        // Repair 2.
+        let mut v = reopen_bytes(&file);
+        let newest = v.get(item).unwrap().attachments.iter();
+        let newest = newest.filter(|a| a.id == twice).map(|a| a.added_at).max();
+        v.remove_attachment_ref(item, twice, 0).unwrap();
+        let it = v.get(item).unwrap();
+        assert_eq!(held(&v, item, twice), 0, "every copy");
+        let markers: Vec<_> = it
+            .removed_attachments
+            .iter()
+            .filter(|t| t.id == twice)
+            .collect();
+        assert_eq!(markers.len(), 1);
+        assert!(
+            markers[0].removed_at >= newest.unwrap(),
+            "covers the newest copy"
+        );
+        v.update(item, T_SWAP + 5, |i| i.title = "after the removal".into())
+            .unwrap();
+        let rest = vec![(item, refs[1].id, resealed(&refs[1]))];
+        v.replace_attachment_refs_and_rotate(&rest, &pw(), None, None, T_SWAP + 6)
+            .unwrap();
+        assert_eq!(ref_ids(&v, item), [rest[0].2.id]);
+        // A peer still holding both copies drops them at the merge (the marker).
+        let mut peer = reopen_bytes(&file);
+        peer.set_device_id(dev_b());
+        peer.merge_from(&v).unwrap();
+        assert_eq!(held(&peer, item, twice), 0);
+    }
+}
+
+/// Writer side: no call puts an attachment id on an item twice. `try_insert` refuses an
+/// item that carries one (`insert` panics on it), `update` refuses a closure that leaves
+/// one and restores the item, and `add_attachment_ref` refused it already.
+#[test]
+fn no_call_writes_one_attachment_id_twice_on_an_item() {
+    let (mut v, item, refs) = vault_with_refs(2);
+    let before = snapshot(&v);
+    let mut doubled = sample_item(7, T0);
+    doubled.attachments = vec![refs[0].clone(), refs[1].clone(), refs[0].clone()];
+    let err = v.try_insert(doubled.clone(), T0).unwrap_err();
+    assert!(
+        matches!(&err, VaultError::Malformed(m) if m.contains("duplicate attachment")),
+        "{err:?}"
+    );
+    assert!(v.get(doubled.id).is_none());
+    let copy = refs[1].clone();
+    malformed(
+        v.update(item, T_SWAP, |i| i.attachments.push(copy)),
+        "duplicate attachment",
+    );
+    malformed(
+        v.add_attachment_ref(item, refs[0].clone(), T_SWAP),
+        "duplicate attachment",
+    );
+    assert_eq!(snapshot(&v), before);
+    // The same references once each are fine, on a new item as well (blob names are
+    // vault-wide, but that is the caller's rule; this one is per item).
+    doubled.attachments.pop();
+    v.try_insert(doubled, T0).unwrap();
+    let panicked = std::panic::catch_unwind(|| {
+        let (mut v, _, refs) = vault_with_refs(1);
+        let mut twice = sample_item(8, T0);
+        twice.attachments = vec![refs[0].clone(), refs[0].clone()];
+        v.insert(twice, T0);
+    });
+    assert!(panicked.is_err(), "insert has no error channel");
+}
+
+fn reopen_bytes(bytes: &[u8]) -> UnlockedVault {
+    let mut v = unlock(bytes).unwrap();
+    v.set_device_id(dev_a());
+    v
 }

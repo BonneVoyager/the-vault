@@ -242,8 +242,10 @@ impl AppState {
     }
 
     /// While a key replacement runs, refuses with the busy toast and returns true.
+    /// Also while the lock's save holds the vault (L-55): a vault switch then would stop
+    /// tracking that save.
     pub(super) fn refuse_while_replacing(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.key_replacing() {
+        if !self.key_replacing() && self.busy != Some(Busy::Locking) {
             return false;
         }
         self.show_toast(BUSY_TOAST, cx);
@@ -319,8 +321,9 @@ impl AppState {
             return;
         };
         // L-39: the session the rotation starts from (its entries move to the new tag), and
-        // whether this vault id's Keychain item is ours to remove (not another file's).
-        let (start, unenroll) = (self.local, !self.touch_foreign());
+        // whether this vault id's Keychain item is ours to remove: only with a Touch ID
+        // entry of this session's own (not another file's, and not none at all: I-31).
+        let (start, unenroll) = (self.local, self.owned_policy().is_some());
         let Some(mut vault) = self.take_vault() else {
             return;
         };
@@ -480,7 +483,8 @@ impl AppState {
         if self.busy == Some(Busy::RotatingKey) {
             self.busy = None;
             self.frozen = None;
-            if !self.touch_foreign()
+            // I-31: only with a Touch ID entry of this session's own.
+            if self.owned_policy().is_some()
                 && let Err(e) = self.biometrics.unenroll(vault_id)
             {
                 eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
@@ -536,7 +540,7 @@ impl AppState {
     }
 
     /// Shows `toast` the next time the vault is unlocked (05 §3 held toasts).
-    fn hold_for_unlock(&mut self, toast: Toast) {
+    pub(super) fn hold_for_unlock(&mut self, toast: Toast) {
         let keep_old =
             self.pending_unlock_toast.as_ref().is_some_and(|t| t.danger) && !toast.danger;
         if !keep_old {

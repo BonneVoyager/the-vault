@@ -40,6 +40,9 @@ pub use attachments::{
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use attachments::{conflict_blob_probes_for_tests, quarantine_listings_for_tests};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use backup::set_retention_budget_for_tests;
 pub use backup::{
     BackupInfo, BackupKind, RETENTION_MULTIPLIER_DEFAULT, RETENTION_MULTIPLIER_MAX,
     RETENTION_MULTIPLIER_MIN, retain,
@@ -56,8 +59,8 @@ pub use lock::shorten_lock_timeout_for_tests;
 pub use package::VAULT_FILE_NAME;
 pub use synced::{
     BeforeWrite, CLOCK_AHEAD_LIMIT, DOWNLOAD_TIMEOUT, LastWritten, LockOutcome, LockedSummary,
-    MAX_VAULT_FILE_SIZE, ResealControl, ResealProgress, RestoreOutcome, RotateOutcome, SyncedVault,
-    read_capped, read_package_entry_capped,
+    MAX_VAULT_FILE_SIZE, ResealControl, ResealProgress, RestoreMode, RestoreOutcome, RotateOutcome,
+    SyncedVault, read_capped, read_package_entry_capped,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

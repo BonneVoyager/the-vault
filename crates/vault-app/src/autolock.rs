@@ -186,6 +186,44 @@ mod tests {
         }
     }
 
+    /// L-55: with the lock's save on its task (a dirty vault, a slow save), each system
+    /// trigger locks the screen in the handler's turn; the save finishes afterwards.
+    #[gpui::test]
+    fn system_triggers_lock_the_screen_before_the_save(cx: &mut TestAppContext) {
+        for signal in [
+            Signal::ScreenLocked,
+            Signal::WillSleep,
+            Signal::UserSwitched,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = unlocked(dir.path(), cx);
+            state.update(cx, |s, _| {
+                s.lock_inline_for_tests = false;
+                s.fake_work_time = std::time::Duration::from_secs(5);
+                let vault = s.vault.as_mut().unwrap();
+                let device = vault.device_id();
+                vault
+                    .edit(|v| v.insert(vault_core::Item::new("x", device, 1), 1))
+                    .unwrap();
+            });
+            let (tx, rx) = mpsc::unbounded();
+            let _task = cx.update(|cx| drain_signals(&state, rx, cx));
+            tx.unbounded_send(signal).unwrap();
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| {
+                assert!(s.locked && s.vault.is_none(), "{signal:?}: screen locked");
+                assert_eq!(s.busy, Some(crate::state::Busy::Locking));
+            });
+            cx.executor()
+                .advance_clock(std::time::Duration::from_secs(5));
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| {
+                assert!(s.busy.is_none());
+                assert!(s.vault.as_ref().is_some_and(|v| !v.is_dirty()), "saved");
+            });
+        }
+    }
+
     /// With the setting off, a user switch (or any trigger) leaves the vault open.
     #[gpui::test]
     fn triggers_respect_the_setting(cx: &mut TestAppContext) {

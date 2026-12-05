@@ -1,0 +1,1 @@
+{"accounts":[{"vaults":[{"attrs":{},"items":[{"categoryUuid":"001","createdAt":1,"details":{"loginFields":[{"designation":"username","fieldType":"T","name":"u","value":"alice"},{"designation":"password","fieldType":"P","name":"p","value":"pw"}]},"favIndex":0,"overview":{"title":"Login","url":"https://example.com"},"state":"active","updatedAt":2,"uuid":"u1"}]}]}]}

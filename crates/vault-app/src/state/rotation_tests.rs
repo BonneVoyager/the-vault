@@ -103,6 +103,7 @@ fn enroll_touch_id(state: &Entity<AppState>, cx: &mut TestAppContext) -> Uuid {
                     last_password_unlock_at: 1,
                     failed_touch_attempts: 0,
                     stale: false,
+                    ..Default::default()
                 },
             ),
         );

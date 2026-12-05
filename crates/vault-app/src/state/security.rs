@@ -416,6 +416,8 @@ impl AppState {
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
                     let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
+                    // A password proof: the Touch ID entry's seal, while the key is here.
+                    let seal = this.seal_of(&vault, super::touch_seal::unix_now());
                     let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     let save_error = match result {
@@ -424,6 +426,7 @@ impl AppState {
                             // another device meanwhile (L-39). `done` before the KDF record:
                             // "Use this vault on this Mac" makes the entries writable.
                             this.claim_local(session, true);
+                            this.apply_seal(seal);
                             let message = done(this);
                             this.remember_kdf(seen, cx);
                             this.set_toast(Toast::window(message));
@@ -439,6 +442,8 @@ impl AppState {
                     let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
                     this.vault = Some(vault);
                     this.claim_local(session, true);
+                    // A password proof (and maybe new password slots and salt): resealed.
+                    this.password_proven();
                     this.security.form = None;
                     let message = done(this);
                     this.remember_kdf(seen, cx);
@@ -451,6 +456,9 @@ impl AppState {
                 }
                 (Outcome::Fresh, Err(Failure::Save(e))) => {
                     this.vault = Some(vault);
+                    // Proven, but the new header is only in memory: sealed by the save
+                    // that writes it, never before (a lost save keeps the old seal valid).
+                    this.touch.seal_pending = Some(super::touch_seal::unix_now());
                     this.security.form = None;
                     // Still dirty: the next edit's autosave retries.
                     if let Some(msg) = this.record_save(Err(e)) {

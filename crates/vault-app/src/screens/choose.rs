@@ -399,7 +399,7 @@ impl ChooseScreen {
         if !recent.is_empty() {
             let rows = recent.into_iter().enumerate().map(|(ix, path)| {
                 let name = persist::vault_name(&path);
-                let shown = path.display().to_string();
+                let shown = persist::path_shown(&path);
                 // A plain file is the old single-file layout: listed, never opened.
                 let legacy = legacy.contains(&path);
                 let openable = busy.is_none() && !legacy;
@@ -585,7 +585,7 @@ impl ChooseScreen {
         let folder_text = self
             .folder
             .as_ref()
-            .map(|f| f.display().to_string())
+            .map(|f| persist::path_shown(f))
             .unwrap_or_else(|| "No folder chosen".into());
         let provider = self.folder.as_deref().and_then(cloud::provider_label);
 

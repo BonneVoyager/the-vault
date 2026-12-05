@@ -2,7 +2,8 @@
 //! [`VaultError::NoUsableSlot`] (forward compatibility, 01 §9) and the field-identity pair
 //! [`VaultError::FieldNotFound`] / [`VaultError::AmbiguousField`] (02 `set_field`,
 //! `set_field_named`, `remove_field`) are not in the §7 listing yet and are pending a spec
-//! amendment; so is [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02).
+//! amendment; so are [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02) and
+//! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35).
 
 use uuid::Uuid;
 
@@ -49,6 +50,38 @@ pub enum VaultError {
     /// caller tells the reasons apart by type instead of by message text.
     #[error("restore refused: {0}")]
     RestoreRefused(RestoreRefusal),
+    /// `UnlockedVault::replace_attachment_refs_and_rotate` refused its swap set: a key
+    /// replacement must re-seal every attachment reference the vault holds, each exactly
+    /// once (01 §3). Nothing was changed. Documented extension to the 01 §7 enum (security
+    /// review 2026-12-04 I-35), so a caller tells a swap set that does not fit the vault
+    /// apart from a damaged file by type instead of by message text.
+    #[error("re-seal refused: {0}")]
+    ResealRefused(ResealRefusal),
+}
+
+/// Why `UnlockedVault::replace_attachment_refs_and_rotate` refused its swap set. Each
+/// variant names the first offending `(item, attachment)` pair: of the swaps in call order
+/// for [`ResealRefusal::Unknown`] and [`ResealRefusal::Duplicate`], of the vault's
+/// references in `attachment_refs()` order for [`ResealRefusal::Missing`] and for a
+/// `Duplicate` the vault itself holds. Item and
+/// attachment ids are not secrets (an item id is plaintext in the file, an attachment id is
+/// its blob's file name); nothing else of the vault is in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
+pub enum ResealRefusal {
+    /// The vault holds this reference (on a live item or on one in the trash) and no swap
+    /// names it: after the rotation it would still point at a blob sealed under a key the
+    /// old vault key gave away.
+    #[error("no swap names attachment {attachment} on item {item}")]
+    Missing { item: Uuid, attachment: Uuid },
+    /// A swap names an item the vault does not hold, or an attachment that item does not
+    /// reference.
+    #[error("a swap names attachment {attachment} on item {item}, which the vault does not hold")]
+    Unknown { item: Uuid, attachment: Uuid },
+    /// Two swaps name the same reference; or the vault itself holds this attachment id
+    /// twice on this item, whatever the swaps say (reported before anything else: such an
+    /// item cannot be re-sealed until one copy is removed).
+    #[error("two swaps name attachment {attachment} on item {item}")]
+    Duplicate { item: Uuid, attachment: Uuid },
 }
 
 /// Why `UnlockedVault::restore_content_from` refused a backup. The texts name no item and

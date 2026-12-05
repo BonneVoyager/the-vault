@@ -35,6 +35,7 @@ mod generator;
 mod icon_images;
 mod local;
 mod local_backups;
+mod locking;
 mod package_repair;
 mod prefs;
 mod qr;
@@ -43,8 +44,10 @@ mod security;
 mod session;
 mod sync;
 mod touch_id;
+mod touch_seal;
 mod transfer;
 mod trash;
+mod unlock_restore;
 mod viewer;
 
 #[cfg(test)]
@@ -66,6 +69,9 @@ pub use local::{
     LocalSession, PasswordChangedMark, StaleMark, Tagged, USE_OLD_FILE, USE_THIS_VAULT,
     USE_THIS_VAULT_PROMPT,
 };
+#[cfg(test)]
+pub use locking::LOCK_SAVE_QUIET;
+pub use locking::SAVING_BEFORE_LOCK;
 pub use package_repair::{OpenRepair, REPAIRED_NO_VAULT};
 pub use prefs::{LoginRow, dock_icon_shown_now, set_dock_icon};
 pub use qr::QrScanner;
@@ -77,6 +83,8 @@ pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
 pub use session::{COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, parse_totp};
+#[cfg(test)]
+pub use sync::RESTORE_REPLACED;
 pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
 #[cfg(test)]
 pub use sync::{NOTHING_TO_REPAIR, PASSWORD_CHANGED_ELSEWHERE, REPAIR_FIRST};
@@ -84,6 +92,10 @@ pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_
 pub use touch_id::{TouchAuto, TouchDenied, TouchIdPolicy, TouchUi};
 pub use transfer::{export_cloud_hint, write_private};
 pub use trash::{DELETE_RECOVERABLE, NO_DELETED_ITEMS, PURGE_CONFIRM, TRASH_INFO, expiry_text};
+pub use unlock_restore::{
+    BACKUP_PASSWORD, CHOOSE_BACKUP, REPLACE_BUTTON, REPLACE_CONFIRM, REPLACING_BUTTON,
+    RESTORE_LINK, UnlockRestore, UnlockRestoreStep,
+};
 
 /// Target duration of one KDF derivation on this Mac (01 §6).
 const KDF_TARGET: Duration = Duration::from_millis(500);
@@ -185,6 +197,9 @@ pub enum Busy {
     Importing,
     /// Moving a broken `.lock` or `vault.bin` aside before opening (L-33).
     RepairingPackage,
+    /// The lock's save and `SyncedVault::lock`, off the main thread (security review
+    /// 2026-12-04 L-55): the screen is already locked.
+    Locking,
 }
 
 impl Busy {
@@ -207,6 +222,7 @@ impl Busy {
                 | Self::UsingThisVault
                 | Self::Attaching
                 | Self::ReadingAttachment
+                | Self::Locking
         )
     }
 }
@@ -699,6 +715,11 @@ pub struct AppState {
 
     pub screen: Screen,
     pub busy: Option<Busy>,
+    /// The lock's save ([`Busy::Locking`]) has run longer than `locking::LOCK_SAVE_QUIET`: the
+    /// unlock card shows [`SAVING_BEFORE_LOCK`].
+    pub lock_saving_slow: bool,
+    /// The lock's background task while it runs (quit finishes it: `locking.rs`).
+    lock_task: Option<locking::LockTask>,
     /// What the windows show while the vault is inside a background task (`frozen.rs`).
     frozen: Option<frozen::Frozen>,
     /// Pending request for the choose screen; the root view hands it over and clears it.
@@ -714,6 +735,11 @@ pub struct AppState {
     pub unlock_failures: u32,
     /// Set when this build cannot unlock the vault at all; cleared by `close_vault`.
     pub unlock_blocked: Option<UnlockBlocked>,
+    /// The unlock card's "Restore from a backup…" flow (L-47, `unlock_restore.rs`).
+    pub unlock_restore: Option<UnlockRestore>,
+    /// The backups that flow offers, listed after a failed password attempt; empty: no
+    /// link. Cleared by an unlock and by `close_vault`.
+    unlock_restore_backups: Vec<vault_sync::BackupInfo>,
     /// The choose card's "Repair" for a package `open` refused over a broken `.lock` or
     /// `vault.bin` (L-33); shown while `error` is its message. Cleared by `close_vault`.
     pub open_repair: Option<OpenRepair>,
@@ -742,6 +768,11 @@ pub struct AppState {
     /// Tests: fake-clock time every background task takes before its work runs.
     #[cfg(test)]
     pub(crate) fake_work_time: Duration,
+    /// Tests: the lock's save and `SyncedVault::lock` run inline, in the trigger's turn, as
+    /// before L-55 (the same work and finish as the background task; most tests read the
+    /// locked state right after `lock`). The L-55 tests turn it off.
+    #[cfg(test)]
+    pub(crate) lock_inline_for_tests: bool,
     /// False in tests so they never touch the user's recent.json or settings.json.
     persist_recent: bool,
     /// This Mac's support folder, which holds the local backups root
@@ -867,12 +898,16 @@ impl AppState {
             biometrics: biometric::fake::FakeBiometrics::new(),
             screen: Screen::Choose,
             busy: None,
+            lock_saving_slow: false,
+            lock_task: None,
             frozen: None,
             choose_request: None,
             vault_path: None,
             error: None,
             unlock_failures: 0,
             unlock_blocked: None,
+            unlock_restore: None,
+            unlock_restore_backups: Vec::new(),
             open_repair: None,
             unlock_count: 0,
             reduce_motion: false,
@@ -894,6 +929,8 @@ impl AppState {
             },
             #[cfg(test)]
             fake_work_time: Duration::ZERO,
+            #[cfg(test)]
+            lock_inline_for_tests: true,
             lock_gen: 0,
             local_dir: persist_recent
                 .then(persist::support_dir)
@@ -1362,34 +1399,14 @@ impl AppState {
             return;
         };
         local_backups::unclaimed(&mut vault);
-        let check = self.touch_check();
-        let bio = self.biometrics.clone();
-        let (device_id, hooks) = (self.device_id, cloud::hooks());
+        let env = self.unlock_env();
         self.run_bg_timed(
             Busy::Unlocking,
             cx,
             move || {
                 let result = vault.unlock(&password);
-                // I-02: the file as opened, before the cleanup or upgrade below rewrite it.
-                let opened = result
-                    .as_ref()
-                    .ok()
-                    .and_then(|()| vault.on_disk_freshness());
-                // L-39: the vault just opened, judged against the stored Touch ID entry.
-                let session = local_of(&vault);
-                // A stale Touch ID setup of this vault goes now, while the password is
-                // fresh (04 §2); another file's setup is never touched.
-                let cleaned = match result {
-                    Ok(()) => touch_id::clean_stale(&mut vault, &*bio, &check, session),
-                    Err(_) => None,
-                };
-                // A file below the current format moves to it now: it needs the password
-                // (only a password unlock has it; a Touch ID unlock never upgrades).
-                let upgraded = match result {
-                    Ok(()) => {
-                        let unenroll = check.may_unenroll(session);
-                        upgrade_format(&mut vault, &password, &*bio, unenroll, device_id, hooks)
-                    }
+                let after = match result {
+                    Ok(()) => Some(after_password_unlock(&mut vault, &password, &env)),
                     Err(_) => None,
                 };
                 // L-01: the costs the file asks for now, to compare with the last ones seen.
@@ -1397,56 +1414,98 @@ impl AppState {
                     Err(SyncError::Vault(VaultError::WrongPassword)) => on_disk_kdf(&vault),
                     _ => None,
                 };
-                (vault, result, cleaned, upgraded, on_disk, opened)
+                (vault, result.map(|()| after), on_disk)
             },
             |(_, result, ..)| result.is_ok(),
-            |this, (mut vault, result, cleaned, upgraded, on_disk, opened), outcome, cx| match (
-                outcome, result,
-            ) {
+            |this, (mut vault, result, on_disk), outcome, cx| match (outcome, result) {
                 // The user switched or closed the vault meanwhile; dropping zeroizes it.
                 (Outcome::Closed, _) => this.report_lock(None, &lock_vault(&mut vault)),
-                (Outcome::Fresh, Ok(())) => {
-                    let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
-                    this.vault = Some(vault);
-                    // First: every write below goes to this vault's own entries (L-39).
-                    this.claim_local(session, true);
-                    this.remember_kdf(seen, cx);
-                    // A stale file raises the strip, which no later toast can hide (L-37).
-                    this.unlocked_from(opened, cx);
-                    this.password_unlocked(true);
-                    this.stale_cleaned(cleaned);
-                    this.format_upgraded(upgraded);
-                    // The unlock merged the file on disk: our enclave slot may be gone.
-                    if this.recheck_touch_slot() {
-                        this.set_toast(Toast::window(touch_id::SLOT_GONE));
-                    }
-                    this.end_unlock_toasts();
+                (Outcome::Fresh, Ok(Some(after))) => {
+                    this.password_unlock_fresh(vault, after, cx);
                 }
-                (Outcome::Locked, Ok(())) => {
-                    let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
-                    this.vault = Some(vault);
-                    // Claimed first, so the lock keeps unsaved state in the right folder.
-                    this.claim_local(session, true);
-                    if let Some(vault) = this.vault.as_mut() {
-                        let outcome = lock_vault(vault);
-                        this.report_lock(None, &outcome);
-                    }
-                    this.remember_kdf(seen, cx);
-                    this.password_unlocked(false);
-                    this.stale_cleaned(cleaned);
-                    this.format_upgraded(upgraded);
+                (Outcome::Locked, Ok(Some(after))) => {
+                    this.password_unlock_locked(vault, after, cx);
                 }
+                (_, Ok(None)) => unreachable!("an unlock that succeeded has its follow-up"),
                 (_, Err(e)) if let Some(blocked) = unlock_blocked(&e) => {
                     this.vault = Some(vault);
                     this.unlock_blocked = Some(blocked);
+                    // The card hides the restore flow: its password goes now.
+                    this.end_unlock_restore();
                 }
-                (_, Err(e)) => {
+                (outcome, Err(e)) => {
                     this.vault = Some(vault);
+                    // The unlock-screen restore's own check (L-47): not a card attempt.
+                    if outcome == Outcome::Fresh && this.restore_check_failed(&e, cx) {
+                        return;
+                    }
                     this.unlock_failures = this.unlock_failures.wrapping_add(1);
                     this.error = Some(this.unlock_error_message(&e, on_disk).into());
+                    // L-47: the unlock card's restore link, when this Mac has a backup.
+                    if outcome == Outcome::Fresh && unlock_restore::offers_restore(&e) {
+                        this.offer_unlock_restore();
+                    }
                 }
             },
         );
+    }
+
+    /// What a password unlock's thread needs after `SyncedVault::unlock` succeeded.
+    pub(super) fn unlock_env(&self) -> UnlockEnv {
+        UnlockEnv {
+            check: self.touch_check(),
+            bio: self.biometrics.clone(),
+            device_id: self.device_id,
+            hooks: cloud::hooks(),
+        }
+    }
+
+    /// A password unlock that succeeded with nothing locked or closed meanwhile: the one
+    /// place its main-thread steps live (the unlock, and the unlock-screen restore whose
+    /// file opened after all, L-47).
+    pub(super) fn password_unlock_fresh(
+        &mut self,
+        vault: SyncedVault,
+        after: AfterUnlock,
+        cx: &mut Context<Self>,
+    ) {
+        let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
+        self.vault = Some(vault);
+        // First: every write below goes to this vault's own entries (L-39).
+        self.claim_local(session, true);
+        self.remember_kdf(seen, cx);
+        // A stale file raises the strip, which no later toast can hide (L-37).
+        self.unlocked_from(after.opened, cx);
+        self.password_unlocked(true);
+        self.stale_cleaned(after.cleaned);
+        self.format_upgraded(after.upgraded);
+        // The unlock merged the file on disk: our enclave slot may be gone.
+        if self.recheck_touch_slot() {
+            self.set_toast(Toast::window(touch_id::SLOT_GONE));
+        }
+        self.end_unlock_toasts();
+    }
+
+    /// [`Self::password_unlock_fresh`] for a session locked while the unlock ran.
+    pub(super) fn password_unlock_locked(
+        &mut self,
+        vault: SyncedVault,
+        after: AfterUnlock,
+        cx: &mut Context<Self>,
+    ) {
+        let (seen, session) = (kdf_seen_of(&vault), local_of(&vault));
+        self.vault = Some(vault);
+        // Claimed first, so the lock keeps unsaved state in the right folder.
+        self.claim_local(session, true);
+        // Before the lock: the Touch ID entry is sealed under the key (04 §2).
+        self.password_unlocked(false);
+        if let Some(vault) = self.vault.as_mut() {
+            let outcome = lock_vault(vault);
+            self.report_lock(None, &outcome);
+        }
+        self.remember_kdf(seen, cx);
+        self.stale_cleaned(after.cleaned);
+        self.format_upgraded(after.upgraded);
     }
 
     /// Runs `work` on the background executor, then `finish` on the main thread.
@@ -1668,14 +1727,27 @@ impl AppState {
         self.vault_changed();
         self.screen = Screen::Main;
         self.unlock_failures = 0;
+        self.clear_unlock_restore();
         self.unlock_count = self.unlock_count.wrapping_add(1);
         self.touch_activity();
         stripped
     }
 
-    /// Save if dirty, lock, clear selection and edit buffer, show the unlock screen.
-    /// Safe to call at any time, including while locked or while an unlock is in flight.
+    /// Lock (05 §3): the screen locks in this main-thread turn, and the vault's save (if
+    /// dirty) and `SyncedVault::lock` run on a background task when there is a save to
+    /// make (security review 2026-12-04 L-55, `locking.rs`). Clears selection and edit
+    /// buffer, shows the unlock screen. Safe to call at any time, including while locked or
+    /// while an unlock is in flight; a no-op while a lock's own task runs.
     pub fn lock(&mut self, cx: &mut Context<Self>) {
+        self.lock_with(false, cx);
+    }
+
+    /// [`Self::lock`]; `inline`: the save and `SyncedVault::lock` run here, before this
+    /// returns (quit, where blocking is the point).
+    fn lock_with(&mut self, inline: bool, cx: &mut Context<Self>) {
+        if self.busy == Some(Busy::Locking) {
+            return;
+        }
         // A key replacement still re-sealing stops at its next blob; one in its final phase
         // finishes. Either way the task locks the vault when it returns (`rotation.rs`).
         self.cancel_replacement_for_lock();
@@ -1702,22 +1774,17 @@ impl AppState {
         if self.vault.as_ref().is_some_and(SyncedVault::is_dirty) {
             self.expire_trash();
         }
-        let saved = match self.vault.as_mut() {
-            Some(vault) if vault.is_dirty() => Some(vault.save()),
-            _ => None,
-        };
-        // Locking wins over keeping unsaved edits: an auto-lock must not be vetoed by a
-        // failing disk. `lock` below tries to write the dirty vault to the backups folder
-        // as an Unsaved backup (03 §8); the toast says what really happened.
-        let save_error = saved.and_then(|r| self.record_save(r));
-        if let Some(vault) = self.vault.as_mut() {
-            // The watcher keeps running: vault-sync needs it to see changes made while
-            // locked, and it holds no key material.
-            let outcome = lock_vault(vault);
-            self.report_lock(save_error.as_deref(), &outcome);
-        }
-        self.hold_toast_if_windowless(cx);
-        if !self.locked {
+        let was_locked = self.locked;
+        self.lock_screen(was_locked, cx);
+        // The vault last: saved and locked off the main thread when there is a save to
+        // make, at once otherwise.
+        self.lock_vault_now_or_in_background(inline, cx);
+    }
+
+    /// The session state of a lock: everything the screen shows of the unlocked vault goes
+    /// in this turn, whatever the vault's save does after.
+    fn lock_screen(&mut self, was_locked: bool, cx: &mut Context<Self>) {
+        if !was_locked {
             self.touch.auto = TouchAuto::OnActivation;
         }
         self.unlocked_with_password_at = None;
@@ -1732,6 +1799,8 @@ impl AppState {
         self.sync.restore = None;
         self.sync.delete_confirm = None;
         self.sync.export_confirm = false;
+        // The unlock card's restore flow closes, dropping a typed password (L-47).
+        self.end_unlock_restore();
         self.reset_security_forms();
         self.clear_session();
         self.clipboard_clear = None;
@@ -1774,6 +1843,7 @@ impl AppState {
         self.busy = None;
         self.error = None;
         self.unlock_blocked = None;
+        self.clear_unlock_restore();
         self.open_repair = None;
         self.screen = Screen::Choose;
         cx.notify();
@@ -1808,8 +1878,11 @@ impl AppState {
     /// The quit hook (every quit path): wait for background work, lock (saves pending
     /// edits), then record a password change that save adopted, before the process ends.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
+        // A lock's save already running is finished here, its result applied (L-55).
+        self.finish_lock_task(true, cx);
         self.wait_for_background();
-        self.lock(cx);
+        // Inline: the save (or the Unsaved copy) is done before the process ends.
+        self.lock_with(true, cx);
         self.handle_queued_password_change(cx);
     }
 
@@ -2029,6 +2102,53 @@ enum Upgrade {
     },
 }
 
+/// What a password unlock's thread needs after `SyncedVault::unlock` succeeded.
+pub(super) struct UnlockEnv {
+    check: touch_id::TouchCheck,
+    bio: Arc<dyn Biometrics>,
+    device_id: Uuid,
+    hooks: Arc<dyn vault_sync::CloudHooks>,
+}
+
+/// What a password unlock's thread did after `SyncedVault::unlock` succeeded.
+pub(super) struct AfterUnlock {
+    /// The file as opened, before the cleanup or upgrade below rewrite it (I-02).
+    opened: Option<Freshness>,
+    cleaned: Option<Result<(), String>>,
+    upgraded: Option<Upgrade>,
+}
+
+/// The thread half of every password unlock, right after `SyncedVault::unlock` succeeded
+/// (the unlock, and the unlock-screen restore whose file opened after all, L-47).
+pub(super) fn after_password_unlock(
+    vault: &mut SyncedVault,
+    password: &SecretString,
+    env: &UnlockEnv,
+) -> AfterUnlock {
+    let opened = vault.on_disk_freshness();
+    // L-39: the vault just opened, judged against the stored Touch ID entry.
+    let session = local_of(vault);
+    // A stale Touch ID setup of this vault goes now, while the password is fresh (04 §2);
+    // another file's setup is never touched.
+    let cleaned = touch_id::clean_stale(vault, &*env.bio, &env.check, session);
+    // A file below the current format moves to it now: it needs the password (only a
+    // password unlock has it; a Touch ID unlock never upgrades).
+    let unenroll = env.check.may_unenroll(session);
+    let upgraded = upgrade_format(
+        vault,
+        password,
+        &*env.bio,
+        unenroll,
+        env.device_id,
+        env.hooks.clone(),
+    );
+    AfterUnlock {
+        opened,
+        cleaned,
+        upgraded,
+    }
+}
+
 /// Runs on the unlock thread after a successful password unlock: when the file is older
 /// than [`vault_core::FORMAT_VERSION`], `upgrade_format` (01 §9: re-wraps the password
 /// slots, drops enclave slots), save, and this Mac's Touch ID Keychain item goes (it can
@@ -2138,9 +2258,10 @@ impl AppState {
                         }
                     }
                 }
+                // Shown on the unlock screen when the session could not go on (L-53).
                 self.set_toast(Toast::window(format!(
                     "Could not upgrade the vault format: {}",
-                    error_text(&error)
+                    sync::toast_detail(&error_text(&error))
                 )));
             }
         }
@@ -2202,8 +2323,9 @@ pub const LOCK_LOST: &str = "Could not save or back up your unsaved changes befo
 /// `SyncedVault::lock` did with unsaved edits (03 §8). Preservation is claimed only for
 /// [`LockOutcome::Snapshotted`]; a clean lock after a good save shows nothing.
 fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> {
-    // L-36: every caller's save error is cleaned here, whatever it passed.
-    let save_error = save_error.map(error_text);
+    // L-36: every caller's save error is cleaned here, whatever it passed; cut short for
+    // the unlock screen the toast shows on (L-53).
+    let save_error = save_error.map(|e| sync::toast_detail(&error_text(e)));
     match (outcome, save_error.as_deref()) {
         (LockOutcome::Snapshotted(_), None) => Some(Toast::window(LOCK_KEPT)),
         (LockOutcome::Snapshotted(_), Some(e)) => Some(Toast::window(format!(
@@ -2262,3 +2384,7 @@ mod upgrade_tests;
 #[cfg(test)]
 #[path = "state/local_tests.rs"]
 mod local_tests;
+
+#[cfg(test)]
+#[path = "state/unlock_restore_tests.rs"]
+mod unlock_restore_tests;

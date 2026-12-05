@@ -2,12 +2,14 @@
 //! wrap/unwrap. Nothing here composes AAD; see [`crate::format`] for the AAD layouts.
 //!
 //! Only RustCrypto primitives are used. There is deliberately no comparison code of our own:
-//! the AEAD tag check is the only secret-dependent comparison.
+//! the secret-dependent comparisons are the AEAD tag check and, for `local_state_mac`
+//! (01 §3), the `hmac` crate's `verify_slice`.
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
+use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rand::rngs::OsRng;
 use secrecy::{ExposeSecret, SecretString, SecretVec};
@@ -37,6 +39,9 @@ const HKDF_INFO_ITEM: &[u8] = b"vault/item/v1";
 const HKDF_INFO_MANIFEST: &[u8] = b"vault/manifest/v1";
 const HKDF_INFO_ATTACHMENT: &[u8] = b"vault/attachment/v1";
 const HKDF_INFO_LOCAL_STATE: &[u8] = b"vault/local-state/v1";
+const HKDF_INFO_LOCAL_STATE_MAC: &[u8] = b"vault/local-state-mac/v1";
+/// Length of a `local_state_mac`: the full HMAC-SHA256 output, never truncated.
+pub(crate) const MAC_LEN: usize = 32;
 
 /// Fresh 24-byte nonce from the OS RNG (01 §5).
 pub(crate) fn random_nonce() -> Nonce {
@@ -118,6 +123,11 @@ pub(crate) struct Keys {
     /// it independent of the three subkeys above; held in the same wiping type as they
     /// are, although it is not a secret.
     pub local_state_tag: Key32,
+    /// `HKDF-SHA256(ikm=vault_key, salt=vault_id, info="vault/local-state-mac/v1")` (01 §3,
+    /// owner decision 2026-12-04). The key of [`local_state_mac`] and of nothing else: it
+    /// seals, wraps and derives nothing, never leaves this crate and is never stored. Its
+    /// own HKDF label keeps it independent of the subkeys and of `local_state_tag`.
+    pub local_state_mac_key: Key32,
 }
 
 impl Keys {
@@ -125,15 +135,52 @@ impl Keys {
         let item_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_ITEM);
         let manifest_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_MANIFEST);
         let attach_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_ATTACHMENT);
-        let local_state_tag = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_LOCAL_STATE);
+        let local_state_tag = local_state_tag(&vault_key, vault_id);
+        let local_state_mac_key = hkdf_subkey(&vault_key, vault_id, HKDF_INFO_LOCAL_STATE_MAC);
         Self {
             vault_key,
             item_key,
             manifest_key,
             attach_key,
             local_state_tag,
+            local_state_mac_key,
         }
     }
+}
+
+/// HMAC-SHA256 keyed with `key` (a `local_state_mac_key`). A 32-byte key is shorter than
+/// the SHA-256 block, so `new_from_slice` cannot fail.
+///
+/// Limit: the transient `Hmac<Sha256>` state (key-dependent pads) is not wiped when dropped
+/// (`hmac` 0.12.1 has no zeroize support), like the `Hkdf` state in [`hkdf_subkey`].
+fn local_state_hmac(key: &Key32, msg: &[u8]) -> Hmac<Sha256> {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_ref())
+        .expect("HMAC accepts a key of any length");
+    mac.update(msg);
+    mac
+}
+
+/// `local_state_mac(msg) = HMAC-SHA256(local_state_mac_key, msg)` (01 §3). `msg` is opaque
+/// bytes here. The output is not a secret (it is stored beside the message).
+pub(crate) fn local_state_mac(key: &Key32, msg: &[u8]) -> [u8; MAC_LEN] {
+    local_state_hmac(key, msg).finalize().into_bytes().into()
+}
+
+/// Whether `mac` is [`local_state_mac`] of `msg` under `key`. The comparison is the `hmac`
+/// crate's `verify_slice`: constant-time over the 32 bytes, and `false` at once for a
+/// `mac` of any other length (a truncated MAC is never accepted; the length is not secret).
+pub(crate) fn local_state_mac_verify(key: &Key32, msg: &[u8], mac: &[u8]) -> bool {
+    local_state_hmac(key, msg).verify_slice(mac).is_ok()
+}
+
+/// The `local_state_tag` of 01 §3 for `vault_key` under `vault_id`, exactly as
+/// [`Keys::from_vault_key`] derives it. Used on its own to ask whether a key just unwrapped
+/// from a slot is the vault key a session already runs on: two keys under one vault id have
+/// the same tag only when they are the same key, and the tag is public by design, so the
+/// two tags are compared with a plain `==` and the keys themselves are never compared
+/// (the same comparison `restore_content_from` makes between two open vaults).
+pub(crate) fn local_state_tag(vault_key: &Key32, vault_id: Uuid) -> Key32 {
+    hkdf_subkey(vault_key, vault_id, HKDF_INFO_LOCAL_STATE)
 }
 
 fn hkdf_subkey(vault_key: &Key32, vault_id: Uuid, info: &[u8]) -> Key32 {
@@ -306,5 +353,116 @@ mod tests {
         assert_ne!(other_key.local_state_tag.as_ref(), tag);
         let other_id = Keys::from_vault_key(vault_key, Uuid::from_u128(1));
         assert_ne!(other_id.local_state_tag.as_ref(), tag);
+    }
+    /// 01 §3 `local_state_mac_key` and `local_state_mac` for a fixed key, id and message,
+    /// pinned as hex from a second implementation (Python `hmac`/`hashlib`: RFC 5869
+    /// extract and expand by hand, then RFC 2104 HMAC; 2026-12-04; the same script
+    /// reproduces the `local_state_tag` vector pinned above). The key is HKDF under its
+    /// own label and differs from the vault key, the three subkeys and the tag; the MAC is
+    /// the full 32 bytes of HMAC-SHA256.
+    #[test]
+    fn local_state_mac_key_and_mac_known_answers() {
+        let vault_key = Zeroizing::new([0x42u8; KEY_LEN]);
+        let vault_id = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let keys = Keys::from_vault_key(vault_key.clone(), vault_id);
+        let hex = |d: &[u8]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+        let mut direct = [0u8; 32];
+        Hkdf::<Sha256>::new(Some(vault_id.as_bytes()), vault_key.as_ref())
+            .expand(b"vault/local-state-mac/v1", &mut direct)
+            .unwrap();
+        let key = keys.local_state_mac_key.as_ref();
+        assert_eq!(key, &direct, "hkdf crate");
+        assert_eq!(
+            hex(key),
+            "a9f311670eebd0ba7b7ef26f84b908c8560c02eeac7edcd6421be5e922304704"
+        );
+        for other in [
+            &keys.vault_key,
+            &keys.item_key,
+            &keys.manifest_key,
+            &keys.attach_key,
+            &keys.local_state_tag,
+        ] {
+            assert_ne!(key, other.as_ref(), "domain separation by `info`");
+        }
+
+        let msg = b"vault/touch-policy/v1 test message";
+        let mac = local_state_mac(&keys.local_state_mac_key, msg);
+        assert_eq!(
+            hex(&mac),
+            "f885d4d4c1b872b8bc6fa50bf13e04fe3ee9d0c8694d54a1795d7f2fe7caba0c"
+        );
+        assert_eq!(
+            hex(&local_state_mac(&keys.local_state_mac_key, b"")),
+            "954624b2c4bc3b38d8e81e2bb31472f5527d052394f0664eab8fe6cc5c0e67d3"
+        );
+        assert!(local_state_mac_verify(&keys.local_state_mac_key, msg, &mac));
+        // The MAC is keyed with the MAC key and with no other value of the vault.
+        for other in [
+            &keys.vault_key,
+            &keys.item_key,
+            &keys.manifest_key,
+            &keys.attach_key,
+            &keys.local_state_tag,
+        ] {
+            assert_ne!(local_state_mac(other, msg), mac);
+            assert!(!local_state_mac_verify(other, msg, &mac));
+        }
+    }
+
+    /// The same vault key under another vault id, and another vault key under the same
+    /// id, give another MAC key and so another MAC, and neither verifies the other's.
+    #[test]
+    fn local_state_mac_depends_on_the_vault_key_and_on_the_vault_id() {
+        let vault_key = Zeroizing::new([0x42u8; KEY_LEN]);
+        let id = Uuid::from_u128(7);
+        let ours = Keys::from_vault_key(vault_key.clone(), id);
+        let other_id = Keys::from_vault_key(vault_key, Uuid::from_u128(8));
+        let other_key = Keys::from_vault_key(Zeroizing::new([0x43u8; KEY_LEN]), id);
+        let msg = b"label/v1 payload";
+        let mac = local_state_mac(&ours.local_state_mac_key, msg);
+        assert_eq!(mac, local_state_mac(&ours.local_state_mac_key, msg));
+        for other in [&other_id, &other_key] {
+            assert_ne!(
+                other.local_state_mac_key.as_ref(),
+                ours.local_state_mac_key.as_ref()
+            );
+            assert_ne!(local_state_mac(&other.local_state_mac_key, msg), mac);
+            assert!(!local_state_mac_verify(
+                &other.local_state_mac_key,
+                msg,
+                &mac
+            ));
+        }
+    }
+
+    /// `verify_slice` semantics through the wrapper: every single-bit change of the MAC
+    /// and of the message is refused, and so is a MAC of any length but 32 (a prefix, the
+    /// empty slice, the MAC with a byte appended).
+    #[test]
+    fn local_state_mac_verify_refuses_any_bit_flip_and_any_other_length() {
+        let key = random_key();
+        let msg = b"label/v1 some state".to_vec();
+        let mac = local_state_mac(&key, &msg);
+        assert_eq!(mac.len(), MAC_LEN);
+        assert!(local_state_mac_verify(&key, &msg, &mac));
+        for bit in 0..MAC_LEN * 8 {
+            let mut bad = mac;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(!local_state_mac_verify(&key, &msg, &bad), "mac bit {bit}");
+        }
+        for bit in 0..msg.len() * 8 {
+            let mut bad = msg.clone();
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert!(!local_state_mac_verify(&key, &bad, &mac), "msg bit {bit}");
+        }
+        for len in (0..MAC_LEN).chain([MAC_LEN + 1]) {
+            let mut other = mac.to_vec();
+            other.resize(len, 0);
+            assert!(!local_state_mac_verify(&key, &msg, &other), "length {len}");
+        }
+        assert!(!local_state_mac_verify(&key, &msg[..msg.len() - 1], &mac));
+        assert!(!local_state_mac_verify(&key, b"", &mac));
     }
 }

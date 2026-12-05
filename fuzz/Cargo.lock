@@ -1155,6 +1155,7 @@ dependencies = [
  "ciborium",
  "csv",
  "hkdf",
+ "hmac",
  "rand",
  "secrecy",
  "serde",

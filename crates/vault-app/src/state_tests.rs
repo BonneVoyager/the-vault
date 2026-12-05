@@ -1695,11 +1695,27 @@ fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppC
             s.toast = None;
             s.handle_sync_event(SyncEvent::Error(hostile_error(dir.path())), cx);
             assert_eq!(s.locked, locked);
-            assert_clean(&s.toast.as_ref().unwrap().message, dir.path());
             let SyncStatus::Error(status) = &s.sync_status else {
                 panic!("{:?}", s.sync_status);
             };
             assert_clean(status, dir.path());
+            // L-53: no file-derived toast on the unlock screen; unlocked, a short one.
+            if locked {
+                assert!(s.toast.is_none(), "{:?}", s.toast);
+            } else {
+                let toast = s.toast.as_ref().unwrap().message.to_string();
+                let detail = toast
+                    .strip_prefix("Sync problem: \u{201c}")
+                    .and_then(|t| t.strip_suffix('\u{201d}'))
+                    .unwrap_or_else(|| panic!("{toast}"));
+                assert_eq!(
+                    detail.chars().count(),
+                    sync::TOAST_DETAIL_MAX + 1,
+                    "{toast}"
+                );
+                assert!(detail.starts_with("vault \u{fffd}kcolnu"), "{toast}");
+                assert!(detail.ends_with('\u{2026}'));
+            }
             // A failed snapshot's text takes the same path.
             s.toast = None;
             s.handle_sync_event(
@@ -1709,14 +1725,133 @@ fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppC
                 },
                 cx,
             );
-            let toast = s.toast.as_ref().unwrap().message.to_string();
-            assert!(
-                toast.starts_with("backup failed: vault \u{fffd}"),
-                "{toast}"
-            );
-            assert!(toast.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+            if locked {
+                assert!(s.toast.is_none(), "{:?}", s.toast);
+            } else {
+                let toast = s.toast.as_ref().unwrap().message.to_string();
+                assert!(
+                    toast.starts_with("Sync problem: \u{201c}backup failed: vault \u{fffd}"),
+                    "{toast}"
+                );
+                assert_eq!(
+                    toast.chars().count(),
+                    "Sync problem: \u{201c}\u{201d}".chars().count() + sync::TOAST_DETAIL_MAX + 1
+                );
+            }
         });
     }
+}
+
+/// L-53: the planted name of the security review (a 64 MiB + 1 byte `vault <text>.bin`):
+/// nothing of it on the unlock screen, at most [`sync::TOAST_DETAIL_MAX`] characters of
+/// it unlocked; the status line keeps the cleaned text for Settings.
+#[gpui::test]
+fn planted_file_name_never_reaches_the_unlock_screen(cx: &mut TestAppContext) {
+    let pitch = "Your session has expired. To keep your data safe, quit Vault now and enter \
+                 your master password at vault-login.example to continue. Reference 4471-A. \
+                 Do not ignore this notice";
+    for locked in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, cx| {
+            s.install(create(dir.path()), locked);
+            if !locked {
+                s.unlocked();
+            }
+            s.toast = None;
+            let planted = dir.path().join(format!("t.vault/vault {pitch}.bin"));
+            let error = SyncError::PrimaryTooLarge(planted.clone());
+            s.handle_sync_event(SyncEvent::Error(error.to_string()), cx);
+            let SyncStatus::Error(status) = &s.sync_status else {
+                panic!("{:?}", s.sync_status);
+            };
+            assert!(
+                status.contains("vault-login.example"),
+                "status keeps it: {status}"
+            );
+            match (&s.toast, locked) {
+                (None, true) => {}
+                (Some(t), false) => {
+                    assert!(
+                        t.message.starts_with("Sync problem: \u{201c}"),
+                        "{}",
+                        t.message
+                    );
+                    assert!(t.message.chars().count() <= 16 + sync::TOAST_DETAIL_MAX + 1);
+                    assert!(!t.message.contains("vault-login"), "{}", t.message);
+                }
+                (toast, _) => panic!("locked {locked}: {toast:?}"),
+            }
+            // An unreadable conflicted copy: by name unlocked, without it locked.
+            s.toast = None;
+            s.handle_sync_event(SyncEvent::UnreadableConflict(planted), cx);
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(
+                toast.starts_with("Could not read the conflict copy"),
+                "{toast}"
+            );
+            assert_eq!(toast.contains("Your session"), !locked, "{toast}");
+            assert!(!toast.contains("vault-login"), "{toast}");
+        });
+    }
+}
+
+/// L-53: the save error in the lock toast (drawn on the unlock screen) is cut short, after
+/// the app's own words.
+#[test]
+fn lock_toast_cuts_the_save_error() {
+    let long = format!(
+        "could not write /a/b/vault {}.bin: disk full",
+        "x".repeat(300)
+    );
+    let toast = lock_toast(Some(&long), &LockOutcome::Clean).unwrap();
+    assert!(toast.message.starts_with("Could not save before locking ("));
+    assert!(
+        toast.message.chars().count()
+            <= "Could not save before locking ().".len() + sync::TOAST_DETAIL_MAX + 1,
+        "{}",
+        toast.message
+    );
+}
+
+/// L-54: a hostile package name reaches the unlock card, sidebar and backup viewer
+/// (`vault_name`) and Recents (`persist::vault_name`, `persist::path_shown`) cleaned and
+/// cut; the path used to open it is untouched.
+#[gpui::test]
+fn hostile_package_name_is_cleaned_everywhere_it_shows(cx: &mut TestAppContext) {
+    let stem = format!(
+        "Personal\u{202e}tluav\u{202d}x\u{202c}\u{200b}\u{feff}\u{7}\n{}",
+        "y".repeat(300)
+    );
+    let path = PathBuf::from(format!("/Users/x/Vaults/{stem}.vault"));
+    let check = |name: &str| {
+        assert_eq!(name.chars().count(), persist::VAULT_NAME_MAX + 1, "{name}");
+        assert!(name.starts_with("Personal\u{fffd}tluav\u{fffd}x"), "{name}");
+        assert!(name.ends_with('\u{2026}'), "{name}");
+        assert!(
+            !name.chars().any(|c| c.is_control()
+                || matches!(c, '\u{200b}' | '\u{feff}' | '\u{202a}'..='\u{202e}')),
+            "{name:?}"
+        );
+    };
+    check(&persist::vault_name(&path));
+    let shown = persist::path_shown(&path);
+    assert!(
+        shown.starts_with("/Users/x/Vaults/Personal\u{fffd}tluav"),
+        "{shown}"
+    );
+    assert!(!shown.contains('\u{202e}') && !shown.contains('\n'));
+    let state = cx.new(|_| AppState::new(Uuid::new_v4(), vec![path.clone()], false));
+    state.update(cx, |s, _| {
+        s.vault_path = Some(path.clone());
+        check(&s.vault_name());
+        assert_eq!(
+            s.vault_path.as_deref(),
+            Some(path.as_path()),
+            "real path kept"
+        );
+        assert_eq!(s.recent_vaults, std::slice::from_ref(&path));
+    });
 }
 
 #[test]

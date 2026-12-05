@@ -49,6 +49,9 @@ log = "^0.4.34"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Wipes decrypted attachment previews and copy buffers. Already in the graph via vault-core.
 zeroize = "^1.8.1"
+# Canonical CBOR of the Touch ID policy entry's MAC message (04 §2). Same version as
+# vault-core and vault-macos, so no second copy in Cargo.lock.
+ciborium = "^0.2.2"
 
 # Compile Metal shaders at launch instead of in build.rs. Building them ahead of time
 # needs Xcode's separate Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`),

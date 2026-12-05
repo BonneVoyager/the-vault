@@ -55,3 +55,8 @@ on the error channel for a mis-sized KEK.
 **How to apply:** vault-macos must store the enclave slot id next to the Keychain KEK and must
 re-enroll after `rotate_vault_key`; never keep an enclave slot across rotation; never re-wrap
 under an existing nonce.
+
+**2026-12-04 update (security review L-52):** `verify_password` now requires a password slot
+that unwraps to THIS session's vault key, and below format version 3 every password-slot
+rewrite keeps only the slots the password verifies. See
+[[verified-slots-reseal-mac-decisions]].

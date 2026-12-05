@@ -22,6 +22,11 @@ pub enum SyncError {
     /// The operation needs an unlocked vault.
     #[error("vault is locked")]
     Locked,
+
+    /// The caller's check of the vault an unlock opened refused it
+    /// ([`crate::SyncedVault::unlock_with_kek_checked`]); the session stays locked.
+    #[error("unlock refused: this Mac's check of the vault failed")]
+    UnlockRefused,
     /// `open` found no vault package at this path, or the package has no `vault.bin`.
     #[error("no vault at {}", .0.display())]
     NoVault(PathBuf),

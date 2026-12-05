@@ -43,10 +43,29 @@ pub enum RestoreOutcome {
     },
     /// There was no vault to restamp into (the session was locked and the given password
     /// opened no readable copy: the file is tampered with no verified copy to fall back on),
-    /// so the backup file replaced `vault.bin` exactly as it was: this Mac now uses it with
-    /// the backup's own password and key, and its old stamps lose against any newer state
-    /// another device still holds.
+    /// or the caller passed [`RestoreMode::ReplaceUnopenable`] and the file opens with neither
+    /// the given password nor the session's key, so the backup file replaced `vault.bin`
+    /// exactly as it was (the replaced file is kept as an Unsaved backup): this Mac now uses
+    /// it with the backup's own password and key, and its old stamps lose against any newer
+    /// state another device still holds.
     Replaced,
+}
+
+/// Whether a restore may replace a file of this vault that does not open (security review
+/// 2026-12-04 L-47, owner decision: option A). See [`SyncedVault::restore_from_with`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RestoreMode {
+    /// [`SyncedVault::restore_from`]: a file of this vault that the given password and the
+    /// session's key do not open is never replaced ([`SyncError::KeyMismatch`] unlocked,
+    /// [`SyncError::Locked`] locked): it may be the real vault after a password change or
+    /// key replacement on another Mac.
+    #[default]
+    KeepUnopenable,
+    /// The caller asked the user (an explicit danger confirm) to replace such a file: it is
+    /// kept byte for byte as a never-pruned Unsaved backup, then replaced by the backup's
+    /// bytes ([`RestoreOutcome::Replaced`]). A file that opens with the password or the
+    /// session's key is restamped into as with `KeepUnopenable`.
+    ReplaceUnopenable,
 }
 
 /// How far past the wall clock a restore stamp may land before
@@ -77,9 +96,11 @@ impl SyncedVault {
         &mut self,
         backup: Backup,
         password: &SecretString,
+        mode: RestoreMode,
     ) -> Result<RestoreOutcome, SyncError> {
         let was_locked = self.unlocked.is_none();
-        let result = self.restore_attempts(backup, password);
+        let replace = mode == RestoreMode::ReplaceUnopenable;
+        let result = self.restore_attempts(backup, password, replace);
         if result.is_err() && was_locked && self.unlocked.is_some() {
             self.relock_after_refusal();
         }
@@ -90,9 +111,10 @@ impl SyncedVault {
         &mut self,
         backup: Backup,
         password: &SecretString,
+        replace: bool,
     ) -> Result<RestoreOutcome, SyncError> {
         for _ in 0..RESTORE_ATTEMPTS {
-            let path = self.restore_path(password)?;
+            let path = self.restore_path(password, replace)?;
 
             // Bug hunt 2026-11-22 L3: the restore replaces memory, so keep what only memory
             // holds first, exactly when `lock` would (03 §4, §8). A failure refuses it.
@@ -130,18 +152,24 @@ impl SyncedVault {
             // this vault that landed since the decision: if the password opens it, there is a
             // vault to restamp into after all (unlock it outside the lock); if it needs
             // another password it is a readable vault, never replaced verbatim: refused as
-            // in `restore_path`. Only a file that opens with nothing goes on verbatim.
+            // in `restore_path` (unless the caller opted in to replacing it, L-47). Only a
+            // file that opens with nothing goes on verbatim.
             if path == RestorePath::Verbatim
                 && let Some(ReadParsed { parsed: Ok(v), .. }) = &current
                 && v.vault_id() == self.locked.vault_id()
             {
-                match v.unlock(password) {
-                    Ok(_) => {
+                let opens = if self.open_with_current_key(v).is_ok() {
+                    Ok(())
+                } else {
+                    v.unlock(password).map(drop)
+                };
+                match opens {
+                    Ok(()) => {
                         tracing::info!("a readable vault file arrived; restoring into it instead");
                         drop(write_lock);
                         continue;
                     }
-                    Err(VaultError::WrongPassword) => return Err(SyncError::Locked),
+                    Err(VaultError::WrongPassword) if !replace => return Err(SyncError::Locked),
                     Err(_) => {}
                 }
             }
@@ -152,13 +180,25 @@ impl SyncedVault {
             // never-pruned Unsaved file with its exact bytes (review W1, W3).
             let foreign = match &current {
                 Some(read) if path == RestorePath::Restamp && ours(read) => {
-                    self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot)?;
+                    // Only a file that opens with our key is a snapshot. One that does not is
+                    // either refused below (key mismatch) or rewritten as corrupt, and the
+                    // save keeps it as a damaged copy first.
+                    if let Ok(v) = &read.parsed
+                        && self.open_with_current_key(v).is_ok()
+                    {
+                        self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot, true)?;
+                    }
                     None
                 }
+                // Kept as a listed, never-pruned Unsaved copy (own = false: judged by its header,
+                // so a same-id file lists as validated). Deliberately restorable with its own
+                // password: it may be another Mac's real vault after a password change that the
+                // user replaced by mistake (`ReplaceUnopenable`). As an Unsaved copy it never
+                // counts for the hourly rule or takes part in retention.
                 Some(read) => {
                     tracing::warn!(path = %self.file.display(), "keeping the file the restore replaces as an unsaved backup");
                     let kept =
-                        self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Unsaved)?;
+                        self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Unsaved, false)?;
                     let other_vault = read.parsed.is_ok() && !ours(read);
                     if other_vault {
                         // Another vault's file in our folder: kept, never listed as ours.
@@ -175,32 +215,56 @@ impl SyncedVault {
                 }
             };
 
-            let outcome = match path {
-                RestorePath::Restamp => self.restore_in_place(backup, foreign),
-                RestorePath::Verbatim => {
-                    let mode = match &current {
-                        Some(read) => Mode::ReplaceIf(read.id),
-                        None if oversized => Mode::Replace,
-                        None => Mode::NoReplace,
-                    };
-                    self.restore_verbatim(backup, mode, write_lock)
+            if path == RestorePath::Verbatim {
+                let mode = match &current {
+                    Some(read) => Mode::ReplaceIf(read.id),
+                    None if oversized => Mode::Replace,
+                    None => Mode::NoReplace,
+                };
+                return self.restore_verbatim(backup, mode, write_lock);
+            }
+            // Merge the file on disk first (so the restore stamp is past it too, whatever the
+            // clocks say).
+            if self.reconcile_primary()? {
+                self.dirty = true;
+            }
+            if self.key_mismatch {
+                if replace {
+                    // A file that does not open landed since `restore_path`: decide again.
+                    drop(write_lock);
+                    continue;
                 }
-            };
-            return outcome;
+                return Err(SyncError::KeyMismatch);
+            }
+            return self.restore_in_place(backup, foreign);
         }
         Err(SyncError::PrimaryChangedDuringSave(self.file.clone()))
     }
 
-    /// Decide the restore path from the session's state before the lock; may unlock.
-    fn restore_path(&mut self, password: &SecretString) -> Result<RestorePath, SyncError> {
+    /// Decide the restore path from the session's state before the lock; may unlock (or,
+    /// with `replace`, re-verify the file after a key mismatch as `unlock` does).
+    fn restore_path(
+        &mut self,
+        password: &SecretString,
+        replace: bool,
+    ) -> Result<RestorePath, SyncError> {
         if self.unlocked.is_none() {
             // Restoring from locked: open the current vault first, with the given password.
             match self.unlock(password) {
                 Ok(()) => {}
                 // The current vault is readable but this password does not open it: it is
-                // the backup's only. Unlock with the current password first.
+                // the backup's only. Unlock with the current password first, or replace it
+                // when the caller opted in (L-47).
                 Err(SyncError::Vault(VaultError::WrongPassword))
-                | Err(SyncError::FileChangedSinceVerified(_)) => return Err(SyncError::Locked),
+                | Err(SyncError::FileChangedSinceVerified(_)) => {
+                    if replace {
+                        tracing::warn!(
+                            "the given password does not open the vault file; replacing it with the backup as asked"
+                        );
+                        return Ok(RestorePath::Verbatim);
+                    }
+                    return Err(SyncError::Locked);
+                }
                 // The current vault cannot be read (tampered, no verified copy to fall back to).
                 Err(SyncError::Vault(VaultError::Tampered(kind))) => {
                     tracing::warn!(
@@ -211,7 +275,29 @@ impl SyncedVault {
                 }
                 Err(e) => return Err(e),
             }
-        } else if self.needs_password_unlock {
+            return Ok(RestorePath::Restamp);
+        }
+        if replace {
+            // L-47: judge the file as it is now; after a key mismatch, re-verify it with the
+            // given password as `unlock` does (adopt it if it opens, keep ours if it is
+            // tampered, rule 2). Only a file that opens with neither is replaced.
+            if self.reconcile_primary()? {
+                self.dirty = true;
+            }
+            if self.key_mismatch {
+                match self.unlock(password) {
+                    Ok(()) => {}
+                    Err(SyncError::Vault(VaultError::WrongPassword)) => {
+                        tracing::warn!(
+                            "the vault file opens with neither the session's key nor the given password; replacing it with the backup as asked"
+                        );
+                        return Ok(RestorePath::Verbatim);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        if self.needs_password_unlock {
             // The restamped save would stamp the header: verify it like a password unlock.
             self.unlock(password)
                 .map_err(|_| SyncError::SaveBlocked(SaveBlocked::PasswordUnlockRequired))?;
@@ -220,11 +306,10 @@ impl SyncedVault {
         Ok(RestorePath::Restamp)
     }
 
-    /// The restamp path after the pre-restore copy, with the package's exclusive lock held by
-    /// the caller throughout: merge the file on disk first (so the restore stamp is past it
-    /// too, whatever the clocks say), rewrite the items, then save at once through the
-    /// normal save attempts (pre-write merge, atomic write bound to the file it read,
-    /// retries), then the quarantine pass.
+    /// The restamp path after the pre-restore copy and the merge of the file on disk (no key
+    /// mismatch), with the package's exclusive lock held by the caller throughout: rewrite
+    /// the items, then save at once through the normal save attempts (pre-write merge,
+    /// atomic write bound to the file it read, retries), then the quarantine pass.
     ///
     /// `foreign`: the identity of another vault's file found in place of ours and already
     /// kept as an Unsaved copy; the save may replace that file (and only that one).
@@ -234,12 +319,6 @@ impl SyncedVault {
         backup: Backup,
         foreign: Option<FileId>,
     ) -> Result<RestoreOutcome, SyncError> {
-        if self.reconcile_primary()? {
-            self.dirty = true;
-        }
-        if self.key_mismatch {
-            return Err(SyncError::KeyMismatch);
-        }
         match self.save_blocked {
             None => {}
             // The file the reconcile just refused is the one kept above: replace it.

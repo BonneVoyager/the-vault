@@ -48,6 +48,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "import_1pux_json"
+path = "fuzz_targets/import_1pux_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "import_csv"
 path = "fuzz_targets/import_csv.rs"
 test = false

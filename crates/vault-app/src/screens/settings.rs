@@ -53,6 +53,25 @@ pub struct SettingsView {
     _subscriptions: Vec<Subscription>,
 }
 
+/// A backup row's date and its "Unsaved edits" tag, then a spacer: the line the Settings
+/// list and the unlock card's restore list (L-47) share. Tests find it by
+/// `"<key> <ix>: <tag or nothing>"`.
+pub(crate) fn backup_line(key: &'static str, ix: usize, b: &BackupInfo, cx: &App) -> gpui::Div {
+    // The only tag a row carries (owner decision 2026-12-01).
+    let tag = (b.kind == BackupKind::Unsaved).then_some(UNSAVED_TAG);
+    ui::h_flex()
+        .w_full()
+        .min_w_0()
+        .py(px(6.))
+        .gap(px(8.))
+        .debug_selector(move || format!("{key} {ix}: {}", tag.unwrap_or("")))
+        .child(div().text_sm().child(text::date_time(b.taken_at)))
+        // An orange notice pill (owner report 2026-12-04: the cyan info tag drew 2.33:1
+        // light, 2.03:1 dark text): a state the user should notice.
+        .children(tag.map(|t| ui::notice_badge(t, cx).flex_none()))
+        .child(div().flex_1())
+}
+
 impl SettingsView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let restore_input = ui::password_input(RESTORE_PLACEHOLDER, window, cx);
@@ -505,7 +524,7 @@ impl SettingsView {
                     .font_family(theme.mono_font_family.clone())
                     .text_color(theme.muted_foreground)
                     .truncate()
-                    .child(path.display().to_string()),
+                    .child(crate::persist::path_shown(&path)),
             )
             .child(ui::muted(status, cx))
             .when_some(sync_error, |col, e| {
@@ -615,19 +634,7 @@ impl SettingsView {
         let restore = s.sync.restore.as_ref().filter(|r| r.backup == b.path);
         let confirming = s.sync.delete_confirm.as_ref() == Some(&b.path);
         let date = text::date_time(b.taken_at);
-        // The only tag a row carries (owner decision 2026-12-01).
-        let tag = (b.kind == BackupKind::Unsaved).then_some(UNSAVED_TAG);
-        let line = ui::h_flex()
-            .w_full()
-            .min_w_0()
-            .py(px(6.))
-            .gap(px(8.))
-            .debug_selector(move || format!("backup-row {ix}: {}", tag.unwrap_or("")))
-            .child(div().text_sm().child(date.clone()))
-            // An orange notice pill (owner report 2026-12-04: the cyan info tag drew
-            // 2.33:1 light, 2.03:1 dark text): a state the user should notice.
-            .children(tag.map(|t| ui::notice_badge(t, cx).flex_none()))
-            .child(div().flex_1());
+        let line = backup_line("backup-row", ix, b, cx);
         // While confirming, the size gives way to the question so the buttons fit.
         let line = if confirming {
             self.delete_confirm(line, cx)

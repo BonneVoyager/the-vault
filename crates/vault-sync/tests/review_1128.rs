@@ -174,7 +174,8 @@ fn kept(paths: &[PathBuf]) -> Vec<bool> {
 }
 
 /// Control: without plants, the 12:00 snapshot holds each day and the 06:00 one goes. Each
-/// deletion read the loser's freshness once; a second pass reads nothing new.
+/// deletion read the loser and its holder once for their records (L-49, 2026-12-05; their
+/// freshness comes from the authentication, L-50); a second pass reads nothing new.
 #[test]
 fn l30_control_without_plants_prunes_as_before() {
     let (_dir, mut v, genuine, _) = daily_scenario(Plant::Nothing);
@@ -182,9 +183,9 @@ fn l30_control_without_plants_prunes_as_before() {
         kept(&genuine),
         [false, true, false, true, false, true, false, true]
     );
-    assert_eq!(v.backup_freshness_reads_for_tests(), 4);
+    assert_eq!(v.backup_freshness_reads_for_tests(), 8);
     v.backup_now().unwrap();
-    assert_eq!(v.backup_freshness_reads_for_tests(), 4);
+    assert_eq!(v.backup_freshness_reads_for_tests(), 8);
     assert_eq!(kept(&genuine).iter().filter(|k| **k).count(), 4);
 }
 

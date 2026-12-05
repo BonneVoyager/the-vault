@@ -49,9 +49,26 @@ use crate::state::{
 };
 use crate::ui::{self, Clickable as _};
 
+#[path = "unlock_restore.rs"]
+mod restore;
+
 pub struct UnlockScreen {
     state: Entity<AppState>,
     password: Entity<InputState>,
+    /// The restore flow's backup password (L-47, `unlock_restore.rs`).
+    restore_password: Entity<InputState>,
+    /// The restore flow's column (Esc anywhere in the flow reaches it).
+    restore_focus: gpui::FocusHandle,
+    /// The restore flow's backup list: one Tab stop, focused when the list step opens.
+    restore_list_focus: gpui::FocusHandle,
+    /// The restore flow's Cancel link (tracked so tests can follow Tab).
+    restore_cancel_focus: gpui::FocusHandle,
+    /// The keyboard selection in the backup list (index into the listed backups).
+    restore_selected: usize,
+    /// The backup list's scroll, to keep the selected row in view.
+    restore_scroll: gpui::ScrollHandle,
+    /// The restore flow's step at the last state notification.
+    seen_restore: restore::Seen,
     /// Whether the last state notification saw an unlock in flight.
     was_unlocking: bool,
     /// Whether the last state notification saw a key replacement still owning the vault.
@@ -70,13 +87,14 @@ pub struct UnlockScreen {
 impl UnlockScreen {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let password = ui::password_input(ui::MASTER_PASSWORD_PLACEHOLDER, window, cx);
+        let restore_password = ui::password_input(ui::MASTER_PASSWORD_PLACEHOLDER, window, cx);
         let subscriptions = vec![
             cx.observe_in(&state, window, |this, state, window, cx| {
                 // A key replacement still owns the vault: no typed password survives it,
                 // and the field comes back empty when it returns.
                 let (finishing_key, on_screen) = {
                     let s = state.read(cx);
-                    (finishing_key(s), s.screen == Screen::Unlock)
+                    (inert(s), s.screen == Screen::Unlock)
                 };
                 if finishing_key != this.was_finishing_key {
                     this.was_finishing_key = finishing_key;
@@ -85,6 +103,11 @@ impl UnlockScreen {
                         ui::focus_input(&this.password, window, cx);
                     }
                 }
+                let (step, on_screen) = {
+                    let s = state.read(cx);
+                    (restore::seen(s), s.screen == Screen::Unlock)
+                };
+                this.restore_step_changed(step, on_screen, window, cx);
                 let s = state.read(cx);
                 let unlocking = is_unlocking(s);
                 if unlocking && !this.was_unlocking {
@@ -136,10 +159,26 @@ impl UnlockScreen {
                     this.submit(window, cx);
                 }
             }),
+            cx.subscribe_in(
+                &restore_password,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { .. } = ev {
+                        this.submit_restore_password(window, cx);
+                    }
+                },
+            ),
         ];
         Self {
             state,
             password,
+            restore_password,
+            restore_focus: cx.focus_handle(),
+            restore_list_focus: cx.focus_handle().tab_stop(true),
+            restore_cancel_focus: cx.focus_handle(),
+            restore_selected: 0,
+            restore_scroll: gpui::ScrollHandle::new(),
+            seen_restore: restore::Seen::Closed,
             was_unlocking: false,
             was_finishing_key: false,
             seen_failures: 0,
@@ -183,9 +222,92 @@ fn finishing_key(s: &AppState) -> bool {
     s.locked && s.key_replacing()
 }
 
+/// A task other than an unlock holds the locked vault (a key replacement, the lock's own
+/// save): the card's controls take no input for all of that time (L-55).
+fn inert(s: &AppState) -> bool {
+    finishing_key(s) || s.locked && s.busy == Some(Busy::Locking)
+}
+
+/// The overlay's id and text while a task other than an unlock holds the locked vault: a
+/// key replacement, or the lock's own save once it took longer than `LOCK_SAVE_QUIET`
+/// (L-55; nothing before that, so a quick save does not flicker the card).
+fn held(s: &AppState) -> Option<(&'static str, &'static str)> {
+    if finishing_key(s) {
+        Some(("unlock-finishing-key", FINISHING_KEY))
+    } else if s.locked && s.busy == Some(Busy::Locking) && s.lock_saving_slow {
+        Some((
+            "unlock-saving-before-lock",
+            crate::state::SAVING_BEFORE_LOCK,
+        ))
+    } else {
+        None
+    }
+}
+
 /// A password or Touch ID unlock is being verified or finishing.
 fn is_unlocking(s: &AppState) -> bool {
     matches!(s.busy, Some(Busy::Unlocking | Busy::TouchUnlocking)) || s.unlock_finish.is_some()
+}
+
+// The card's controls (05 §2.2). The ordinary card and the restore flow
+// (`unlock_restore.rs`) both build theirs here, so the flow's controls look the same as
+// the card's (owner report 2026-12-05).
+
+/// The card's password field: the toolkit's default-size input, masked, with no reveal
+/// toggle, `disabled` while covered, shaken once per failure (only the field moves).
+/// `key` is the field's test selector, `shake` the shake wrapper's.
+fn password_field(
+    input: &Entity<InputState>,
+    disabled: bool,
+    key: &'static str,
+    failures: u32,
+    reduce_motion: bool,
+    shake: &'static str,
+) -> AnyElement {
+    let field = div()
+        .w_full()
+        .debug_selector(move || key.into())
+        .child(ui::input(input).disabled(disabled));
+    ui::shake_field(field, failures, reduce_motion, shake)
+}
+
+/// The card's primary action ("Unlock"): full width, default size, primary variant.
+/// The caller adds `on_click` and puts it in a [`control_row`].
+fn primary_button(id: &'static str, label: &'static str, enabled: bool) -> Button {
+    Button::new(id)
+        .primary()
+        .w_full()
+        .label(label)
+        .disabled(!enabled)
+        .clickable_when(enabled)
+}
+
+/// A full-width control row; `key` is its test selector.
+fn control_row(key: &'static str, child: impl IntoElement) -> gpui::Div {
+    div()
+        .w_full()
+        .debug_selector(move || key.into())
+        .child(child)
+}
+
+/// A centred [`ui::quiet_link`] ("Open another vault…"); `key` is its test selector.
+fn quiet_row(key: &'static str, link: Button) -> gpui::Div {
+    div()
+        .w_full()
+        .flex()
+        .justify_center()
+        .debug_selector(move || key.into())
+        .child(link)
+}
+
+/// The card's status line under the password field: small, in the danger colour.
+fn status_line(key: String, text: impl Into<gpui::SharedString>, cx: &gpui::App) -> gpui::Div {
+    div()
+        .w_full()
+        .text_sm()
+        .text_color(crate::theme::danger_text(cx))
+        .debug_selector(move || key.clone())
+        .child(text.into())
 }
 
 /// All frames are in one decoded image; the first is pixel-identical to the icon.
@@ -262,13 +384,13 @@ fn wheel_start_progress(t: f32) -> f32 {
 }
 
 impl Render for UnlockScreen {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let name = state.vault_name();
         let unlocking = is_unlocking(state);
-        let finishing_key = finishing_key(state);
+        let held = held(state);
         // Either way the controls are covered and take no input.
-        let covered = unlocking || finishing_key;
+        let covered = unlocking || inert(state);
         let touch = state.touch_policy();
         let touch_hint = touch.err().and_then(TouchDenied::hint);
         let failures = state.unlock_failures;
@@ -352,13 +474,10 @@ impl Render for UnlockScreen {
             .child(wheel)
             .child(keyhole);
 
-        let password_field = div()
-            .w_full()
-            .debug_selector(|| "unlock-password".into())
-            .child(ui::input(&self.password).disabled(covered));
-        // Animate only the input. The card and buttons keep their positions.
-        let password_field = ui::shake_field(
-            password_field,
+        let password_field = password_field(
+            &self.password,
+            covered,
+            "unlock-password",
             failures,
             reduce_motion,
             "unlock-input-shake",
@@ -366,7 +485,11 @@ impl Render for UnlockScreen {
         let mut controls = ui::v_flex().w_full().gap(px(12.));
         // A vault this build cannot unlock: the reason replaces the field, the Unlock and
         // Touch ID buttons and the hint; "Open another vault…" stays.
-        if blocked == Some(UnlockBlocked::NewerVersion) {
+        let restoring = state.unlock_restore.is_some() && blocked.is_none();
+        if restoring {
+            // The restore flow takes the controls' place (L-47).
+            controls = controls.child(self.restore_controls(state, window, cx));
+        } else if blocked == Some(UnlockBlocked::NewerVersion) {
             controls = controls.child(
                 div()
                     .w_full()
@@ -380,29 +503,18 @@ impl Render for UnlockScreen {
             // (if it has one) goes under it, same style.
             if let Some(notice) = state.unlock_notice() {
                 let key = format!("unlock-status {notice}");
-                controls = controls.child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(crate::theme::danger_text(cx))
-                        .debug_selector(move || key.clone())
-                        .child(notice),
-                );
+                controls = controls.child(status_line(key, notice, cx));
             }
             // A failed unlock that says more than "wrong password" (L-01, I-15).
             if let Some(status) = state.unlock_status() {
                 let key = format!("unlock-status {status}");
-                controls = controls.child(
-                    div()
-                        .w_full()
-                        .text_sm()
-                        .text_color(crate::theme::danger_text(cx))
-                        .debug_selector(move || key.clone())
-                        .child(status),
-                );
+                controls = controls.child(status_line(key, status, cx));
+            }
+            if state.unlock_restore_offered() {
+                controls = controls.child(self.restore_link(cx));
             }
         }
-        if let Some(hint) = touch_hint.filter(|_| blocked.is_none()) {
+        if let Some(hint) = touch_hint.filter(|_| blocked.is_none() && !restoring) {
             controls = controls.child(
                 div()
                     .w_full()
@@ -412,63 +524,49 @@ impl Render for UnlockScreen {
             );
         }
         controls = controls
-            .when(blocked.is_none(), |controls| {
-                controls.child(
-                    div()
-                        .w_full()
-                        .debug_selector(|| "unlock-button".into())
-                        .child(
-                            Button::new("unlock")
-                                .primary()
-                                .w_full()
-                                .label("Unlock")
-                                .disabled(covered)
-                                .clickable_when(!covered)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.submit(window, cx)),
-                                ),
-                        ),
-                )
+            .when(blocked.is_none() && !restoring, |controls| {
+                controls.child(control_row(
+                    "unlock-button",
+                    primary_button("unlock", "Unlock", !covered)
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                ))
             })
-            .when(touch.is_ok() && blocked.is_none(), |controls| {
-                controls.child(
-                    div()
-                        .w_full()
-                        .debug_selector(|| "unlock-touch-id".into())
-                        .child(
-                            Button::new("touch-id")
-                                .w_full()
-                                .icon(Icon::new(IconName::FingerprintPattern))
-                                .label("Unlock with Touch ID")
-                                .disabled(covered)
-                                .clickable_when(!covered)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.update(cx, |s, cx| s.touch_unlock(cx));
-                                })),
-                        ),
+            .when(
+                touch.is_ok() && blocked.is_none() && !restoring,
+                |controls| {
+                    controls.child(
+                        div()
+                            .w_full()
+                            .debug_selector(|| "unlock-touch-id".into())
+                            .child(
+                                Button::new("touch-id")
+                                    .w_full()
+                                    .icon(Icon::new(IconName::FingerprintPattern))
+                                    .label("Unlock with Touch ID")
+                                    .disabled(covered)
+                                    .clickable_when(!covered)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| s.touch_unlock(cx));
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .child(quiet_row(
+                "unlock-switch",
+                ui::quiet_link(
+                    "switch",
+                    "Open another vault…",
+                    "Open another vault",
+                    "⌘O",
+                    !covered,
+                    cx,
                 )
-            })
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .debug_selector(|| "unlock-switch".into())
-                    .child(
-                        ui::quiet_link(
-                            "switch",
-                            "Open another vault…",
-                            "Open another vault",
-                            "⌘O",
-                            !covered,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state
-                                .update(cx, |s, cx| s.switch_vault(ChooseIntent::Home, cx));
-                        })),
-                    ),
-            );
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state
+                        .update(cx, |s, cx| s.switch_vault(ChooseIntent::Home, cx));
+                })),
+            ));
 
         let card = ui::unlock_card(
             ui::UnlockCard {
@@ -480,12 +578,11 @@ impl Render for UnlockScreen {
                 title: false,
                 subtitle: None,
                 controls,
-                unlocking: if finishing_key {
-                    Some("unlock-finishing-key")
-                } else {
-                    unlocking.then_some("unlocking")
+                unlocking: match held {
+                    Some((id, _)) => Some(id),
+                    None => unlocking.then_some("unlocking"),
                 },
-                busy_label: finishing_key.then_some(FINISHING_KEY),
+                busy_label: held.map(|(_, label)| label),
             },
             cx,
         );
@@ -505,7 +602,7 @@ mod tests {
 
     use super::*;
     use crate::actions;
-    use crate::state::MIN_UNLOCK_HOLD;
+    use crate::state::{MIN_UNLOCK_HOLD, UnlockRestoreStep};
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -730,6 +827,60 @@ mod tests {
             "the field is back"
         );
         assert!(vcx.update(|_, cx| ui::input_is_empty(&input, cx)));
+    }
+
+    /// L-55: the lock's save running on its task leaves the card as it is for a second,
+    /// then covers it with "Saving before locking…" (same overlay) until the vault is back.
+    #[gpui::test]
+    fn slow_lock_save_covers_the_card_after_a_second(cx: &mut TestAppContext) {
+        use crate::state::SAVING_BEFORE_LOCK;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        let input = screen.read_with(&vcx, |s, _| s.password.clone());
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx)
+        });
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| {
+            assert!(!s.locked);
+            let vault = s.vault.as_mut().unwrap();
+            let device = vault.device_id();
+            vault
+                .edit(|v| v.insert(vault_core::Item::new("x", device, 1), 1))
+                .unwrap();
+            s.lock_inline_for_tests = false;
+            s.fake_work_time = Duration::from_secs(5);
+            s.lock(cx);
+        });
+        vcx.run_until_parked();
+        assert_eq!(SAVING_BEFORE_LOCK, "Saving before locking\u{2026}");
+        assert!(
+            vcx.debug_bounds("unlock-saving-before-lock").is_none(),
+            "no flicker"
+        );
+        assert!(vcx.debug_bounds("unlock-password").is_some());
+        // Inert for the whole save: nothing typed is taken.
+        vcx.update(|w, cx| ui::focus_input(&input, w, cx));
+        vcx.simulate_input("typed");
+        vcx.run_until_parked();
+        assert!(
+            vcx.update(|_, cx| ui::input_is_empty(&input, cx)),
+            "no text accepted"
+        );
+        vcx.executor().advance_clock(crate::state::LOCK_SAVE_QUIET);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("unlock-saving-before-lock").is_some());
+        assert!(
+            vcx.debug_bounds("unlock-password").is_none(),
+            "field hidden"
+        );
+        vcx.executor().advance_clock(Duration::from_secs(5));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("unlock-saving-before-lock").is_none());
+        assert!(
+            vcx.debug_bounds("unlock-password").is_some(),
+            "the field is back"
+        );
     }
 
     #[gpui::test]
@@ -1324,5 +1475,444 @@ mod tests {
             assert!(s.locked && s.vault.is_none());
             assert_eq!(s.screen, Screen::Choose);
         });
+    }
+
+    /// The vault of [`open`] unlocked once with a snapshot taken, then locked: this Mac
+    /// has a backup of it.
+    fn with_backup(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+        state.update(vcx, |s, cx| s.unlock(SecretString::new("pw".into()), cx));
+        vcx.run_until_parked();
+        state.update(vcx, |s, cx| {
+            assert!(!s.locked);
+            s.backup_now(cx);
+            assert_eq!(s.sync.backups.len(), 1);
+            s.lock(cx);
+        });
+        vcx.run_until_parked();
+    }
+
+    fn wrong_password(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+        state.update(vcx, |s, cx| s.unlock(SecretString::new("wrong".into()), cx));
+        vcx.run_until_parked();
+    }
+
+    fn shown(key: &str, vcx: &mut VisualTestContext) -> bool {
+        vcx.debug_bounds(Box::leak(key.to_owned().into_boxed_str()))
+            .is_some()
+    }
+
+    /// L-47: the link shows only after a failed password attempt with a backup on this
+    /// Mac, not while a task runs, and goes with a successful unlock.
+    #[gpui::test]
+    fn restore_link_follows_failed_attempts_and_backups(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        // No backup yet: a wrong password offers nothing.
+        wrong_password(&state, &mut vcx);
+        assert!(!shown("unlock-restore-link", &mut vcx), "no backups");
+        with_backup(&state, &mut vcx);
+        assert!(
+            !shown("unlock-restore-link", &mut vcx),
+            "before a failed attempt"
+        );
+        wrong_password(&state, &mut vcx);
+        assert!(shown("unlock-restore-link", &mut vcx), "after it");
+        // Under the card's password field, above Unlock.
+        let link = vcx.debug_bounds("unlock-restore-link").unwrap();
+        assert!(link.top() > vcx.debug_bounds("unlock-password").unwrap().bottom());
+        assert!(link.bottom() < vcx.debug_bounds("unlock-button").unwrap().top());
+        state.update(&mut vcx, |s, cx| {
+            s.busy = Some(Busy::Unlocking);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(
+            !shown("unlock-restore-link", &mut vcx),
+            "not while a task runs"
+        );
+        state.update(&mut vcx, |s, cx| {
+            s.busy = None;
+            cx.notify();
+        });
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx)
+        });
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(
+            !shown("unlock-restore-link", &mut vcx),
+            "gone after an unlock"
+        );
+    }
+
+    /// The flow end to end in the card: the list (shared row line, no Open or Delete),
+    /// the backup's password (tried as an unlock first; the file's password was changed
+    /// on another Mac, so it does not open it), the guarded confirm, then the restore.
+    #[gpui::test]
+    fn restore_flow_in_the_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        with_backup(&state, &mut vcx);
+        let path = state.read_with(&vcx, |s, _| s.vault_path.clone().unwrap());
+        let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        other.unlock(&SecretString::new("pw".into())).unwrap();
+        other
+            .edit(|v| {
+                v.change_password(
+                    &SecretString::new("pw".into()),
+                    &SecretString::new("new".into()),
+                    KdfParams::for_tests(),
+                    crate::text::now_millis(),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        other.save().unwrap();
+        drop(other);
+        wrong_password(&state, &mut vcx);
+        let icon = vcx.debug_bounds("unlock-icon").unwrap();
+        let link = vcx.debug_bounds("unlock-restore-link").unwrap();
+        vcx.simulate_click(link.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(shown("unlock-restore-text choose", &mut vcx));
+        assert!(shown("unlock-restore-row 0: ", &mut vcx));
+        for gone in ["unlock-password", "unlock-button", "unlock-restore-link"] {
+            assert!(!shown(gone, &mut vcx), "{gone} replaced by the flow");
+        }
+        assert!(shown("unlock-switch", &mut vcx));
+        assert_eq!(
+            vcx.debug_bounds("unlock-icon").map(|b| b.size),
+            Some(icon.size)
+        );
+        let row = vcx.debug_bounds("unlock-restore-row 0: ").unwrap();
+        vcx.simulate_click(row.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(shown("unlock-restore-text password", &mut vcx));
+        let focused = vcx.update(|window, cx| {
+            let field = screen.read(cx).restore_password.clone();
+            field.read(cx).focus_handle(cx).is_focused(window)
+        });
+        assert!(focused, "the backup's password field takes focus");
+        state.update(&mut vcx, |s, _| {
+            s.confirm_guard = crate::state::CONFIRM_GUARD
+        });
+        vcx.simulate_input("pw");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        assert!(shown("unlock-restore-text confirm", &mut vcx));
+        ui::check_guarded_confirm("unlock-restore-confirm", &mut vcx, |vcx| {
+            state.read_with(vcx, |s, _| {
+                s.toast
+                    .as_ref()
+                    .is_some_and(|t| t.message.as_ref() == crate::state::RESTORE_REPLACED)
+            })
+        });
+        state.read_with(&vcx, |s, _| {
+            assert!(s.unlock_restore.is_none() && s.locked);
+        });
+        assert!(shown("unlock-password", &mut vcx), "the card's field again");
+    }
+
+    /// Owner report 2026-12-05: the flow's controls are the card's. The backup password
+    /// field paints exactly what the card's field paints (size, radius, border, fill,
+    /// focus ring; no reveal toggle, since both come from `password_field`), Restore is
+    /// Unlock's size and fill, and Cancel is a quiet link of the card's height.
+    #[gpui::test]
+    fn restore_controls_look_like_the_cards(cx: &mut TestAppContext) {
+        /// The selector's bounds and the quads painted inside them, relative to them.
+        fn drawn(key: &'static str, vcx: &mut VisualTestContext) -> (Bounds, Vec<String>) {
+            let area = vcx.debug_bounds(key).expect(key);
+            let quads = vcx.update(|window, _| {
+                let scaled = area.scale(window.scale_factor());
+                let mut quads: Vec<String> = window
+                    .painted_quads()
+                    .into_iter()
+                    .filter(|q| scaled.intersect(&q.bounds) == q.bounds)
+                    .map(|q| {
+                        let at = q.bounds.origin - scaled.origin;
+                        format!(
+                            "{:?} {:?} {:?} {:?} {:?} {:?}",
+                            at,
+                            q.bounds.size,
+                            q.background,
+                            q.border_color,
+                            q.corner_radii,
+                            q.border_widths
+                        )
+                    })
+                    .collect();
+                quads.sort();
+                quads
+            });
+            (area, quads)
+        }
+        type Bounds = gpui::Bounds<gpui::Pixels>;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        // Still fields: the card's field would be mid-shake after the wrong password.
+        state.update(&mut vcx, |s, cx| s.set_reduce_motion(true, cx));
+        with_backup(&state, &mut vcx);
+        wrong_password(&state, &mut vcx);
+        assert!(field_focused(&screen, &mut vcx));
+        let (field, field_quads) = drawn("unlock-password", &mut vcx);
+        let (unlock, unlock_quads) = drawn("unlock-button", &mut vcx);
+        assert!(!field_quads.is_empty() && !unlock_quads.is_empty());
+        let link = vcx.debug_bounds("unlock-restore-link").unwrap();
+        let switch = vcx.debug_bounds("unlock-switch").unwrap();
+        assert_eq!(link.size.height, switch.size.height, "the link is quiet");
+        state.update(&mut vcx, |s, cx| {
+            s.open_unlock_restore(cx);
+            let backup = s.unlock_restore_backups()[0].path.clone();
+            s.choose_unlock_restore_backup(&backup, cx);
+        });
+        vcx.run_until_parked();
+        let focused = vcx.update(|window, cx| {
+            let field = screen.read(cx).restore_password.clone();
+            field.read(cx).focus_handle(cx).is_focused(window)
+        });
+        assert!(focused);
+        let (restore_field, restore_field_quads) = drawn("unlock-restore-password", &mut vcx);
+        assert_eq!(restore_field.size, field.size);
+        assert_eq!(restore_field.left(), field.left());
+        assert_eq!(
+            restore_field_quads, field_quads,
+            "the same field, painted alike"
+        );
+        let (restore, restore_quads) = drawn("unlock-restore-submit", &mut vcx);
+        assert_eq!(restore.size, unlock.size);
+        assert_eq!(restore_quads, unlock_quads, "Restore is drawn as Unlock");
+        let cancel = vcx.debug_bounds("unlock-restore-cancel").unwrap();
+        assert_eq!(cancel.size.height, switch.size.height, "Cancel is quiet");
+        // The card's order: field, then the primary button, then the quiet links.
+        assert!(restore_field.bottom() < restore.top() && restore.bottom() < cancel.top());
+        let centred = |key: &'static str, vcx: &mut VisualTestContext| {
+            let link = vcx.debug_bounds(key).expect(key);
+            (link.center().x - field.center().x).abs() <= px(0.5)
+        };
+        assert!(
+            centred("unlock-restore-cancel-link", &mut vcx),
+            "Cancel centred"
+        );
+        // The confirm: "Replace with backup" is as wide and tall as Unlock, Cancel below
+        // it, centred.
+        state.update(&mut vcx, |s, cx| {
+            let flow = s.unlock_restore.as_mut().unwrap();
+            let UnlockRestoreStep::Password { backup } = &flow.step else {
+                panic!("password step");
+            };
+            flow.step = UnlockRestoreStep::Confirm {
+                backup: backup.clone(),
+                password: SecretString::new("x".into()),
+            };
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let confirm = vcx.debug_bounds("unlock-restore-confirm").unwrap();
+        assert_eq!(
+            confirm.size, unlock.size,
+            "Replace with backup sized as Unlock"
+        );
+        assert_eq!(confirm.left(), unlock.left());
+        let cancel = vcx.debug_bounds("unlock-restore-cancel").unwrap();
+        assert_eq!(cancel.size.height, switch.size.height);
+        assert!(confirm.bottom() < cancel.top());
+        assert!(
+            centred("unlock-restore-cancel-link", &mut vcx),
+            "Cancel centred"
+        );
+    }
+
+    /// The vault of [`open`] with two backups on this Mac, locked, after a wrong password
+    /// (the restore link is offered).
+    fn with_two_backups(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+        with_backup(state, vcx);
+        state.update(vcx, |s, cx| s.unlock(SecretString::new("pw".into()), cx));
+        vcx.run_until_parked();
+        state.update(vcx, |s, cx| {
+            s.backup_now(cx);
+            assert_eq!(s.sync.backups.len(), 2, "two backups");
+            s.lock(cx);
+        });
+        vcx.run_until_parked();
+        wrong_password(state, vcx);
+    }
+
+    fn list_selected(screen: &Entity<UnlockScreen>, vcx: &mut VisualTestContext) -> usize {
+        vcx.update(|_, cx| screen.read(cx).restore_selected)
+    }
+
+    fn list_focused(screen: &Entity<UnlockScreen>, vcx: &mut VisualTestContext) -> bool {
+        vcx.update(|window, cx| screen.read(cx).restore_list_focus.is_focused(window))
+    }
+
+    /// 05 §6 for the backup list: one Tab stop focused as the list opens with the first
+    /// row selected (in the focused fill), ↓/↑ stop at the ends, nothing reacts while a
+    /// task runs, Tab goes on to Cancel and back, Enter chooses the selected backup.
+    #[gpui::test]
+    fn restore_list_by_keyboard(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        with_two_backups(&state, &mut vcx);
+        let link = vcx.debug_bounds("unlock-restore-link").unwrap();
+        vcx.simulate_click(link.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(list_focused(&screen, &mut vcx), "the list takes focus");
+        assert_eq!(list_selected(&screen, &mut vcx), 0);
+        let primary = vcx.update(|_, cx| cx.theme().primary);
+        let filled = |ix: usize, vcx: &mut VisualTestContext| {
+            let key: &'static str = Box::leak(format!("unlock-restore-row {ix}: ").into());
+            let row = vcx.debug_bounds(key).expect(key);
+            vcx.update(|window, _| {
+                let row = row.scale(window.scale_factor());
+                window.painted_quads().into_iter().any(|q| {
+                    row.intersect(&q.bounds) == q.bounds && q.background.as_solid() == Some(primary)
+                })
+            })
+        };
+        assert!(
+            filled(0, &mut vcx) && !filled(1, &mut vcx),
+            "focused selection fill"
+        );
+        let keys = |k: &str, vcx: &mut VisualTestContext| {
+            vcx.simulate_keystrokes(k);
+            vcx.run_until_parked();
+        };
+        keys("up", &mut vcx);
+        assert_eq!(list_selected(&screen, &mut vcx), 0, "stops at the top");
+        keys("down", &mut vcx);
+        assert_eq!(list_selected(&screen, &mut vcx), 1);
+        keys("down", &mut vcx);
+        assert_eq!(list_selected(&screen, &mut vcx), 1, "stops at the bottom");
+        assert!(filled(1, &mut vcx) && !filled(0, &mut vcx));
+        // A task holds the vault: no key moves or chooses.
+        state.update(&mut vcx, |s, cx| {
+            s.busy = Some(Busy::Restoring);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        keys("up", &mut vcx);
+        keys("enter", &mut vcx);
+        assert_eq!(list_selected(&screen, &mut vcx), 1, "inert while busy");
+        let still = state.read_with(&vcx, |s, _| restore::seen(s) == restore::Seen::List);
+        assert!(still, "Enter chose nothing while busy");
+        state.update(&mut vcx, |s, cx| {
+            s.busy = None;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        // Tab: the list, then Cancel, then on ("Open another vault…"); Shift-Tab back.
+        keys("tab", &mut vcx);
+        let on_cancel =
+            vcx.update(|window, cx| screen.read(cx).restore_cancel_focus.is_focused(window));
+        assert!(on_cancel, "Tab goes on to Cancel");
+        keys("tab", &mut vcx);
+        let past = vcx.update(|window, cx| {
+            let v = screen.read(cx);
+            !v.restore_cancel_focus.is_focused(window) && !v.restore_list_focus.is_focused(window)
+        });
+        assert!(past, "then past Cancel");
+        keys("shift-tab", &mut vcx);
+        keys("shift-tab", &mut vcx);
+        assert!(
+            list_focused(&screen, &mut vcx),
+            "Shift-Tab back to the list"
+        );
+        // Enter chooses the selected (second) backup, as a click would.
+        let second = state.read_with(&vcx, |s, _| s.unlock_restore_backups()[1].path.clone());
+        keys("enter", &mut vcx);
+        let chosen = state.read_with(&vcx, |s, _| {
+            match &s.unlock_restore.as_ref().unwrap().step {
+                UnlockRestoreStep::Password { backup } => Some(backup.clone()),
+                _ => None,
+            }
+        });
+        assert_eq!(chosen, Some(second));
+        let focused = vcx.update(|window, cx| {
+            let field = screen.read(cx).restore_password.clone();
+            field.read(cx).focus_handle(cx).is_focused(window)
+        });
+        assert!(focused, "the password field takes focus");
+    }
+
+    /// Esc in the focused backup list leaves the flow for the card's field.
+    #[gpui::test]
+    fn restore_list_esc_returns(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        with_backup(&state, &mut vcx);
+        wrong_password(&state, &mut vcx);
+        state.update(&mut vcx, |s, cx| s.open_unlock_restore(cx));
+        vcx.run_until_parked();
+        assert!(list_focused(&screen, &mut vcx));
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| assert!(s.unlock_restore.is_none()));
+        assert!(field_focused(&screen, &mut vcx), "back to the card's field");
+    }
+
+    /// A wrong backup password: the password step again, the reason in the flow, the
+    /// field empty, enabled and focused; Esc then leaves the flow for the card's field.
+    #[gpui::test]
+    fn restore_wrong_password_then_esc(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        with_backup(&state, &mut vcx);
+        wrong_password(&state, &mut vcx);
+        state.update(&mut vcx, |s, cx| {
+            s.open_unlock_restore(cx);
+            let backup = s.unlock_restore_backups()[0].path.clone();
+            s.choose_unlock_restore_backup(&backup, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("not it");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| s.confirm_unlock_restore(cx));
+        vcx.run_until_parked();
+        assert!(shown(
+            "unlock-restore-error Wrong password. Try again.",
+            &mut vcx
+        ));
+        let (empty, enabled, focused) = vcx.update(|window, cx| {
+            let field = screen.read(cx).restore_password.clone();
+            let f = field.read(cx);
+            (
+                f.value().is_empty(),
+                !f.presentation().is_disabled(),
+                f.focus_handle(cx).is_focused(window),
+            )
+        });
+        assert!(empty && enabled && focused);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| assert!(s.unlock_restore.is_none() && s.locked));
+        assert!(shown("unlock-password", &mut vcx));
+        assert!(field_focused(&screen, &mut vcx), "back to the card's field");
+        assert!(shown("unlock-restore-link", &mut vcx), "the link again");
+    }
+
+    /// A lock (idle, sleep) during the flow closes it and clears the typed password.
+    #[gpui::test]
+    fn lock_closes_the_restore_flow(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, screen, mut vcx) = open(dir.path(), cx);
+        with_backup(&state, &mut vcx);
+        wrong_password(&state, &mut vcx);
+        state.update(&mut vcx, |s, cx| {
+            s.open_unlock_restore(cx);
+            let backup = s.unlock_restore_backups()[0].path.clone();
+            s.choose_unlock_restore_backup(&backup, cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("half typed");
+        state.update(&mut vcx, |s, cx| s.lock(cx));
+        vcx.run_until_parked();
+        assert!(!shown("unlock-restore-password", &mut vcx));
+        assert!(shown("unlock-password", &mut vcx));
+        let empty =
+            vcx.update(|_, cx| screen.read(cx).restore_password.read(cx).value().is_empty());
+        assert!(empty, "the typed password is gone");
     }
 }

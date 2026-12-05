@@ -88,3 +88,15 @@ Verified 2026-11-15 against gpui-pre =0.3.10, gpui-component =0.8.1.
 - Profile with `sample <pid> 3 -f out.txt` (no samply/perf installed); read "Sort by top of stack".
 
 2026-11-28: with `target/debug/deps` at ~447k files (other agents building), the full `cargo test -p vault-app` hung over 20 min at 0 % CPU, every watcher test parked in notify's `FsEventWatcher::run` recv while fseventsd ran hot. Do not `cargo clean` the shared target while others build: run the suite with `CARGO_TARGET_DIR=<scratchpad>/target` (fresh build, then 703 tests in 84 s). Use `sample <pid> 1` to tell this from a real deadlock.
+
+2026-12-05: a conflicted copy (`<pkg>/vault 2.bin`) placed while locked is merged (and the primary
+REWRITTEN) inside `SyncedVault::unlock`/`unlock_with_kek` only if the watcher already queued it:
+queued via `poll()` from the app's `tick`, not at `open`. A test that needs it merged must tick
+~1.5 s (`wait_for` loop, 60 x 25 ms) after the open; `run_until_parked` alone never queues it, so
+such a test passes vacuously. Mutation-check "nothing written" tests for this reason.
+
+2026-12-05: gpui's test dispatcher runs background tasks only when the test parks, so a main-thread
+blocking `recv()` on a task's done channel (quit's `wait_for_background`) deadlocks in a test while
+the task is pending: assert the wait policy (`quit_wait()`) instead. A deterministic "slow save" is
+`AppState::fake_work_time` + `advance_clock`; a deterministic conflicted-copy queue is
+`pending_candidates_for_tests()` + `poll()` after the open (the open's scan is synchronous).

@@ -57,6 +57,11 @@ impl FileId {
     }
 
     /// The same identity, recording that the version's bytes hash to `hash` (blake3).
+    /// The blake3 recorded with [`FileId::with_hash`], if any.
+    pub(crate) fn hash(&self) -> Option<[u8; 32]> {
+        self.hash
+    }
+
     pub(crate) fn with_hash(self, hash: [u8; 32]) -> Self {
         Self {
             hash: Some(hash),
@@ -91,6 +96,12 @@ impl FileId {
         ) else {
             return false;
         };
+        // Only vault files are bound this way, and none past the read cap was ever merged
+        // (an oversize primary is recorded by stat with a hash nothing matches): never
+        // allocate or read for one (owner report 2026-12-04).
+        if self.size > crate::MAX_VAULT_FILE_SIZE {
+            return false;
+        }
         let Ok(file) = crate::package::open_regular(path) else {
             return false;
         };
@@ -671,6 +682,43 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), b"old");
             assert!(leftovers(dir.path()).is_empty());
         }
+    }
+
+    /// `still_at`'s renumbered-inode fallback: a normal file whose (size, blake3) match still
+    /// counts as unchanged; an identity recording a size past the vault read cap is never
+    /// read (owner report 2026-12-04): false, although the bytes would hash equal.
+    #[test]
+    fn still_at_never_reads_past_the_vault_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let renumbered = |path: &Path, bytes_hash: [u8; 32]| {
+            let id = FileId::of(&fs::symlink_metadata(path).unwrap()).with_hash(bytes_hash);
+            FileId {
+                ino: id.ino.wrapping_add(1),
+                ..id
+            }
+        };
+        let small = dir.path().join("small.bin");
+        fs::write(&small, b"vault bytes").unwrap();
+        let id = renumbered(&small, *blake3::hash(b"vault bytes").as_bytes());
+        assert!(id.still_at(&small), "normal file: same size and hash");
+
+        // Sparse: instant, and its hash (all zeros) is what a full read would compute.
+        let big = dir.path().join("big.bin");
+        let len = crate::MAX_VAULT_FILE_SIZE + 1;
+        fs::File::create(&big).unwrap().set_len(len).unwrap();
+        let mut hasher = blake3::Hasher::new();
+        let zeros = vec![0u8; 1 << 20];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            hasher.update(&zeros[..n]);
+            left -= n as u64;
+        }
+        let id = renumbered(&big, *hasher.finalize().as_bytes());
+        assert!(
+            !id.still_at(&big),
+            "over the cap: never read, never the same"
+        );
     }
 
     /// `ReplaceIf`: replaces only the identified version; a replacement (new inode), an

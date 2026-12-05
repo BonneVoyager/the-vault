@@ -1648,9 +1648,11 @@ fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
 /// Exactly 256 slots, 255 of them worthless and written without any key into the
 /// never-stamped fixture: the file parses, opens with the real password, and a plain save
 /// (the first stamp), an upgrade, each rotation and a password change all write files that
-/// parse and open. The slots are of a known kind, so the unlock keeps them and a save
-/// writes them back; what it cannot do any more is carry the header past the length cap:
-/// 256 such slots are under 40 KiB.
+/// parse and open. Worthless `enclave` slots are of a known kind no password can check, so
+/// the unlock keeps them and a save writes them back; what it cannot do any more is carry
+/// the header past the length cap: 256 such slots are under 40 KiB. Worthless `password`
+/// slots are not kept any more (security review 2026-12-04 L-52, `tests/planted_slots.rs`):
+/// the password unlock of a never-stamped file keeps the one slot it verified.
 #[test]
 fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
     for kind in [SlotKind::Password, SlotKind::Enclave] {
@@ -1659,7 +1661,12 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
         let open = || {
             let mut v = unlock(&full).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
             v.set_device_id(device());
-            assert_eq!(v.slots().count(), MAX_SLOTS, "every slot is kept");
+            let kept = if kind == SlotKind::Password {
+                1
+            } else {
+                MAX_SLOTS
+            };
+            assert_eq!(v.slots().count(), kept, "{kind:?}");
             v
         };
         let items = open().items_including_deleted().count();

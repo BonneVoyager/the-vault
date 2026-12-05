@@ -262,6 +262,8 @@ fn write_committed_seeds(seeds: &Path) {
         std::fs::write(dir.join(name), bytes).unwrap();
     };
 
+    write_json_seeds(seeds);
+
     put("vault_unlock_key", "no-patch.bin", b"");
     put("vault_unlock_key", "one-patch.bin", &[0x40, 0x00, 0x01]);
 
@@ -324,4 +326,102 @@ fn item(out: &mut Vec<u8>, title: &str, fields: &[(u8, u8, &str)]) {
         out.extend_from_slice(&[*kind, *name, u8::try_from(value.len()).unwrap()]);
         out.extend_from_slice(value.as_bytes());
     }
+}
+
+/// Seeds of `import_1pux_json`: the bare `export.data` JSON, built from literals.
+fn write_json_seeds(seeds: &Path) {
+    let dir = seeds.join("import_1pux_json");
+    std::fs::create_dir_all(&dir).unwrap();
+    let put = |name: &str, text: String| std::fs::write(dir.join(name), text).unwrap();
+    let item = |category: &str, details: Value, overview: Value| {
+        json!({"uuid": "u1", "favIndex": 0, "createdAt": 1, "updatedAt": 2, "state": "active",
+               "categoryUuid": category, "details": details, "overview": overview})
+    };
+    put("sample.json", sample().to_string());
+    put(
+        "minimal-login.json",
+        export(vec![item(
+            "001",
+            json!({"loginFields": [
+                {"value": "alice", "name": "u", "fieldType": "T", "designation": "username"},
+                {"value": "pw", "name": "p", "fieldType": "P", "designation": "password"}]}),
+            json!({"title": "Login", "url": "https://example.com"}),
+        )])
+        .to_string(),
+    );
+    put(
+        "note.json",
+        export(vec![item(
+            "003",
+            json!({"notesPlain": "line1\nline2"}),
+            json!({"title": "Note", "tags": ["a", "b"]}),
+        )])
+        .to_string(),
+    );
+    put(
+        "card-numeric.json",
+        export(vec![item(
+            "002",
+            json!({"sections": [{"title": "", "fields": [
+                {"title": "number", "id": "ccnum", "value": {"creditCardNumber": "4111111111111111"}},
+                {"title": "expiry date", "id": "expiry", "value": {"monthYear": 202912}},
+                {"title": "since", "id": "d", "value": {"date": 1_700_000_000}},
+                {"title": "pin", "id": "pin", "value": {"concealed": "1234"}}]}]}),
+            json!({"title": "Card"}),
+        )])
+        .to_string(),
+    );
+    put(
+        "ssh-key-composite.json",
+        export(vec![item(
+            "110",
+            json!({"sections": [{"title": "Key", "fields": [
+                {"title": "private key", "id": "pk", "value": {"sshKey": {
+                    "privateKey": "-----BEGIN EXAMPLE-----\nAAAA\n-----END EXAMPLE-----",
+                    "metadata": {"publicKey": "ssh-ed25519 AAAA", "fingerprint": "SHA256:xxxx",
+                                 "keyType": "Ed25519"}}}},
+                {"title": "address", "id": "ad", "value": {"address": {"street": "1 Road",
+                    "city": "Town", "country": "xx"}}},
+                {"title": "phone", "id": "ph", "value": {"phone": "+1 555 0100"}}]}]}),
+            json!({"title": "SSH"}),
+        )])
+        .to_string(),
+    );
+    put(
+        "escapes.json",
+        concat!(
+            r#"{"accounts":[{"vaults":[{"attrs":{},"items":[{"uuid":"e","state":"active","#,
+            r#""categoryUuid":"003","details":{"notesPlain":"tab\there \"q\" \\ \/ \u00e9 \ud83d\ude00 \u0000"},"#,
+            r#""overview":{"title":"\u202eesc\n"}}]}]}]}"#
+        )
+        .to_string(),
+    );
+    put(
+        "exponent-numbers.json",
+        concat!(
+            r#"{"accounts":[{"vaults":[{"attrs":{},"items":[{"uuid":"n","state":"active","#,
+            r#""categoryUuid":"001","createdAt":1e3,"updatedAt":2.5E+2,"favIndex":-1e0,"#,
+            r#""details":{"passwordHistory":[{"value":"o","time":1e10},{"value":"p","time":18446744073709551615}],"#,
+            r#""sections":[{"title":"s","fields":[{"title":"d","id":"d","value":{"date":1.7e9}},"#,
+            r#"{"title":"m","id":"m","value":{"monthYear":2.02912e5}}]}]},"overview":{"title":"N"}}]}]}]}"#
+        )
+        .to_string(),
+    );
+    // Deep nesting inside an ignored key and inside a field value, below serde_json's depth
+    // limit of 128 (the recursion limit is what the reader must survive).
+    let deep = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+    put(
+        "deep-ignored.json",
+        format!(
+            r#"{{"accounts":[{{"vaults":[{{"attrs":{{}},"items":[{{"uuid":"d","state":"active","categoryUuid":"003","unknown":{},"details":{{"notesPlain":"x"}},"overview":{{"title":"Deep"}}}}]}}]}}]}}"#,
+            deep(120)
+        ),
+    );
+    put(
+        "deep-value.json",
+        format!(
+            r#"{{"accounts":[{{"vaults":[{{"attrs":{{}},"items":[{{"uuid":"d","state":"active","categoryUuid":"001","details":{{"sections":[{{"title":"s","fields":[{{"title":"f","id":"f","value":{{"string":"ok","other":{}}}}}]}}]}},"overview":{{"title":"Deep"}}}}]}}]}}]}}"#,
+            deep(120)
+        ),
+    );
 }

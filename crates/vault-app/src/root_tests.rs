@@ -237,6 +237,16 @@ fn close_window_locks_before_closing_and_reopens_locked(cx: &mut TestAppContext)
             }
         })
     });
+    // L-55: a dirty vault whose save is slow; the lock's save runs on its task.
+    state.update(cx, |s, _| {
+        s.lock_inline_for_tests = false;
+        s.fake_work_time = std::time::Duration::from_secs(5);
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(vault_core::Item::new("x", device, 1), 1))
+            .unwrap();
+    });
     cx.update_window(main, |_, window, _| window.activate_window())
         .unwrap();
     cx.simulate_keystrokes(main, "cmd-w");
@@ -246,6 +256,14 @@ fn close_window_locks_before_closing_and_reopens_locked(cx: &mut TestAppContext)
     state.read_with(cx, |s, _| {
         assert!(s.locked);
         assert_eq!(s.screen, Screen::Unlock);
+        assert!(s.vault.is_none(), "the save runs on its task");
+    });
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(5));
+    cx.run_until_parked();
+    state.update(cx, |s, _| {
+        assert!(s.vault.as_ref().is_some_and(|v| !v.is_dirty()), "saved");
+        s.fake_work_time = std::time::Duration::ZERO;
     });
 
     cx.update(crate::reopen_main_window);

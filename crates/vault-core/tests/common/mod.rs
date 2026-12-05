@@ -897,3 +897,43 @@ pub fn rotated_by_an_older_build(
         file.header.slots_device_id = Some(device);
     })
 }
+
+/// `bytes` with the record of `item` sealed again by a key holder from `item` as given
+/// (01 §4: `encode_item_plain`, the item AAD, a fresh nonce, the item key) and the manifest
+/// sealed over the result. The record keeps its plaintext `id` and `modified_at`, so
+/// `item.modified_at` must be the record's. This is how the tests put an item into a file
+/// that no call of the crate would write (the writer-side checks of `try_insert` and
+/// `update` are not in the way), while the decoder is asked exactly what it accepts.
+pub fn reseal_item(bytes: &[u8], item: &Item) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+    use vault_core::format;
+
+    let header = VaultFile::parse(bytes).expect("file parses").header;
+    let vault_key = vault_key_with(bytes, &pw());
+    let item_key = hkdf_of(&vault_key, header.vault_id, b"vault/item/v1");
+    let manifest_key = hkdf_of(&vault_key, header.vault_id, b"vault/manifest/v1");
+    reseal(&manifest_key, bytes, |file| {
+        let record = file.items.iter_mut().find(|r| r.id == item.id);
+        let record = record.expect("the item has a record");
+        assert_eq!(record.modified_at, item.modified_at, "the record's stamp");
+        let aad = format::item_aad(
+            header.format_version,
+            header.vault_id,
+            record.id,
+            record.modified_at,
+        );
+        let mut nonce = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
+        record.ct = chacha20poly1305::XChaCha20Poly1305::new_from_slice(item_key.as_ref())
+            .unwrap()
+            .encrypt(
+                chacha20poly1305::XNonce::from_slice(&nonce),
+                Payload {
+                    msg: &format::encode_item_plain(item),
+                    aad: &aad,
+                },
+            )
+            .expect("item seals");
+        record.nonce = nonce;
+    })
+}

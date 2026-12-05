@@ -19,7 +19,9 @@
 //!    `nonce || ct` hashes to anything else -> `Tampered(Manifest)` as well (02 guarantee
 //!    6): the record authenticated, so it is a genuine record of this item at this stamp,
 //!    but not the one this manifest was written for. All hashes are compared before step 5.
-//!    An entry whose shape is not the file's version's is `Malformed`.
+//!    An entry whose shape is not the file's version's is `Malformed`. Then, in every
+//!    version: entries whose ids are not strictly increasing (an id listed twice, which
+//!    only a key holder can seal) -> `Malformed("manifest: ids not strictly increasing")`.
 //! 5. From version 3 on: each entry's digest of the record's unknown plaintext keys must
 //!    match the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first
 //!    mismatch in id order. Below version 3 an entry with a digest is `Malformed` (no writer
@@ -29,6 +31,12 @@
 //!    `LockedVault`), so an open pre-3 vault holds none; opaque slots stay only when the
 //!    header is stamped (a stamped header's slot set is under the v1.1 digest). See
 //!    `UnlockedVault::drop_unbound_plaintext_keys` (security review 2026-11-28 L-26, L-27).
+//!    From a never-stamped header the `password` slots go the same way, except those the
+//!    KEK that opened a password slot for this unlock unwraps to the vault key; an unlock
+//!    that opened no password slot (an `enclave` slot, the vault key) can verify none and
+//!    keeps them all. See `UnlockedVault::drop_unverified_password_slots` (security review
+//!    2026-12-04 L-52), which every rewrite of the password slots of a header below
+//!    version 3 applies too, stamped or not.
 //!
 //! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-6.
 //! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-6; because no
@@ -54,7 +62,7 @@ use uuid::Uuid;
 
 use crate::attachment;
 use crate::crypto::{self, Keys};
-use crate::error::{TamperKind, VaultError};
+use crate::error::{ResealRefusal, TamperKind, VaultError};
 use crate::format::{
     self, FORMAT_VERSION, Header, ItemRecord, KeySlot, ManifestRecord, Slot, SlotKind, VaultFile,
     item_aad, manifest_aad, slot_aad,
@@ -152,9 +160,9 @@ fn password_slots(header: &Header) -> impl Iterator<Item = &KeySlot> {
 
 /// Try `kek` against every `password` slot in `header` and return the first `vault_key` it
 /// unwraps. `None` means the password was wrong. Callers check that at least one password
-/// slot exists first (`NoUsableSlot`). Shared by `LockedVault::unlock` and
-/// `UnlockedVault::verify_password` so there is exactly one place that composes the slot AAD
-/// for password slots.
+/// slot exists first (`NoUsableSlot`). Used by `LockedVault::unlock`, where the key it
+/// returns is then proven by the records and the manifest. An open vault asks the stricter
+/// question, which slots hold the key it already runs on: [`password_slots_verified_by`].
 fn unwrap_any_password_slot(header: &Header, kek: &crypto::Key32) -> Option<crypto::Key32> {
     password_slots(header).find_map(|slot| {
         let aad = slot_aad(header.format_version, header.vault_id, slot.id, &slot.kind);
@@ -175,6 +183,36 @@ fn verify_password_slots(
     let kek = crypto::derive_kek(password, &header.kdf)?;
     let vault_key = unwrap_any_password_slot(header, &kek).ok_or(VaultError::WrongPassword)?;
     Ok((kek, vault_key))
+}
+
+/// The ids of the `password` slots of `header` that `kek` **verifies**: the slot's tag opens
+/// under `kek` (with the slot AAD of 01 §2, which binds the version, the vault id, the slot
+/// id and the kind) AND the key it holds is the vault key whose `local_state_tag` is `tag`.
+///
+/// This is the whole of what can be known about a password slot in a header nothing
+/// authenticates (security review 2026-12-04 L-52). Such a slot can be written by anyone
+/// able to write the file; one that passes here can only have been written by someone who
+/// held both the KEK and this vault key. A copy of a genuine slot under another id fails
+/// the tag (the id is in the AAD); a slot under a password of the planter's own choosing
+/// opens only for that password and then holds a key that is not this vault's.
+///
+/// No comparison of key bytes: the tag check is the AEAD's, and "the same vault key" is
+/// decided on the two `local_state_tag`s, which are public by design (01 §3) and compared
+/// with `==` as `restore_content_from` compares them. No Argon2 run: the caller derived
+/// `kek`. Each slot costs one unwrap, and one HKDF when the unwrap succeeds.
+fn password_slots_verified_by(
+    header: &Header,
+    kek: &crypto::Key32,
+    tag: &crypto::Key32,
+) -> BTreeSet<Uuid> {
+    password_slots(header)
+        .filter(|slot| {
+            let aad = slot_aad(header.format_version, header.vault_id, slot.id, &slot.kind);
+            crypto::unwrap_key(kek, &slot.nonce, &aad, &slot.wrapped_key)
+                .is_some_and(|key| *crypto::local_state_tag(&key, header.vault_id) == **tag)
+        })
+        .map(|slot| slot.id)
+        .collect()
 }
 
 /// What a key rotation installs, built before the vault is touched
@@ -258,9 +296,19 @@ impl LockedVault {
     /// they are dropped as well. Everything inside the encrypted items is kept, and a
     /// version 3 file keeps all of its unknown keys and opaque slots. `self` is unchanged
     /// and still shows the file as it is, so `NoUsableSlot` is decided exactly as before.
+    ///
+    /// **Password slots of a never-stamped file below version 3** (security review
+    /// 2026-12-04 L-52): the vault returned here holds only the `password` slots that the
+    /// KEK derived from `password` unwraps to the vault key the file just verified under,
+    /// which always includes the slot that opened it. Every other `password` slot of such a
+    /// header is dropped with the opaque ones, for the same reason: nothing in the file
+    /// vouches for it and this unlock could not check it, so anyone able to write the file
+    /// could have added it. A second password that genuinely opened such a file stops
+    /// opening it at the next save. A stamped header, and every header from version 3 on,
+    /// keeps all of its password slots here.
     pub fn unlock(&self, password: &SecretString) -> Result<UnlockedVault, VaultError> {
-        let (_kek, vault_key) = verify_password_slots(&self.file.header, password)?;
-        self.unlock_with_vault_key(vault_key, false)
+        let (kek, vault_key) = verify_password_slots(&self.file.header, password)?;
+        self.unlock_with_vault_key(vault_key, false, Some(&kek))
     }
 
     /// Unlock through one named slot with a caller-held 32-byte KEK (an `enclave` slot whose
@@ -275,6 +323,19 @@ impl LockedVault {
     ///   01 §9): its layout is unknown, so it cannot be unwrapped here.
     /// - `WrongPassword` if the slot's tag fails: per 01 §7 a slot tag failure on a cleanly
     ///   parsed header is always reported as the wrong credential, never as `Tampered`.
+    ///
+    /// **Password slots of a never-stamped file below version 3** (security review
+    /// 2026-12-04 L-52). A KEK for an `enclave` (or `recovery`) slot says nothing about any
+    /// `password` slot, so this path cannot tell a genuine one from a planted one, and it
+    /// must not drop them all either: the saved file would then open with no password at
+    /// all. The returned vault therefore keeps every `password` slot of such a header,
+    /// unverified. They never reach a version 3 or 4 header from here: the format version
+    /// moves only through [`UnlockedVault::upgrade_format`] and the rotations, each of
+    /// which takes the password and keeps only the slots its KEK verifies. Until then a
+    /// save writes them back, as it writes every `enclave` slot back (and `vault-sync`
+    /// refuses to save such a session at all before one password verification, 03 §3).
+    /// When `slot_id` names a `password` slot, `kek` is a password KEK and the rule of
+    /// [`LockedVault::unlock`] applies with it.
     pub fn unlock_with_kek(
         &self,
         slot_id: Uuid,
@@ -299,7 +360,8 @@ impl LockedVault {
         let aad = slot_aad(header.format_version, header.vault_id, slot.id, &slot.kind);
         let vault_key = crypto::unwrap_key(&kek, &slot.nonce, &aad, &slot.wrapped_key)
             .ok_or(VaultError::WrongPassword)?;
-        self.unlock_with_vault_key(vault_key, false)
+        let password_kek = (slot.kind == SlotKind::Password).then_some(&kek);
+        self.unlock_with_vault_key(vault_key, false, password_kek)
     }
 
     /// Unlock with an already-verified `vault_key` exported from a live [`UnlockedVault`] of
@@ -339,7 +401,8 @@ impl LockedVault {
         key: &VaultKeyHandle,
         device_id: Uuid,
     ) -> Result<UnlockedVault, VaultError> {
-        let mut vault = self.unlock_with_vault_key(key.0.clone(), true)?;
+        // No slot is opened on this path, so no password slot is verified: all are kept.
+        let mut vault = self.unlock_with_vault_key(key.0.clone(), true, None)?;
         vault.device_id = device_id;
         Ok(vault)
     }
@@ -349,10 +412,16 @@ impl LockedVault {
     /// authenticated is then settled by the manifest probe described in [`item_tag_failure`];
     /// with no item records at all the failing manifest is the only check and maps to
     /// `WrongPassword`. The password/KEK paths pass `false` and never probe.
+    ///
+    /// `password_kek` is the KEK that opened a `password` slot for this unlock, `None` when
+    /// the key came from a slot of another kind or from the caller. Step 6 uses it to tell
+    /// which `password` slots of a never-stamped header below version 3 this unlock
+    /// verified ([`UnlockedVault::drop_unverified_password_slots`]).
     fn unlock_with_vault_key(
         &self,
         vault_key: crypto::Key32,
         key_unverified: bool,
+        password_kek: Option<&crypto::Key32>,
     ) -> Result<UnlockedVault, VaultError> {
         let header = &self.file.header;
         let vault_id = header.vault_id;
@@ -444,6 +513,24 @@ impl LockedVault {
         {
             return Err(VaultError::Tampered(TamperKind::Manifest));
         }
+        // An id is listed once (01 §4; hardening review 2026-12-04, every version). The
+        // entries equal the records' sorted pairs at this point, so "not strictly
+        // increasing" is exactly "one item id on two records". Every writer of this
+        // project emits each id once (`serialize` walks a map keyed by id), and without
+        // the manifest key a second record of an id never gets this far (the count is in
+        // the AAD and the pairs are compared above). What remains is a manifest sealed
+        // by a key holder that lists an id twice over a body carrying it twice: the
+        // items are collected into a map in FILE order, the last record of an id wins,
+        // and the record order is bound by nothing, so whoever can write the file could
+        // then choose which of the two versions the vault shows by swapping two
+        // records. Structural, not a tag failure: `Malformed`. Checked after the pair
+        // and hash comparisons so that everything they report stays `Tampered(Manifest)`.
+        // Ids are plaintext; nothing secret is compared.
+        if expected.windows(2).any(|w| w[0].id >= w[1].id) {
+            return Err(VaultError::Malformed(
+                "manifest: ids not strictly increasing".into(),
+            ));
+        }
         // Version 3 and up (01 §4, I-04): the unknown plaintext keys of every item record are
         // vouched for by the manifest. An absent digest means "no unknown keys", so an
         // injected, altered or removed key is a mismatch and names the record. Checked after
@@ -478,6 +565,16 @@ impl LockedVault {
         // function, are the keys no version 3 manifest vouched for dropped.
         if version < format::PLAINTEXT_BINDING_VERSION {
             vault.drop_unbound_plaintext_keys();
+            // The same goes for the `password` slots of a never-stamped header that the
+            // credential of this unlock did not open (L-52). Without a password KEK
+            // nothing can be said about any of them and they all stay.
+            if let Some(kek) = password_kek
+                && vault.header.slots_modified_at.is_none()
+            {
+                let verified =
+                    password_slots_verified_by(&vault.header, kek, &vault.keys.local_state_tag);
+                vault.drop_unverified_password_slots(&verified);
+            }
         }
         Ok(vault)
     }
@@ -664,6 +761,43 @@ impl UnlockedVault {
         *self.keys.local_state_tag
     }
 
+    /// `local_state_mac(msg) = HMAC-SHA256(local_state_mac_key, msg)` (01 §3, owner decision
+    /// 2026-12-04; security review 2026-11-26 M-03, 2026-12-04 I-28), where
+    /// `local_state_mac_key = HKDF-SHA256(ikm = vault_key, salt = vault_id, info =
+    /// "vault/local-state-mac/v1")` is derived beside the other subkeys, never leaves this
+    /// crate, is never stored and is wiped with them.
+    ///
+    /// For an application to authenticate its own per-vault state on this device (the
+    /// Touch ID policy entry, 04 §2): a MAC that verifies says the entry was written by a
+    /// holder of this vault key. [`UnlockedVault::local_state_tag`] says whose an entry
+    /// is and can be compared before an unlock; this can only be checked after one.
+    ///
+    /// `msg` is opaque bytes to this crate: it is not parsed, and it may be empty. Its
+    /// layout is the caller's, and the caller must start it with a fixed ASCII label
+    /// naming its purpose and version (01 §3), so that a MAC for one kind of entry is
+    /// never valid for another: the key is one per vault key, not one per purpose.
+    ///
+    /// The MAC is the same on every device and through every save, password change, slot
+    /// change, upgrade and merge of the same key, and changes when the vault key does
+    /// (each rotation, and a merge that adopts a rotated header and key), like the tag.
+    /// It is not a secret and is meant to be stored beside the message. Nothing in the
+    /// vault file changes. Verify with [`UnlockedVault::verify_local_state_mac`], never
+    /// by comparing two MACs with `==`.
+    #[must_use]
+    pub fn local_state_mac(&self, msg: &[u8]) -> [u8; 32] {
+        crypto::local_state_mac(&self.keys.local_state_mac_key, msg)
+    }
+
+    /// Whether `mac` is [`UnlockedVault::local_state_mac`] of `msg` under this vault's
+    /// key, compared in constant time by the `hmac` crate's `verify_slice`. `false` for a
+    /// `mac` that is not exactly 32 bytes long (a truncated MAC is never accepted), for a
+    /// MAC made under another vault key or another `vault_id`, and for any change to
+    /// `msg` or `mac`.
+    #[must_use]
+    pub fn verify_local_state_mac(&self, msg: &[u8], mac: &[u8]) -> bool {
+        crypto::local_state_mac_verify(&self.keys.local_state_mac_key, msg, mac)
+    }
+
     /// How many times this vault's key has been replaced (01 §2 `key_epoch`): 0 for a new
     /// vault, plus 1 (saturating) for every rotation made while the vault was at format
     /// version 4 or later, on whichever device (the header merge carries the greater epoch
@@ -730,10 +864,12 @@ impl UnlockedVault {
         }
     }
 
-    /// [`UnlockedVault::insert`] that reports an invalid attachment reference or a duplicate
-    /// field id as `Malformed` instead of panicking. Nothing is inserted on error.
+    /// [`UnlockedVault::insert`] that reports an invalid attachment reference, an attachment
+    /// id held twice or a duplicate field id as `Malformed` instead of panicking. Nothing
+    /// is inserted on error.
     pub fn try_insert(&mut self, mut item: Item, now: Millis) -> Result<Uuid, VaultError> {
         check_attachment_refs(&item)?;
+        check_attachment_ids(&item, None)?;
         check_field_ids(&item)?;
         merge::normalize_attachments(&mut item.attachments);
         merge::normalize_attachment_tombstones(&mut item.removed_attachments);
@@ -810,8 +946,12 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")` if `id` is not in the vault (the error enum has no
     /// dedicated variant yet). `Malformed("attachment ..")` if `f` left an attachment
-    /// reference that fails [`crate::attachment::validate_ref`], `Malformed("duplicate field
-    /// id ..")` if two fields share an id; the item is then restored to its pre-call state.
+    /// reference that fails [`crate::attachment::validate_ref`], `Malformed("duplicate
+    /// attachment ..")` if `f` left an attachment id on the item more often than it was
+    /// there before the call (twice, for every item this crate wrote; an item that came
+    /// out of a file already holding an id twice stays editable, and `f` may drop the
+    /// extra copy), `Malformed("duplicate field id ..")` if two fields share an id; the
+    /// item is then restored to its pre-call state.
     pub fn update<F: FnOnce(&mut Item)>(
         &mut self,
         id: Uuid,
@@ -823,7 +963,10 @@ impl UnlockedVault {
         let before = item.clone();
         f(item);
         item.id = id;
-        if let Err(e) = check_attachment_refs(item).and_then(|()| check_field_ids(item)) {
+        if let Err(e) = check_attachment_refs(item)
+            .and_then(|()| check_attachment_ids(item, Some(&before)))
+            .and_then(|()| check_field_ids(item))
+        {
             *item = before;
             return Err(e);
         }
@@ -1291,7 +1434,8 @@ impl UnlockedVault {
         Ok(())
     }
 
-    /// Remove the attachment reference `attachment` from item `id`, leave an
+    /// Remove the attachment reference `attachment` from item `id` (every reference with
+    /// that id, should the item hold it more than once), leave an
     /// [`AttachmentTombstone`] with `removed_at` = the item's new stamp, and restamp the item
     /// as in [`UnlockedVault::add_attachment_ref`]. The new stamp is at least the removed
     /// reference's `added_at` (a reference added under a clock that was ahead, or carried in
@@ -1325,8 +1469,19 @@ impl UnlockedVault {
             .ok_or_else(|| {
                 VaultError::Malformed(format!("unknown attachment {attachment} on item {id}"))
             })?;
-        let removed = item.attachments.remove(idx);
-        let floor = stamp(now, item.modified_at).max(removed.added_at);
+        // Every reference with this id goes, not only the first: an item read from a file
+        // may hold one id twice (the decoder accepts it; no call writes it), and a copy
+        // left beside the marker would be dropped by the next merge and would make every
+        // later `update` of the item fail. The marker covers the newest of them.
+        let mut newest = item.attachments.remove(idx).added_at;
+        item.attachments.retain(|a| {
+            let same = a.id == attachment;
+            if same {
+                newest = newest.max(a.added_at);
+            }
+            !same
+        });
+        let floor = stamp(now, item.modified_at).max(newest);
         item.removed_attachments.push(AttachmentTombstone {
             id: attachment,
             removed_at: floor,
@@ -1399,7 +1554,9 @@ impl UnlockedVault {
     /// not hold the old id (also the second of two swaps naming the same item and old id:
     /// the first already removed it); `Malformed("attachment ..")` if a new reference fails
     /// [`crate::attachment::validate_ref`]; `Malformed("duplicate attachment ..")` for a new
-    /// id that is already taken. The vault is then exactly as before the call.
+    /// id that is already taken, and for an old id the item holds twice (a state the
+    /// decoder accepts and no call writes: one swap would leave the second copy beside
+    /// the marker). The vault is then exactly as before the call.
     pub fn replace_attachment_refs(
         &mut self,
         swaps: &[(Uuid, Uuid, AttachmentRef)],
@@ -1449,6 +1606,13 @@ impl UnlockedVault {
             let idx = idx.ok_or_else(|| {
                 VaultError::Malformed(format!("unknown attachment {old} on item {item_id}"))
             })?;
+            // An item that holds the old id twice (the decoder accepts it, no call writes
+            // it) cannot be swapped: the second copy would stay beside the marker.
+            if item.attachments.iter().filter(|a| a.id == *old).count() > 1 {
+                return Err(VaultError::Malformed(format!(
+                    "duplicate attachment {old} on item {item_id}"
+                )));
+            }
             if !taken.insert(new.id) {
                 return Err(VaultError::Malformed(format!(
                     "duplicate attachment {} on item {item_id}",
@@ -1528,7 +1692,23 @@ impl UnlockedVault {
     /// **`enclave`, `recovery` and opaque slots are dropped**, exactly as by
     /// [`UnlockedVault::rotate_vault_key`] and for the same reason: their KEKs are not
     /// derivable from the password, so they cannot be re-wrapped here, and under the new
-    /// AAD they would silently fail. Re-enroll Touch ID afterwards. Call this only when
+    /// AAD they would silently fail. Re-enroll Touch ID afterwards.
+    ///
+    /// **From below version 3, so is every `password` slot that `password` does not
+    /// verify** (security review 2026-12-04 L-52; [`UnlockedVault::verify_password`]): only
+    /// the slots the KEK of `password` unwraps to this vault's key are re-wrapped and enter
+    /// the new header, whether or not the old header is stamped. Before this rule every
+    /// `password` slot was re-wrapped, so slots that anyone able to write a never-stamped
+    /// file had added (up to the 256-slot cap, 37 KiB of header) came out of the upgrade
+    /// holding the real vault key under `password` and bound by the version 4 manifest. A
+    /// stamp below version 3 does not vouch for them either: it can be the blind first
+    /// save of such a file (L-02), by an older build or by a session opened through a key
+    /// slot. Nothing is lost that the old rule kept: it left every password slot wrapped
+    /// under this one password, so a slot that had opened with another password stopped
+    /// doing so at the upgrade anyway. A vault at version 3 keeps all of its password
+    /// slots on the way to 4 (its whole header is bound by its manifest).
+    ///
+    /// Call this only when
     /// `header().format_version < FORMAT_VERSION`; otherwise it is a no-op that does not
     /// even run the KDF. The three rotation entry points do the same move themselves on a
     /// vault below version 4 ([`UnlockedVault::rotate_vault_key`]), so a rotated vault
@@ -1590,8 +1770,12 @@ impl UnlockedVault {
         if self.header.format_version >= FORMAT_VERSION {
             return Ok(());
         }
-        let kek = self.verify_password(password)?;
+        let (kek, verified) = self.verify_password(password)?;
         let vault_id = self.header.vault_id;
+        // Nothing can fail from here on.
+        if self.header.format_version < format::PLAINTEXT_BINDING_VERSION {
+            self.drop_unverified_password_slots(&verified);
+        }
         self.header
             .slots
             .retain(|s| s.is_key_of(SlotKind::Password));
@@ -1692,6 +1876,44 @@ impl UnlockedVault {
         }
     }
 
+    /// Remove every `password` slot whose id is not in `verified`
+    /// ([`password_slots_verified_by`]); slots of every other kind are left alone and the
+    /// kept slots keep their order. The one place a `password` slot leaves a header
+    /// because nothing vouches for it (security review 2026-12-04 L-52). Callers and the
+    /// headers they apply it to:
+    ///
+    /// - every unlock that opened a `password` slot, for a never-stamped header below
+    ///   version 3 (unlock step 6);
+    /// - [`UnlockedVault::upgrade_format`], [`UnlockedVault::change_password`] and the
+    ///   three rotations (through [`UnlockedVault::stage_rotation`], which filters instead
+    ///   of calling this), for every header below version 3, stamped or not.
+    ///
+    /// Never for a header at version 3 or later: its manifest binds the whole slot set, so
+    /// only a key holder can have written any of it.
+    ///
+    /// Interpretation (the stricter reading of "from an unauthenticated header"): a stamp
+    /// below version 3 is treated as authentication at unlock, exactly as for opaque slots
+    /// ([`UnlockedVault::drop_unbound_plaintext_keys`]), and as no authentication wherever
+    /// the password slots are rewritten, exactly as for the unknown keys of the `kdf` and
+    /// slot maps ([`UnlockedVault::upgrade_format`]). At unlock a drop under a stamp would
+    /// make two devices hold different slot sets under one stamp, depending only on how
+    /// each was opened. At a rewrite the header gets a new stamp anyway, and every
+    /// rewrite leaves all password slots under one password, so an unverified slot that
+    /// was kept would come out wrapped under the verified password and indistinguishable
+    /// from a genuine one at the next upgrade.
+    ///
+    /// An empty `verified` set changes nothing: a header must never be left without a
+    /// password slot. No caller passes one (an unlock verified the slot it opened, and
+    /// `verify_password` fails on an empty set).
+    fn drop_unverified_password_slots(&mut self, verified: &BTreeSet<Uuid>) {
+        if verified.is_empty() {
+            return;
+        }
+        self.header
+            .slots
+            .retain(|s| !s.is_key_of(SlotKind::Password) || verified.contains(&s.id()));
+    }
+
     /// Plaintext `(id, kind)` of every key slot, in header order, opaque slots included (as
     /// [`SlotKind::Other`]).
     pub fn slots(&self) -> impl Iterator<Item = (Uuid, SlotKind)> + '_ {
@@ -1731,17 +1953,38 @@ impl UnlockedVault {
     }
 
     /// Derive the KEK for `password` under the header's current KDF params and prove it
-    /// unwraps at least one `password` slot. Returns that KEK so the caller can re-wrap under
-    /// it. The AEAD tag is the only check; the unwrapped bytes are not compared to anything.
+    /// unwraps at least one `password` slot **to the vault key this session runs on**.
+    /// Returns that KEK, so the caller can re-wrap under it, and the ids of the slots it
+    /// verified ([`password_slots_verified_by`]), which is what a rewrite of the slots of a
+    /// header below version 3 keeps ([`UnlockedVault::drop_unverified_password_slots`]).
+    /// One Argon2 run, as before.
+    ///
+    /// "To this vault key" is new with security review 2026-12-04 L-52 and holds for every
+    /// version: until then a password counted as verified when its KEK opened any
+    /// `password` slot, whatever that slot held. In a session opened through a key slot on
+    /// a never-stamped file, a slot planted under a password of the planter's choosing
+    /// would have passed, and the rewrite that followed would have wrapped the real vault
+    /// key under that password. For a vault whose slots and key belong together (every
+    /// vault this crate produces, and every authenticated header) the two rules agree.
     ///
     /// # Errors
     ///
-    /// `NoUsableSlot` if there is no password slot; `WrongPassword` if none unwraps;
-    /// `Malformed` if the header's KDF params are unusable (cannot happen for a vault this
-    /// crate produced).
-    fn verify_password(&self, password: &SecretString) -> Result<crypto::Key32, VaultError> {
-        // The unwrapped key is dropped (zeroized) unused; only the tag check matters here.
-        verify_password_slots(&self.header, password).map(|(kek, _)| kek)
+    /// `NoUsableSlot` if there is no password slot (before the KDF runs); `WrongPassword`
+    /// if the KEK verifies none; `Malformed` if the header's KDF params are unusable
+    /// (cannot happen for a vault this crate produced).
+    fn verify_password(
+        &self,
+        password: &SecretString,
+    ) -> Result<(crypto::Key32, BTreeSet<Uuid>), VaultError> {
+        if password_slots(&self.header).next().is_none() {
+            return Err(VaultError::NoUsableSlot);
+        }
+        let kek = crypto::derive_kek(password, &self.header.kdf)?;
+        let verified = password_slots_verified_by(&self.header, &kek, &self.keys.local_state_tag);
+        if verified.is_empty() {
+            return Err(VaultError::WrongPassword);
+        }
+        Ok((kek, verified))
     }
 
     /// Change the master password (01 §3): verify `old`, derive a new KEK from `new` under
@@ -1750,7 +1993,13 @@ impl UnlockedVault {
     /// params; because those are header-wide (01 §2) every password slot has to be re-wrapped,
     /// not just the one `old` matched. Consequently, if the header holds several password
     /// slots (allowed by the format, not exposed by the v1 UI), all of them end up wrapped
-    /// under `new`, and any other password that previously opened the vault stops working. Each replacement keeps its predecessor's `created_at`
+    /// under `new`, and any other password that previously opened the vault stops working.
+    /// **Below version 3 only the `password` slots that `old` verifies are replaced and the
+    /// others are dropped** (security review 2026-12-04 L-52,
+    /// [`UnlockedVault::drop_unverified_password_slots`]): nothing binds the slot set of
+    /// such a file to a key holder's choice, and a slot replaced here would come out
+    /// wrapped under `new` like a genuine one. From version 3 on every password slot is
+    /// replaced, as before. Each replacement keeps its predecessor's `created_at`
     /// and unknown extras (the core has no clock, and 01 §9 says writers preserve unknown
     /// keys). `enclave` and `recovery` slots are untouched: their KEKs are not
     /// password-derived. Opaque slots of an unknown kind (01 §9) are likewise untouched and
@@ -1773,10 +2022,14 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.verify_password(old)?;
+        let (_old_kek, verified) = self.verify_password(old)?;
         let new_kek = crypto::derive_kek(new, &kdf)?;
         let version = self.header.format_version;
         let vault_id = self.header.vault_id;
+        // Nothing can fail from here on.
+        if version < format::PLAINTEXT_BINDING_VERSION {
+            self.drop_unverified_password_slots(&verified);
+        }
         for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
             if slot.kind != SlotKind::Password {
                 continue;
@@ -1948,6 +2201,11 @@ impl UnlockedVault {
     /// valid, independent vault under the old password and old enclave KEKs, and holds
     /// every item and every attachment key as of then.
     ///
+    /// **From below version 3 only the `password` slots that `password` verifies are
+    /// re-wrapped**; every other `password` slot is dropped with the enclave ones (security
+    /// review 2026-12-04 L-52, same rule and reasons as [`UnlockedVault::upgrade_format`]).
+    /// From version 3 on every password slot is re-wrapped, as before.
+    ///
     /// **Below version 4 a rotation is also the upgrade** (security review of format 4, W1).
     /// On a vault at format version 1, 2 or 3 this call first moves the vault to
     /// [`FORMAT_VERSION`], exactly as [`UnlockedVault::upgrade_format`] would (the password
@@ -2006,7 +2264,9 @@ impl UnlockedVault {
     /// The fallible half of a key rotation; `self` is not touched. Verifies `old`, draws a
     /// fresh `vault_key` from `OsRng` and builds the slot set that wraps it: the header's
     /// `password` slots only, in header order (every other slot is dropped, see
-    /// [`UnlockedVault::rotate_vault_key`]).
+    /// [`UnlockedVault::rotate_vault_key`]), and from a header below version 3 only those
+    /// `old` verifies ([`UnlockedVault::verify_password`], security review 2026-12-04
+    /// L-52).
     ///
     /// - `change = None`: each slot keeps its id, `created_at` and unknown keys and is
     ///   re-wrapped under the KEK of `old` with a FRESH nonce (the same KEK over a new
@@ -2030,7 +2290,7 @@ impl UnlockedVault {
         if matches!(&change, Some((_, kdf)) if kdf.salt == self.header.kdf.salt) {
             return Err(VaultError::Malformed("kdf salt must be fresh".into()));
         }
-        let old_kek = self.verify_password(old)?;
+        let (old_kek, verified) = self.verify_password(old)?;
         let new_kek = match &change {
             Some((new, kdf)) => Some(crypto::derive_kek(new, kdf)?),
             None => None,
@@ -2047,8 +2307,14 @@ impl UnlockedVault {
             from
         };
         let keep_slot_keys = from >= format::PLAINTEXT_BINDING_VERSION;
+        // Likewise a `password` slot from below version 3 enters the new header only when
+        // `old` verified it (L-52, `drop_unverified_password_slots`); a header from
+        // version 3 on is bound whole by its manifest and keeps them all. `verified` is
+        // never empty, so neither is the new slot set.
+        let keep_every_slot = from >= format::PLAINTEXT_BINDING_VERSION;
         let vault_id = self.header.vault_id;
         let slots = password_slots(&self.header)
+            .filter(|prev| keep_every_slot || verified.contains(&prev.id))
             .map(|prev| {
                 let mut slot = match &new_kek {
                     Some(kek) => {
@@ -2185,8 +2451,35 @@ impl UnlockedVault {
     ///   password needs its own salt, and KDF params without a password to derive under them
     ///   would be dropped silently (interpretation: an error, not "ignored").
     ///
-    /// `swaps` may be empty (a vault without attachments): the call is then the rotation
-    /// alone. Items are stamped as by `replace_attachment_refs`, the header once.
+    /// **The swap set must be complete** (security review 2026-12-04 I-35; 01 §3: a
+    /// rotation "re-seals every attachment"): `swaps` must name every reference the vault
+    /// holds, exactly as [`UnlockedVault::attachment_refs`] lists them (live items and
+    /// items in the trash), each exactly once, and nothing else. A reference left out would
+    /// keep pointing at a blob whose key a holder of the old vault key has read, and at a
+    /// blob the caller deletes once the rotation is saved. An item icon of kind `image` is
+    /// not a reference of its own: it names one of the item's references and follows that
+    /// reference's swap. `swaps` is empty exactly when the vault holds no reference; the
+    /// call is then the rotation alone. Items are stamped as by `replace_attachment_refs`,
+    /// the header once.
+    ///
+    /// A vault in which one item holds the same attachment id twice is refused whatever
+    /// the swaps are ([`ResealRefusal::Duplicate`], naming it): no writer of this crate
+    /// produces one, an existing file that carries one still opens, and it has to be
+    /// repaired first (remove the attachment with
+    /// [`UnlockedVault::remove_attachment_ref`], which removes every copy, or drop the
+    /// extra copy inside [`UnlockedVault::update`]).
+    ///
+    /// The swap set is checked BEFORE the password: a caller that can call this on an
+    /// open vault learns from `ResealRefused` whether its swap set fits without `old`
+    /// being verified. That tells it nothing it cannot read from
+    /// [`UnlockedVault::attachment_refs`] on the same vault, and it keeps a bad swap set
+    /// from costing an Argon2 run.
+    ///
+    /// [`UnlockedVault::replace_attachment_refs`] has no such rule: without a rotation the
+    /// references it leaves alone stay readable, and swapping some of them is its purpose.
+    /// [`UnlockedVault::rotate_vault_key`] and [`UnlockedVault::change_password_and_rotate`]
+    /// swap nothing and check nothing: a caller that rotates a vault holding references
+    /// through them leaves every attachment key as it was.
     ///
     /// All or nothing across both parts: the argument combination is checked, the swaps are
     /// applied to copies of the items, `old` is verified and every key is derived and
@@ -2196,8 +2489,16 @@ impl UnlockedVault {
     ///
     /// # Errors
     ///
-    /// `Malformed` for the two refused combinations; then the errors of
-    /// `replace_attachment_refs`; then those of the rotation (a stale salt, then
+    /// `Malformed` for the two refused combinations; then
+    /// [`VaultError::ResealRefused`] for a swap set that does not fit the vault: the first
+    /// swap, in call order, that names a reference the vault does not hold
+    /// ([`ResealRefusal::Unknown`]: an unknown item, or an attachment the item does not
+    /// hold) or one an earlier swap named ([`ResealRefusal::Duplicate`]), else the first
+    /// reference of the vault no swap names ([`ResealRefusal::Missing`]); before all of
+    /// those, `Duplicate` for the first reference an item of the vault holds twice; then the
+    /// remaining errors of `replace_attachment_refs` (an invalid new reference, a new id
+    /// already taken; its "unknown item" and "unknown attachment" cannot occur any more
+    /// here); then those of the rotation (a stale salt, then
     /// `WrongPassword`, `NoUsableSlot`, `Malformed` for unusable `kdf`), in that order when
     /// several apply.
     /// The vault (items, header, keys, stamps) is then exactly as before the call.
@@ -2223,12 +2524,62 @@ impl UnlockedVault {
                 ));
             }
         };
+        self.check_swaps_cover_every_ref(swaps)?;
         let items = self.stage_attachment_swaps(swaps, now)?;
         let rotation = self.stage_rotation(old, change)?;
         // Nothing below can fail.
         self.items.extend(items);
         self.commit_rotation(rotation, now);
         Ok(())
+    }
+
+    /// The completeness rule of [`UnlockedVault::replace_attachment_refs_and_rotate`]: the
+    /// `(item, old attachment id)` pairs of `swaps` must be exactly the pairs of
+    /// [`UnlockedVault::attachment_refs`], each once, and no item may hold one attachment
+    /// id twice. `self` is not touched. The new references are not looked at here
+    /// ([`UnlockedVault::stage_attachment_swaps`] checks them). Ids only: nothing secret is
+    /// compared, and no password is needed or looked at.
+    fn check_swaps_cover_every_ref(
+        &self,
+        swaps: &[(Uuid, Uuid, AttachmentRef)],
+    ) -> Result<(), VaultError> {
+        // A reference an item holds twice (a state no call of this crate writes, but one
+        // the decoder accepts) cannot be swapped: one swap would leave the second copy,
+        // with the old id and key, beside the first copy's removal marker. Sets would hide
+        // it, so it is looked for first and refused whatever the swaps say.
+        let mut held = BTreeSet::new();
+        for (item, r) in self.attachment_refs() {
+            if !held.insert((item, r.id)) {
+                let attachment = r.id;
+                let refusal = ResealRefusal::Duplicate { item, attachment };
+                return Err(VaultError::ResealRefused(refusal));
+            }
+        }
+        let mut named = BTreeSet::new();
+        for (item, attachment, _) in swaps {
+            let (item, attachment) = (*item, *attachment);
+            let refusal = if !held.contains(&(item, attachment)) {
+                ResealRefusal::Unknown { item, attachment }
+            } else if !named.insert((item, attachment)) {
+                ResealRefusal::Duplicate { item, attachment }
+            } else {
+                continue;
+            };
+            return Err(VaultError::ResealRefused(refusal));
+        }
+        // In `attachment_refs` order, so the reference reported is the first a caller
+        // walking that list would have reached.
+        match self
+            .attachment_refs()
+            .map(|(item, r)| (item, r.id))
+            .find(|pair| !named.contains(pair))
+        {
+            Some((item, attachment)) => Err(VaultError::ResealRefused(ResealRefusal::Missing {
+                item,
+                attachment,
+            })),
+            None => Ok(()),
+        }
     }
 
     /// Encrypt every item (id order) and the manifest with fresh nonces and emit the file.
@@ -2272,7 +2623,11 @@ impl UnlockedVault {
             });
         }
 
-        // BTreeMap iteration is already sorted by id (Uuid orders by bytes).
+        // BTreeMap iteration is already sorted by id (Uuid orders by bytes), each id once:
+        // the property the unlock requires of every manifest (01 §4). Asserted here, at the
+        // one place this crate writes a manifest, and not inside the public encoder, which
+        // tools and round-trip tests call with entry lists of any order.
+        debug_assert!(entries.windows(2).all(|w| w[0].id < w[1].id));
         let item_count = u32::try_from(records.len()).expect("more than u32::MAX items");
         let nonce = crypto::random_nonce();
         let digest = header.digest();
@@ -2317,6 +2672,36 @@ fn check_attachment_refs(item: &Item) -> Result<(), VaultError> {
             return Err(VaultError::Malformed(format!(
                 "attachment {}: a removal marker for this id exists on item {}",
                 r.id, item.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An attachment id is held once per item (writer side; security review of the I-35 fix,
+/// 2026-12-05). The decoder does not enforce it, so that a file which already carries an
+/// id twice still opens, and this is a check of its own for that reason:
+/// [`check_attachment_refs`] is also asserted of items taken over from a file as they are.
+/// Every call that addresses a reference does so by `(item, id)`; a second copy is out of
+/// their reach, and a swap or removal of the first would leave it beside the marker.
+///
+/// `before` is the item as it was when the call began (`update`): an id may then be held
+/// as often as it already was, so an item read with a duplicate stays editable and a
+/// caller can repair it, but never more often. `None` (`try_insert`): once.
+fn check_attachment_ids(item: &Item, before: Option<&Item>) -> Result<(), VaultError> {
+    let counts = |i: &Item| {
+        let mut counts: BTreeMap<Uuid, usize> = BTreeMap::new();
+        for a in &i.attachments {
+            *counts.entry(a.id).or_default() += 1;
+        }
+        counts
+    };
+    let had = before.map(counts).unwrap_or_default();
+    for (id, n) in counts(item) {
+        if n > had.get(&id).copied().unwrap_or(0).max(1) {
+            return Err(VaultError::Malformed(format!(
+                "duplicate attachment {id} on item {}",
+                item.id
             )));
         }
     }

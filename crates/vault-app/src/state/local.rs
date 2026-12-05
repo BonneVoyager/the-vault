@@ -215,7 +215,7 @@ pub enum Claim {
     /// No tag yet (an older build wrote it): the first unlock takes it over as it is.
     Adopt,
     /// Another tag, which this same open session held at an earlier unlock, and this is a
-    /// password unlock of a key epoch not below it: the key changed under this session.
+    /// password unlock of a strictly later key epoch: the key changed under this session.
     Reclaim,
     /// Another file's entry: not read, not written, not acted on, until the user chooses
     /// "Use this vault on this Mac".
@@ -240,7 +240,10 @@ pub fn claim(
     match entry {
         None => Claim::Adopt,
         Some(t) if t == mine.tag => Claim::Mine,
-        Some(t) if password && prev.is_some_and(|p| p.tag == t && mine.epoch >= p.epoch) => {
+        // Strictly later (security review 2026-12-04 I-30): a key replacement always adds
+        // 1 to the epoch (an upgrade below format 4 first moves to 4 at epoch 0, then the
+        // replacement makes it 1), so another key at the same epoch is another file.
+        Some(t) if password && prev.is_some_and(|p| p.tag == t && mine.epoch > p.epoch) => {
             Claim::Reclaim
         }
         Some(_) => Claim::Foreign,
@@ -677,10 +680,24 @@ mod tests {
         // Same id, greater epoch alone never re-claims.
         let later = session(1, 9);
         assert_eq!(claim(Some(b.tag), later, None, true), Claim::Foreign);
-        // In-session, password, epoch not lower: re-claims; not by Touch ID, not lower.
-        assert_eq!(claim(Some(b.tag), a, Some(b), true), Claim::Reclaim);
+        // In-session, password, strictly later epoch: re-claims; not by Touch ID, not at
+        // an equal epoch (I-30), not lower.
+        assert_eq!(claim(Some(b.tag), a, Some(b), true), Claim::Foreign);
         assert_eq!(claim(Some(b.tag), later, Some(b), true), Claim::Reclaim);
-        assert_eq!(claim(Some(b.tag), a, Some(b), false), Claim::Foreign);
+        assert_eq!(
+            claim(Some(b.tag), session(1, 4), Some(b), true),
+            Claim::Reclaim
+        );
+        // A vault below format 4 (epoch 0) rotated here or elsewhere reaches epoch 1.
+        assert_eq!(
+            claim(Some(b.tag), session(1, 1), Some(session(2, 0)), true),
+            Claim::Reclaim
+        );
+        assert_eq!(
+            claim(Some(b.tag), session(1, 0), Some(session(2, 0)), true),
+            Claim::Foreign
+        );
+        assert_eq!(claim(Some(b.tag), later, Some(b), false), Claim::Foreign);
         assert_eq!(
             claim(Some(b.tag), session(1, 2), Some(b), true),
             Claim::Foreign

@@ -16,7 +16,7 @@ pub mod vault;
 mod crypto;
 
 pub use attachment::AttachmentError;
-pub use error::{RestoreRefusal, TamperKind, VaultError};
+pub use error::{ResealRefusal, RestoreRefusal, TamperKind, VaultError};
 pub use format::{FORMAT_VERSION, Header, KeySlot, MAGIC, OpaqueSlot, Slot, SlotKind};
 pub use item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,

@@ -52,6 +52,26 @@ fn password_unlock_upgrades_a_v1_file_once(cx: &mut TestAppContext) {
     let pkg = package(dir.path(), V1_BASIC);
     assert_eq!(version_on_disk(&pkg), 1, "fixture is version 1");
     let (state, bio) = opened(pkg.clone(), cx);
+    // A Touch ID entry an older build wrote for this vault: this unlock adopts it, so the
+    // Keychain item is this session's to remove (I-31).
+    let vault_id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+    let slot = Uuid::new_v4();
+    bio.with(|i| {
+        i.enrolled.insert(vault_id, (slot, vec![7u8; 32]));
+    });
+    state.update(cx, |s, _| {
+        s.settings.touch_id.insert(
+            vault_id,
+            Tagged::unclaimed(TouchIdPolicy {
+                slot_id: slot,
+                enrolled_at: 1,
+                last_password_unlock_at: 1,
+                failed_touch_attempts: 0,
+                stale: false,
+                ..Default::default()
+            }),
+        );
+    });
     state.update(cx, |s, cx| s.unlock(pw(), cx));
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
@@ -130,7 +150,9 @@ fn password_unlock_upgrades_v1_v2_and_v3_to_4(cx: &mut TestAppContext) {
             vault_core::FORMAT_VERSION,
             "v{version} saved"
         );
-        assert!(bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
+        // No Touch ID entry for this id: its Keychain item, if any, is not this
+        // session's to remove (I-31).
+        assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
     }
 }
 
@@ -156,17 +178,15 @@ fn touch_id_unlock_never_upgrades(cx: &mut TestAppContext) {
         .unwrap()
         .as_secs();
     state.update(cx, |s, cx| {
-        // Written by the previous build: claimed by the Touch ID unlock below.
-        s.settings.touch_id.insert(
-            vault_id,
-            Tagged::unclaimed(TouchIdPolicy {
-                slot_id: slot,
-                enrolled_at: now,
-                last_password_unlock_at: now,
-                failed_touch_attempts: 0,
-                stale: false,
-            }),
-        );
+        // Sealed by a password unlock of this file (04 §2): an older build's unsealed
+        // entry would ask for the password first.
+        let policy = TouchIdPolicy {
+            slot_id: slot,
+            enrolled_at: now,
+            ..Default::default()
+        };
+        let entry = super::touch_seal::sealed_entry(&unlocked, policy, now, s.boot_time);
+        s.settings.touch_id.insert(vault_id, entry);
         s.refresh_touch();
         assert!(s.touch_policy().is_ok(), "{:?}", s.touch_policy());
         s.touch_unlock(cx);
@@ -282,7 +302,8 @@ fn save_error_after_the_rename_still_counts_as_upgraded(cx: &mut TestAppContext)
             vault_core::FORMAT_VERSION
         );
     });
-    assert!(bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
+    // No Touch ID entry: no Keychain cleanup (I-31).
+    assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
 }
 
 /// Owner decision 2026-12-01 with L-39: a same-id file that is not this Mac's (another

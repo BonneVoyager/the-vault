@@ -1113,8 +1113,9 @@ pub fn master_password_feedback(
 }
 
 /// The unlock card's quiet secondary action ("Open another vault…  ⌘O"): small, no
-/// background, foreground at 80 %, with a muted shortcut `hint`. The caller centres it
-/// and adds `on_click`. `label` is what VoiceOver reads.
+/// background, foreground at 80 %, with a muted shortcut `hint` ("" for none: no empty
+/// child, so the text stays centred). The caller centres it and adds `on_click`. `label`
+/// is what VoiceOver reads.
 pub fn quiet_link(
     id: &'static str,
     text: &'static str,
@@ -1129,7 +1130,9 @@ pub fn quiet_link(
         .small()
         .accessibility_label(label)
         .child(text)
-        .child(gpui::div().text_color(theme.muted_foreground).child(hint))
+        .children(
+            (!hint.is_empty()).then(|| gpui::div().text_color(theme.muted_foreground).child(hint)),
+        )
         .disabled(!enabled)
         .clickable_when(enabled)
 }

@@ -159,6 +159,12 @@ impl SyncedVault {
     ///
     /// On cancel or any error before the save succeeded, every new blob is deleted and the
     /// vault, the old blobs and the key are as before.
+    ///
+    /// An item that holds one attachment id more than once (a file only a key holder could
+    /// write; core refuses to re-seal it) is repaired in step 1, before anything is re-sealed:
+    /// the extra copies are dropped (the newest `added_at` is kept; the blob is the same file),
+    /// as an ordinary item edit stamped `now` and saved by step 1's save. It stays when the
+    /// rotation is cancelled or fails later (harmless: one reference to the same blob).
     pub fn rotate_key(
         &mut self,
         old: &SecretString,
@@ -180,6 +186,10 @@ impl SyncedVault {
         // which would otherwise refuse the save below.
         self.locked.unlock(old)?;
         self.needs_password_unlock = false;
+        // Before anything is re-sealed: an item holding one attachment id twice (only a key
+        // holder's file can carry one) would make core refuse every rotation. The repair is
+        // an ordinary edit, written by the save right below.
+        self.repair_doubled_refs(now)?;
         self.save()?;
         self.restore_quarantined_blobs();
         let vault = self.unlocked.as_ref().ok_or(SyncError::Locked)?;
@@ -277,7 +287,14 @@ impl SyncedVault {
             primary_missing: self.primary_missing,
             orphan_pass: self.orphan_pass.clone(),
         };
-        vault.replace_attachment_refs_and_rotate(&swaps, old, new, kdf, now)?;
+        if let Err(e) = vault.replace_attachment_refs_and_rotate(&swaps, old, new, kdf, now) {
+            if let VaultError::ResealRefused(refusal) = &e {
+                // The swaps are built from `attachment_refs()` after the repair: a refusal
+                // here is a bug in this crate. Ids only in the text, nothing secret.
+                tracing::error!(%refusal, "core refused the re-seal set built for the rotation");
+            }
+            return Err(e.into());
+        }
         let wanted: HashMap<Uuid, u64> = super::attachments::wanted_blobs(&[&*vault])
             .into_iter()
             .map(|(id, r)| (id, attachments::sealed_len(r)))
@@ -416,4 +433,45 @@ impl SyncedVault {
         self.primary_missing = before.primary_missing;
         self.orphan_pass = before.orphan_pass;
     }
+}
+
+impl SyncedVault {
+    /// Drop the extra copies of an attachment id that an item holds more than once (see
+    /// [`SyncedVault::rotate_key`]); the number of items repaired.
+    fn repair_doubled_refs(&mut self, now: Millis) -> Result<usize, SyncError> {
+        let vault = self.unlocked.as_mut().ok_or(SyncError::Locked)?;
+        let mut held = BTreeSet::new();
+        let doubled: BTreeSet<Uuid> = vault
+            .attachment_refs()
+            .filter(|(item, r)| !held.insert((*item, r.id)))
+            .map(|(item, _)| item)
+            .collect();
+        for &item in &doubled {
+            vault.update(item, now, keep_one_copy_each)?;
+            tracing::warn!(%item, "an item held an attachment twice; kept one reference before the key replacement");
+        }
+        if !doubled.is_empty() {
+            self.dirty = true;
+        }
+        Ok(doubled.len())
+    }
+}
+
+/// One reference per attachment id on `item`: the copy with the newest `added_at` (the
+/// later one on a tie). Removing a copy writes no removal marker, so the id stays held.
+fn keep_one_copy_each(item: &mut vault_core::Item) {
+    let mut keep: HashMap<Uuid, (Millis, usize)> = HashMap::new();
+    for (at, r) in item.attachments.iter().enumerate() {
+        let best = keep.entry(r.id).or_insert((r.added_at, at));
+        if r.added_at >= best.0 {
+            *best = (r.added_at, at);
+        }
+    }
+    let kept: HashSet<usize> = keep.values().map(|(_, at)| *at).collect();
+    let mut at = 0;
+    item.attachments.retain(|_| {
+        let k = kept.contains(&at);
+        at += 1;
+        k
+    });
 }

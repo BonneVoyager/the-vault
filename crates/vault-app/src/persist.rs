@@ -273,11 +273,29 @@ pub fn push_recent(list: &mut Vec<PathBuf>, path: &Path) {
     list.truncate(RECENT_MAX);
 }
 
-/// Display name of a vault: its file stem.
+/// Longest vault name shown (unlock card, sidebar, Recents, Touch ID reason), in characters.
+pub const VAULT_NAME_MAX: usize = 60;
+
+/// Longest package path shown (Recents' second line, Settings, the create form), in
+/// characters. The views also cut it with an ellipsis to their width.
+pub const PATH_SHOWN_MAX: usize = 300;
+
+/// Display name of a vault: its file stem through `text::sanitize_line` (control, bidi and
+/// invisible characters replaced) cut to [`VAULT_NAME_MAX`] (security review 2026-12-04
+/// L-54: the package name comes from whoever made the package). Display only: files are
+/// always opened by the real path.
 pub fn vault_name(path: &Path) -> String {
-    path.file_stem()
+    let raw = path
+        .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.display().to_string())
+        .unwrap_or_else(|| path.display().to_string());
+    crate::text::sanitize_line(&raw, VAULT_NAME_MAX)
+}
+
+/// A package or folder path for display, cleaned as [`vault_name`] and cut to
+/// [`PATH_SHOWN_MAX`]. Display only.
+pub fn path_shown(path: &Path) -> String {
+    crate::text::sanitize_line(&path.display().to_string(), PATH_SHOWN_MAX)
 }
 
 #[cfg(test)]
@@ -325,6 +343,7 @@ mod tests {
                         last_password_unlock_at: 2,
                         failed_touch_attempts: 3,
                         stale: true,
+                        ..Default::default()
                     },
                 ),
             )]

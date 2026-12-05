@@ -98,7 +98,7 @@ fn long_names() -> Vec<String> {
 }
 
 /// Every kind of backup a long-named package writes: the first save's snapshot, `backup_now`
-/// (twice in one second: the `-N` suffix), the pre-restore snapshot and the restore's Unsaved
+/// (twice: the `-N` suffix when both land in one second), the pre-restore snapshot and the restore's Unsaved
 /// copy, and the Unsaved copy at lock. Each lists validated, opens, restores and deletes.
 #[test]
 fn a_long_package_name_still_gets_every_backup() {
@@ -159,7 +159,12 @@ fn a_long_package_name_still_gets_every_backup() {
         assert_eq!(kind(&restore_copies[0]), BackupKind::Unsaved);
         assert_eq!(kind(&restore_copies[1]), BackupKind::Snapshot);
         assert_eq!(kind(&now2), BackupKind::Snapshot);
-        assert!(listed.iter().find(|b| b.path == now2).unwrap().seq >= 2);
+        // Two distinct snapshots; the `-N` suffix only when both fell in one second (there
+        // is no clock seam for `backup_now`, and a loaded machine can cross a second).
+        let info = |p: &Path| listed.iter().find(|b| b.path == p).unwrap();
+        if info(&now1).taken_at == info(&now2).taken_at {
+            assert!(info(&now2).seq >= 2, "{len}");
+        }
 
         // Restore from and delete a truncated-name backup like any other.
         v.restore_from(&at_lock, &pw()).unwrap();

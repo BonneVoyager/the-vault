@@ -435,6 +435,8 @@ impl AppState {
                 self.sync.waiting_for_cloud = false;
                 self.sync.last_saved = Some(SystemTime::now());
                 self.sync_status = SyncStatus::Idle;
+                // A password change whose save was deferred is on disk now (04 §2).
+                self.seal_pending();
                 None
             }
             // Not transient (03 §2 read cap): the status line keeps the reason until a save
@@ -589,6 +591,15 @@ impl AppState {
         }
     }
 
+    /// Every event queued so far, taken out of the receiver (for a caller that must see
+    /// them before the vault is shown, then hands the rest to [`Self::handle_sync_event`]).
+    pub(super) fn drain_sync_events(&mut self) -> Vec<SyncEvent> {
+        self.sync_events
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default()
+    }
+
     /// `ConflictAbsorbed` / `WaitingForBlobs`: the copy's items are already in the open
     /// vault. Refresh, autosave and re-check the slot either way; toast [`VAULT_UPDATED`],
     /// as for `Merged`, only when this merge changed something (owner decisions
@@ -655,7 +666,7 @@ impl AppState {
             // A conflict copy that does not parse or has an unsupported version stays in
             // place (03 §6): tell the user once, by file name only.
             SyncEvent::UnreadableConflict(path) => {
-                self.show_toast(unreadable_conflict_message(&path), cx);
+                self.show_toast(unreadable_conflict_message(&path, self.locked), cx);
             }
             SyncEvent::WaitingForBlobs { report, .. } => self.conflict_merged(report.changed(), cx),
             SyncEvent::CorruptOnDisk => {
@@ -750,16 +761,22 @@ impl AppState {
     /// [`SyncEvent::Error`] (errors without a typed event: watcher failures, merge
     /// write-backs) and a [`SyncEvent::BackupFailed`] other than an unsafe folder. While
     /// the save-blocked strip is up, the status line keeps its text (the two always agree);
-    /// the error still toasts (05 §2.2).
+    /// the error still toasts (05 §2.2), unlocked only.
+    ///
+    /// Free text that can name attacker-chosen files anywhere in it (security review
+    /// 2026-12-04 L-53), so no limit on a file name can be applied inside it: the status
+    /// line keeps [`error_text`] (Settings, unlocked only); the toast is that text cut to
+    /// [`TOAST_DETAIL_MAX`] after a fixed lead-in ([`sync_problem_message`]); while locked
+    /// there is no toast (the unlock screen shows no
+    /// file-derived text), and the status line still has it after the unlock.
     fn sync_error(&mut self, message: String, cx: &mut Context<Self>) {
-        // Free text that can name attacker-chosen files, shown even on the unlock screen.
         let message = error_text(&message);
         if self.sync.save_blocked.is_none() {
             self.sync_status = SyncStatus::Error(message.clone().into());
         }
         // A lock that lost unsaved edits already shows a danger toast; keep it.
-        if !self.toast.as_ref().is_some_and(|t| t.danger) {
-            self.show_toast(message, cx);
+        if !self.locked && !self.toast.as_ref().is_some_and(|t| t.danger) {
+            self.show_toast(sync_problem_message(&message), cx);
         }
     }
 
@@ -841,6 +858,8 @@ impl AppState {
                         Ok(()) => {
                             let session = this.vault.as_ref().and_then(super::local_of);
                             this.claim_local(session, true);
+                            // A password proof under the key now held: resealed (04 §2).
+                            this.password_proven();
                         }
                         Err(_) => this.apply_backups_root(),
                     }
@@ -856,6 +875,7 @@ impl AppState {
                     // A key rotated on another device: this session held the old tag, so
                     // its entries follow the new one (L-39, `local.rs`).
                     this.claim_local(session, true);
+                    this.password_proven();
                     this.sync.key_mismatch = false;
                     if let Some(e) = saved.and_then(|r| this.record_save(r)) {
                         this.set_toast(Toast::window(format!("Could not save: {e}")));
@@ -1192,7 +1212,12 @@ impl AppState {
     /// - [`RestoreOutcome::Replaced`]: this Mac now uses the backup file as it was, with
     ///   that backup's password and key: judged like an unlock, the anchor reset to it, then
     ///   locked (the password may differ from the one this session was unlocked with).
-    fn restored(&mut self, backup: &Path, outcome: RestoreOutcome, cx: &mut Context<Self>) {
+    pub(super) fn restored(
+        &mut self,
+        backup: &Path,
+        outcome: RestoreOutcome,
+        cx: &mut Context<Self>,
+    ) {
         let name = disk_name(backup);
         self.leave_edit_mode();
         self.discard_prompt = None;
@@ -1265,6 +1290,23 @@ pub fn disk_name(path: &Path) -> String {
 
 /// Longest error text shown in a toast, a strip or the status line, in characters.
 pub const ERROR_TEXT_MAX: usize = 200;
+
+/// Longest free error text in a toast that can name a file from disk anywhere in it (a
+/// sync error, the save error in the lock toast), in characters: [`DISK_NAME_MAX`]
+/// (security review 2026-12-04 L-53). The status line keeps [`ERROR_TEXT_MAX`].
+pub const TOAST_DETAIL_MAX: usize = DISK_NAME_MAX;
+
+/// The unlocked toast for a free-text sync error: the app's words first, then the
+/// cleaned text (from [`error_text`]) quoted and cut to [`TOAST_DETAIL_MAX`] (owner
+/// decision 2026-12-04, L-53).
+pub fn sync_problem_message(clean: &str) -> String {
+    format!("Sync problem: \u{201c}{}\u{201d}", toast_detail(clean))
+}
+
+/// [`error_text`] output cut to [`TOAST_DETAIL_MAX`] for a toast.
+pub fn toast_detail(clean: &str) -> String {
+    text::truncate(clean, TOAST_DETAIL_MAX)
+}
 
 /// Bytes of an error's `Display` output read at most before it is cleaned and cut: a
 /// `Malformed` error can be megabytes long (security review 2026-11-28 I-17).
@@ -1385,8 +1427,12 @@ fn path_end(s: &str, root: usize, limit: usize) -> usize {
     limit
 }
 
-/// Toast for [`SyncEvent::UnreadableConflict`], by [`disk_name`].
-fn unreadable_conflict_message(path: &Path) -> String {
+/// Toast for [`SyncEvent::UnreadableConflict`], by [`disk_name`]; without the name while
+/// locked (security review 2026-12-04 L-53: no file-derived text on the unlock screen).
+fn unreadable_conflict_message(path: &Path, locked: bool) -> String {
+    if locked {
+        return "Could not read the conflict copy. It was left in place.".into();
+    }
     let name = disk_name(path);
     format!("Could not read the conflict copy \u{201c}{name}\u{201d}. It was left in place.")
 }
@@ -1433,7 +1479,7 @@ pub const RESTORE_EXHAUSTED: &str =
 /// Toast for a saved [`RestoreOutcome::Restamped`]: "Restored from <name>", then how many
 /// items live before the restore went to Recently Deleted (absent from the backup or only
 /// in its trash), when any did.
-fn restored_message(name: &str, trashed: usize) -> String {
+pub(super) fn restored_message(name: &str, trashed: usize) -> String {
     match trashed {
         0 => format!("Restored from {name}"),
         1 => format!("Restored from {name}. 1 item not in the backup moved to Recently Deleted."),
@@ -2111,7 +2157,7 @@ mod tests {
             assert_eq!(s.sync_status, SyncStatus::Error(message.clone().into()));
             assert_eq!(
                 s.toast.as_ref().map(|t| t.message.to_string()),
-                Some(message)
+                Some(format!("Sync problem: \u{201c}{message}\u{201d}"))
             );
 
             refuse(s, cx);
@@ -2419,7 +2465,10 @@ mod tests {
             s.sync_events = Some(rx);
             tx.send(SyncEvent::Error("disk full".into())).unwrap();
             s.restored(&path, restamped(1, false), cx);
-            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), "disk full");
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Sync problem: \u{201c}disk full\u{201d}"
+            );
             assert!(matches!(&s.sync_status, SyncStatus::Error(e) if e.as_ref() == "disk full"));
 
             s.restored(&path, restamped(3, true), cx);
@@ -3147,38 +3196,14 @@ mod tests {
         }
     }
 
-    /// An unreadable conflict copy toasts its file name (never the path) and changes
-    /// nothing else: no strip, status line, danger or unlock block.
+    /// An unreadable conflict copy toasts its file name (never the path; no name while
+    /// locked, L-53) and changes nothing else: no strip, status line, danger or unlock
+    /// block.
     #[gpui::test]
     fn unreadable_conflict_copy_toasts_its_name_only(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
         let copy = dir.path().join("t.vault").join("vault 2.bin");
-        for locked in [false, true] {
-            state.update(cx, |s, cx| {
-                if locked {
-                    s.lock(cx);
-                }
-                s.toast = None;
-                let status = s.sync_status.clone();
-                s.handle_sync_event(SyncEvent::UnreadableConflict(copy.clone()), cx);
-                let toast = s.toast.as_ref().unwrap();
-                assert_eq!(
-                    toast.message.as_ref(),
-                    "Could not read the conflict copy \u{201c}vault 2.bin\u{201d}. It was left in place."
-                );
-                assert!(!toast.danger);
-                assert!(!toast.message.contains(&*dir.path().to_string_lossy()));
-                assert_eq!(s.sync_status, status);
-                assert!(s.sync.save_blocked.is_none() && !s.sync.save_failing);
-                assert_eq!(s.unlock_blocked, None);
-                assert_eq!(s.locked, locked);
-                assert_eq!(
-                    s.sync.last_event.map(|(l, _)| l),
-                    Some("unreadable conflict copy")
-                );
-            });
-        }
         // A hostile name: newline, ANSI escape and 200 characters. One line, no escape
         // byte, cut to 60 characters plus the ellipsis.
         let hostile = format!("a\nb\u{1b}[31m{}", "x".repeat(200));
@@ -3194,6 +3219,35 @@ mod tests {
             );
             assert!(!message.chars().any(char::is_control));
         });
+        for locked in [false, true] {
+            state.update(cx, |s, cx| {
+                if locked {
+                    s.lock(cx);
+                }
+                s.toast = None;
+                let status = s.sync_status.clone();
+                s.handle_sync_event(SyncEvent::UnreadableConflict(copy.clone()), cx);
+                let toast = s.toast.as_ref().unwrap();
+                assert_eq!(
+                    toast.message.as_ref(),
+                    if locked {
+                        "Could not read the conflict copy. It was left in place."
+                    } else {
+                        "Could not read the conflict copy \u{201c}vault 2.bin\u{201d}. It was left in place."
+                    }
+                );
+                assert!(!toast.danger);
+                assert!(!toast.message.contains(&*dir.path().to_string_lossy()));
+                assert_eq!(s.sync_status, status);
+                assert!(s.sync.save_blocked.is_none() && !s.sync.save_failing);
+                assert_eq!(s.unlock_blocked, None);
+                assert_eq!(s.locked, locked);
+                assert_eq!(
+                    s.sync.last_event.map(|(l, _)| l),
+                    Some("unreadable conflict copy")
+                );
+            });
+        }
     }
 
     /// A newer version's file seen while locked blocks the unlock card (05 §2.2, bug hunt

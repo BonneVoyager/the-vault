@@ -8,7 +8,7 @@ mod rotate;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use restore::before_next_restore_lock_for_tests;
-pub use restore::{CLOCK_AHEAD_LIMIT, RestoreOutcome};
+pub use restore::{CLOCK_AHEAD_LIMIT, RestoreMode, RestoreOutcome};
 pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
 
 use std::collections::HashMap;
@@ -218,6 +218,8 @@ pub struct SyncedVault {
     blob_checks: Mutex<crate::attachments::BlobChecks>,
     /// App policy run on the in-memory vault right before it is serialised for a write.
     before_write: Option<BeforeWrite>,
+    /// The first damaged copy kept since the last unlock: never pruned by later ones.
+    first_damaged: Option<PathBuf>,
 }
 
 impl fmt::Debug for SyncedVault {
@@ -290,6 +292,7 @@ impl SyncedVault {
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
             before_write: None,
+            first_damaged: None,
         };
         let written = match this.write(&bytes, Mode::NoReplace) {
             Ok(durable) => durable.map_err(|e| (e, true)),
@@ -404,6 +407,7 @@ impl SyncedVault {
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
             before_write: None,
+            first_damaged: None,
         })
     }
 
@@ -425,11 +429,19 @@ impl SyncedVault {
     /// opened it), the in-memory vault wins: [`SyncEvent::CorruptOnDisk`], dirty, rewritten on the
     /// next save.
     ///
+    /// The same holds when the password fails on the file but opens the last copy this
+    /// session verified, and the file's header says nobody changed the password or key (same
+    /// password slot ids and KDF parameters as the verified copy, and no higher key epoch:
+    /// security review 2026-12-04 L-47; a lower format version alone does not count, as
+    /// another Mac's verbatim restore of an older backup is one): unlocked, ours wins as
+    /// above; locked, the verified copy is opened and the file is rewritten as after a
+    /// tampered file. Otherwise a locked session gets [`SyncError::FileChangedSinceVerified`].
+    ///
     /// Limitation: a rollback of the file to a version from before a key rotation opens with
     /// the same password and is adopted like a rotation. That is undetectable by design (no
     /// rollback protection in the format); the event lets the app tell the user.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), SyncError> {
-        self.open_with(true, |locked| locked.unlock(password))
+        self.open_with(true, |locked| locked.unlock(password), |_| true)
     }
 
     /// Unlock through the key slot `slot` with a caller-held KEK (Touch ID path). Same
@@ -437,17 +449,43 @@ impl SyncedVault {
     /// [`SyncEvent::KeyMismatch`]: that needs the password, and this returns
     /// [`SyncError::KeyMismatch`].
     pub fn unlock_with_kek(&mut self, slot: Uuid, kek: &SecretVec<u8>) -> Result<(), SyncError> {
-        self.open_with(false, |locked| locked.unlock_with_kek(slot, kek))
+        self.unlock_with_kek_checked(slot, kek, |_| true)
+    }
+
+    /// [`unlock_with_kek`](SyncedVault::unlock_with_kek), with the caller's `check` of the
+    /// vault it opened (04 §2 "Authenticated policy entry": the app verifies its policy MAC
+    /// and the password slot ids against this header). `check` gets exactly the vault the
+    /// unlock opened (the file on disk, or the last verified copy when the file is tampered)
+    /// before anything is merged (queued conflicted copies), written (merge write-back, the
+    /// rewrite of a tampered file), cleaned up or announced, and before the session counts
+    /// as unlocked. `false`: the opened vault is dropped (zeroised), the session stays as
+    /// locked as after a failed unlock (nothing written, the verified copy and pending
+    /// candidates kept) and [`SyncError::UnlockRefused`] is returned. While already
+    /// unlocked it checks the on-disk vault the credential opened, as `unlock_with_kek`
+    /// verifies it.
+    ///
+    /// `check` runs on the calling thread while this call holds `&mut self`: it must be quick
+    /// and must not block (no prompts, no I/O waits).
+    pub fn unlock_with_kek_checked(
+        &mut self,
+        slot: Uuid,
+        kek: &SecretVec<u8>,
+        check: impl FnOnce(&UnlockedVault) -> bool,
+    ) -> Result<(), SyncError> {
+        self.open_with(false, |locked| locked.unlock_with_kek(slot, kek), check)
     }
 
     fn open_with(
         &mut self,
         password_path: bool,
         open: impl Fn(&LockedVault) -> Result<UnlockedVault, VaultError>,
+        check: impl FnOnce(&UnlockedVault) -> bool,
     ) -> Result<(), SyncError> {
         if self.unlocked.is_some() {
             if !self.key_mismatch {
-                open(&self.locked)?;
+                if !check(&open(&self.locked)?) {
+                    return Err(SyncError::UnlockRefused);
+                }
                 if password_path {
                     self.needs_password_unlock = false;
                 }
@@ -463,11 +501,20 @@ impl SyncedVault {
                         ?kind,
                         "on-disk vault is tampered, not re-keyed; keeping ours"
                     );
-                    self.key_mismatch = false;
-                    if let Some(prev) = self.locked_fallback.take() {
-                        self.locked = prev;
-                    }
-                    self.mark_corrupt();
+                    self.keep_ours_over_tampered();
+                }
+                // L-47 rule 2: the password opens the copy this session verified and the
+                // file's slots say nobody changed the password or key.
+                Err(VaultError::WrongPassword)
+                    if self.locked_fallback.as_ref().is_some_and(|prev| {
+                        reconcile::slots_tampered(prev.header(), self.locked.header())
+                            && open(prev).is_ok()
+                    }) =>
+                {
+                    tracing::warn!(
+                        "the password opens the verified copy but not the file, whose password slots were altered; keeping ours"
+                    );
+                    self.keep_ours_over_tampered();
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -479,44 +526,61 @@ impl SyncedVault {
         // (read or written while unlocked, or opened). Such a file may be a stale authentic
         // copy planted while locked: open it, but run no destructive cleanup on first contact.
         let changed_since_verified = self.locked_fallback.is_some();
-        let vault = match open(&self.locked) {
-            Ok(v) => v,
+        // Decide which copy opens without changing the session, so a refused `check` leaves
+        // it exactly as a failed unlock does. `verified`: the file is tampered and the last
+        // verified copy (`locked_fallback`) opened instead.
+        let (vault, verified) = match open(&self.locked) {
+            Ok(v) => (v, false),
             Err(VaultError::Tampered(kind)) => {
-                let Some(prev) = self.locked_fallback.take() else {
+                let Some(prev) = self.locked_fallback.as_ref() else {
                     return Err(VaultError::Tampered(kind).into());
                 };
-                let v = match open(&prev) {
-                    Ok(v) => v,
-                    Err(_) => {
-                        self.locked_fallback = Some(prev);
-                        return Err(VaultError::Tampered(kind).into());
-                    }
+                let Ok(v) = open(prev) else {
+                    return Err(VaultError::Tampered(kind).into());
                 };
                 tracing::warn!(
                     ?kind,
                     "on-disk vault is tampered; opened the last verified version"
                 );
-                self.locked = prev;
-                self.rewrite_on_unlock = true;
-                self.emit(SyncEvent::CorruptOnDisk);
-                v
+                (v, true)
             }
             // I-15: the password may be right for the copy this handle last verified while the
             // file on disk changed since (a header edit, or a password change elsewhere). Say
             // so, without opening, adopting or marking anything: the session stays locked as
             // after a wrong password. Password path only (a KEK failure has its own handling).
+            // L-47 rule 2: unless the file's slots say nobody changed the password or key;
+            // then it is tampering and the verified copy is opened, as for `Tampered`.
             Err(VaultError::WrongPassword)
-                if password_path
-                    && self
-                        .locked_fallback
-                        .as_ref()
-                        .is_some_and(|prev| open(prev).is_ok()) =>
+                if let Some(prev) = self.locked_fallback.as_ref().filter(|_| password_path) =>
             {
-                tracing::warn!(path = %self.file.display(), "the password opens the last verified copy, not the changed file");
-                return Err(SyncError::FileChangedSinceVerified(self.file.clone()));
+                match open(prev) {
+                    Ok(v) if reconcile::slots_tampered(prev.header(), self.locked.header()) => {
+                        tracing::warn!(
+                            "the password opens the last verified copy but not the file, whose password slots were altered; opened the verified copy"
+                        );
+                        (v, true)
+                    }
+                    Ok(_) => {
+                        tracing::warn!(path = %self.file.display(), "the password opens the last verified copy, not the changed file");
+                        return Err(SyncError::FileChangedSinceVerified(self.file.clone()));
+                    }
+                    Err(_) => return Err(VaultError::WrongPassword.into()),
+                }
             }
             Err(e) => return Err(e.into()),
         };
+        // The caller's check of exactly what opened, before anything is merged, written,
+        // cleaned up or announced (04 §2 "Authenticated policy entry"). Dropping `vault`
+        // zeroises it.
+        if !check(&vault) {
+            tracing::warn!("unlock refused by the caller's check of the opened vault");
+            return Err(SyncError::UnlockRefused);
+        }
+        if verified && let Some(prev) = self.locked_fallback.take() {
+            self.locked = prev;
+            self.rewrite_on_unlock = true;
+            self.emit(SyncEvent::CorruptOnDisk);
+        }
         self.locked_fallback = None;
         // L-02: a never-stamped header opened without the password must not be stamped (and
         // so bound) by an autosave; the password path verifies it (and its save stamps it).
@@ -557,6 +621,17 @@ impl SyncedVault {
         Ok(())
     }
 
+    /// While unlocked after a key mismatch, the file turned out tampered rather than re-keyed:
+    /// the in-memory vault wins (03 §3 step 3, §9): `locked` goes back to the last verified
+    /// copy, [`SyncEvent::CorruptOnDisk`], dirty, rewritten on the next save.
+    fn keep_ours_over_tampered(&mut self) {
+        self.key_mismatch = false;
+        if let Some(prev) = self.locked_fallback.take() {
+            self.locked = prev;
+        }
+        self.mark_corrupt();
+    }
+
     fn install(&mut self, mut vault: UnlockedVault) {
         vault.set_device_id(self.device_id);
         self.unlocked = Some(vault);
@@ -565,6 +640,7 @@ impl SyncedVault {
         self.dirty_from_corrupt = false;
         self.key_mismatch = false;
         self.orphan_pass = None;
+        self.first_damaged = None;
         self.reset_truncation_note();
     }
 
@@ -687,8 +763,12 @@ impl SyncedVault {
         if let Some(path) = covering {
             return Ok(path);
         }
-        let (path, durable) =
-            self.snapshot_unconfirmed(&vault.serialize(), SystemTime::now(), BackupKind::Unsaved)?;
+        let (path, durable) = self.snapshot_unconfirmed(
+            &vault.serialize(),
+            SystemTime::now(),
+            BackupKind::Unsaved,
+            true,
+        )?;
         self.report_undurable(&path, durable);
         Ok(path)
     }
@@ -818,6 +898,9 @@ impl SyncedVault {
                     .ok_or_else(|| SyncError::PrimaryChangedDuringSave(self.file.clone()))?,
             )
         };
+        if self.dirty_from_corrupt && !self.primary_missing {
+            self.keep_damaged_primary();
+        }
         run_before_primary_write();
         let durable = self.write(&bytes, mode)?;
         // The file on disk is now ours either way.
@@ -832,6 +915,54 @@ impl SyncedVault {
         self.orphan_cleanup(false);
         self.prune_stale_tmp(SystemTime::now() + self.prune_clock_offset);
         Ok(())
+    }
+
+    /// Before the in-memory vault rewrites a primary classed as corrupt or tampered: keep
+    /// that file byte for byte in the local backups folder as a damaged copy
+    /// ([`backup::keep_damaged`]: not listed, at most five: the first one kept since unlock
+    /// and the newest others, an identical one not kept twice), in case it was another Mac's newer state with a damaged byte. Only the
+    /// file this save will replace (its hash is the one the pre-write read recorded), and
+    /// only if it does not open with our key. A copy that cannot be kept is reported as
+    /// [`SyncEvent::Error`] and the rewrite goes ahead (availability first); with no backups
+    /// folder set, nothing is kept (logged).
+    fn keep_damaged_primary(&mut self) {
+        let Some(dir) = self.backups_vault_dir() else {
+            tracing::warn!("no backups folder: the damaged vault file is rewritten without a copy");
+            return;
+        };
+        let read = match self.read_parsed(&self.file) {
+            Ok(Some(read)) => read,
+            Ok(None) => return,
+            Err(e) => return self.damaged_copy_failed(&e),
+        };
+        let seen = self.primary_seen.and_then(|id| id.hash());
+        if seen != read.id.hash() {
+            // Not the file this save replaces: its rename refuses and the save reads again.
+            return;
+        }
+        let authentic = read.parsed.as_ref().is_ok_and(|v| {
+            v.vault_id() == self.locked.vault_id() && self.open_with_current_key(v).is_ok()
+        });
+        if authentic {
+            return;
+        }
+        let name = package::vault_name(&self.path);
+        let protect = self.first_damaged.as_deref();
+        match backup::keep_damaged(&dir, &name, &read.bytes, SystemTime::now(), protect) {
+            Ok(Some(path)) => {
+                tracing::info!(path = %path.display(), "kept the damaged vault file");
+                self.first_damaged.get_or_insert(path);
+            }
+            Ok(None) => tracing::debug!("the damaged vault file is already kept"),
+            Err(e) => self.damaged_copy_failed(&e),
+        }
+    }
+
+    fn damaged_copy_failed(&self, e: &SyncError) {
+        tracing::error!(error = %e, "could not keep a copy of the damaged vault file before rewriting it");
+        self.emit(SyncEvent::Error(format!(
+            "the damaged vault file was rewritten without keeping a copy of it: {e}"
+        )));
     }
 
     /// Orphan cleanup ([`SyncedVault::prune_orphan_attachments`]), skipped unless `force`, the
@@ -884,7 +1015,8 @@ impl SyncedVault {
         (c.header_reads, c.authentications)
     }
 
-    /// Tests only: plaintext freshness reads of snapshots about to be pruned (L-30) so far.
+    /// Tests only: reads of snapshots for a deletion decision so far: plaintext freshness
+    /// (L-30) and record lists of a loser and its holders (L-49).
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn backup_freshness_reads_for_tests(&self) -> usize {
@@ -896,6 +1028,12 @@ impl SyncedVault {
 
     /// The validation every backup listing applies (L-04).
     fn expect<'a>(&'a self, authenticate: Option<backup::Authenticate<'a>>) -> backup::Expect<'a> {
+        if let Some(vault) = &self.unlocked {
+            self.backup_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .for_key(vault.local_state_tag());
+        }
         backup::Expect {
             vault_id: self.locked.vault_id(),
             checks: &self.backup_checks,
@@ -949,12 +1087,12 @@ impl SyncedVault {
             return;
         };
         let now = SystemTime::now();
-        // Only validated, past snapshots of our own count (L-04).
-        let newest = backup::newest_snapshot(&dir, &self.expect(None), now);
+        // Only past snapshots that authenticate under our key count (L-04, L-50).
+        let newest = self.with_authentication(|expect| backup::newest_snapshot(&dir, expect, now));
         if !backup::should_snapshot(newest, now) {
             return;
         }
-        if let Err(e) = self.snapshot(bytes, now, BackupKind::Snapshot) {
+        if let Err(e) = self.snapshot(bytes, now, BackupKind::Snapshot, true) {
             tracing::warn!(error = %e, "backup after save failed");
             self.emit(SyncEvent::BackupFailed {
                 unsafe_dir: matches!(e, SyncError::UnsafePackageDir(_)),
@@ -966,35 +1104,25 @@ impl SyncedVault {
     /// Write a snapshot, announce it, then run retention (whose failures are only logged).
     /// A directory fsync failure after the write is an error here (see
     /// [`SyncedVault::snapshot_unconfirmed`]).
+    ///
+    /// `own`: `bytes` are this session's own vault (just written by it, serialised from memory,
+    /// or a file that authenticated under its key): only then does the file count as
+    /// validated without a header check (L-27; security review 2026-12-04 I-32).
     fn snapshot(
         &self,
         bytes: &[u8],
         now: SystemTime,
         kind: BackupKind,
+        own: bool,
     ) -> Result<PathBuf, SyncError> {
-        let (path, durable) = self.snapshot_unconfirmed(bytes, now, kind)?;
+        let (path, durable) = self.snapshot_unconfirmed(bytes, now, kind, own)?;
         durable?;
         Ok(path)
     }
 
-    /// [`SyncedVault::snapshot`], reporting the directory fsync separately: an inner `Err`
-    /// means the snapshot file exists (and was announced) but is not confirmed durable.
-    fn snapshot_unconfirmed(
-        &self,
-        bytes: &[u8],
-        now: SystemTime,
-        kind: BackupKind,
-    ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
-        let dir = self.backups_vault_dir().ok_or(SyncError::NoBackupsDir)?;
-        let name = package::vault_name(&self.path);
-        let (path, durable) = backup::write_snapshot(&dir, &name, bytes, now, kind)?;
-        // L-27: our own file counts as validated (and for the hourly rule), whatever its header.
-        self.backup_checks
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .wrote(&path, now, kind);
-        self.emit(SyncEvent::BackupTaken(path.clone()));
-        // Retention deletes only on fully authenticated holders (L-04): needs the key.
+    /// Run `f` with this session's backup expectations, authenticating under the session's
+    /// vault key while unlocked (`None` while locked).
+    fn with_authentication<R>(&self, f: impl FnOnce(&backup::Expect<'_>) -> R) -> R {
         let key = self.unlocked.as_ref().map(UnlockedVault::export_vault_key);
         let (vault_id, device) = (self.locked.vault_id(), self.device_id);
         let authenticate = |bytes: &[u8]| {
@@ -1004,10 +1132,36 @@ impl SyncedVault {
                 .then(|| Freshness::of(&l))
         };
         let auth: Option<backup::Authenticate<'_>> = key.is_some().then_some(&authenticate);
-        let expect = self.expect(auth);
-        if let Err(e) =
-            backup::apply_retention(&dir, &expect, now, self.retention_multiplier, &path)
-        {
+        f(&self.expect(auth))
+    }
+
+    /// [`SyncedVault::snapshot`], reporting the directory fsync separately: an inner `Err`
+    /// means the snapshot file exists (and was announced) but is not confirmed durable.
+    fn snapshot_unconfirmed(
+        &self,
+        bytes: &[u8],
+        now: SystemTime,
+        kind: BackupKind,
+        own: bool,
+    ) -> Result<(PathBuf, Result<(), SyncError>), SyncError> {
+        let dir = self.backups_vault_dir().ok_or(SyncError::NoBackupsDir)?;
+        let name = package::vault_name(&self.path);
+        let (path, durable) = backup::write_snapshot(&dir, &name, bytes, now, kind)?;
+        // L-27: our own file counts as validated (and for the hourly rule), whatever its
+        // header; anything else is judged by its header like any listed file (I-32).
+        if own {
+            self.backup_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .wrote(&path, now, kind);
+        }
+        self.emit(SyncEvent::BackupTaken(path.clone()));
+        // Retention deletes only snapshots that authenticate under our key, on holders that
+        // do (L-04, L-50): needs the key.
+        let retained = self.with_authentication(|expect| {
+            backup::apply_retention(&dir, expect, now, self.retention_multiplier, &path)
+        });
+        if let Err(e) = retained {
             tracing::warn!(error = %e, "backup retention failed");
         }
         self.note_backups_truncated();
@@ -1277,15 +1431,49 @@ impl SyncedVault {
     }
 
     /// Snapshot `vault.bin` as it is on disk now, regardless of policy or the enabled
-    /// setting ("Back up now"). Works while locked. Unsaved edits are not included; the
-    /// bytes must parse as a vault so every snapshot stays independently openable.
-    /// [`SyncError::NoBackupsDir`] when no backups folder is set.
+    /// setting ("Back up now"). Unsaved edits are not included. [`SyncError::NoBackupsDir`]
+    /// when no backups folder is set.
+    ///
+    /// Only this session's own state is snapshotted (security review 2026-12-04 I-32): while
+    /// unlocked, a file that opens with the session's key; if it does not, the file is first
+    /// brought to the session's state with a save, which writes the synced `vault.bin` (a
+    /// corrupt file is rewritten from memory, after its damaged copy is kept), and a save that
+    /// is refused returns its error
+    /// ([`SyncError::KeyMismatch`], [`SyncError::SaveBlocked`]). While locked, only the very
+    /// file this session last verified (same bytes, nothing unverified read since);
+    /// otherwise [`SyncError::Locked`] (unlock first). Another vault's file at `vault.bin`:
+    /// [`SaveBlocked::ForeignVault`].
     pub fn backup_now(&mut self) -> Result<PathBuf, SyncError> {
-        let read = self
-            .read_parsed(&self.file)?
-            .ok_or_else(|| not_found(&self.file))?;
-        read.parsed?;
-        self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot)
+        for attempt in 0..2 {
+            let read = self
+                .read_parsed(&self.file)?
+                .ok_or_else(|| not_found(&self.file))?;
+            let locked = read.parsed?;
+            if locked.vault_id() != self.locked.vault_id() {
+                return Err(SyncError::SaveBlocked(SaveBlocked::ForeignVault));
+            }
+            let ours = if self.unlocked.is_some() {
+                self.open_with_current_key(&locked).is_ok()
+            } else {
+                self.locked_verified
+                    && self.locked_fallback.is_none()
+                    && read.id.hash() == self.last_written.map(|lw| lw.hash)
+            };
+            if ours {
+                return self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot, true);
+            }
+            if self.unlocked.is_none() {
+                return Err(SyncError::Locked);
+            }
+            if attempt == 0 {
+                tracing::info!("vault file is not this session's state; saving before the backup");
+                if self.reconcile_primary()? {
+                    self.dirty = true;
+                }
+                self.save()?;
+            }
+        }
+        Err(SyncError::PrimaryChangedDuringSave(self.file.clone()))
     }
 
     /// Restore the backup at `backup` (03 §4 "Restore"): a `.vault.bin` file directly in this
@@ -1307,7 +1495,8 @@ impl SyncedVault {
     /// password does not give, core refusals ([`SyncError::RestoreStampExhausted`]).
     ///
     /// **Replaced** ([`RestoreOutcome::Replaced`]): only when the session is locked and the
-    /// file does not open at all (tampered, no verified copy). The backup's exact bytes then
+    /// file does not open at all (tampered, no verified copy), or with
+    /// [`RestoreMode::ReplaceUnopenable`] ([`restore_from_with`](SyncedVault::restore_from_with)). The backup's exact bytes then
     /// replace the primary, which is kept as an Unsaved backup first. The choice is made again
     /// from the bytes read under the lock.
     ///
@@ -1316,10 +1505,33 @@ impl SyncedVault {
     /// restore. A restore that began locked and is refused after unlocking locks the session
     /// again, writing nothing (only state that exists solely in memory is kept, as `lock`
     /// keeps it). A newer-format primary is refused with [`SaveBlocked::NewerVersion`].
+    ///
+    /// Same as [`restore_from_with`](SyncedVault::restore_from_with) with
+    /// [`RestoreMode::KeepUnopenable`].
     pub fn restore_from(
         &mut self,
         backup: &Path,
         password: &SecretString,
+    ) -> Result<RestoreOutcome, SyncError> {
+        self.restore_from_with(backup, password, RestoreMode::KeepUnopenable)
+    }
+
+    /// [`restore_from`](SyncedVault::restore_from), with the caller's choice for a file of
+    /// this vault that does not open (security review 2026-12-04 L-47; the app offers it on
+    /// the unlock screen behind a danger confirm). With [`RestoreMode::ReplaceUnopenable`],
+    /// when the file on disk opens with neither `password` nor a key this session holds
+    /// (unlocked after a key mismatch, locked, or a fresh process that never unlocked), it is
+    /// kept byte for byte as an Unsaved backup and then replaced, bound to the file read
+    /// under the package lock, by the backup's bytes: [`RestoreOutcome::Replaced`]; an
+    /// unlocked session's in-memory vault is kept as an Unsaved backup first, as `lock` does.
+    /// A file that opens with `password` (after a key mismatch it is re-verified as
+    /// [`unlock`](SyncedVault::unlock) does) or with the session's key is restamped into as
+    /// usual. The backup itself is checked the same way in both modes.
+    pub fn restore_from_with(
+        &mut self,
+        backup: &Path,
+        password: &SecretString,
+        mode: RestoreMode,
     ) -> Result<RestoreOutcome, SyncError> {
         // Only entries of this vault's local backups folder.
         self.backup_home(backup)?;
@@ -1346,6 +1558,7 @@ impl SyncedVault {
                 vault,
             },
             password,
+            mode,
         )
     }
 
@@ -1870,7 +2083,7 @@ mod tests {
         let (_dir, mut v) = unstamped_package();
         let events = v.subscribe();
         let pw = fixture_pw();
-        v.open_with(false, |l| l.unlock(&pw)).unwrap();
+        v.open_with(false, |l| l.unlock(&pw), |_| true).unwrap();
         let blocked = SaveBlocked::PasswordUnlockRequired;
         assert!(
             events
@@ -1907,7 +2120,7 @@ mod tests {
     fn password_verify_while_unlocked_lifts_the_block() {
         let (_dir, mut v) = unstamped_package();
         let pw = fixture_pw();
-        v.open_with(false, |l| l.unlock(&pw)).unwrap();
+        v.open_with(false, |l| l.unlock(&pw), |_| true).unwrap();
         add_item(&mut v);
         assert!(v.save().is_err());
         v.unlock(&pw).unwrap();

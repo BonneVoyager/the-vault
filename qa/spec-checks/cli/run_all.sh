@@ -565,7 +565,7 @@ cmp_deps() { # name edge flags "spec list"
   extra=$(comm -13 <(echo "$want" | tr ' ' '\n' | sed '/^$/d') <(echo "$got" | tr ' ' '\n' | sed '/^$/d') | tr '\n' ' ')
   if [ -z "$miss$extra" ]; then ok "$1 $2 dependencies match the spec list"; else bad "$1 $2 dependencies vs spec" "in code, not in spec: ${extra:-none}" "in spec, not in code: ${miss:-none}"; fi
 }
-cmp_deps vault-core normal "" "argon2 chacha20poly1305 hkdf sha2 rand zeroize secrecy ciborium serde uuid totp-rs unicode-normalization thiserror csv zip serde_json zxcvbn"
+cmp_deps vault-core normal "" "argon2 chacha20poly1305 hkdf hmac sha2 rand zeroize secrecy ciborium serde uuid totp-rs unicode-normalization thiserror csv zip serde_json zxcvbn"
 cmp_deps vault-sync normal "" "vault-core notify notify-debouncer-full rustix blake3 crossbeam-channel rand unicode-normalization zeroize thiserror tracing"
 (cd "$ROOT" && cargo tree -q --offline -p vault-sync -e dev --depth 1 --prefix none 2>/dev/null) | grep -q '^tempfile' && ok "vault-sync: tempfile is a dev dependency" || bad "vault-sync tempfile dev-only" "not found in dev edges"
 # 04 line 5 as corrected 2026-11-27 (bug hunt L2)

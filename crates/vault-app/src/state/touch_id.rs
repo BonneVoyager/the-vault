@@ -28,10 +28,11 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use vault_core::{SecretString, SecretVec, SlotKind, Uuid, VaultError};
 use vault_macos::MacError;
-use vault_sync::{SyncError, SyncedVault};
+use vault_sync::{SyncError, SyncEvent, SyncedVault};
 
 use super::local::{self, Claim, LocalSession, LocalTag, claim};
 use super::security::Failure;
+use super::touch_seal::{self, Hex32};
 use super::{AppState, Busy, Navigation, Outcome, Toast};
 use crate::biometric::Biometrics;
 
@@ -61,11 +62,61 @@ pub struct TouchIdPolicy {
     pub slot_id: Uuid,
     /// Unix seconds.
     pub enrolled_at: u64,
-    /// Unix seconds of the last successful master-password unlock.
+    /// Unix seconds of the last successful master-password unlock. Sealed.
     pub last_password_unlock_at: u64,
+    /// Failed Touch ID attempts since the seal: counted without a key, outside the MAC.
     pub failed_touch_attempts: u32,
     /// Fingerprints changed or the slot is gone: removed after the next password unlock.
     pub stale: bool,
+    /// The sealed fields of 04 §2 ("Authenticated policy entry", `touch_seal.rs`). Each
+    /// one that does not parse reads as absent (an unsealed entry: password required).
+    /// Failed attempts at the seal (0); the policy counts this plus the running count.
+    #[serde(deserialize_with = "super::lenient")]
+    pub sealed_failed_attempts: u32,
+    /// Boot time (Unix seconds) the seal was written under; `None`: sysctl failed.
+    #[serde(
+        deserialize_with = "super::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub boot_time: Option<u64>,
+    /// Always false when sealed (a password unlock clears the requirement).
+    #[serde(deserialize_with = "super::lenient")]
+    pub password_changed: bool,
+    /// The header's `password` slot ids at the seal, sorted.
+    #[serde(
+        deserialize_with = "super::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub password_slots: Option<Vec<Uuid>>,
+    /// SHA-256 of the header's KDF salt at the seal.
+    #[serde(
+        deserialize_with = "super::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub salt_sha256: Option<Hex32>,
+    /// `local_state_mac` over [`touch_seal::encode`] of the sealed fields.
+    #[serde(
+        deserialize_with = "super::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mac: Option<Hex32>,
+}
+
+impl TouchIdPolicy {
+    /// Carries everything the post-unlock check needs: an entry without it (an older
+    /// build's, or edited) is not offered before the next password unlock seals it.
+    fn sealed(&self) -> bool {
+        self.mac.is_some()
+            && self.password_slots.is_some()
+            && self.salt_sha256.is_some()
+            && !self.password_changed
+    }
+
+    /// The count behind the 5-failures rule: the sealed baseline plus the running count.
+    fn failures(&self) -> u32 {
+        self.sealed_failed_attempts
+            .saturating_add(self.failed_touch_attempts)
+    }
 }
 
 /// Why Touch ID is not offered.
@@ -128,6 +179,12 @@ pub struct TouchUi {
     /// twin is `Settings::password_changed`; this one covers a session that may not write
     /// it (another file's entries, L-39). Cleared by a password unlock and a vault switch.
     pub password_required: bool,
+    /// A password change on this Mac whose save was deferred (Unix seconds of the proof):
+    /// the entry is sealed for the new header once a save has written it (04 §2).
+    pub seal_pending: Option<u64>,
+    /// An automatic prompt came due while the lock's save ran (L-55): it runs when the
+    /// save is done, if the policy allows then.
+    pub auto_after_lock: bool,
 }
 
 /// The Touch ID sheet's reason line for the vault whose package stem is `name`: a file
@@ -207,10 +264,12 @@ impl TouchCheck {
         Some(claim(p.tag, session?, self.prev, true))
     }
 
-    /// Whether the unlocked vault (`session`) may remove this vault id's Keychain item:
-    /// no Touch ID entry is stored, or it is not another file's.
+    /// Whether the unlocked vault (`session`) may remove this vault id's Keychain item: a
+    /// Touch ID entry is stored and it is this vault's (its tag, an in-session re-claim, or
+    /// an untagged entry this unlock adopts). With no entry the item, if any, is not this
+    /// session's to remove (security review 2026-12-04 I-31).
     pub(super) fn may_unenroll(&self, session: Option<LocalSession>) -> bool {
-        self.policy.is_none() || self.claim(session).is_some_and(|c| c != Claim::Foreign)
+        self.claim(session).is_some_and(Claim::owns)
     }
 }
 
@@ -246,7 +305,7 @@ impl AppState {
     }
 
     /// The policy if it belongs to the vault this session unlocked.
-    fn owned_policy(&self) -> Option<&TouchIdPolicy> {
+    pub(super) fn owned_policy(&self) -> Option<&TouchIdPolicy> {
         local::owned(&self.settings.touch_id, self.vault_id?, self.local_tag())
     }
 
@@ -278,7 +337,8 @@ impl AppState {
             return Err(TouchDenied::Stale);
         }
         // The unlock card's status line already asks for the new password.
-        if self.password_unlock_required() {
+        // An unsealed entry (an older build's): one silent password unlock seals it (04 §2).
+        if self.password_unlock_required() || !policy.sealed() {
             return Err(TouchDenied::NotEnrolled);
         }
         if !self.touch.enrolled {
@@ -298,7 +358,7 @@ impl AppState {
         if age > PASSWORD_MAX_AGE.as_secs() {
             return Err(TouchDenied::Expired);
         }
-        if policy.failed_touch_attempts >= MAX_TOUCH_FAILURES {
+        if policy.failures() >= MAX_TOUCH_FAILURES {
             return Err(TouchDenied::TooManyFailures);
         }
         Ok(())
@@ -403,12 +463,8 @@ impl AppState {
         }
         self.touch.suspect = false;
         self.touch.biometry_changed = false;
-        let now = unix(SystemTime::now());
-        if let Some(p) = self.owned_policy_mut() {
-            p.last_password_unlock_at = now;
-            p.failed_touch_attempts = 0;
-            self.save_policy();
-        }
+        // Sealed under the key still in memory (04 §2): callers run this before any lock.
+        self.password_proven();
     }
 
     /// The stale enrollment was removed on the unlock thread.
@@ -489,6 +545,11 @@ impl AppState {
             TouchAuto::OnAppear => true,
             TouchAuto::OnActivation => activated,
         };
+        // The lock's save holds the vault: kept for when it is back, not consumed.
+        if go && self.busy == Some(Busy::Locking) {
+            self.touch.auto_after_lock = true;
+            return;
+        }
         if go && self.unlock_blocked.is_none() {
             self.touch.auto = TouchAuto::Off;
             self.touch_unlock(cx);
@@ -514,17 +575,44 @@ impl AppState {
         super::local_backups::unclaimed(&mut vault);
         let bio = self.biometrics.clone();
         let reason = touch_reason(&self.vault_name());
+        // The entry the policy above just passed: what the post-unlock check verifies.
+        let entry = self.settings.touch_id.get(&vault_id).cloned();
         self.run_bg_timed(
             Busy::TouchUnlocking,
             cx,
             move || {
-                let result = bio
-                    .unlock(vault_id, &reason)
-                    .map(|(slot, kek)| vault.unlock_with_kek(slot, &kek));
-                (vault, result)
+                let mut refused = None;
+                let result = bio.unlock(vault_id, &reason).map(|(slot, kek)| {
+                    // 04 §2: judged on exactly the vault this unlock opened, before
+                    // vault-sync merges a conflicted copy, cleans up, writes or announces
+                    // anything; refused, the session stays locked.
+                    let check = |v: &vault_core::UnlockedVault| match touch_seal::judge(
+                        entry.as_ref(),
+                        v,
+                    ) {
+                        Ok(()) => true,
+                        Err(owner) => {
+                            refused = Some(owner);
+                            false
+                        }
+                    };
+                    match vault.unlock_with_kek_checked(slot, &kek, check) {
+                        Err(SyncError::UnlockRefused) if refused.is_some() => Ok(()),
+                        other => other,
+                    }
+                });
+                (vault, result, refused)
             },
-            |(_, result)| matches!(result, Ok(Ok(()))),
-            move |this, (mut vault, result), outcome, cx| {
+            |(_, result, refused)| refused.is_none() && matches!(result, Ok(Ok(()))),
+            move |this, (mut vault, result, refused), outcome, cx| {
+                if let Some(owner) = refused {
+                    // Never unlocked: nothing of it was merged, written or shown.
+                    if outcome != Outcome::Closed {
+                        this.vault = Some(vault);
+                    }
+                    this.touch_refused(vault_id, owner);
+                    return;
+                }
                 if outcome == Outcome::Closed {
                     this.report_lock(None, &super::lock_vault(&mut vault));
                     return;
@@ -536,8 +624,30 @@ impl AppState {
                     (Outcome::Fresh, true) => {
                         this.vault = Some(vault);
                         this.claim_local(session, false);
+                        // The unlock may have merged a conflicted copy that carries a
+                        // password change (the check passed on the primary's header): its
+                        // event is handled before anything is shown.
+                        let queued = this.drain_sync_events();
+                        if queued.contains(&SyncEvent::PasswordChangedElsewhere) {
+                            // Every event in order, as on the locked screen (the screen
+                            // never left it); this one records the requirement.
+                            for event in queued {
+                                this.handle_sync_event(event, cx);
+                            }
+                            // A merge's "updated" toast means nothing here.
+                            if !this.danger_toast_showing() {
+                                this.toast = None;
+                            }
+                            // Through the normal lock: a vault the merge left dirty (its
+                            // write-back failed) is saved or kept like any other.
+                            this.lock(cx);
+                            return;
+                        }
                         this.unlocked_cx(cx);
                         this.end_unlock_toasts();
+                        for event in queued {
+                            this.handle_sync_event(event, cx);
+                        }
                     }
                     (_, true) => {
                         this.vault = Some(vault);
@@ -636,13 +746,16 @@ impl AppState {
                 // again when that vault reopens.
                 if let Ok(slot_id) = &result {
                     let now = unix(SystemTime::now());
-                    let policy = TouchIdPolicy {
+                    let mut policy = TouchIdPolicy {
                         slot_id: *slot_id,
                         enrolled_at: now,
                         last_password_unlock_at: unix(password_at),
-                        failed_touch_attempts: 0,
-                        stale: false,
+                        ..TouchIdPolicy::default()
                     };
+                    // Sealed as of this session's password unlock (04 §2).
+                    if let Some(seal) = this.seal_of(&vault, unix(password_at)) {
+                        seal.apply(&mut policy);
+                    }
                     if local::put(&mut this.settings.touch_id, vault_id, owner, policy) {
                         this.save_policy();
                     }

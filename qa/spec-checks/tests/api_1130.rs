@@ -484,64 +484,100 @@ fn fx_clone(f: &Fx) -> Fx {
     }
 }
 
-/// 02 `replace_attachment_refs_and_rotate`: "the swap and the rotation (with the password change
-/// when `new` is given) as ONE all-or-nothing step; empty `swaps` allowed". A refused swap does not
-/// rotate; a wrong password does not swap; success does both; `new` changes the password.
+/// A complete swap set: exactly the pairs of `attachment_refs()`, each once, each to a fresh ref.
+fn complete_swaps(v: &UnlockedVault) -> Vec<(Uuid, Uuid, AttachmentRef)> {
+    v.attachment_refs()
+        .map(|(item, r)| (item, r.id, attachment::new_ref("x", 3, 1_100).unwrap()))
+        .collect()
+}
+
+/// 02 `replace_attachment_refs_and_rotate` (security review 2026-12-04 I-35): "the swap and the
+/// rotation (with the password change when `new` is given) as ONE all-or-nothing step"; the swap set
+/// must name exactly the pairs of `attachment_refs()`, each once (empty only when the vault holds no
+/// reference), else `ResealRefused(Missing | Unknown | Duplicate)` and nothing changes. A complete
+/// set rotates atomically; a partial, an unknown and a duplicate entry are each refused and leave
+/// key, header and items unchanged; a wrong password does not swap; `new` changes the password.
 #[test]
 fn ap05_replace_and_rotate_atomic() {
     let f0 = fx();
     let mut bad = vec![];
     let tag0 = f0.v.local_state_tag();
     let e0 = f0.v.key_epoch();
-    // refused swap with the right password
-    {
+    let refs: Vec<(Uuid, Uuid)> = f0.v.attachment_refs().map(|(i, r)| (i, r.id)).collect();
+    if refs.len() < 3 {
+        bad.push(format!("fixture should hold several references: {refs:?}"));
+    }
+    let nr = || attachment::new_ref("x", 3, 1_100).unwrap();
+    // each malformed set is refused with its own variant and changes nothing
+    let full = complete_swaps(&f0.v);
+    let mut partial = full.clone();
+    let dropped = partial.remove(0);
+    let mut unknown = full.clone();
+    unknown.push((f0.a, Uuid::new_v4(), nr()));
+    let mut unknown_item = full.clone();
+    unknown_item.push((Uuid::new_v4(), full[0].1, nr()));
+    let mut duplicate = full.clone();
+    duplicate.push((full[0].0, full[0].1, nr()));
+    for (label, set, want) in [
+        ("partial", partial, "Missing"),
+        ("one of several swapped", vec![full[0].clone()], "Missing"),
+        ("unknown attachment", unknown, "Unknown"),
+        ("unknown item", unknown_item, "Unknown"),
+        ("duplicate", duplicate, "Duplicate"),
+        ("empty with references", vec![], "Missing"),
+    ] {
         let mut f = fx_clone(&f0);
         let before = snap_vault(&f.v);
-        let r = f.v.replace_attachment_refs_and_rotate(
-            &[(
-                f.a,
-                Uuid::new_v4(),
-                attachment::new_ref("x", 3, 1_100).unwrap(),
-            )],
-            &pw(FPW),
-            None,
-            None,
-            9_000,
-        );
-        if r.is_ok()
-            || f.v.local_state_tag() != tag0
+        let h0 = header_of(&f.v);
+        let tag = f.v.local_state_tag();
+        let r =
+            f.v.replace_attachment_refs_and_rotate(&set, &pw(FPW), None, None, 9_000);
+        let kind = match &r {
+            Err(VaultError::ResealRefused(x)) => format!("{x:?}"),
+            other => format!("{other:?}"),
+        };
+        if !kind.starts_with(want) {
+            bad.push(format!("{label}: {kind}, want ResealRefused({want})"));
+        }
+        if f.v.local_state_tag() != tag
             || f.v.key_epoch() != e0
             || snap_vault(&f.v) != before
+            || header_of(&f.v) != h0
         {
-            bad.push(format!(
-                "refused swap: ok {} tag kept {} epoch {}",
-                r.is_ok(),
-                f.v.local_state_tag() == tag0,
-                f.v.key_epoch()
-            ));
+            bad.push(format!("{label}: key, header or items changed"));
         }
     }
-    // valid swap, wrong password
+    if let Err(VaultError::ResealRefused(ResealRefusal::Missing { item, attachment })) = {
+        let mut f = fx_clone(&f0);
+        let set: Vec<_> = complete_swaps(&f.v).into_iter().skip(1).collect();
+        f.v.replace_attachment_refs_and_rotate(&set, &pw(FPW), None, None, 9_000)
+    } {
+        if (item, attachment) != (full[0].0, full[0].1) {
+            bad.push(format!(
+                "Missing names {item}/{attachment}, want the dropped pair"
+            ));
+        }
+    } else {
+        bad.push("dropping the first pair is not Missing".into());
+    }
+    let _ = dropped;
+    // complete set, wrong password
     {
         let mut f = fx_clone(&f0);
         let before = snap_vault(&f.v);
-        let r = f.v.replace_attachment_refs_and_rotate(
-            &[(f.a, f.r1.id, attachment::new_ref("x", 3, 1_100).unwrap())],
-            &pw("wrong"),
-            None,
-            None,
-            9_000,
-        );
+        let set = complete_swaps(&f.v);
+        let r =
+            f.v.replace_attachment_refs_and_rotate(&set, &pw("wrong"), None, None, 9_000);
         if r.is_ok() || snap_vault(&f.v) != before || f.v.local_state_tag() != tag0 {
             bad.push("wrong password: something changed".into());
         }
     }
-    // valid swap, password change
+    // complete set, password change
     {
         let mut f = fx_clone(&f0);
-        let n = attachment::new_ref("x", 3, 1_100).unwrap();
+        let set = complete_swaps(&f.v);
         let r = f.v.replace_attachment_refs_and_rotate(
-            &[(f.a, f.r1.id, n.clone())],
+            &set,
             &pw(FPW),
             Some(&pw("after")),
             Some(KdfParams::for_tests()),
@@ -550,15 +586,21 @@ fn ap05_replace_and_rotate_atomic() {
         match r {
             Ok(()) => {
                 let out = f.v.serialize();
-                let has =
-                    f.v.get(f.a)
-                        .unwrap()
-                        .attachments
-                        .iter()
-                        .any(|r| r.id == n.id);
-                if !has || f.v.local_state_tag() == tag0 || f.v.key_epoch() != e0 + 1 {
+                let all_new = set.iter().all(|(item, _, n)| {
+                    f.v.items_including_deleted()
+                        .find(|i| i.id == *item)
+                        .is_some_and(|i| i.attachments.iter().any(|r| r.id == n.id))
+                });
+                let old_left =
+                    f.v.attachment_refs()
+                        .any(|(_, r)| refs.iter().any(|(_, o)| *o == r.id));
+                if !all_new
+                    || old_left
+                    || f.v.local_state_tag() == tag0
+                    || f.v.key_epoch() != e0 + 1
+                {
                     bad.push(format!(
-                        "success: swapped {has}, rotated {}, epoch {}",
+                        "success: old refs left {old_left}, rotated {}, epoch {}",
                         f.v.local_state_tag() != tag0,
                         f.v.key_epoch()
                     ));
@@ -567,7 +609,18 @@ fn ap05_replace_and_rotate_atomic() {
                     bad.push("password not changed in the same step".into());
                 }
             }
-            Err(e) => bad.push(format!("valid swap + rotate: {e:?}")),
+            Err(e) => bad.push(format!("complete swap + rotate: {e:?}")),
+        }
+    }
+    // a vault with no reference: the empty set is allowed
+    {
+        let mut v = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), Uuid::new_v4());
+        v.insert(Item::new("no refs", Uuid::new_v4(), 1_000), 1_000);
+        let e = v.key_epoch();
+        if let Err(x) = v.replace_attachment_refs_and_rotate(&[], &pw(FPW), None, None, 9_000) {
+            bad.push(format!("empty swap on a vault with no references: {x:?}"));
+        } else if v.key_epoch() != e + 1 {
+            bad.push("empty swap did not rotate".into());
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

@@ -82,12 +82,15 @@ fn edit_header(bytes: &[u8], how: &str) -> Vec<u8> {
     out
 }
 
-/// After a verified unlock and lock, each header edit: the right password gets
-/// `FileChangedSinceVerified`, a wrong one `WrongPassword`; nothing changes; a fresh handle
-/// gets `WrongPassword`.
+/// After a verified unlock and lock, a header edit that looks like a password change (another
+/// salt): the right password gets `FileChangedSinceVerified`, a wrong one `WrongPassword`;
+/// nothing changes; a fresh handle gets `WrongPassword`. The edits that cannot be a change
+/// made elsewhere (same slot ids and KDF, or a lower version) are tampering since L-47
+/// (2026-12-04): see `i15_slot_edits_are_tampering_since_l47`.
 #[test]
 fn i15_header_edits_are_reported_as_a_changed_file() {
-    for how in ["salt", "nonce", "wrapped", "relabel"] {
+    {
+        let how = "salt";
         let (_dir, path, mut v) = setup();
         assert!(matches!(v.lock(), LockOutcome::Clean));
         let edited = edit_header(&fs::read(bin(&path)).unwrap(), how);
@@ -134,6 +137,48 @@ fn i15_header_edits_are_reported_as_a_changed_file() {
                 "{how}: fresh {r:?}"
             );
         }
+    }
+}
+
+/// Security review 2026-12-04 L-47 rule 2: a slot nonce or wrapped-key edit, or a lower
+/// version label, under a verified handle. A wrong password still gets `WrongPassword` and
+/// changes nothing; the right one opens the verified copy (`CorruptOnDisk`) and the next save
+/// rewrites the file. A fresh handle has verified nothing: `WrongPassword`.
+#[test]
+fn i15_slot_edits_are_tampering_since_l47() {
+    for how in ["nonce", "wrapped", "relabel"] {
+        let (_dir, path, mut v) = setup();
+        assert!(matches!(v.lock(), LockOutcome::Clean));
+        let edited = edit_header(&fs::read(bin(&path)).unwrap(), how);
+        fs::write(bin(&path), &edited).unwrap();
+
+        if let Ok(mut fresh) = SyncedVault::open(&path, DEV, Arc::new(NoopHooks)) {
+            let r = fresh.unlock(&pw());
+            assert!(
+                matches!(r, Err(SyncError::Vault(VaultError::WrongPassword))),
+                "{how}: fresh {r:?}"
+            );
+        }
+        let events = v.subscribe();
+        assert!(
+            matches!(
+                v.unlock(&wrong()),
+                Err(SyncError::Vault(VaultError::WrongPassword))
+            ),
+            "{how}"
+        );
+        assert!(v.vault().is_none(), "{how}");
+        v.unlock(&pw()).unwrap();
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, vault_sync::SyncEvent::CorruptOnDisk)),
+            "{how}"
+        );
+        assert!(v.is_dirty(), "{how}");
+        v.save().unwrap();
+        let rewritten = LockedVault::parse(&fs::read(bin(&path)).unwrap()).unwrap();
+        rewritten.unlock(&pw()).unwrap();
     }
 }
 

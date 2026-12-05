@@ -22,6 +22,7 @@ cargo +nightly install cargo-fuzz --locked
 | `vault_unlock_key` | `v3-basic.vault` and, separately, `v4-basic.vault` (format 4, record hashes in the manifest) patched by the same input (3-byte records: u16 offset, XOR mask), `unlock_with_key` with each fixture's real key; on success `serialize` -> `parse` -> `unlock_with_key` must succeed with equal items. The base is the fixture, not a per-process vault, so a crash reproduces |
 | `inner_payload` | `format::decode_item_plain` and the version-aware `format::decode_manifest_for` under every version `1..=FORMAT_VERSION`; a decoded manifest must carry `record_hash` in every entry from version 4 on and in none below, and must decode to the same entries after `encode_manifest_entries`; input is the bare plaintext CBOR |
 | `import_1pux`   | `import_1pux(bytes)` on the raw zip                                     |
+| `import_1pux_json` | the input is the JSON itself: wrapped as `export.data` of a well-formed in-memory zip, then `import_1pux`; reaches the typed JSON reader, which raw-zip mutations rarely do (security review 2026-12-04 I-36) |
 | `import_csv`    | `import_csv(bytes, CsvMapping::default())`, as the app and CLI call it  |
 | `totp_uri`      | `Totp::parse_uri` on UTF-8 input, then `code(1_700_000_000)` when it parses |
 | `attachment_blob` | `attachment::open` under a fixed reference (`fuzz_targets/common/attachment.rs`: fixed vault id, attachment id, key, nonces; size from the blob length) |

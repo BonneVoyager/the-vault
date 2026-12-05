@@ -759,12 +759,65 @@ impl SyncedVault {
         }
         let earlier = self.unreported_merges.remove(&package::path_key(path));
         let report = earlier.map_or(report, |e| fold_reports(e, report));
-        if let Err(e) = self.save() {
+        if let Err(e) = self.save_proven() {
             self.stash_unreported(path, report);
             self.emit_error(e);
             return None;
         }
         Some(report)
+    }
+
+    /// Save, and prove that `vault.bin` now holds everything ours holds (security review
+    /// 2026-12-04 L-48): a conflicted copy may be deleted only after that. A save on a clean
+    /// vault writes nothing and reads nothing, so without this a copy holding this Mac's
+    /// newest state was deleted while the provider had just put another device's older
+    /// version at `vault.bin` (its event not yet polled). Each round reconciles the primary
+    /// first (merging a version that landed, marking dirty when the file lacks something
+    /// ours has), saves, then reads `vault.bin` again: the bytes this round wrote, or a file
+    /// that opens with our key and that merging ours into would not change. A file that
+    /// fails the proof makes the next round write. `Err` after [`super::SAVE_ATTEMPTS`]
+    /// rounds that each lost to a newer write ([`SyncError::PrimaryChangedDuringSave`]) or on
+    /// any save error: the copy must stay.
+    fn save_proven(&mut self) -> Result<(), SyncError> {
+        for _ in 0..super::SAVE_ATTEMPTS {
+            if self.reconcile_primary()? {
+                self.dirty = true;
+            }
+            let writes = self.dirty;
+            self.save()?;
+            let written = writes
+                .then(|| self.last_written.map(|lw| lw.hash))
+                .flatten();
+            if self.primary_holds_memory(written)? {
+                return Ok(());
+            }
+            tracing::info!(path = %self.file.display(), "vault file does not hold the merged state; writing it");
+            self.dirty = true;
+        }
+        Err(SyncError::PrimaryChangedDuringSave(self.file.clone()))
+    }
+
+    /// Whether `vault.bin` as on disk now holds everything ours holds: its bytes are
+    /// `written` (what this save just wrote from ours), or it opens with our key and
+    /// merging ours into it would change nothing (03 §3 step 6e's test). Missing, unreadable
+    /// as a vault of ours or behind: `false`.
+    fn primary_holds_memory(&self, written: Option<[u8; 32]>) -> Result<bool, SyncError> {
+        let Some(read) = self.read_parsed(&self.file)? else {
+            return Ok(false);
+        };
+        if written.is_some_and(|w| w == *blake3::hash(&read.bytes).as_bytes()) {
+            return Ok(true);
+        }
+        let Some(ours) = self.unlocked.as_ref() else {
+            return Ok(false);
+        };
+        let holds = read
+            .parsed
+            .ok()
+            .filter(|disk| disk.vault_id() == self.locked.vault_id())
+            .and_then(|disk| self.open_with_current_key(&disk).ok())
+            .is_some_and(|mut disk| disk.merge_from(ours).is_ok_and(|r| !r.changed()));
+        Ok(holds)
     }
 
     /// Keep a merge `report` for the copy at `path` that no event carried (the save or the delete
@@ -935,7 +988,10 @@ impl SyncedVault {
         self.emit(SyncEvent::Merged(MergeEvent { report, peer }));
     }
 
-    fn open_with_current_key(&self, theirs: &LockedVault) -> Result<UnlockedVault, VaultError> {
+    pub(super) fn open_with_current_key(
+        &self,
+        theirs: &LockedVault,
+    ) -> Result<UnlockedVault, VaultError> {
         let Some(ours) = self.unlocked.as_ref() else {
             return Err(VaultError::WrongPassword);
         };
@@ -1034,6 +1090,24 @@ fn looks_rotated(ours: &Header, theirs: &Header) -> bool {
     rewrapped
 }
 
+/// Security review 2026-12-04 L-47, rule 2 (narrowed by code review 2026-12-05): the master
+/// password, proven right because it opens `verified` (the last copy this session verified;
+/// the callers check that), fails on `file`, a vault file of the same vault. It is tampering,
+/// not a change made elsewhere, when the file has the same password slot ids and KDF
+/// parameters (salt and costs) as the verified copy and no higher `key_epoch`: a password
+/// change, a re-calibration and a rotation with a new password all make new slot ids and a
+/// fresh salt, and a rotation that keeps the password rewraps under the same KEK, so the
+/// password would have opened it. The wrapped key, or the version label every slot AAD
+/// binds, was altered (a relabelled version-3 header reads as epoch 0).
+///
+/// A lower format version alone is NOT enough: another Mac's verbatim restore of an older
+/// backup (`RestoreOutcome::Replaced`) puts a genuine lower-version file under another
+/// password in place. Anything else (new slot ids, another salt, a higher epoch) is treated
+/// as a genuine change elsewhere, as before.
+pub(super) fn slots_tampered(verified: &Header, file: &Header) -> bool {
+    file.key_epoch <= verified.key_epoch && PasswordSlots::of(file) == PasswordSlots::of(verified)
+}
+
 /// What tells a master password change apart in a header (01 §3, core `change_password`),
 /// compared before and after a merge that adopted a peer's header:
 ///
@@ -1091,4 +1165,44 @@ fn fold_reports(a: MergeReport, b: MergeReport) -> MergeReport {
 /// `path` for an event text: control characters escaped (file names come from disk).
 fn sanitised(path: &Path) -> String {
     path.display().to_string().escape_debug().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vault_core::SecretString;
+
+    fn header() -> Header {
+        let pw = SecretString::new("pw".to_owned());
+        UnlockedVault::create_with_created_at(&pw, KdfParams::for_tests(), Uuid::nil(), 1)
+            .header()
+            .clone()
+    }
+
+    /// Code review 2026-12-05: only "same password slots and KDF, no higher epoch" is
+    /// tampering. A relabel keeps the slots (tampering); a lower-version file under other
+    /// slots (another Mac's verbatim restore of an old backup) is not; nor is a higher epoch.
+    #[test]
+    fn tamper_rule_needs_the_same_password_slots() {
+        let verified = header();
+        let mut relabelled = verified.clone();
+        relabelled.format_version -= 1;
+        assert!(slots_tampered(&verified, &relabelled));
+
+        let mut restored_elsewhere = relabelled.clone();
+        for slot in &mut restored_elsewhere.slots {
+            if let Slot::Key(k) = slot {
+                k.id = Uuid::new_v4();
+            }
+        }
+        assert!(!slots_tampered(&verified, &restored_elsewhere));
+
+        let mut other_salt = verified.clone();
+        other_salt.kdf.salt[0] ^= 1;
+        assert!(!slots_tampered(&verified, &other_salt));
+
+        let mut rotated = verified.clone();
+        rotated.key_epoch += 1;
+        assert!(!slots_tampered(&verified, &rotated));
+    }
 }
