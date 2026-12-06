@@ -601,6 +601,30 @@ fn format_hint(v: &UnlockedVault) -> Option<String> {
     })
 }
 
+/// The app's card-number rule (05 §2.3, owner decision on security scan 2026-12-05
+/// finding 29), kept identical to `vault-app` `listing::is_card_number` (the same
+/// truth-table test runs in both crates; the predicate belongs in vault-core): a field of
+/// any non-sensitive kind other than Section named `number` (any case) of an item tagged
+/// `card` or carrying the legacy `kind: card` extra. A password, PIN, TOTP or unknown-kind
+/// field named "Number" is masked by its own kind.
+fn is_card_number(item: &Item, field: &Field) -> bool {
+    !field.kind.is_sensitive()
+        && field.kind != FieldKind::Section
+        && field.name.eq_ignore_ascii_case("number")
+        && is_card(item)
+}
+
+/// The app's `templates::is_card`: the `card` tag, or the legacy `kind: card` extra, both
+/// compared as the app compares tags (trimmed, case-insensitive).
+fn is_card(item: &Item) -> bool {
+    let card = |s: &str| s.trim().to_lowercase() == "card";
+    item.tags.iter().any(|t| card(t))
+        || item
+            .extras
+            .iter()
+            .any(|(k, v)| k.as_text() == Some("kind") && v.as_text().is_some_and(card))
+}
+
 /// What `get` prints for a field: secrets are masked unless `reveal` is set.
 fn display_value(item: &Item, f: &Field, reveal: bool) -> String {
     let raw = f.value.expose_secret();
@@ -618,9 +642,7 @@ fn display_value(item: &Item, f: &Field, reveal: bool) -> String {
     if reveal {
         return shown(raw);
     }
-    if f.name.eq_ignore_ascii_case("number")
-        && item.tags.iter().any(|t| t.eq_ignore_ascii_case("card"))
-    {
+    if is_card_number(item, f) {
         // The last four are shown only when they are all ASCII digits (an imported value can
         // carry anything); they still pass through the line sanitiser like every other output.
         let mut last4: Vec<char> = raw
@@ -676,10 +698,14 @@ fn vault_path(cli: &Cli) -> Result<PathBuf> {
 }
 
 fn find_item(vault: &UnlockedVault, key: &str) -> Result<Uuid> {
-    if let Ok(id) = key.parse::<Uuid>()
-        && vault.get(id).is_some_and(|i| !i.is_deleted())
-    {
-        return Ok(id);
+    // A full UUID (any form the parser accepts) is only ever an id: it never falls through to
+    // a title or prefix lookup, so an item titled with a deleted item's UUID is not reached.
+    if let Ok(id) = key.parse::<Uuid>() {
+        return match vault.get(id) {
+            Some(i) if !i.is_deleted() => Ok(id),
+            Some(_) => bail!("item {id} is deleted"),
+            None => bail!("no item matches \"{}\"", sanitize_line(key)),
+        };
     }
     let lower = key.to_lowercase();
     let by_title: Vec<&Item> = vault
@@ -689,20 +715,48 @@ fn find_item(vault: &UnlockedVault, key: &str) -> Result<Uuid> {
     // An id prefix: at least 8 hex characters (hyphens do not count), what `list` prints.
     let hex_shaped = lower.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
         && lower.bytes().filter(u8::is_ascii_hexdigit).count() >= 8;
+    let prefix_matches = |i: &&Item| {
+        if lower.contains('-') {
+            i.id.to_string().starts_with(&lower)
+        } else {
+            i.id.simple().to_string().starts_with(&lower)
+        }
+    };
     let by_prefix: Vec<&Item> = if hex_shaped {
+        vault.items().filter(prefix_matches).collect()
+    } else {
+        Vec::new()
+    };
+    // Title and prefix lookups only see live items. A valid id prefix of a DELETED item must
+    // not silently resolve to some other live item (one titled with that prefix): it is
+    // ambiguous, or "deleted" when nothing live matches. Ids only, never deleted titles.
+    let deleted_prefix: Vec<&Item> = if hex_shaped {
         vault
-            .items()
-            .filter(|i| {
-                if lower.contains('-') {
-                    i.id.to_string().starts_with(&lower)
-                } else {
-                    i.id.simple().to_string().starts_with(&lower)
-                }
-            })
+            .items_including_deleted()
+            .filter(|i| i.is_deleted())
+            .filter(prefix_matches)
             .collect()
     } else {
         Vec::new()
     };
+    if !deleted_prefix.is_empty() {
+        let shown = sanitize_line(key);
+        if by_title.is_empty() && by_prefix.is_empty() && deleted_prefix.len() == 1 {
+            bail!("item {} is deleted", deleted_prefix[0].id);
+        }
+        let mut cands: Vec<String> = by_title
+            .iter()
+            .chain(by_prefix.iter())
+            .map(|i| i.id.to_string())
+            .collect();
+        cands.sort();
+        cands.dedup();
+        cands.extend(deleted_prefix.iter().map(|i| format!("{} (deleted)", i.id)));
+        bail!(
+            "ambiguous \"{shown}\": it also matches a deleted item's id; candidates:\n{}",
+            cands.join("\n")
+        );
+    }
     let ids = |items: &[&Item]| {
         items
             .iter()
@@ -1589,6 +1643,64 @@ mod tests {
         assert_eq!(display_value(&i, &i.fields[0], true), uri);
         let i = item(false, "password", FieldKind::Password, "pw");
         assert_eq!(display_value(&i, &i.fields[0], false), "********");
+    }
+
+    /// Finding 29: the card-number rule over (tag / legacy extra / neither) × (kind) ×
+    /// (name), the same table as `vault-app` `listing::card_number_rule_truth_table`.
+    #[test]
+    fn card_number_rule_truth_table() {
+        // Every kind (`Other` is an unknown kind from a newer build).
+        let kinds = [
+            (FieldKind::Text, None),
+            (FieldKind::Password, None),
+            (FieldKind::Pin, None),
+            (FieldKind::Totp, None),
+            (FieldKind::Url, None),
+            (FieldKind::Notes, None),
+            (FieldKind::Email, None),
+            (FieldKind::Date, None),
+            (FieldKind::MonthYear, None),
+            (FieldKind::Section, None),
+            (FieldKind::Other, Some("x-future")),
+        ];
+        for card in ["tag", "legacy", "neither"] {
+            let mut item = Item::new("V", Uuid::nil(), 1);
+            match card {
+                "tag" => item.tags.push("Card".into()),
+                "legacy" => item.extras.push(("kind".into(), "card".into())),
+                _ => {}
+            }
+            for (kind, raw) in kinds {
+                for name in ["number", "Number", "other"] {
+                    let mut f = Field::new(name, kind, SecretString::new("1234".into()), 1);
+                    f.kind_raw = raw.map(str::to_owned);
+                    let expected = card != "neither"
+                        && !kind.is_sensitive()
+                        && kind != FieldKind::Section
+                        && name.eq_ignore_ascii_case("number");
+                    assert_eq!(
+                        is_card_number(&item, &f),
+                        expected,
+                        "{card} {kind:?} {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A 4-digit PIN named "Number" on a card prints masked by the PIN rule, never as
+    /// `•••• … 4821`; a legacy `kind: card` item masks its Text number to the last four.
+    #[test]
+    fn pin_named_number_is_masked_and_legacy_cards_count() {
+        let pin = item(true, "Number", FieldKind::Pin, "4821");
+        assert_eq!(display_value(&pin, &pin.fields[0], false), "********");
+        let mut legacy = item(false, "number", FieldKind::Text, "4111 1111 1111 1234");
+        legacy.extras.push(("kind".into(), "card".into()));
+        let masked = display_value(&legacy, &legacy.fields[0], false);
+        assert!(
+            masked.ends_with(" 1234") && !masked.contains("4111"),
+            "{masked}"
+        );
     }
 
     #[test]

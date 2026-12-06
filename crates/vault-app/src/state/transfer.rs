@@ -394,7 +394,10 @@ impl AppState {
         }
     }
 
-    /// Inserts imported items as new items, autosaves and toasts the count.
+    /// Inserts imported items as new items, autosaves and toasts the count. Refused whole,
+    /// with nothing added, when the vault with them would be over vault-sync's file cap
+    /// (security scan 2026-12-05 finding 13: it could then neither be saved nor kept as an
+    /// Unsaved copy at lock, so later edits were lost).
     pub(super) fn insert_imported(
         &mut self,
         items: Vec<vault_core::Item>,
@@ -409,6 +412,25 @@ impl AppState {
         let Some(vault) = self.vault.as_mut() else {
             return 0;
         };
+        // Measured at commit, on the vault as it is now (a merge may have changed it while a
+        // 1PUX file was parsed): one encoding pass, no encryption.
+        let cap = import_cap();
+        let over = match vault.vault() {
+            Some(live) => import_over_cap(live, &items, now, cap),
+            None => return 0,
+        };
+        match over {
+            Ok(false) => {}
+            Ok(true) => {
+                self.show_toast(import_too_large_message(cap), cx);
+                return 0;
+            }
+            // What `insert` would panic on (an invalid item): said, nothing inserted.
+            Err(e) => {
+                self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);
+                return 0;
+            }
+        }
         let result = vault.edit(|v| {
             for item in items {
                 v.insert(item, now);
@@ -425,6 +447,49 @@ impl AppState {
         self.show_toast(format!("{count} {noun} imported"), cx);
         count
     }
+}
+
+/// The file cap an import is checked against: the one `save` enforces.
+const IMPORT_CAP: u64 = vault_sync::MAX_VAULT_FILE_SIZE;
+
+#[cfg(test)]
+thread_local! {
+    static CAP_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`IMPORT_CAP`], or a smaller one set by a test on this thread.
+fn import_cap() -> u64 {
+    #[cfg(test)]
+    if let Some(cap) = CAP_OVERRIDE.with(std::cell::Cell::get) {
+        return cap;
+    }
+    IMPORT_CAP
+}
+
+/// Whether `live` with `items` inserted at `now` would serialise to more than `cap` bytes,
+/// the test `save` applies (security scan 2026-12-05 finding 13). Exact and crypto-free:
+/// core's [`vault_core::UnlockedVault::serialized_len_with`] counts the bytes `serialize`
+/// would write after `try_insert` of each item, encoding each item's plaintext once (the
+/// vault's and the import's), without changing `live`. `Err`: the error `try_insert` would
+/// give for an invalid item.
+fn import_over_cap(
+    live: &vault_core::UnlockedVault,
+    items: &[vault_core::Item],
+    now: vault_core::Millis,
+    cap: u64,
+) -> Result<bool, vault_core::VaultError> {
+    Ok(live.serialized_len_with(items, now)? as u64 > cap)
+}
+
+/// The toast for an import refused by [`import_over_cap`] (owner decision 2026-12-05), with the
+/// cap in MiB as the save error states it.
+pub fn import_too_large_message(cap: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    format!(
+        "This import would make the vault too large to save (limit {} MiB). Nothing was \
+         imported.",
+        cap / MIB
+    )
 }
 
 #[cfg(test)]
@@ -923,5 +988,210 @@ mod tests {
         state.update(cx, |s, cx| s.choose_import_path(cx));
         pick(&csv, cx);
         state.read_with(cx, |s, _| assert_eq!(s.item_count(), 2));
+    }
+
+    // ---- Finding 13: an import may not take the vault past the file cap ----
+
+    /// The cap these tests run at (the production cap is checked separately): a vault near
+    /// it stays small enough for a debug build.
+    const CAP: u64 = 1024 * 1024;
+
+    /// Runs `f` with the import cap set to [`CAP`] on this thread.
+    fn at_small_cap<R>(f: impl FnOnce() -> R) -> R {
+        CAP_OVERRIDE.with(|c| c.set(Some(CAP)));
+        let r = f();
+        CAP_OVERRIDE.with(|c| c.set(None));
+        r
+    }
+
+    /// An unlocked state whose saved vault is about 200 KiB under [`CAP`] (one big note),
+    /// plus an unsaved edit pending.
+    fn nearly_full(path: &Path, cx: &mut TestAppContext) -> Entity<AppState> {
+        let state = unlocked_state(path, &["Existing"], cx);
+        state.update(cx, |s, _| {
+            let vault = s.vault.as_mut().unwrap();
+            vault
+                .edit(|v| {
+                    let mut item = Item::new("Big", Uuid::nil(), 20);
+                    item.fields = vec![Field::new(
+                        "notes",
+                        FieldKind::Notes,
+                        SecretString::new("n".repeat((CAP - 200 * 1024) as usize)),
+                        20,
+                    )];
+                    v.insert(item, 20);
+                })
+                .unwrap();
+            vault.save().unwrap();
+            vault
+                .edit(|v| {
+                    let id = v.items().find(|i| i.title == "Existing").unwrap().id;
+                    v.update(id, 30, |i| i.title = "Existing, edited".into())
+                })
+                .unwrap()
+                .unwrap();
+        });
+        state
+    }
+
+    /// Ids and stamps of every item, and the dirty flag.
+    fn snapshot(state: &Entity<AppState>, cx: &mut TestAppContext) -> (Vec<(Uuid, u64)>, bool) {
+        state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap();
+            let mut items: Vec<(Uuid, u64)> = v
+                .vault()
+                .unwrap()
+                .items_including_deleted()
+                .map(|i| (i.id, i.modified_at))
+                .collect();
+            items.sort();
+            (items, v.is_dirty())
+        })
+    }
+
+    fn csv_row(notes_len: usize) -> String {
+        format!(
+            "title,username,password,url,notes,totp\nImported,u,p,,{},\n",
+            "x".repeat(notes_len)
+        )
+    }
+
+    fn csv_items(notes_len: usize) -> Vec<vault_core::Item> {
+        import_csv(
+            csv_row(notes_len).as_bytes(),
+            &CsvMapping::default(),
+            Uuid::nil(),
+            text::now_millis(),
+        )
+        .unwrap()
+    }
+
+    /// The serialised size of the open vault with `items` added, as the check measures it;
+    /// `serialize` agrees with it (asserted on the open vault itself).
+    fn size_with(
+        state: &Entity<AppState>,
+        items: &[vault_core::Item],
+        cx: &mut TestAppContext,
+    ) -> u64 {
+        state.read_with(cx, |s, _| {
+            let live = s.vault.as_ref().unwrap().vault().unwrap();
+            assert_eq!(live.serialized_len(), live.serialize().len());
+            live.serialized_len_with(items, text::now_millis()).unwrap() as u64
+        })
+    }
+
+    fn assert_refused(
+        state: &Entity<AppState>,
+        before: &(Vec<(Uuid, u64)>, bool),
+        cx: &mut TestAppContext,
+    ) {
+        assert_eq!(
+            &snapshot(state, cx),
+            before,
+            "the vault is exactly as before"
+        );
+        state.read_with(cx, |s, _| {
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                import_too_large_message(CAP)
+            );
+        });
+        // The edit made before the import still saves.
+        state.update(cx, |s, _| s.vault.as_mut().unwrap().save().unwrap());
+    }
+
+    /// The approved text, and the production check uses the cap `save` enforces.
+    #[test]
+    fn production_cap_and_text() {
+        assert_eq!(import_cap(), vault_sync::MAX_VAULT_FILE_SIZE);
+        assert_eq!(
+            import_too_large_message(vault_sync::MAX_VAULT_FILE_SIZE),
+            "This import would make the vault too large to save (limit 64 MiB). Nothing was \
+             imported."
+        );
+    }
+
+    /// The measurement is exact: inserting what it measured serialises to that length.
+    #[gpui::test]
+    fn measurement_matches_the_serialised_vault(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("t.vault"), &["Existing"], cx);
+        let items = csv_items(5000);
+        let now = text::now_millis();
+        let measured = state.read_with(cx, |s, _| {
+            let live = s.vault.as_ref().unwrap().vault().unwrap();
+            live.serialized_len_with(&items, now).unwrap()
+        });
+        state.update(cx, |s, _| {
+            s.vault
+                .as_mut()
+                .unwrap()
+                .edit(|v| {
+                    for item in items {
+                        v.insert(item, now);
+                    }
+                })
+                .unwrap();
+            let len = s.vault.as_ref().unwrap().vault().unwrap().serialize().len();
+            assert_eq!(len, measured);
+        });
+    }
+
+    /// CSV: a row whose notes take the vault 32 bytes over the cap is refused whole, the
+    /// vault untouched (items, stamps, the pending edit); one 32 bytes under it is imported
+    /// and saves.
+    #[gpui::test]
+    fn csv_import_over_the_cap_is_refused_and_just_under_succeeds(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = nearly_full(&dir.path().join("t.vault"), cx);
+        // The notes length that lands 32 bytes under the cap (same length classes).
+        let probe = 100_000;
+        let base = size_with(&state, &csv_items(probe), cx);
+        let under = probe + (CAP - base) as usize - 32;
+        let fits = size_with(&state, &csv_items(under), cx);
+        assert!(fits <= CAP && fits > CAP - 64, "{fits}");
+        let over = under + 64;
+        let too_big = size_with(&state, &csv_items(over), cx);
+        assert!(too_big > CAP && too_big <= CAP + 64, "{too_big}");
+
+        let csv = dir.path().join("over.csv");
+        std::fs::write(&csv, csv_row(over)).unwrap();
+        let before = snapshot(&state, cx);
+        assert!(before.1, "an edit is pending");
+        let n = at_small_cap(|| state.update(cx, |s, cx| s.import_csv_from(&csv, cx)));
+        assert_eq!(n, 0);
+        assert_refused(&state, &before, cx);
+
+        let csv = dir.path().join("under.csv");
+        std::fs::write(&csv, csv_row(under)).unwrap();
+        let n = at_small_cap(|| state.update(cx, |s, cx| s.import_csv_from(&csv, cx)));
+        assert_eq!(n, 1);
+        state.update(cx, |s, _| {
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "1 item imported"
+            );
+            let vault = s.vault.as_mut().unwrap();
+            vault.save().unwrap();
+            assert!(vault.vault().unwrap().serialize().len() as u64 <= CAP);
+        });
+    }
+
+    /// 1PUX: the same refusal through the 1Password path.
+    #[gpui::test]
+    fn onepux_import_over_the_cap_is_refused(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = nearly_full(&dir.path().join("t.vault"), cx);
+        let bytes = onepux(serde_json::json!([
+            {"uuid": "a", "state": "active", "categoryUuid": "003",
+             "details": {"notesPlain": "y".repeat(300 * 1024)},
+             "overview": {"title": "Huge note"}}
+        ]));
+        let before = snapshot(&state, cx);
+        let n = at_small_cap(|| {
+            state.update(cx, |s, cx| s.import_1pux_bytes(&SecretVec::new(bytes), cx))
+        });
+        assert_eq!(n, 0);
+        assert_refused(&state, &before, cx);
     }
 }

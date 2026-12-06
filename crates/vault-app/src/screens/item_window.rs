@@ -482,7 +482,7 @@ mod tests {
     fn field_icon_shows_in_the_item_window(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, plain, _) = setup(dir.path(), cx);
-        state.update(cx, |s, _| {
+        state.update(cx, |s, cx| {
             s.vault
                 .as_mut()
                 .unwrap()
@@ -490,7 +490,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             s.vault_changed();
+            // The weak notice comes from the background audit (finding 11).
+            s.kick_audit(cx);
         });
+        cx.run_until_parked();
         let handle = open(&state, plain, cx);
         let mut vcx = gpui::VisualTestContext::from_window(handle, cx);
         vcx.run_until_parked();

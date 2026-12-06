@@ -4,6 +4,7 @@
 //! Pure functions over an `UnlockedVault`; `AppState` caches the results and recomputes
 //! them only when the query, filter, sort or vault contents change.
 
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gpui::SharedString;
@@ -31,6 +32,10 @@ pub struct Listing {
     /// Computed once per vault change (`AppState::vault_changed`) and shared across the
     /// query / filter / sort refreshes in between, so a search keystroke never re-audits.
     pub issues: Rc<Issues>,
+    /// What each row shows (title and subtitle, bounded), for every item, live and
+    /// trashed. Built once per vault change like `issues` (05 §3), so a frame never
+    /// derives a row's text from the item's values.
+    pub texts: Rc<RowTexts>,
 }
 
 impl Listing {
@@ -43,6 +48,87 @@ impl Listing {
     pub fn issues(&self, id: Uuid) -> &[FieldIssue] {
         self.issues.get(&id).map_or(&[], Vec::as_slice)
     }
+
+    /// The row text of `item`: the cached one, or (an item the cache has not seen yet)
+    /// built now, with the same bounded work.
+    pub fn row_text(&self, item: &Item) -> RowText {
+        self.texts
+            .get(&item.id)
+            .cloned()
+            .unwrap_or_else(|| row_text(item))
+    }
+}
+
+/// Most characters of a title, subtitle or tag that a list or sidebar row lays out (they
+/// cut at the row's width long before): an import can hold multi-MiB values, and laying
+/// one out costs time on every frame. Display only; the stored values are unchanged.
+pub const ROW_TEXT_CHARS: usize = 256;
+/// Bytes of a note searched for its first non-empty line (the subtitle).
+const NOTE_LINE_SCAN: usize = 4 * 1024;
+
+/// The first `chars` characters of `s`. Reads at most that many.
+pub fn prefix(s: &str, chars: usize) -> &str {
+    match s.char_indices().nth(chars) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// The first `bytes` bytes of `s`, shortened to a character boundary.
+fn byte_prefix(s: &str, bytes: usize) -> &str {
+    let mut end = bytes.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// What an item row shows: the title ("Untitled" when blank) and the subtitle, each at
+/// most [`ROW_TEXT_CHARS`] characters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowText {
+    pub title: SharedString,
+    pub subtitle: SharedString,
+}
+
+/// Row texts by item id.
+pub type RowTexts = HashMap<Uuid, RowText>;
+
+/// Calls of [`row_text`] on this thread (tests: no frame derives a row's text).
+#[cfg(test)]
+pub(crate) mod probe {
+    thread_local! {
+        pub static ROW_TEXTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub fn row_texts() -> usize {
+        ROW_TEXTS.with(std::cell::Cell::get)
+    }
+}
+
+/// The row text of `item`. Bounded work whatever the item's values.
+pub fn row_text(item: &Item) -> RowText {
+    #[cfg(test)]
+    probe::ROW_TEXTS.with(|n| n.set(n.get() + 1));
+    let title = if item.title.trim().is_empty() {
+        "Untitled"
+    } else {
+        prefix(&item.title, ROW_TEXT_CHARS)
+    };
+    RowText {
+        title: title.to_owned().into(),
+        subtitle: subtitle(item).into(),
+    }
+}
+
+/// The row texts of every item, live and trashed (`AppState::vault_changed`, the backup
+/// viewer's open).
+pub fn row_texts(vault: &UnlockedVault) -> RowTexts {
+    vault
+        .items()
+        .chain(vault.deleted_items())
+        .map(|item| (item.id, row_text(item)))
+        .collect()
 }
 
 /// Per-section item counts for the sidebar.
@@ -56,29 +142,37 @@ pub struct Counts {
     pub tags: Vec<(String, usize)>,
 }
 
+/// The sidebar counts. Linear in the number of tags (security scan 2026-12-05, finding
+/// 45: an import may hold about 1.5 million distinct tags): one map keyed by the
+/// lower-cased tag, and per item a set of the keys already counted.
 pub fn counts(vault: &UnlockedVault) -> Counts {
     let mut counts = Counts::default();
-    // (lowercase key, display spelling, count)
-    let mut tags: Vec<(String, String, usize)> = Vec::new();
+    // lowercase key -> (display spelling as first seen, count)
+    let mut tags: HashMap<String, (String, usize)> = HashMap::new();
+    let mut seen: HashSet<String> = HashSet::new();
     for item in vault.items() {
         counts.all += 1;
         counts.favorites += usize::from(item.favorite);
-        let mut seen: Vec<String> = Vec::new();
+        seen.clear();
         for tag in &item.tags {
             let key = tag.to_lowercase();
             if seen.contains(&key) {
                 continue;
             }
-            match tags.iter_mut().find(|t| t.0 == key) {
-                Some(t) => t.2 += 1,
-                None => tags.push((key.clone(), tag.clone(), 1)),
+            match tags.get_mut(&key) {
+                Some(t) => t.1 += 1,
+                None => {
+                    tags.insert(key.clone(), (tag.clone(), 1));
+                }
             }
-            seen.push(key);
+            seen.insert(key);
         }
     }
-    tags.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut tags: Vec<(String, (String, usize))> = tags.into_iter().collect();
+    // Keys are distinct, so this order is total: the same as the stable sort before.
+    tags.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     counts.deleted = vault.deleted_items().count();
-    counts.tags = tags.into_iter().map(|(_, name, n)| (name, n)).collect();
+    counts.tags = tags.into_iter().map(|(_, (name, n))| (name, n)).collect();
     counts
 }
 
@@ -91,7 +185,7 @@ pub fn group_label(title: &str) -> String {
 }
 
 /// Filter, rank and sort the vault's live items. `issues` is the vault's current
-/// [`audit::audit`] result, carried into the listing unchanged.
+/// password audit result (`state/audit_run.rs`), carried into the listing unchanged.
 ///
 /// With a search query the order is the core's relevance ranking and there are no group
 /// headers. Without one, `sort` applies and A–Z adds a header row per first letter.
@@ -153,6 +247,7 @@ pub fn compute(
         items: hits.iter().map(|i| i.id).collect(),
         rows: Rc::new(rows),
         issues,
+        texts: Rc::default(),
     }
 }
 
@@ -180,14 +275,17 @@ fn trash(vault: &UnlockedVault, query: &str, issues: Rc<Issues>) -> Listing {
         rows: Rc::new(items.iter().copied().map(Row::Item).collect()),
         items,
         issues,
+        texts: Rc::default(),
     }
 }
 
 /// Second line of a list row: the username when it is not sensitive, else a
-/// `card`-tagged item's number as `•••• 4242`, else the first line of the notes.
+/// `card`-tagged item's number as `•••• 4242`, else the first line of the notes. Bounded:
+/// at most [`ROW_TEXT_CHARS`] characters of the username, the first
+/// [`NOTE_LINE_SCAN`] bytes of the note (`text::last4` reads only the number's tail).
 pub fn subtitle(item: &Item) -> String {
     if let Some(f) = username_field(item) {
-        return f.value.expose_secret().to_string();
+        return prefix(f.value.expose_secret(), ROW_TEXT_CHARS).to_owned();
     }
     if let Some(last4) = item
         .fields
@@ -201,8 +299,7 @@ pub fn subtitle(item: &Item) -> String {
         .iter()
         .find(|f| f.kind == FieldKind::Notes)
         .and_then(|f| {
-            f.value
-                .expose_secret()
+            byte_prefix(f.value.expose_secret(), NOTE_LINE_SCAN)
                 .lines()
                 .map(str::trim)
                 .find(|l| !l.is_empty())
@@ -211,11 +308,20 @@ pub fn subtitle(item: &Item) -> String {
         .unwrap_or_default()
 }
 
-/// A card's number field: the field named `number` (any case) of a `card`-tagged item,
-/// masked as `•••• 4242` until revealed (main detail and the backup viewer share this
-/// rule).
+/// A card's number field (05 §2.3, owner decision on finding 29, refined 2026-12-06): a
+/// field of any **non-sensitive** kind other than Section (Text, Url, Email, Notes, Date,
+/// MonthYear: nothing less masked than before) named `number` (any case) of an item
+/// tagged `card` or carrying the legacy `kind: card` extra,
+/// masked as `•••• 4242` until revealed, copied as "Copy card number" through the
+/// protected path, and the list subtitle `•••• 4242`. Every caller (detail, item windows,
+/// the backup viewer, ⌥ reveal, the list, the editor's copy) asks this one predicate. A
+/// password, PIN, TOTP or unknown-kind field named "Number" keeps its own kind's rule.
+///
+/// The CLI holds an identical copy (`vault-cli` `is_card_number`, same truth-table test);
+/// the predicate belongs in vault-core so both call one function.
 pub fn is_card_number(item: &Item, field: &Field) -> bool {
-    field.kind != FieldKind::Section
+    !field.kind.is_sensitive()
+        && field.kind != FieldKind::Section
         && field.name.eq_ignore_ascii_case("number")
         && crate::templates::is_card(item)
 }
@@ -406,6 +512,231 @@ mod tests {
         assert_eq!(c.tags[0].0.to_lowercase(), "infra");
         assert_eq!(c.tags[0].1, 2);
         assert_eq!(c.tags[1], ("work".to_owned(), 1));
+    }
+
+    /// Finding 29: the card-number rule over (tag / legacy extra / neither) × (every
+    /// kind) × (name). The CLI's copy of the rule has the same table.
+    #[test]
+    fn card_number_rule_truth_table() {
+        // Every kind (`Other` is an unknown kind from a newer build).
+        let kinds = [
+            (FieldKind::Text, None),
+            (FieldKind::Password, None),
+            (FieldKind::Pin, None),
+            (FieldKind::Totp, None),
+            (FieldKind::Url, None),
+            (FieldKind::Notes, None),
+            (FieldKind::Email, None),
+            (FieldKind::Date, None),
+            (FieldKind::MonthYear, None),
+            (FieldKind::Section, None),
+            (FieldKind::Other, Some("x-future")),
+        ];
+        for card in ["tag", "legacy", "neither"] {
+            let mut item = Item::new("V", Uuid::new_v4(), 1);
+            match card {
+                "tag" => item.tags.push("Card".into()),
+                "legacy" => item.extras.push(("kind".into(), "card".into())),
+                _ => {}
+            }
+            for (kind, raw) in kinds {
+                for name in ["number", "Number", "other"] {
+                    let mut f = Field::new(name, kind, SecretString::new("1234".into()), 1);
+                    f.kind_raw = raw.map(str::to_owned);
+                    let expected = card != "neither"
+                        && !kind.is_sensitive()
+                        && kind != FieldKind::Section
+                        && name.eq_ignore_ascii_case("number");
+                    assert_eq!(
+                        is_card_number(&item, &f),
+                        expected,
+                        "{card} {kind:?} {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A PIN or TOTP named "Number" on a card is not a card number: the subtitle never
+    /// shows its last four.
+    #[test]
+    fn a_pin_named_number_on_a_card_has_no_last_four_subtitle() {
+        for kind in [FieldKind::Pin, FieldKind::Password, FieldKind::Totp] {
+            let mut card =
+                crate::templates::tagged(crate::templates::Template::Card, "V", Uuid::new_v4(), 1);
+            card.fields = vec![Field::new(
+                "Number",
+                kind,
+                SecretString::new("4821".into()),
+                1,
+            )];
+            assert_eq!(subtitle(&card), "", "{kind:?}");
+        }
+    }
+
+    /// The unbounded subtitle this replaced (review of wave A), kept as the oracle.
+    fn old_subtitle(item: &Item) -> String {
+        if let Some(f) = username_field(item) {
+            return f.value.expose_secret().to_string();
+        }
+        let digits = |n: &str| -> Option<String> {
+            let d: Vec<char> = n.chars().filter(char::is_ascii_digit).collect();
+            (d.len() >= 4).then(|| d[d.len() - 4..].iter().collect())
+        };
+        if let Some(last4) = item
+            .fields
+            .iter()
+            .find(|f| is_card_number(item, f))
+            .and_then(|f| digits(f.value.expose_secret()))
+        {
+            return format!("•••• {last4}");
+        }
+        item.fields
+            .iter()
+            .find(|f| f.kind == FieldKind::Notes)
+            .and_then(|f| {
+                f.value
+                    .expose_secret()
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .map(|l| text::truncate(l, 80))
+            })
+            .unwrap_or_default()
+    }
+
+    fn with_field(title: &str, name: &str, kind: FieldKind, value: &str) -> Item {
+        let mut item = Item::new(title, Uuid::new_v4(), 1);
+        item.fields
+            .push(Field::new(name, kind, SecretString::new(value.into()), 1));
+        item
+    }
+
+    /// Ordinary items: the same subtitle as before, the title as stored ("Untitled" when
+    /// blank).
+    #[test]
+    fn row_text_matches_the_old_subtitle_for_ordinary_items() {
+        let mut card =
+            crate::templates::tagged(crate::templates::Template::Card, "Visa", Uuid::new_v4(), 1);
+        card.fields.push(Field::new(
+            "number",
+            FieldKind::Text,
+            SecretString::new("4242 4242 4242 4242".into()),
+            1,
+        ));
+        let items = [
+            with_field("GitHub", "username", FieldKind::Text, "chris"),
+            with_field("Mail", "email", FieldKind::Email, "a@b.c"),
+            with_field(
+                "Note",
+                "notes",
+                FieldKind::Notes,
+                "\n\n  First line  \nsecond",
+            ),
+            with_field("Long", "notes", FieldKind::Notes, &"word ".repeat(40)),
+            with_field("  ", "password", FieldKind::Password, "x"),
+            card,
+            Item::new("Bare", Uuid::new_v4(), 1),
+        ];
+        for item in &items {
+            let text = row_text(item);
+            assert_eq!(text.subtitle.as_ref(), old_subtitle(item), "{}", item.title);
+            let title = if item.title.trim().is_empty() {
+                "Untitled"
+            } else {
+                &item.title
+            };
+            assert_eq!(text.title.as_ref(), title);
+        }
+    }
+
+    /// Multi-MiB values: every row text is at most `ROW_TEXT_CHARS` characters, cut on a
+    /// character boundary, and starts like the value.
+    #[test]
+    fn row_text_is_bounded_for_huge_values() {
+        let huge = "é".repeat(2 * 1024 * 1024);
+        let mut item = with_field(&huge, "username", FieldKind::Text, &huge);
+        let text = row_text(&item);
+        assert_eq!(text.title.chars().count(), ROW_TEXT_CHARS);
+        assert_eq!(text.subtitle.chars().count(), ROW_TEXT_CHARS);
+        assert!(huge.starts_with(text.subtitle.as_ref()));
+        // A note whose first line is huge: the 80-character cut, from a 4 KiB window.
+        item.fields = vec![Field::new(
+            "notes",
+            FieldKind::Notes,
+            SecretString::new(format!("\n{huge}")),
+            1,
+        )];
+        assert_eq!(row_text(&item).subtitle.as_ref(), text::truncate(&huge, 80));
+        // A note that is only blank lines for its first 4 KiB shows no subtitle.
+        item.fields[0].value = SecretString::new(format!("{}x", "\n".repeat(8 * 1024)));
+        assert_eq!(row_text(&item).subtitle.as_ref(), "");
+    }
+
+    /// The quadratic tag count this replaced (finding 45), kept as the oracle.
+    fn old_tag_counts(vault: &UnlockedVault) -> Vec<(String, usize)> {
+        let mut tags: Vec<(String, String, usize)> = Vec::new();
+        for item in vault.items() {
+            let mut seen: Vec<String> = Vec::new();
+            for tag in &item.tags {
+                let key = tag.to_lowercase();
+                if seen.contains(&key) {
+                    continue;
+                }
+                match tags.iter_mut().find(|t| t.0 == key) {
+                    Some(t) => t.2 += 1,
+                    None => tags.push((key.clone(), tag.clone(), 1)),
+                }
+                seen.push(key);
+            }
+        }
+        tags.sort_by(|a, b| a.0.cmp(&b.0));
+        tags.into_iter().map(|(_, name, n)| (name, n)).collect()
+    }
+
+    /// Same output as the old count on pseudo-random tags: mixed case, duplicates
+    /// within an item, shared across items, first-seen spelling kept.
+    #[test]
+    fn tag_counts_match_the_old_count() {
+        let spellings = [
+            "a", "A", "b", "B", "ä", "Ä", "c d", "C D", "x", "Straße", "STRASSE",
+        ];
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20 {
+            let mut v = vault();
+            for n in 0..(next() % 12) {
+                let mut item = Item::new(format!("i{round}-{n}"), v.device_id(), 1);
+                item.tags = (0..next() % 8)
+                    .map(|_| spellings[(next() % spellings.len() as u64) as usize].to_owned())
+                    .collect();
+                v.insert(item, 1);
+            }
+            assert_eq!(counts(&v).tags, old_tag_counts(&v), "round {round}");
+        }
+    }
+
+    /// 200 000 distinct tags (finding 45): the old count did about 2e10 comparisons
+    /// here; the new one is linear. No wall-clock bound: the test finishing is the check.
+    #[test]
+    fn many_distinct_tags_count_linearly() {
+        let mut v = vault();
+        for n in 0..1_000 {
+            let mut item = Item::new(format!("i{n}"), v.device_id(), 1);
+            item.tags = (0..200).map(|t| format!("T{n}-{t}")).collect();
+            // A case-folded duplicate within the item counts once.
+            item.tags.push(format!("t{n}-0"));
+            v.insert(item, 1);
+        }
+        let c = counts(&v);
+        assert_eq!(c.tags.len(), 200_000);
+        assert!(c.tags.iter().all(|(_, n)| *n == 1));
+        assert_eq!(c.tags[0].0, "T0-0", "first-seen spelling");
     }
 
     /// Recently Deleted lists the trashed items newest-deleted first, search applies, and

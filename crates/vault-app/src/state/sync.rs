@@ -1098,6 +1098,14 @@ impl AppState {
                         r.error = Some(RESTORE_EXHAUSTED.into());
                     }
                 }
+                // vault-sync refuses a backup from a later vault key than the open file's
+                // (security scan 2026-12-05 finding 77): said in the prompt.
+                (Outcome::Fresh, Err(SyncError::RestoreFromLaterKey { .. })) => {
+                    this.vault = Some(vault);
+                    if let Some(r) = this.sync.restore.as_mut() {
+                        r.error = Some(RESTORE_LATER_KEY.into());
+                    }
+                }
                 // L-05: a planted package entry refuses every restore until repaired. This
                 // Mac's own backups folder is not the package's: the prompt shows its error.
                 (Outcome::Fresh, Err(SyncError::UnsafePackageDir(path)))
@@ -1487,6 +1495,11 @@ pub const RESTORE_REPLACED: &str = "This Mac now uses the backup file as it was.
 pub const RESTORE_EXHAUSTED: &str =
     "This backup cannot be restored over the current vault. Open it and copy items across instead.";
 
+/// The restore prompt's error for [`SyncError::RestoreFromLaterKey`].
+pub const RESTORE_LATER_KEY: &str = "This backup was saved after the vault key was replaced, \
+     and the vault file open here still uses the earlier key. It cannot be restored over this \
+     file.";
+
 /// Toast for a saved [`RestoreOutcome::Restamped`]: "Restored from <name>", then how many
 /// items live before the restore went to Recently Deleted (absent from the backup or only
 /// in its trash), when any did.
@@ -1559,6 +1572,7 @@ impl Toast {
             place: ToastPlace::Window,
             ttl: TOAST_TTL,
             danger: false,
+            keep: false,
         }
     }
 
@@ -2563,6 +2577,62 @@ mod tests {
                 "{toast}"
             );
         });
+    }
+
+    /// vault-sync refuses a backup made after a key replacement over a file still on the
+    /// earlier key (finding 77): the prompt says so in the approved words, nothing changes.
+    #[gpui::test]
+    fn later_key_restore_refusal_is_explained_in_the_prompt(cx: &mut TestAppContext) {
+        assert_eq!(
+            RESTORE_LATER_KEY,
+            "This backup was saved after the vault key was replaced, and the vault file open \
+             here still uses the earlier key. It cannot be restored over this file."
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vault");
+        let mut vault = SyncedVault::create(
+            &path,
+            &secret(PW),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        crate::state::test_backups_root(&mut vault);
+        let now = text::now_millis();
+        vault
+            .edit(|v| v.insert(Item::new("Bank", Uuid::nil(), now), now))
+            .unwrap();
+        vault.save().unwrap();
+        let old = fs::read(path.join("vault.bin")).unwrap();
+        vault
+            .rotate_key(&secret(PW), None, None, text::now_millis(), &mut |_| {
+                vault_sync::ResealControl::Continue
+            })
+            .unwrap();
+        let backup = vault.backup_now().unwrap();
+        drop(vault);
+        let tmp = path.join("vault.bin.replay");
+        fs::write(&tmp, &old).unwrap();
+        fs::rename(&tmp, path.join("vault.bin")).unwrap();
+        let mut replayed = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        crate::state::test_backups_root(&mut replayed);
+        replayed.unlock(&secret(PW)).unwrap();
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, cx| {
+            s.install_unlocked_for_tests(replayed);
+            s.refresh_backups();
+            s.request_restore(backup, cx);
+            s.confirm_restore(cx);
+            s.restore_backup(secret(PW), cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked);
+            let r = s.sync.restore.as_ref().expect("prompt stays up");
+            assert_eq!(r.error.as_deref(), Some(RESTORE_LATER_KEY));
+        });
+        assert_eq!(fs::read(path.join("vault.bin")).unwrap(), old);
     }
 
     /// An item already at the greatest stamp: no restore stamp can beat it, and the prompt

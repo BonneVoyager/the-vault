@@ -259,8 +259,9 @@ fn history_union_and_cap() {
     assert!(h.windows(2).all(|w| w[0].replaced_at >= w[1].replaced_at));
     assert_eq!(h[0].replaced_at, 2_106);
     let values: Vec<&str> = h.iter().map(|e| e.value.expose_secret().as_str()).collect();
-    // 7 from b (2100..2106) are the newest, then a's losing *current* password a6 (recorded
-    // at its own modified_at 2006, tie with a5@2006 broken by value), then a4.
+    // 7 from b (2100..2106) are the newest, then a's losing *current* password a6 (its own
+    // modified_at 2006 is used by the entry of a5, so it is recorded at 2007; 03 §5,
+    // finding 46b), then a5 and a4.
     assert_eq!(
         values,
         vec![
@@ -271,8 +272,8 @@ fn history_union_and_cap() {
             "b1",
             "b0",
             "p\u{e4}ss-0-hunter2",
-            "a5",
             "a6",
+            "a5",
             "a4"
         ]
     );
@@ -597,8 +598,9 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
             .map(|h| (h.value.expose_secret().as_str(), h.replaced_at))
             .collect();
         assert!(
-            entries.contains(&("from-A", 5_000)),
-            "losing current password recorded at its own modified_at: {entries:?}"
+            entries.contains(&("from-A", 5_001)),
+            "losing current password recorded one past its own modified_at, which the \
+             entry of the value it replaced uses: {entries:?}"
         );
         // Original value replaced on each side at its own time: deduped to two entries, plus
         // the sample item's seeded entry.
@@ -606,7 +608,7 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
             entries,
             vec![
                 ("p\u{e4}ss-0-hunter2", 6_000),
-                ("from-A", 5_000),
+                ("from-A", 5_001),
                 ("p\u{e4}ss-0-hunter2", 5_000),
                 ("old-0", 900),
             ]
@@ -663,12 +665,13 @@ fn pin_conflict_loser_lands_in_history_on_both_sides() {
             entries,
             vec![
                 ("0000", 6_000, Some(pin_id)),
-                // Equal stamps: normalize_history orders by value, so "0000" precedes "1111".
+                // 5_000 is used by the entry A's own change made: the loser gets 5_001.
+                ("1111", 5_001, Some(pin_id)),
                 ("0000", 5_000, Some(pin_id)),
-                ("1111", 5_000, Some(pin_id)),
                 ("old-0", 900, None),
             ],
-            "losing pin recorded at its own modified_at with its field id"
+            "losing pin recorded at the first free stamp from its own modified_at, with \
+             its field id"
         );
     }
 

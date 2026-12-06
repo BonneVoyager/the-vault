@@ -14,6 +14,8 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -97,6 +99,10 @@ pub struct BackupWindow {
     /// The copy pill pinned at the bottom of the detail column, and its clear timer.
     status: Option<SharedString>,
     status_clear: Option<Task<()>>,
+    /// The backup's own password audit (finding 11 pattern, off the main thread): its own
+    /// score cache under its own random key (never the live session's), dropped with the
+    /// backup; `cancel` stops the worker on forget and when the window goes.
+    audit: Option<ViewerAudit>,
     busy: bool,
     /// Hold ⌥ to reveal, for this window only (05 §2.3), as in item windows.
     option_reveal: bool,
@@ -199,6 +205,21 @@ fn backup_title(path: &Path) -> String {
 ///
 /// `info` is the backups-list entry for `path` (its kind and time, `None` when unknown)
 /// and `vault_name` the open vault's name, both shown on the password card; passed in
+/// The backup viewer's audit state ([`BackupWindow::start_audit`]).
+struct ViewerAudit {
+    scores: audit::Scores,
+    plan: audit::Plan,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for BackupWindow {
+    fn drop(&mut self) {
+        // The window went (closed, or the live vault locked): the worker stops at its next
+        // value and its results are dropped.
+        self.stop_audit();
+    }
+}
+
 /// because `AppState` cannot be read while it opens this window.
 pub fn open_backup_window(
     state: Entity<AppState>,
@@ -302,6 +323,7 @@ impl BackupWindow {
             reduce_motion: false,
             status: None,
             status_clear: None,
+            audit: None,
             busy: false,
             option_reveal: false,
             focus,
@@ -356,8 +378,60 @@ impl BackupWindow {
         self.item(self.selection?, cx)
     }
 
+    /// Plans the backup's audit (no scoring) and scores its distinct password values on
+    /// the background executor with a fresh [`audit::Scores`]; the issues known now (reuse)
+    /// are returned, the weak ones arrive with [`Self::audit_scored`].
+    fn start_audit(&mut self, vault: &UnlockedVault, cx: &mut Context<Self>) -> audit::Issues {
+        self.stop_audit();
+        let scores = audit::Scores::default();
+        let (plan, unscored) = audit::plan(vault, &scores, &HashSet::new());
+        let issues = audit::issues(&plan, &scores);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if !unscored.is_empty() {
+            let flag = cancel.clone();
+            cx.spawn(async move |this, cx| {
+                let worker = flag.clone();
+                let scored = cx
+                    .background_executor()
+                    .spawn(async move { audit::score(unscored, &worker) })
+                    .await;
+                if !flag.load(Ordering::Acquire) {
+                    this.update(cx, |this, cx| this.audit_scored(scored, cx))
+                        .ok();
+                }
+            })
+            .detach();
+        }
+        self.audit = Some(ViewerAudit {
+            scores,
+            plan,
+            cancel,
+        });
+        issues
+    }
+
+    /// The backup's scores came back: its weak notices join the list and the detail.
+    fn audit_scored(&mut self, scored: Vec<(audit::ValueKey, f64)>, cx: &mut Context<Self>) {
+        let Some(run) = self.audit.as_mut() else {
+            return;
+        };
+        for (key, bits) in scored {
+            run.scores.insert(key, bits);
+        }
+        self.listing.issues = Rc::new(audit::issues(&run.plan, &run.scores));
+        cx.notify();
+    }
+
+    /// Stops the backup's scoring and drops its cache (key wiped).
+    fn stop_audit(&mut self) {
+        if let Some(run) = self.audit.take() {
+            run.cancel.store(true, Ordering::Release);
+        }
+    }
+
     /// Drops (zeroizes) the decrypted backup and everything derived from it.
     fn forget(&mut self) {
+        self.stop_audit();
         self.vault = None;
         self.session = None;
         self.listing = Listing::default();
@@ -412,14 +486,17 @@ impl BackupWindow {
     }
 
     fn opened(&mut self, vault: UnlockedVault, session: (u64, u64), cx: &mut Context<Self>) {
-        // Notices against the backup's own items (05 §2.3), once per open.
-        let issues = Rc::new(audit::audit(&vault));
+        // Notices against the backup's own items (05 §2.3), once per open: reuse at once,
+        // weak ones when the background scoring finishes (as the live vault's, finding 11).
+        let issues = Rc::new(self.start_audit(&vault, cx));
+        let texts = Rc::new(listing::row_texts(&vault));
         self.counts = listing::counts(&vault);
         self.vault = Some(vault);
         self.session = Some(session);
         let state = self.state.read(cx);
         (self.sort, self.tags_open) = (state.sort, state.tags_open);
         self.listing.issues = issues;
+        self.listing.texts = texts;
         self.refilter(cx);
         self.selection = self.listing.items.first().copied();
         self.focus_list = true;
@@ -438,6 +515,7 @@ impl BackupWindow {
             return;
         };
         let query = self.search.read(cx).value().to_string();
+        let texts = self.listing.texts.clone();
         self.listing = listing::compute(
             vault,
             &query,
@@ -445,6 +523,7 @@ impl BackupWindow {
             self.sort,
             self.listing.issues.clone(),
         );
+        self.listing.texts = texts;
         self.list_state.reset(self.listing.rows.len());
         if self
             .selection
@@ -569,10 +648,22 @@ impl BackupWindow {
     /// "Copy to current vault". Returns the new item's id in the live vault.
     pub fn copy_to_current(&mut self, cx: &mut Context<Self>) -> Option<Uuid> {
         let item = self.selected_item(cx)?.clone();
+        let backup = self.vault.as_ref()?;
         let id = self
             .state
-            .update(cx, |s, cx| s.copy_item_into_vault(&item, cx));
+            .update(cx, |s, cx| s.copy_backup_item(&item, backup, cx));
+        // Under another vault key the copy arrives without its attachments (finding 69):
+        // the same wording as the main window's toast.
+        let dropped = id.is_some_and(|id| {
+            !item.attachments.is_empty()
+                && self
+                    .state
+                    .read(cx)
+                    .unlocked_vault()
+                    .is_some_and(|v| v.get(id).is_some_and(|copy| copy.attachments.is_empty()))
+        });
         let message = match id {
+            Some(_) if dropped => crate::state::COPIED_WITHOUT_ATTACHMENTS.to_owned(),
             Some(_) => format!(
                 "Copied \u{2018}{}\u{2019} into the current vault",
                 item.title
@@ -836,6 +927,7 @@ impl BackupWindow {
                             ix,
                             false,
                             item,
+                            this.listing.row_text(item),
                             None,
                             this.listing.issues(id),
                             selection == Some(id),
@@ -1118,6 +1210,142 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("foreign-banner").is_none());
         assert!(vcx.debug_bounds("foreign-message").is_none());
+    }
+
+    /// Finding 69 at the screen level: a vault whose item holds an attachment, a snapshot,
+    /// then (`rotate`) a key replacement; the viewer opened on the snapshot and unlocked.
+    fn viewer_on_snapshot(
+        dir: &std::path::Path,
+        rotate: bool,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<AppState>,
+        Entity<BackupWindow>,
+        VisualTestContext,
+        Uuid,
+    ) {
+        let mut vault = SyncedVault::create(
+            &dir.join("t.vault"),
+            &SecretString::new(PW.into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        crate::state::test_backups_root(&mut vault);
+        let now = crate::text::now_millis();
+        let id = vault
+            .edit(|v| v.insert(Item::new("Docs", Uuid::nil(), now), now))
+            .unwrap();
+        vault
+            .add_attachment(id, "a.txt", &b"first"[..], 5, now)
+            .unwrap();
+        vault.save().unwrap();
+        let backup = vault.backup_now().unwrap();
+        if rotate {
+            vault
+                .rotate_key(
+                    &SecretString::new(PW.into()),
+                    None,
+                    None,
+                    crate::text::now_millis(),
+                    &mut |_| vault_sync::ResealControl::Continue,
+                )
+                .unwrap();
+        }
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, _| {
+            s.install_unlocked_for_tests(vault);
+            s.refresh_backups();
+        });
+        let (view, mut vcx) = window(&state, &backup, cx);
+        vcx.run_until_parked();
+        view.update(&mut vcx, |w, cx| w.unlock(SecretString::new(PW.into()), cx));
+        vcx.run_until_parked();
+        view.update(&mut vcx, |w, cx| {
+            assert!(w.is_open());
+            w.select(id, cx);
+        });
+        vcx.run_until_parked();
+        (state, view, vcx, id)
+    }
+
+    /// Clicks "Copy to current vault"; returns the copy's attachment count and the
+    /// viewer's status line.
+    fn click_copy_across(
+        state: &Entity<AppState>,
+        view: &Entity<BackupWindow>,
+        original: Uuid,
+        vcx: &mut VisualTestContext,
+    ) -> (usize, String) {
+        let before = state.read_with(vcx, |s, _| s.item_count());
+        let button = vcx.debug_bounds("backup-copy-item").expect("button");
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        let attachments = state.read_with(vcx, |s, _| {
+            assert_eq!(s.item_count(), before + 1, "copied");
+            let v = s.unlocked_vault().unwrap();
+            let copy = v.items().find(|i| i.id != original).expect("the copy");
+            assert_eq!(copy.title, "Docs");
+            copy.attachments.len()
+        });
+        let status = view.read_with(vcx, |w, _| w.status.clone().unwrap_or_default());
+        (attachments, status.to_string())
+    }
+
+    /// Finding 69: from a backup taken before a key replacement the copy arrives without
+    /// its attachments and the viewer says so; from a same-key backup, unchanged.
+    #[gpui::test]
+    fn copy_across_from_a_pre_rotation_backup_drops_attachments(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx, id) = viewer_on_snapshot(dir.path(), true, cx);
+        let (attachments, status) = click_copy_across(&state, &view, id, &mut vcx);
+        assert_eq!(attachments, 0);
+        assert_eq!(status, crate::state::COPIED_WITHOUT_ATTACHMENTS);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, view, mut vcx, id) = viewer_on_snapshot(dir.path(), false, cx);
+        let (attachments, status) = click_copy_across(&state, &view, id, &mut vcx);
+        assert_eq!(attachments, 1, "same key: copied whole");
+        assert_eq!(status, "Copied \u{2018}Docs\u{2019} into the current vault");
+    }
+
+    /// Finding 11 in the viewer: the backup's weak notices come from its own background
+    /// run, with its own score cache: the live session's cache gains nothing, and the
+    /// viewer's goes with the backup.
+    #[gpui::test]
+    fn viewer_scores_in_the_background_with_its_own_cache(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup) = setup(dir.path(), cx);
+        let live = state.read_with(cx, |s, _| s.audit_scores().len());
+        let (view, mut vcx) = window(&state, &backup, cx);
+        vcx.run_until_parked();
+        let weak = |w: &BackupWindow| {
+            w.listing
+                .issues
+                .values()
+                .flatten()
+                .any(|fi| matches!(fi.issue, crate::audit::Issue::Weak { .. }))
+        };
+        view.update(&mut vcx, |w, cx| {
+            w.unlock(SecretString::new(PW.into()), cx);
+        });
+        // The unlock's own task, then the scoring task: park through both.
+        vcx.run_until_parked();
+        view.read_with(&vcx, |w, _| {
+            assert!(w.is_open());
+            assert!(weak(w), "\"hunter2\" is weak once the run finished");
+            assert!(w.audit.is_some());
+        });
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.audit_scores().len()),
+            live,
+            "the live session's cache is not the viewer's"
+        );
+        view.update(&mut vcx, |w, _| w.forget());
+        view.read_with(&vcx, |w, _| {
+            assert!(w.audit.is_none(), "dropped with the backup")
+        });
     }
 
     /// The viewer for `backup`, with its entry from the live vault's backups list (as

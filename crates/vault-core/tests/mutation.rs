@@ -282,3 +282,43 @@ fn delete_tombstones_and_purge() {
     let u = unlock(&v.serialize()).unwrap();
     assert_vaults_eq(&v, &u);
 }
+
+#[test]
+fn try_insert_over_an_existing_id_stamps_one_past_the_item_it_replaces() {
+    // An item inserted under an id the vault already holds replaces that item, and its
+    // record must not reuse the pair `(id, modified_at)` the replaced record carried (02
+    // guarantee 6: the manifest binds that pair): it is stamped `max(now, previous + 1)`,
+    // whatever the caller's clock says.
+    let (mut v, id) = vault_with_item(5_000);
+    assert_eq!(v.get(id).unwrap().modified_at, 5_000);
+    let replacement = |title: &str| {
+        let mut item = sample_item(0, 1_000);
+        item.id = id;
+        item.title = title.into();
+        item
+    };
+
+    // A clock behind the stored item, and one equal to it: one past the stored stamp.
+    assert_eq!(v.try_insert(replacement("behind"), 1_000).unwrap(), id);
+    let stored = v.get(id).unwrap();
+    assert_eq!(stored.title, "behind");
+    assert_eq!(stored.modified_at, 5_001);
+    // The attribute stamps of a caller-built item start at the stamp it was given.
+    assert_eq!(stored.title_modified_at, Some(5_001));
+    v.try_insert(replacement("equal"), 5_001).unwrap();
+    assert_eq!(v.get(id).unwrap().modified_at, 5_002);
+
+    // A clock ahead of it: the clock.
+    v.try_insert(replacement("ahead"), 9_000).unwrap();
+    assert_eq!(v.get(id).unwrap().modified_at, 9_000);
+    assert_eq!(v.items_including_deleted().count(), 1);
+
+    // A tombstone is replaced under the same rule.
+    v.delete(id, 9_500).unwrap();
+    let tombstone = v.get(id).unwrap().modified_at;
+    v.try_insert(replacement("over a tombstone"), 2_000)
+        .unwrap();
+    let stored = v.get(id).unwrap();
+    assert!(!stored.is_deleted());
+    assert_eq!(stored.modified_at, tombstone + 1);
+}

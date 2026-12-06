@@ -1075,7 +1075,12 @@ rm -rf "$T/d30.vault"
 # when ... the newest snapshot ... is at least 1 hour old or none exists".
 export VAULT_FILE="$T/hr05.vault"
 v init --kdf-test-params >/dev/null 2>&1
-for k in 1 2 3 4 5; do v add --title "hr05-$k" >/dev/null 2>&1; done
+# 03 §4 first snapshot at unlock (2026-12-06): the first command that unlocks a vault with no snapshot
+# writes one of the file as opened (it does not count for the hour in that process), and its own save
+# takes one holding the change: exactly 2 after the first add, still 2 after later adds, `get`/`list` add none.
+pre05=$(md5 -q "$VAULT_FILE/vault.bin")
+v add --title "hr05-1" >/dev/null 2>&1
+post05=$(md5 -q "$VAULT_FILE/vault.bin")
 idd="$VAULT_BACKUPS_DIR/$(python3 -I - "$VAULT_FILE/vault.bin" <<'PY'
 import sys, struct, uuid
 b = open(sys.argv[1], 'rb').read(); hl = struct.unpack('>I', b[6:10])[0]; h = b[10:10+hl]
@@ -1083,8 +1088,17 @@ i = h.find(b'vault_id') + 8 + 1
 print(uuid.UUID(bytes=h[i:i+16]))
 PY
 )"
-ns=$(ls "$idd" 2>/dev/null | grep -v -- '-unsaved' | grep -v -- '-damaged' | grep -c '\.vault\.bin$')
-if [ "$ns" = 1 ] && [ ! -e "$VAULT_FILE/backups" ]; then ok "c5-01 five adds within the hour: one snapshot, in the local folder only"; else bad "c5-01 hourly rule through the CLI" "snapshots=$ns; $(ls -la "$idd" "$VAULT_FILE" 2>&1 | head -12)"; fi
+snaps05() { ls "$idd" 2>/dev/null | grep -v -- '-unsaved' | grep -v -- '-damaged' | grep '\.vault\.bin$'; }
+ns1=$(snaps05 | wc -l | tr -d ' ')
+# Oldest first: by second, then by the `-N` suffix (absent = 1); the two may share a second or not.
+order05=$(snaps05 | awk '{ n = $0; sub(/\.vault\.bin$/, "", n); q = 1; if (match(n, /-[0-9]+$/) && n ~ /Z-[0-9]+$/) { q = substr(n, RSTART + 1); sub(/-[0-9]+$/, "", n) } printf "%s %d %s\n", n, q, $0 }' | sort -k1,1 -k2,2n | awk '{print $3}')
+older05=$(echo "$order05" | sed -n 1p); newer05=$(echo "$order05" | sed -n 2p)
+sm1=bad; [ "$ns1" = 2 ] && [ "$(md5 -q "$idd/$older05")" = "$pre05" ] && [ "$(md5 -q "$idd/$newer05")" = "$post05" ] && sm1=ok
+list05=$(snaps05)
+for k in 2 3 4; do v add --title "hr05-$k" >/dev/null 2>&1; done
+v get hr05-1 >/dev/null 2>&1; v list >/dev/null 2>&1
+ns=$(snaps05 | wc -l | tr -d ' ')
+if [ "$sm1" = ok ] && [ "$ns" = 2 ] && [ "$(snaps05)" = "$list05" ] && [ ! -e "$VAULT_FILE/backups" ]; then ok "c5-01 first add: two snapshots (file before, file after); three more adds, get, list: still two, local folder only"; else bad "c5-01 hourly rule through the CLI" "after first add: snapshots=$ns1 state-match=$sm1; at end snapshots=$ns; $(ls -la "$idd" "$VAULT_FILE" 2>&1 | head -12)"; fi
 [ "$(mode "$idd")" = "700" ] && [ "$(stat -f %Lp "$idd"/*.vault.bin | sort -u)" = "600" ] && ok "c5-02 local backups folder 0700, files 0600" || bad "c5-02 backups modes" "$(ls -la "$idd")"
 
 # 03 §6 discard rule through `vault sync`: provider copies (vault N.bin with N >= 2, Dropbox
@@ -1173,6 +1187,29 @@ nw=$(grep -c '^warning: backup failed' "$T/o")
 if [ $rc = 0 ] && [ "$nw" -ge 1 ] && [ -z "$(ls "$T/elsewhere05")" ]; then ok "c5-07 symlinked local backups folder: warning, rc 0, nothing written through the link"; else bad "c5-07 symlinked backups folder" "rc=$rc warnings=$nw elsewhere=$(ls "$T/elsewhere05" | head -3) $(head -2 "$T/o")"; fi
 echo "INFO c5-07 warning: $(grep '^warning: backup' "$T/o" | head -1 | sed "s|$T|<tmp>|g" | cut -c1-200)"
 export VAULT_FILE="$T/main.vault"
+
+# Security scan 2026-12-05 finding 71: a full UUID is only ever an id; a deleted item's UUID must
+# not fall through to a live item titled with that UUID.
+v add --title Victim71 --username a >/dev/null 2>&1
+vid71=$(v get Victim71 2>/dev/null | sed -n 's/^id: *//p')
+v rm "$vid71" >/dev/null 2>&1
+v add --title "$vid71" --username b >/dev/null 2>&1
+b71=$(v get "$vid71" 2>&1)
+v get "$vid71" >"$T/o" 2>&1; rc1=$?
+v edit "$vid71" --set username=evil >>"$T/o" 2>&1; rc2=$?
+v rm "$vid71" >>"$T/o" 2>&1; rc3=$?
+if [ $rc1 -ne 0 ] && [ $rc2 -ne 0 ] && [ $rc3 -ne 0 ] && [ "$(grep -c "item $vid71 is deleted" "$T/o")" = 3 ] && ! grep -q evil "$T/o"; then ok "c5-08 deleted UUID is never a title lookup: get/edit/rm refuse with 'is deleted'"; else bad "c5-08 deleted UUID fell through" "rc=$rc1/$rc2/$rc3 $(head -3 "$T/o")"; fi
+
+# Same finding, short form: the 8-character prefix of a deleted item's id must not resolve to a
+# live item titled with that prefix (ambiguous), and alone it reports 'is deleted'.
+v add --title Victim71b --username a >/dev/null 2>&1
+vid71b=$(v get Victim71b 2>/dev/null | sed -n 's/^id: *//p')
+p71b="${vid71b:0:8}"
+v rm "$vid71b" >/dev/null 2>&1
+v get "$p71b" >"$T/o1" 2>&1; rc1=$?
+v add --title "$p71b" --username b >/dev/null 2>&1
+v get "$p71b" >"$T/o" 2>&1; rc2=$?
+if [ $rc1 -ne 0 ] && grep -q "item $vid71b is deleted" "$T/o1" && [ $rc2 -ne 0 ] && grep -q "ambiguous" "$T/o" && grep -q "$vid71b (deleted)" "$T/o" && ! grep -q Victim71b "$T/o"; then ok "c5-09 deleted id prefix: 'is deleted' alone, ambiguous next to a live title match"; else bad "c5-09 deleted prefix" "rc=$rc1/$rc2 $(head -3 "$T/o1") | $(head -3 "$T/o")"; fi
 
 echo
 echo "CLI checks: $PASS passed, $FAIL failed"

@@ -650,16 +650,16 @@ mod tests {
         assert_eq!(titles(&state, cx), ["Bank", "GitHub"]);
         let reopened = open(&path, PW, cx);
         assert_eq!(titles(&reopened, cx), ["Bank", "GitHub"]);
-        // The pre-rotation key no longer opens the file: it really was re-keyed.
-        let old = LockedVault::parse(&bytes_before)
-            .unwrap()
-            .unlock(&secret(PW))
-            .unwrap();
-        let now = LockedVault::parse(&std::fs::read(path.join("vault.bin")).unwrap()).unwrap();
-        assert!(matches!(
-            now.unlock_with_key(&old.export_vault_key(), Uuid::new_v4()),
-            Err(VaultError::WrongPassword)
-        ));
+        // It really was re-keyed: the local state tag derives from the vault key.
+        let open_with_pw = |bytes: &[u8]| {
+            LockedVault::parse(bytes)
+                .unwrap()
+                .unlock(&secret(PW))
+                .unwrap()
+        };
+        let old = open_with_pw(&bytes_before);
+        let now = open_with_pw(&std::fs::read(path.join("vault.bin")).unwrap());
+        assert_ne!(old.local_state_tag(), now.local_state_tag());
     }
 
     #[gpui::test]

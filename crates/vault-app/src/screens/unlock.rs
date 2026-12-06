@@ -73,6 +73,8 @@ pub struct UnlockScreen {
     was_unlocking: bool,
     /// Whether the last state notification saw a key replacement still owning the vault.
     was_finishing_key: bool,
+    /// `AppState::lock_requests` at the last state notification.
+    seen_lock_requests: u64,
     seen_failures: u32,
     wheel_phase: Rc<Cell<f32>>,
     settling_from: Option<f32>,
@@ -90,6 +92,15 @@ impl UnlockScreen {
         let restore_password = ui::password_input(ui::MASTER_PASSWORD_PLACEHOLDER, window, cx);
         let subscriptions = vec![
             cx.observe_in(&state, window, |this, state, window, cx| {
+                // Every lock trigger, also while already locked (sleep, screen lock, user
+                // switch with the unlock screen up): a typed but unsent password goes
+                // (findings 30/41). Focus stays where it is.
+                let lock_requests = state.read(cx).lock_requests();
+                if lock_requests != this.seen_lock_requests {
+                    this.seen_lock_requests = lock_requests;
+                    ui::clear_input(&this.password, window, cx);
+                    ui::clear_input(&this.restore_password, window, cx);
+                }
                 // A key replacement still owns the vault: no typed password survives it,
                 // and the field comes back empty when it returns.
                 let (finishing_key, on_screen) = {
@@ -174,6 +185,7 @@ impl UnlockScreen {
                 },
             ),
         ];
+        let seen_lock_requests = state.read(cx).lock_requests();
         Self {
             state,
             password,
@@ -186,6 +198,7 @@ impl UnlockScreen {
             seen_restore: restore::Seen::Closed,
             was_unlocking: false,
             was_finishing_key: false,
+            seen_lock_requests,
             seen_failures: 0,
             wheel_phase: Rc::new(Cell::new(0.)),
             settling_from: None,
@@ -1567,15 +1580,16 @@ mod tests {
         });
     }
 
-    /// The vault of [`open`] unlocked once with a snapshot taken, then locked: this Mac
-    /// has a backup of it.
+    /// The vault of [`open`] unlocked once, then locked: the unlock took this Mac's first
+    /// snapshot of it (03 §4 "First snapshot at unlock"), so this Mac has one backup, and
+    /// the restore flow lists it.
     fn with_backup(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
         state.update(vcx, |s, cx| s.unlock(SecretString::new("pw".into()), cx));
         vcx.run_until_parked();
         state.update(vcx, |s, cx| {
             assert!(!s.locked);
-            s.backup_now(cx);
-            assert_eq!(s.sync.backups.len(), 1);
+            s.refresh_backups();
+            assert_eq!(s.sync.backups.len(), 1, "the unlock's first snapshot");
             s.lock(cx);
         });
         vcx.run_until_parked();
@@ -1930,11 +1944,12 @@ mod tests {
     /// times the text size step; these tests otherwise run at the toolkit's 13): every row
     /// inside the list, the sizes on one right edge inside the row's padding, dates (short
     /// form, option C: "Times in UTC" said once under the heading) and sizes never
-    /// squeezed. At Default the tag shows whole; at Larger it is readable (its first four
-    /// characters and the ellipsis) or not drawn, never a sliver.
+    /// squeezed. At Default the tag shows whole; at Large and Larger it is readable (its
+    /// first four characters and the ellipsis) or not drawn, never a sliver.
     #[gpui::test]
     fn restore_rows_fit_the_card(cx: &mut TestAppContext) {
-        for scale in [1.0, crate::state::TextSize::Larger.scale()] {
+        use crate::state::TextSize;
+        for scale in [1.0, TextSize::Large.scale(), TextSize::Larger.scale()] {
             let dir = tempfile::tempdir().unwrap();
             let (state, _, mut vcx) = open(dir.path(), cx);
             with_backup(&state, &mut vcx);
@@ -1966,11 +1981,12 @@ mod tests {
                     .iter()
                     .map(|b| {
                         let tag = match b.kind {
-                            vault_sync::BackupKind::Unsaved => "Unsaved edits",
+                            vault_sync::BackupKind::Unsaved => {
+                                crate::screens::settings::UNSAVED_TAG
+                            }
                             _ => "",
                         };
-                        let long = crate::text::date_time(b.taken_at);
-                        (tag, long.strip_suffix(" UTC").unwrap().to_owned())
+                        (tag, crate::text::date_time_short(b.taken_at))
                     })
                     .collect()
             });
@@ -1978,7 +1994,7 @@ mod tests {
             assert!(listed.iter().any(|(t, _)| t.is_empty()));
             let (full, least) = vcx.update(|window, cx| {
                 (
-                    restore::badge_width("Unsaved edits", window, cx),
+                    restore::badge_width(crate::screens::settings::UNSAVED_TAG, window, cx),
                     restore::tag_min_width(window, cx),
                 )
             });
@@ -2022,6 +2038,81 @@ mod tests {
             assert_eq!(ends[0], ends[1], "scale {scale}: one right edge");
             assert_eq!(widths[0], widths[1], "scale {scale}: date and size whole");
         }
+    }
+
+    /// The restore flow's Cancel carries the subdued "esc" hint in all three steps (Esc
+    /// does the same there), built like the create form's "Back  esc": the same helper,
+    /// so the same hint size and the same place at the link's end.
+    #[gpui::test]
+    fn restore_cancel_shows_the_esc_hint_like_back(cx: &mut TestAppContext) {
+        struct Back;
+        impl Render for Back {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                // Content-sized, as on the create form (centred in its row).
+                ui::h_flex().justify_center().child(
+                    ui::quiet_link("back", "Back", "Back", "esc", true, cx)
+                        .debug_selector(|| "back-link".into()),
+                )
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        let back = cx.add_window(|window, cx| {
+            crate::theme::apply(window, cx);
+            let v = cx.new(|_| Back);
+            Root::new(v, window, cx)
+        });
+        let mut back = VisualTestContext::from_window(back.into(), cx);
+        back.run_until_parked();
+        let back_hint = back
+            .debug_bounds("quiet-hint back esc")
+            .expect("Back's hint");
+        let back_link = back.debug_bounds("back-link").unwrap();
+        with_backup(&state, &mut vcx);
+        let path = state.read_with(&vcx, |s, _| s.vault_path.clone().unwrap());
+        let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        other.unlock(&SecretString::new("pw".into())).unwrap();
+        other
+            .edit(|v| {
+                v.change_password(
+                    &SecretString::new("pw".into()),
+                    &SecretString::new("new".into()),
+                    KdfParams::for_tests(),
+                    crate::text::now_millis(),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        other.save().unwrap();
+        drop(other);
+        wrong_password(&state, &mut vcx);
+        let check = |step: &str, vcx: &mut VisualTestContext| {
+            assert!(shown(&format!("unlock-restore-text {step}"), vcx), "{step}");
+            let hint = vcx
+                .debug_bounds("quiet-hint unlock-restore-cancel esc")
+                .unwrap_or_else(|| panic!("{step}: the esc hint"));
+            let link = vcx.debug_bounds("unlock-restore-cancel-link").unwrap();
+            assert_eq!(hint.size, back_hint.size, "{step}: the same hint");
+            assert_eq!(
+                link.right() - hint.right(),
+                back_link.right() - back_hint.right(),
+                "{step}: at the link's end, as Back's"
+            );
+        };
+        state.update(&mut vcx, |s, cx| s.open_unlock_restore(cx));
+        vcx.run_until_parked();
+        check("choose", &mut vcx);
+        state.update(&mut vcx, |s, cx| {
+            let backup = s.unlock_restore_backups()[0].path.clone();
+            s.choose_unlock_restore_backup(&backup, cx);
+        });
+        vcx.run_until_parked();
+        check("password", &mut vcx);
+        vcx.simulate_input("pw");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+        check("confirm", &mut vcx);
     }
 
     /// Esc in the focused backup list leaves the flow for the card's field.
@@ -2104,5 +2195,224 @@ mod tests {
         let empty =
             vcx.update(|_, cx| screen.read(cx).restore_password.read(cx).value().is_empty());
         assert!(empty, "the typed password is gone");
+    }
+
+    /// Findings 30/41: what each lock trigger does to a typed but unsent password.
+    mod typed_password {
+        use super::*;
+        use crate::autolock::{TestSignal as Signal, deliver_for_tests};
+
+        type Trigger = fn(&Entity<AppState>, &mut VisualTestContext);
+
+        fn signal(state: &Entity<AppState>, signal: Signal, vcx: &mut VisualTestContext) {
+            let task = vcx.update(|_, cx| deliver_for_tests(state, signal, cx));
+            vcx.run_until_parked();
+            drop(task);
+        }
+
+        /// Every lock trigger, by name.
+        fn triggers() -> [(&'static str, Trigger); 6] {
+            [
+                ("cmd-L", |_, vcx| {
+                    vcx.dispatch_action(crate::actions::Lock);
+                    vcx.run_until_parked();
+                }),
+                ("idle", |state, vcx| {
+                    state.update(vcx, |s, cx| {
+                        s.settings.auto_lock_minutes = Some(1);
+                        let now = s.clock.now();
+                        s.idle.idle_for(now, Duration::from_secs(120));
+                        s.tick(61.0, cx);
+                    });
+                    vcx.run_until_parked();
+                }),
+                ("screen lock", |s, vcx| signal(s, Signal::ScreenLocked, vcx)),
+                ("sleep", |s, vcx| signal(s, Signal::WillSleep, vcx)),
+                ("user switch", |s, vcx| signal(s, Signal::UserSwitched, vcx)),
+                ("window close", |state, vcx| {
+                    // The close path's lock (`actions::close_window` without a main
+                    // window global: the window here is a test window).
+                    state.update(vcx, |s, cx| s.lock(cx));
+                    vcx.run_until_parked();
+                }),
+            ]
+        }
+
+        fn type_both(screen: &Entity<UnlockScreen>, vcx: &mut VisualTestContext) {
+            vcx.update(|window, cx| {
+                let (p, r) = {
+                    let u = screen.read(cx);
+                    (u.password.clone(), u.restore_password.clone())
+                };
+                ui::set_input(&p, "half typed", window, cx);
+                ui::set_input(&r, "backup typed", window, cx);
+            });
+        }
+
+        fn both_empty(screen: &Entity<UnlockScreen>, vcx: &mut VisualTestContext) -> bool {
+            vcx.update(|_, cx| {
+                let u = screen.read(cx);
+                u.password.read(cx).value().is_empty()
+                    && u.restore_password.read(cx).value().is_empty()
+            })
+        }
+
+        /// Text left in the field from before an unlock that did not use it (Touch ID):
+        /// every trigger that locks the open session clears it.
+        #[gpui::test]
+        fn every_trigger_clears_text_typed_before_an_unlock(cx: &mut TestAppContext) {
+            for (name, trigger) in triggers() {
+                let dir = tempfile::tempdir().unwrap();
+                let (state, screen, mut vcx) = open(dir.path(), cx);
+                type_both(&screen, &mut vcx);
+                unlock(&state, "pw", &mut vcx);
+                vcx.run_until_parked();
+                assert!(!state.read_with(&vcx, |s, _| s.locked));
+                assert!(!both_empty(&screen, &mut vcx), "{name}: typed text kept");
+                trigger(&state, &mut vcx);
+                assert!(state.read_with(&vcx, |s, _| s.locked), "{name} locks");
+                assert!(both_empty(&screen, &mut vcx), "{name} clears");
+            }
+        }
+
+        /// With the app already locked and the unlock screen up, every trigger still
+        /// clears the typed password (finding 30), sleep, screen lock and user switch
+        /// included.
+        #[gpui::test]
+        fn every_trigger_clears_the_field_when_already_locked(cx: &mut TestAppContext) {
+            for (name, trigger) in triggers() {
+                if name == "idle" {
+                    // Nothing to auto-lock while locked.
+                    continue;
+                }
+                let dir = tempfile::tempdir().unwrap();
+                let (state, screen, mut vcx) = open(dir.path(), cx);
+                assert!(state.read_with(&vcx, |s, _| s.locked));
+                type_both(&screen, &mut vcx);
+                trigger(&state, &mut vcx);
+                assert!(both_empty(&screen, &mut vcx), "{name} clears");
+                // Enter has nothing to submit.
+                vcx.update(|window, cx| screen.update(cx, |u, cx| u.submit(window, cx)));
+                vcx.run_until_parked();
+                assert!(!unlocking(&state, &mut vcx), "{name}: no unlock starts");
+            }
+        }
+
+        fn system_signals() -> [Signal; 3] {
+            [
+                Signal::ScreenLocked,
+                Signal::WillSleep,
+                Signal::UserSwitched,
+            ]
+        }
+
+        /// "Lock on sleep" off, already locked: each system signal still clears the
+        /// typed password (owner decision 6); nothing else changes.
+        #[gpui::test]
+        fn signals_clear_the_field_with_the_setting_off(cx: &mut TestAppContext) {
+            for which in system_signals() {
+                let dir = tempfile::tempdir().unwrap();
+                let (state, screen, mut vcx) = open(dir.path(), cx);
+                wrong_password(&state, &mut vcx);
+                state.update(&mut vcx, |s, _| s.settings.lock_on_sleep = false);
+                let status = |s: &AppState| {
+                    (
+                        s.locked,
+                        s.screen,
+                        s.unlock_failures,
+                        s.unlock_status(),
+                        s.unlock_notice(),
+                    )
+                };
+                let before = state.read_with(&vcx, |s, _| status(s));
+                type_both(&screen, &mut vcx);
+                signal(&state, which, &mut vcx);
+                assert!(both_empty(&screen, &mut vcx), "{which:?} clears");
+                assert_eq!(state.read_with(&vcx, |s, _| status(s)), before, "{which:?}");
+            }
+        }
+
+        /// "Lock on sleep" off, unlocked: the signals lock nothing and leave the session
+        /// as it is (selection, screen); only leftover unlock-field text goes.
+        #[gpui::test]
+        fn signals_with_the_setting_off_leave_an_open_session(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, screen, mut vcx) = open(dir.path(), cx);
+            type_both(&screen, &mut vcx);
+            unlock(&state, "pw", &mut vcx);
+            vcx.run_until_parked();
+            state.update(&mut vcx, |s, _| s.settings.lock_on_sleep = false);
+            let session = |s: &AppState| (s.locked, s.screen, s.selection, s.busy);
+            let before = state.read_with(&vcx, |s, _| session(s));
+            assert!(!before.0);
+            for which in system_signals() {
+                signal(&state, which, &mut vcx);
+                assert_eq!(
+                    state.read_with(&vcx, |s, _| session(s)),
+                    before,
+                    "{which:?}"
+                );
+            }
+            assert!(both_empty(&screen, &mut vcx));
+        }
+
+        /// A Touch ID success that arrives after a lock (sleep while the prompt was up)
+        /// does not unlock, and the field typed meanwhile stays empty.
+        #[gpui::test]
+        fn a_late_touch_id_success_after_a_lock_does_not_unlock(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, screen, mut vcx) = open(dir.path(), cx);
+            let bio = crate::biometric::fake::FakeBiometrics::new();
+            state.update(&mut vcx, |s, _| s.set_biometrics(bio));
+            unlock(&state, "pw", &mut vcx);
+            vcx.run_until_parked();
+            state.update(&mut vcx, |s, cx| s.enable_touch_id(cx));
+            vcx.run_until_parked();
+            assert!(state.read_with(&vcx, |s, _| s.touch_enabled()));
+            state.update(&mut vcx, |s, cx| s.lock(cx));
+            vcx.run_until_parked();
+            type_both(&screen, &mut vcx);
+            // The prompt starts, and the Mac sleeps (the signal's lock) in the same turn,
+            // strictly before the prompt's answer can be handled.
+            state.update(&mut vcx, |s, cx| {
+                s.touch_unlock(cx);
+                assert_eq!(s.busy, Some(Busy::TouchUnlocking));
+                s.lock(cx);
+            });
+            vcx.run_until_parked();
+            state.read_with(&vcx, |s, _| {
+                assert!(s.locked, "the late success does not unlock");
+                assert!(s.unlocked_vault().is_none());
+            });
+            assert!(both_empty(&screen, &mut vcx));
+        }
+
+        /// A trigger while a lock's own task runs returns early in `lock`, and still
+        /// clears the field; the screen's failed-attempt line and the "password changed"
+        /// mark are not touched by the clear.
+        #[gpui::test]
+        fn a_trigger_during_a_lock_task_clears_and_leaves_the_status(cx: &mut TestAppContext) {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, screen, mut vcx) = open(dir.path(), cx);
+            wrong_password(&state, &mut vcx);
+            let status = |s: &AppState| (s.unlock_failures, s.unlock_status(), s.unlock_notice());
+            let before = state.read_with(&vcx, |s, _| status(s));
+            assert_eq!(before.0, 1);
+            type_both(&screen, &mut vcx);
+            state.update(&mut vcx, |s, cx| {
+                s.busy = Some(Busy::Locking);
+                s.lock(cx);
+                s.busy = None;
+            });
+            vcx.run_until_parked();
+            assert!(both_empty(&screen, &mut vcx));
+            assert_eq!(state.read_with(&vcx, |s, _| status(s)), before);
+            // A normal trigger while locked: the status lines are what the lock itself
+            // leaves, as before the clear existed (the notice stays).
+            let lines = |s: &AppState| (s.unlock_status(), s.unlock_notice());
+            let before = state.read_with(&vcx, |s, _| lines(s));
+            signal(&state, Signal::WillSleep, &mut vcx);
+            assert_eq!(state.read_with(&vcx, |s, _| lines(s)), before);
+        }
     }
 }

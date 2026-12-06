@@ -868,39 +868,11 @@ impl UnlockedVault {
     /// id held twice or a duplicate field id as `Malformed` instead of panicking. Nothing
     /// is inserted on error.
     pub fn try_insert(&mut self, mut item: Item, now: Millis) -> Result<Uuid, VaultError> {
-        check_attachment_refs(&item)?;
-        check_attachment_ids(&item, None)?;
-        check_field_ids(&item)?;
-        merge::normalize_attachments(&mut item.attachments);
-        merge::normalize_attachment_tombstones(&mut item.removed_attachments);
-        merge::normalize_removed_history(&mut item.removed_history);
-        reconcile_field_tombstones(&mut item, now);
-        merge::normalize_field_tombstones(&mut item.removed_fields);
         let id = item.id;
-        let mut floor = now;
-        if let Some(existing) = self.items.get(&id) {
-            floor = floor.max(existing.modified_at.saturating_add(1));
+        let replaced = self.items.get(&id).map(|existing| existing.modified_at);
+        prepare_insert(&mut item, replaced, now, self.device_id)?;
+        if replaced.is_some() {
             self.record_extras.remove(&id);
-        }
-        // Per-attribute stamps (01 §4): a caller-built item carries none; they start at the
-        // final item stamp. Explicit ones (e.g. a clone of a stored item) are kept.
-        let unset = [
-            item.title_modified_at.is_none(),
-            item.favorite_modified_at.is_none(),
-            item.tags_modified_at.is_none(),
-            item.icon_modified_at.is_none(),
-        ];
-        restamp(&mut item, floor, self.device_id);
-        let at = item.modified_at;
-        for (was_unset, stamp) in unset.into_iter().zip([
-            &mut item.title_modified_at,
-            &mut item.favorite_modified_at,
-            &mut item.tags_modified_at,
-            &mut item.icon_modified_at,
-        ]) {
-            if was_unset {
-                *stamp = Some(at);
-            }
         }
         self.items.insert(id, item);
         Ok(id)
@@ -1057,11 +1029,11 @@ impl UnlockedVault {
     /// `history`, so every entry on an item carries a unique stamp and removing one never
     /// removes another (two history-keeping fields saved with the same `now` would
     /// otherwise share one). Only the latter is reachable under the monotone stamp rule;
-    /// the former needs a field timestamp moved back by hand through `update`. A merge
-    /// conflict loser is the one entry that may share a stamp (03 §5 fixes it to the
-    /// losing field's `modified_at`, and the value it replaced carries the same one); a
-    /// bump there would depend on merge order and diverge between devices, so it is left
-    /// as is and the two are removed together. The item is restamped as in [`UnlockedVault::update`].
+    /// the former needs a field timestamp moved back by hand through `update`. An entry a
+    /// merge makes for a conflict loser follows the same idea (03 §5, 2026-12-06): it is
+    /// recorded under the first free stamp from the losing field's `modified_at`, so it
+    /// never shares a stamp with an entry or a removal marker present at that merge. The
+    /// item is restamped as in [`UnlockedVault::update`].
     ///
     /// # Errors
     ///
@@ -2651,13 +2623,164 @@ impl UnlockedVault {
             extras: self.manifest_extras.clone(),
         };
 
-        VaultFile {
+        let bytes = VaultFile {
             header,
             items: records,
             manifest,
         }
-        .to_bytes()
+        .to_bytes();
+        // Debug builds only: every `serialize` of every test, in this crate and in the
+        // ones built on it, checks the length computation against the bytes it describes.
+        debug_assert_eq!(
+            bytes.len(),
+            self.serialized_len(),
+            "serialized_len is out of step with serialize"
+        );
+        bytes
     }
+
+    /// Exactly `self.serialize().len()` for the vault as it is now, without sealing,
+    /// hashing or using a key and without building the file: the size a save would have.
+    ///
+    /// Exact, not an estimate, for every vault in every format version this build reads:
+    /// it is the header the next `serialize` writes (stamped, when the one in memory never
+    /// was; 01 §2), one record per item including tombstones with the unknown plaintext
+    /// keys that record carries, and the manifest in the entry shape of the vault's
+    /// version. Each item's `ItemPlain` is encoded to learn its length and dropped at once
+    /// (a buffer that is wiped on drop, one item at a time, as in `serialize`; the stated
+    /// limit of [`format::encode_item_plain`], that the value tree it encodes from is not
+    /// wiped, applies here as there). The framing is counted, never assumed: the length of
+    /// a CBOR head depends on the length or count it states. See [`format::FileLen`] for
+    /// what is the writer's own code and what is arithmetic, and `serialize`, which checks
+    /// this function against its output on every call in debug builds.
+    ///
+    /// Cost: one encoding pass over the items, no encryption; about the time `serialize`
+    /// spends outside the cipher.
+    pub fn serialized_len(&self) -> usize {
+        self.measure(&BTreeMap::new())
+    }
+
+    /// Exactly the length `serialize` would return after [`UnlockedVault::try_insert`] of
+    /// every item of `extra`, in order, each with this `now`; or the error the first
+    /// failing `try_insert` would return (a duplicate field id, an invalid attachment
+    /// reference, an attachment id held twice). The vault is not changed either way, and
+    /// its items are neither copied nor sealed: for "would this import still fit?" before
+    /// anything is inserted (security scan 2026-12-05, finding 13).
+    ///
+    /// `now` is a parameter because an insert stamps the item, and an integer below
+    /// 2<sup>32</sup> is written shorter than one above: with the `now` the inserts then
+    /// use, the result is exact. For any two `now` at or above `1 << 32` (every real
+    /// clock: that is 19 February 1970 in unix milliseconds) the result is the same
+    /// number, so the measurement need not use the very millisecond of the insert.
+    ///
+    /// An item of `extra` whose id is already in the vault, or appears earlier in
+    /// `extra`, is measured as what `try_insert` makes of it: a replacement of that item
+    /// (stamped past it, the replaced record's unknown plaintext keys dropped), not an
+    /// addition. So the result is exact for any `extra`, not only for fresh ids.
+    ///
+    /// Each item of `extra` is cloned in turn (the clone is what the insert rules are run
+    /// on), encoded to learn its length and dropped before the next: secret values are
+    /// wiped with the clone and with the encoding buffer, and what is kept per item is two
+    /// integers.
+    pub fn serialized_len_with(&self, extra: &[Item], now: Millis) -> Result<usize, VaultError> {
+        let mut pending: BTreeMap<Uuid, Measured> = BTreeMap::new();
+        for item in extra {
+            let replaced = match pending.get(&item.id) {
+                Some(earlier) => Some(earlier.modified_at),
+                None => self.items.get(&item.id).map(|stored| stored.modified_at),
+            };
+            let mut item = item.clone();
+            prepare_insert(&mut item, replaced, now, self.device_id)?;
+            let measured = Measured {
+                modified_at: item.modified_at,
+                plain_len: format::encode_item_plain(&item).len(),
+            };
+            pending.insert(item.id, measured);
+        }
+        Ok(self.measure(&pending))
+    }
+
+    /// The length of the file `serialize` would write if the items in `pending` had been
+    /// inserted (each replacing a stored item of the same id). Follows `serialize` step
+    /// for step with lengths in place of bytes; the order of the records does not matter
+    /// to a length.
+    fn measure(&self, pending: &BTreeMap<Uuid, Measured>) -> usize {
+        let header = self.header_for_write();
+        let mut len = format::FileLen::new(&header);
+        let none = Extras::new();
+        for (id, item) in &self.items {
+            if pending.contains_key(id) {
+                continue;
+            }
+            let extras = self.record_extras.get(id).unwrap_or(&none);
+            let plain_len = format::encode_item_plain(item).len();
+            len.item(*id, item.modified_at, extras, plain_len);
+        }
+        for (id, item) in pending {
+            // `try_insert` drops the record keys of an item it replaces; under an id that
+            // is new to the vault, `serialize` writes whatever is held for that id.
+            let extras = match self.items.contains_key(id) {
+                true => &none,
+                false => self.record_extras.get(id).unwrap_or(&none),
+            };
+            len.item(*id, item.modified_at, extras, item.plain_len);
+        }
+        len.finish(&self.manifest_extras)
+    }
+}
+
+/// Everything [`UnlockedVault::try_insert`] does to an item before it stores it: the three
+/// checks, then the normalisations, the re-added-field rule and the stamps. `replaced` is
+/// the `modified_at` of the item now stored under that id, if there is one. On an error
+/// `item` is untouched. Shared with [`UnlockedVault::serialized_len_with`], which runs it
+/// on a copy to learn what would be stored, so the two can never disagree about it.
+fn prepare_insert(
+    item: &mut Item,
+    replaced: Option<Millis>,
+    now: Millis,
+    device_id: Uuid,
+) -> Result<(), VaultError> {
+    check_attachment_refs(item)?;
+    check_attachment_ids(item, None)?;
+    check_field_ids(item)?;
+    merge::normalize_attachments(&mut item.attachments);
+    merge::normalize_attachment_tombstones(&mut item.removed_attachments);
+    merge::normalize_removed_history(&mut item.removed_history);
+    reconcile_field_tombstones(item, now);
+    merge::normalize_field_tombstones(&mut item.removed_fields);
+    let mut floor = now;
+    if let Some(existing) = replaced {
+        floor = floor.max(existing.saturating_add(1));
+    }
+    // Per-attribute stamps (01 §4): a caller-built item carries none; they start at the
+    // final item stamp. Explicit ones (e.g. a clone of a stored item) are kept.
+    let unset = [
+        item.title_modified_at.is_none(),
+        item.favorite_modified_at.is_none(),
+        item.tags_modified_at.is_none(),
+        item.icon_modified_at.is_none(),
+    ];
+    restamp(item, floor, device_id);
+    let at = item.modified_at;
+    for (was_unset, stamp) in unset.into_iter().zip([
+        &mut item.title_modified_at,
+        &mut item.favorite_modified_at,
+        &mut item.tags_modified_at,
+        &mut item.icon_modified_at,
+    ]) {
+        if was_unset {
+            *stamp = Some(at);
+        }
+    }
+    Ok(())
+}
+
+/// What [`UnlockedVault::serialized_len_with`] keeps of an item it was asked to measure:
+/// the two things its record's length depends on. Nothing secret.
+struct Measured {
+    modified_at: Millis,
+    /// Length of its encoded `ItemPlain`.
+    plain_len: usize,
 }
 
 /// Every reference on `item` must pass [`attachment::validate_ref`] (the parser enforces the

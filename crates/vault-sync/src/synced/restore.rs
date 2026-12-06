@@ -115,6 +115,12 @@ impl SyncedVault {
     ) -> Result<RestoreOutcome, SyncError> {
         for _ in 0..RESTORE_ATTEMPTS {
             let path = self.restore_path(password, replace)?;
+            if path == RestorePath::Restamp
+                && let Some(current) = &self.unlocked
+            {
+                // Finding 77: before anything is kept or merged.
+                check_key_direction(current, &backup.vault)?;
+            }
 
             // Bug hunt 2026-11-22 L3: the restore replaces memory, so keep what only memory
             // holds first, exactly when `lock` would (03 §4, §8). A failure refuses it.
@@ -128,12 +134,20 @@ impl SyncedVault {
             // Like `save`: no other writer between our read of the current primary and the
             // write. Held to the end (the restamp path saves under it).
             let write_lock = PackageLock::exclusive(&self.path)?;
-            let mut oversized = false;
+            // The identity of an oversized primary (finding 42): never read, so bound by stat.
+            let mut oversized = None;
             let current = match self.read_parsed(&self.file) {
                 // Not a vault this app wrote; too large to keep a copy of.
                 Err(SyncError::PrimaryTooLarge(p)) => {
                     tracing::warn!(path = %p.display(), "primary is oversized; restoring without a pre-restore copy");
-                    oversized = true;
+                    match oversized_id(&self.file)? {
+                        Some(id) => oversized = Some(id),
+                        // Replaced since the read: examine it again.
+                        None => {
+                            drop(write_lock);
+                            continue;
+                        }
+                    }
                     None
                 }
                 r => r?,
@@ -216,12 +230,28 @@ impl SyncedVault {
             };
 
             if path == RestorePath::Verbatim {
-                let mode = match &current {
-                    Some(read) => Mode::ReplaceIf(read.id),
-                    None if oversized => Mode::Replace,
-                    None => Mode::NoReplace,
+                // Bound to the file examined above, whatever it was (finding 42: an oversized
+                // one by its stat), so a file that lands meanwhile is never replaced unkept.
+                let mode = match (&current, oversized) {
+                    (Some(read), _) => Mode::ReplaceIf(read.id),
+                    (None, Some(id)) => Mode::ReplaceIf(id),
+                    (None, None) => Mode::NoReplace,
                 };
-                return self.restore_verbatim(backup, mode, write_lock);
+                run_before_primary_write();
+                match self.write(&backup.bytes, mode) {
+                    // Nothing written: a file arrived or changed since it was examined.
+                    // Examine it again (it may open now, or be kept as an Unsaved copy).
+                    Err(SyncError::PrimaryChangedDuringSave(_) | SyncError::AlreadyExists(_)) => {
+                        tracing::warn!(path = %self.file.display(), "vault file changed during the restore; examining it again");
+                        drop(write_lock);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                    Ok(durable) => {
+                        drop(write_lock);
+                        return Ok(self.finish_verbatim(backup, durable));
+                    }
+                }
             }
             // Merge the file on disk first (so the restore stamp is past it too, whatever the
             // clocks say).
@@ -334,6 +364,8 @@ impl SyncedVault {
         }
         let Backup { vault: backup, .. } = backup;
         let current = self.unlocked.as_mut().ok_or(SyncError::Locked)?;
+        // Again after the merge of the file on disk (finding 77).
+        check_key_direction(current, &backup)?;
         // The two vaults' local state tags derive from their keys: they differ exactly when
         // the backup is under another key. The caller confined the backup to a regular file
         // directly in this vault's own local backups folder, which is what lets core take it
@@ -384,17 +416,14 @@ impl SyncedVault {
         })
     }
 
-    /// The verbatim path: the backup's exact bytes replace the primary (bound to the file
-    /// read under `write_lock`) and become the session's vault.
-    fn restore_verbatim(
+    /// The verbatim path after the backup's exact bytes replaced the primary (bound to the
+    /// file examined under the package lock): they become the session's vault, with the
+    /// backup's own password and key.
+    fn finish_verbatim(
         &mut self,
         backup: Backup,
-        mode: Mode,
-        write_lock: PackageLock,
-    ) -> Result<RestoreOutcome, SyncError> {
-        run_before_primary_write();
-        let durable = self.write(&backup.bytes, mode)?;
-        drop(write_lock);
+        durable: Result<(), SyncError>,
+    ) -> RestoreOutcome {
         self.locked = backup.locked;
         self.locked_fallback = None;
         // An explicit restore replaces whatever is on disk (a newer-format file was refused),
@@ -414,7 +443,7 @@ impl SyncedVault {
         // The restored references may name blobs that cleanup quarantined (M-02).
         self.restore_quarantined_blobs();
         tracing::info!(path = %self.path.display(), "replaced the vault file with a backup");
-        Ok(RestoreOutcome::Replaced)
+        RestoreOutcome::Replaced
     }
 
     /// A restore that began locked was refused after it unlocked the session: lock again,
@@ -429,6 +458,45 @@ impl SyncedVault {
             self.drop_session();
         }
     }
+}
+
+/// Finding 77: content may move from a backup under another vault key into the current vault
+/// only when that backup's key is not later than the current one (the user's own backup from
+/// before a key replacement). A backup whose authenticated `key_epoch` is above the open
+/// vault's comes from after a rotation the open file has not seen (an old-key file replayed
+/// onto `vault.bin`): restoring it would seal newer content under the retired key. Equal
+/// epochs (two rotations made concurrently) are allowed, as before. Same key: nothing to
+/// check. Below format 4 the epoch reads 0.
+fn check_key_direction(current: &UnlockedVault, backup: &UnlockedVault) -> Result<(), SyncError> {
+    if current.local_state_tag() == backup.local_state_tag() {
+        return Ok(());
+    }
+    let (backup_epoch, vault_epoch) = (backup.key_epoch(), current.key_epoch());
+    if backup_epoch > vault_epoch {
+        tracing::warn!(
+            backup_epoch,
+            vault_epoch,
+            "restore refused: the backup is under a later vault key than the open vault file"
+        );
+        return Err(SyncError::RestoreFromLaterKey {
+            backup_epoch,
+            vault_epoch,
+        });
+    }
+    Ok(())
+}
+
+/// The stat identity of the oversized primary at `path` (finding 42), from the handle of a
+/// no-follow open: `None` when it is gone or no longer over the cap (it changed since the
+/// read). Never reads its bytes.
+fn oversized_id(path: &std::path::Path) -> Result<Option<FileId>, SyncError> {
+    let file = match crate::package::open_regular(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(super::read_error(path, e)),
+    };
+    let meta = file.metadata().map_err(|e| SyncError::io(path, e))?;
+    Ok((meta.len() > super::MAX_VAULT_FILE_SIZE).then(|| FileId::of(&meta)))
 }
 
 fn wall_ms() -> Millis {

@@ -115,6 +115,7 @@ pub(crate) fn item_row(
     ix: usize,
     inert: bool,
     item: &Item,
+    text: listing::RowText,
     images: Option<&AppState>,
     issues: &[FieldIssue],
     selected: bool,
@@ -123,7 +124,8 @@ pub(crate) fn item_row(
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
-    let (title, subtitle, favorite) = (item.title.clone(), listing::subtitle(item), item.favorite);
+    // Cached and bounded (`listing::row_text`): nothing here reads the item's values.
+    let (title, subtitle, favorite) = (text.title, text.subtitle, item.favorite);
     let badge = (!issues.is_empty()).then(|| issue_badge(ix, issues, cx));
     let (fg, muted) = if selected && active {
         (
@@ -162,11 +164,7 @@ pub(crate) fn item_row(
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(fg)
                                 .truncate()
-                                .child(if title.trim().is_empty() {
-                                    "Untitled".to_owned()
-                                } else {
-                                    title
-                                }),
+                                .child(title),
                         )
                         .when(!subtitle.is_empty(), |col| {
                             col.child(div().text_xs().text_color(muted).truncate().child(subtitle))
@@ -241,6 +239,7 @@ fn render_row(
                 ix,
                 s.is_frozen(),
                 item,
+                s.listing.row_text(item),
                 Some(s),
                 s.listing.issues(id),
                 selected,

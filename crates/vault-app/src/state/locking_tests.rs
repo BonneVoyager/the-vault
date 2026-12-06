@@ -269,8 +269,17 @@ fn quit_saves_or_keeps_before_it_returns(cx: &mut TestAppContext) {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
     state.update(cx, |s, cx| s.quit(cx));
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let kept = std::fs::read_dir(&backups).unwrap().count();
-    assert_eq!(kept, 1, "the Unsaved copy exists when quit returns");
+    // The unlock's first snapshot (03 §4) and the Unsaved copy.
+    let kept: Vec<_> = std::fs::read_dir(&backups)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept.iter().any(|n| n.ends_with("-unsaved.vault.bin")),
+        "the Unsaved copy exists when quit returns: {kept:?}"
+    );
     state.read_with(cx, |s, _| {
         let toast = s
             .toast
@@ -320,4 +329,25 @@ fn triggers_lock_the_screen_before_the_save(cx: &mut TestAppContext) {
             "{what}"
         );
     }
+}
+
+/// Finding 56: quit clears our clipboard entry before it waits for anything.
+#[gpui::test]
+fn quit_clears_the_clipboard_before_waiting(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _path) = unlocked_with_an_edit(dir.path(), cx);
+    let board = crate::clipboard::fake::FakePasteboard::default();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    state.update(cx, |s, cx| {
+        s.set_pasteboard(Box::new(board.clone()));
+        s.copy_secret(secret("copied-secret"), cx);
+        assert_eq!(board.contents().as_deref(), Some("copied-secret"));
+        let (board, seen) = (board.clone(), seen.clone());
+        s.on_quit_wait = Some(Box::new(move || {
+            *seen.borrow_mut() = Some(board.clear_calls().len());
+        }));
+        s.quit(cx);
+    });
+    assert_eq!(*seen.borrow(), Some(1), "cleared before the wait");
+    assert_eq!(board.clear_calls().len(), 1, "once");
 }

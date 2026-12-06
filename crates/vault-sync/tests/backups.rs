@@ -58,7 +58,10 @@ fn setup_past(name: &str) -> (TempDir, PathBuf, SyncedVault) {
     fs::write(bin(&path), vault.serialize()).unwrap();
     let mut v = SyncedVault::open(&path, device, Arc::new(NoopHooks)).unwrap();
     v.set_backups_dir(Some(local_root(dir.path())));
+    // Stands in for a new vault: no first snapshot at this unlock (tests/first_snapshot.rs).
+    v.set_backup_enabled(false);
     v.unlock(&pw()).unwrap();
+    v.set_backup_enabled(true);
     (dir, path, v)
 }
 

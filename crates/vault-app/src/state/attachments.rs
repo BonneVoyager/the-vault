@@ -489,6 +489,17 @@ impl AppState {
                 let _ = self.attach_store.remove(&mut vault, item, id, now);
             }
         }
+        // Closed or switched meanwhile: nobody listens to this vault's events any more, so
+        // a password change its final save adopts is caught here and recorded for this
+        // vault, by its own id and session (security scan 2026-12-05, finding 64; as the
+        // lock's save does in `locking.rs`).
+        let closed = (outcome == Outcome::Closed).then(|| {
+            let id = vault.locked_summary().vault_id;
+            let owner = super::local::local_of(&vault)
+                .map(|session| (id, session))
+                .filter(|(id, session)| !self.foreign_for(*id, Some(session.tag)));
+            (vault.subscribe(), owner)
+        });
         let saved = vault.is_dirty().then(|| vault.save());
         let save_error = match outcome {
             Outcome::Locked => saved.and_then(|r| self.record_save(r)),
@@ -496,6 +507,13 @@ impl AppState {
         };
         // Dropping after a vault switch zeroizes the keys.
         let lock = super::lock_vault(&mut vault);
+        if let Some((events, owner)) = closed
+            && events
+                .try_iter()
+                .any(|e| e == vault_sync::SyncEvent::PasswordChangedElsewhere)
+        {
+            self.record_password_changed_for(owner);
+        }
         self.report_lock(save_error.as_deref(), &lock);
         if outcome == Outcome::Locked {
             self.vault = Some(vault);

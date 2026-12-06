@@ -16,13 +16,91 @@ use vault_core::{AttachmentRef, Millis, UnlockedVault, Uuid, VaultError};
 use super::{DOWNLOAD_TIMEOUT, SyncedVault};
 use crate::atomic::{Mode, write_atomic_stream};
 pub(super) use crate::attachments::sealed_len;
-use crate::attachments::{self, AttachmentReader, AttachmentState, BlobCheck, Refs};
+use crate::attachments::{self, AttachmentReader, AttachmentState, BlobCheck, Refs, Wanted};
 use crate::cloud::CloudError;
 use crate::error::SyncError;
 use crate::event::SyncEvent;
 use crate::package;
 
+/// Blob bytes one [`SyncedVault::poll`] may authenticate to judge our own blobs against a
+/// conflicted package's copies (finding 3 follow-up): an ordinary whole-package conflict holds
+/// a copy of every shared attachment, so the first absorption in a session checks every
+/// referenced blob of ours. Past the budget the package is continued by the next poll.
+pub(crate) const OWN_BLOB_BUDGET: u64 = 64 * 1024 * 1024;
+
+/// The per-poll budget state of own-blob authentications.
+#[derive(Debug, Default)]
+pub(crate) struct BlobBudget {
+    /// Inside `poll`: outside it (unlock, restore) there is no budget.
+    active: bool,
+    charged: u64,
+    /// A check was put off for lack of budget while the current candidate was processed.
+    deferred: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BUDGET_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests only: use `bytes` instead of [`OWN_BLOB_BUDGET`] for polls on this thread (`None`
+/// restores it).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn set_own_blob_budget_for_tests(bytes: Option<u64>) {
+    BUDGET_OVERRIDE.with(|b| b.set(bytes));
+}
+
+fn own_blob_budget() -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(b) = BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+        return b;
+    }
+    OWN_BLOB_BUDGET
+}
+
 impl SyncedVault {
+    fn blob_budget(&self) -> std::sync::MutexGuard<'_, BlobBudget> {
+        self.blob_budget
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// `poll` starts (`true`) or ends (`false`) a budgeted pass.
+    pub(super) fn set_blob_budget(&self, active: bool) {
+        *self.blob_budget() = BlobBudget {
+            active,
+            charged: 0,
+            deferred: false,
+        };
+    }
+
+    /// Whether a check was put off since the last call (and clear that).
+    pub(super) fn take_blob_deferred(&self) -> bool {
+        std::mem::take(&mut self.blob_budget().deferred)
+    }
+
+    /// [`Refs::verifies`] for `path`, charged to the poll's budget unless memoised: `None`
+    /// when the budget is spent (the check is put off). A blob larger than the whole budget is
+    /// still checked when nothing was charged yet, so every poll makes progress.
+    pub(super) fn verify_budgeted(&self, checks: &Refs<'_>, id: Uuid, path: &Path) -> Option<bool> {
+        if let Some(ok) = checks.cached(path) {
+            return Some(ok);
+        }
+        {
+            let mut budget = self.blob_budget();
+            if budget.active {
+                let len = fs::symlink_metadata(path).map_or(0, |m| m.len());
+                if budget.charged > 0 && budget.charged.saturating_add(len) > own_blob_budget() {
+                    budget.deferred = true;
+                    return None;
+                }
+                budget.charged = budget.charged.saturating_add(len);
+            }
+        }
+        Some(checks.verifies(id, path))
+    }
+
     /// `<name>.vault/attachments/`. Created (mode 0700) by the first `add_attachment`.
     pub fn attachments_dir(&self) -> PathBuf {
         attachments::attachments_dir(&self.path)
@@ -284,6 +362,16 @@ impl SyncedVault {
         }
     }
 
+    /// [`Refs`] over `refs` under this vault's id (works while locked; callers check).
+    pub(super) fn blob_refs<'a>(&'a self, refs: HashMap<Uuid, &'a AttachmentRef>) -> Refs<'a> {
+        Refs {
+            vault_id: self.locked.vault_id(),
+            refs,
+            checks: &self.blob_checks,
+            hooks: &*self.hooks,
+        }
+    }
+
     /// Tests only: full attachment blob authentications done by quarantine restore and expiry.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -307,11 +395,15 @@ impl SyncedVault {
     /// wrong-key blob is skipped with a warning and its tmp deleted; the package is left where
     /// it is, so a valid copy arriving later is still taken.
     ///
-    /// An existing destination is kept as is ("immutable once present"): every blob this
-    /// function publishes has passed the check above, and `add_attachment` seals its own.
-    /// Blobs copied from conflicted packages before 2026-11-06 were only size-bounded and
-    /// are not re-verified here; a corrupt one is still caught by the reader's AEAD check
-    /// (reported as tampered) and, once unreferenced, by orphan cleanup.
+    /// An existing destination that authenticates against its reference is kept as is
+    /// ("immutable once present"). One that does not (corrupt, truncated, a wrong-size plant;
+    /// security scan 2026-12-05 finding 3) is replaced only by a source that authenticates:
+    /// right after the source's last chunk verified and before the publishing rename, ours is
+    /// moved into `attachments/orphaned/` with the quarantine's no-replace move and naming
+    /// (never deleted here); if that move fails, nothing is published and ours stays. Ours is
+    /// checked only while unlocked, only for an id whose source is in the package (a
+    /// right-sized file, or evicted), never when ours is evicted (nothing is downloaded to be
+    /// checked), and the result is memoised per file stamp ([`Refs`], L-31).
     ///
     /// Only the blobs `wanted` names are looked at, each by its file name (no listing of the
     /// package's `attachments/`, I-18); anything else in that folder travels with the package.
@@ -332,14 +424,33 @@ impl SyncedVault {
         // cost follows the references, never the number of names planted beside them (no
         // partial listing can exist, so no referenced blob can be missed by a cut).
         let vault_id = self.locked.vault_id();
+        let checks = self.blob_refs(wanted.clone());
         let mut copied = 0;
         for (&id, &r) in wanted {
             attachments::note_conflict_blob_probe();
             let expected = sealed_len(r);
             let src = src_dir.join(attachment::blob_file_name(id));
             let dst = attachments::blob_path(&self.path, id);
-            if fs::symlink_metadata(&dst).is_ok() || self.hooks.is_evicted(&dst) {
+            // Finding 3: an existing blob of ours that does not authenticate is replaced below
+            // (kept aside first), but only when the package holds a candidate for it.
+            let mut replace_ours = false;
+            if self.hooks.is_evicted(&dst) {
                 continue;
+            }
+            match fs::symlink_metadata(&dst) {
+                Err(_) => {}
+                // A directory is never moved aside here (left as it is, as before).
+                Ok(m) if m.is_dir() || self.unlocked.is_none() => continue,
+                Ok(_) => {
+                    let candidate = self.hooks.is_evicted(&src)
+                        || fs::symlink_metadata(&src)
+                            .is_ok_and(|m| m.is_file() && m.len() == expected);
+                    // Past this poll's budget: put off (the next poll continues).
+                    if !candidate || self.verify_budgeted(&checks, id, &dst) != Some(false) {
+                        continue;
+                    }
+                    replace_ours = true;
+                }
             }
             let evicted = self.hooks.is_evicted(&src);
             match fs::symlink_metadata(&src) {
@@ -369,6 +480,7 @@ impl SyncedVault {
             }
             package::ensure_dir(&self.attachments_dir())?;
             let mut rejected = false;
+            let mut kept_aside = None;
             // Bounded even if the source grows while being copied.
             let mut input = input.take(expected + 1);
             let result = write_atomic_stream(&dst, Mode::NoReplace, |file, tmp| {
@@ -377,6 +489,21 @@ impl SyncedVault {
                     out: file,
                 };
                 match attachments::authenticate_blob(vault_id, r, tee) {
+                    // The source is good: move ours aside (never deleted) so the no-replace
+                    // rename can publish it.
+                    Ok(()) if replace_ours => {
+                        let qdir = attachments::quarantine_dir(&self.attachments_dir());
+                        let moved = attachments::quarantine_blob(&qdir, &dst, id);
+                        kept_aside = Some(moved);
+                        if moved {
+                            Ok(())
+                        } else {
+                            Err(SyncError::io(
+                                &dst,
+                                std::io::Error::other("could not move the damaged blob aside"),
+                            ))
+                        }
+                    }
                     Ok(()) => Ok(()),
                     Err(BlobCheck::Rejected) => {
                         rejected = true;
@@ -394,7 +521,15 @@ impl SyncedVault {
             match result {
                 Ok(()) => {
                     copied += 1;
+                    checks.trust(&dst);
+                    if replace_ours {
+                        tracing::warn!(path = %dst.display(), "replaced a blob that did not authenticate with the conflicted package's copy; ours is kept in the quarantine folder");
+                    }
                     tracing::debug!(attachment = %id, "copied verified blob from conflicted package");
+                }
+                // Ours could not be moved aside: it stays, nothing was published.
+                Err(_) if kept_aside == Some(false) => {
+                    tracing::warn!(path = %dst.display(), "a blob that does not authenticate could not be moved aside; not replacing it");
                 }
                 // Raced with another copy of the same immutable blob.
                 Err(SyncError::AlreadyExists(_)) => {}

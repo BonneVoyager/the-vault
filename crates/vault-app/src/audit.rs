@@ -7,10 +7,16 @@
 //! Compromised-password (data leak) checks are out of scope: the app makes no network
 //! requests (00-overview).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::time::{Duration, Instant};
 
+use rand::RngCore as _;
+use vault_core::generator::STRENGTH_SCORED_CHARS;
 pub use vault_core::generator::strength_bits;
 use vault_core::{ExposeSecret, FieldKind, Item, UnlockedVault, Uuid};
+use zeroize::Zeroizing;
 
 /// A password scoring under this many bits of estimated entropy is weak. Same cut-off as
 /// the "Weak" band of the generator's strength meter (`ui::strength_label`). Eased from 40
@@ -120,6 +126,20 @@ pub fn reuse_count(vault: &UnlockedVault, value: &str, exclude: Uuid) -> usize {
         .count()
 }
 
+/// Wall-clock budget of [`audit`] for scoring on the calling thread. Tests only: the
+/// open vault and the backup viewer both score on the background executor ([`plan`],
+/// [`score`], [`issues`]); this synchronous form is kept as the tests' oracle.
+#[cfg(test)]
+pub const AUDIT_BUDGET: Duration = Duration::from_secs(2);
+
+/// The item's non-empty Password fields, borrowed: (field id, value).
+fn passwords(item: &Item) -> impl Iterator<Item = (Uuid, &str)> {
+    item.fields.iter().filter_map(|f| {
+        let value: &str = f.value.expose_secret();
+        (f.kind == FieldKind::Password && !value.is_empty()).then_some((f.id, value))
+    })
+}
+
 /// Audits every live item's Password fields. Items without issues are absent from the
 /// map. Every weak field and every reused field is listed, fields in item order, weak
 /// before reused within a field. Empty passwords are skipped; the same password twice
@@ -128,22 +148,25 @@ pub fn reuse_count(vault: &UnlockedVault, value: &str, exclude: Uuid) -> usize {
 /// Grouping keys are `&str` borrowed from the vault for the duration of this call; no
 /// password is copied into an owned string. Each distinct value is scored with
 /// [`strength_bits`] (zxcvbn, up to ~13 ms for a long random value) at most once per
-/// call; the scores are dropped with the map when the call returns.
+/// call, and only while [`AUDIT_BUDGET`] lasts; the scores are dropped with the map when
+/// the call returns. Tests only (the oracle): the open vault (`state/audit_run.rs`) and the
+/// backup viewer (`screens/backup.rs`) score on a background thread.
+#[cfg(test)]
 pub fn audit(vault: &UnlockedVault) -> Issues {
-    // The item's non-empty passwords, borrowed: (field id, value).
-    fn passwords(item: &Item) -> impl Iterator<Item = (Uuid, &str)> {
-        item.fields.iter().filter_map(|f| {
-            let value: &str = f.value.expose_secret();
-            (f.kind == FieldKind::Password && !value.is_empty()).then_some((f.id, value))
-        })
-    }
+    audit_within(vault, Some(AUDIT_BUDGET))
+}
+
+/// [`audit`] with a scoring budget (`None`: score every value).
+#[cfg(test)]
+pub fn audit_within(vault: &UnlockedVault, budget: Option<Duration>) -> Issues {
     // Per distinct password value: the live items that use it (each id once) and its
     // strength, scored on first use below.
     #[derive(Default)]
     struct Seen {
         ids: Vec<Uuid>,
-        bits: Option<f64>,
+        bits: Option<Option<f64>>,
     }
+    let deadline = budget.and_then(|b| Instant::now().checked_add(b));
     let mut by_value: HashMap<&str, Seen> = HashMap::new();
     for item in vault.items() {
         for (_, value) in passwords(item) {
@@ -160,9 +183,13 @@ pub fn audit(vault: &UnlockedVault) -> Issues {
         for (field, value) in passwords(item) {
             // Every value was entered by the first pass.
             let seen = by_value.entry(value).or_default();
-            let bits = *seen.bits.get_or_insert_with(|| strength_bits(value));
+            let bits = *seen.bits.get_or_insert_with(|| {
+                deadline
+                    .is_none_or(|d| Instant::now() < d)
+                    .then(|| strength_bits(value))
+            });
             let count = seen.ids.len();
-            if bits < WEAK_BELOW_BITS {
+            if let Some(bits) = bits.filter(|b| *b < WEAK_BELOW_BITS) {
                 found.push(FieldIssue {
                     field,
                     issue: Issue::Weak { bits },
@@ -180,6 +207,199 @@ pub fn audit(vault: &UnlockedVault) -> Issues {
         }
     }
     issues
+}
+
+// ---------------------------------------------------------------------------------------------
+// The open vault's audit, off the main thread (security scan 2026-12-05 finding 11)
+
+/// A password value as the score cache knows it: the BLAKE3 keyed hash of the value under a
+/// per-session random key. Never the value; Debug prints nothing of it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ValueKey([u8; 32]);
+
+impl std::fmt::Debug for ValueKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ValueKey(..)")
+    }
+}
+
+/// Strength per distinct password value of the open vault, across vault changes. Keyed by
+/// [`ValueKey`] under a key drawn at construction (a new one per session: lock, close and
+/// switch replace the cache, the old key is wiped). Bounded by the distinct values the
+/// vault holds ([`Scores::retain`] after every plan).
+pub struct Scores {
+    key: Zeroizing<[u8; 32]>,
+    bits: HashMap<ValueKey, f64>,
+}
+
+impl std::fmt::Debug for Scores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Scores")
+            .field("values", &self.bits.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for Scores {
+    fn default() -> Self {
+        let mut key = Zeroizing::new([0u8; 32]);
+        rand::rngs::OsRng.fill_bytes(&mut *key);
+        Self {
+            key,
+            bits: HashMap::new(),
+        }
+    }
+}
+
+impl Scores {
+    pub fn key_of(&self, value: &str) -> ValueKey {
+        ValueKey(*blake3::keyed_hash(&self.key, value.as_bytes()).as_bytes())
+    }
+
+    pub fn get(&self, key: &ValueKey) -> Option<f64> {
+        self.bits.get(key).copied()
+    }
+
+    pub fn insert(&mut self, key: ValueKey, bits: f64) {
+        self.bits.insert(key, bits);
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.bits.len()
+    }
+
+    /// Keeps only the values `plan` holds.
+    pub fn retain(&mut self, plan: &Plan) {
+        self.bits.retain(|k, _| plan.users.contains_key(k));
+    }
+
+    #[cfg(test)]
+    pub fn keys(&self) -> impl Iterator<Item = &ValueKey> {
+        self.bits.keys()
+    }
+}
+
+/// The open vault's password fields as keys, from one pass over its live items: per item
+/// (in item order) its Password fields (in field order) and their [`ValueKey`], and per key
+/// how many live items use it. Holds no value.
+#[derive(Debug, Default)]
+pub struct Plan {
+    fields: Vec<(Uuid, Vec<(Uuid, ValueKey)>)>,
+    users: HashMap<ValueKey, usize>,
+}
+
+impl Plan {
+    /// Whether `key` is a value of the vault this plan was made from.
+    pub fn holds(&self, key: &ValueKey) -> bool {
+        self.users.contains_key(key)
+    }
+}
+
+/// A value to score on the background thread: its key and its first
+/// [`STRENGTH_SCORED_CHARS`] characters (all [`strength_bits`] reads), wiped on drop.
+pub type Unscored = (ValueKey, Zeroizing<String>);
+
+/// One pass over `vault`: the [`Plan`], and the distinct values `scores` lacks and `skip`
+/// (already being scored) does not hold. No scoring.
+pub fn plan(
+    vault: &UnlockedVault,
+    scores: &Scores,
+    skip: &HashSet<ValueKey>,
+) -> (Plan, Vec<Unscored>) {
+    let mut plan = Plan::default();
+    let mut unscored = Vec::new();
+    let mut queued: HashSet<ValueKey> = HashSet::new();
+    for item in vault.items() {
+        let mut fields = Vec::new();
+        let mut seen_here: Vec<ValueKey> = Vec::new();
+        for (field, value) in passwords(item) {
+            let key = scores.key_of(value);
+            fields.push((field, key));
+            if !seen_here.contains(&key) {
+                seen_here.push(key);
+                *plan.users.entry(key).or_default() += 1;
+            }
+            if scores.get(&key).is_none() && !skip.contains(&key) && queued.insert(key) {
+                // Pre-sized (never reallocated), so no unwiped partial copy is left behind.
+                let mut prefix = Zeroizing::new(String::with_capacity(
+                    value.len().min(4 * STRENGTH_SCORED_CHARS),
+                ));
+                prefix.extend(value.chars().take(STRENGTH_SCORED_CHARS));
+                unscored.push((key, prefix));
+            }
+        }
+        if !fields.is_empty() {
+            plan.fields.push((item.id, fields));
+        }
+    }
+    (plan, unscored)
+}
+
+/// The [`Issues`] of `plan` with what `scores` knows: the same result as [`audit_within`]
+/// with no budget once every value is scored; a value not scored yet has no weak notice
+/// (its reuse notice needs no score and is there at once).
+pub fn issues(plan: &Plan, scores: &Scores) -> Issues {
+    let mut issues = Issues::new();
+    for (item, fields) in &plan.fields {
+        let mut found = Vec::new();
+        for (field, key) in fields {
+            if let Some(bits) = scores.get(key).filter(|b| *b < WEAK_BELOW_BITS) {
+                found.push(FieldIssue {
+                    field: *field,
+                    issue: Issue::Weak { bits },
+                });
+            }
+            let count = plan.users.get(key).copied().unwrap_or(0);
+            if count >= 2 {
+                found.push(FieldIssue {
+                    field: *field,
+                    issue: Issue::Reused { count },
+                });
+            }
+        }
+        if !found.is_empty() {
+            issues.insert(*item, found);
+        }
+    }
+    issues
+}
+
+/// Scores `values` (zxcvbn, on the calling thread: the background executor), checking
+/// `cancel` before each value; a cancelled run returns what it scored so far, which the
+/// caller drops.
+pub fn score(values: Vec<Unscored>, cancel: &AtomicBool) -> Vec<(ValueKey, f64)> {
+    let mut out = Vec::with_capacity(values.len());
+    for (key, value) in values {
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        #[cfg(test)]
+        SCORED.with(|n| n.set(n.get() + 1));
+        out.push((key, strength_bits(&value)));
+        #[cfg(test)]
+        AFTER_SCORE.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook();
+            }
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: runs after each value [`score`] scored (a lock landing mid-chunk).
+    pub static AFTER_SCORE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: values [`score`] scored on this thread (gpui's test executor runs background
+/// tasks on the test thread, but only when the test parks).
+#[cfg(test)]
+pub fn scored_for_tests() -> usize {
+    SCORED.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]

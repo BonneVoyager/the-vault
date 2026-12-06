@@ -7256,6 +7256,7 @@ dependencies = [
 name = "vault-app"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "ciborium",
  "crossbeam-channel",
  "dirs 6.0.0",
@@ -7270,6 +7271,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "log",
+ "markdown",
  "rand 0.8.8",
  "serde",
  "serde_json",

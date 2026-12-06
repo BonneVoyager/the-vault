@@ -790,3 +790,39 @@ fn read_only_while_running_and_the_sheet_stays(cx: &mut TestAppContext) {
         assert!(!s.settings_open, "closes again afterwards");
     });
 }
+
+/// Finding 56: quit during a key replacement's final phase (an unbounded wait) has
+/// already cleared our clipboard entry when the wait starts.
+#[gpui::test]
+fn final_phase_quit_clears_the_clipboard_before_its_wait(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _path, _) = setup(dir.path(), &["A"], 2, cx);
+    let board = crate::clipboard::fake::FakePasteboard::default();
+    let seen = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let hold = std::time::Duration::from_secs(60);
+    state.update(cx, |s, cx| {
+        s.set_pasteboard(Box::new(board.clone()));
+        s.copy_secret(secret("copied-secret"), cx);
+        s.fake_work_time = hold;
+        s.rotate_key(secret(PW), cx);
+        let control = s.security.replacing.as_ref().unwrap().control.clone();
+        crate::state::enter_final_for_tests(&control);
+        assert_eq!(s.quit_wait(), QuitWait::Unbounded);
+        let (board, seen) = (board.clone(), seen.clone());
+        s.on_quit_wait = Some(Box::new(move || {
+            *seen.borrow_mut() = Some((board.clear_calls().len(), board.contents()));
+        }));
+        // The held task cannot finish while this thread blocks in a test: its done
+        // channel is taken out so the wait itself returns at once.
+        let done = s.background_done.take();
+        s.quit(cx);
+        drop(done);
+    });
+    assert_eq!(
+        seen.borrow().as_ref().map(|(n, _)| *n),
+        Some(1),
+        "cleared before the unbounded wait"
+    );
+    cx.executor().advance_clock(hold);
+    cx.run_until_parked();
+}

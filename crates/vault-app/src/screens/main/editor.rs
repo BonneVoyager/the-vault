@@ -414,9 +414,10 @@ struct ScoredValue {
 struct IssueCache {
     /// The edited item: reuse is counted among the saved items other than it.
     item: Option<Uuid>,
-    /// The listing's audit when the entries were computed. `vault_changed` replaces it,
-    /// which is when the reuse counts can change.
-    audit: Option<Rc<audit::Issues>>,
+    /// `AppState::content_version` when the entries were computed: a vault change is when
+    /// the reuse counts can change. Not the listing's issues, which every background
+    /// audit run replaces (finding 11).
+    version: Option<u64>,
     rows: HashMap<u64, ScoredValue>,
 }
 
@@ -424,13 +425,16 @@ impl IssueCache {
     /// Rescores the password rows whose value changed (all of them after a vault change)
     /// and drops the entries of rows that are gone or no longer passwords.
     fn update(&mut self, buffer: &EditBuffer, s: &AppState) {
-        let audit = &s.listing.issues;
         let item = Some(buffer.item.id);
-        if self.item != item || !self.audit.as_ref().is_some_and(|a| Rc::ptr_eq(a, audit)) {
+        let version = Some(s.content_version());
+        if self.item != item || self.version != version {
             self.item = item;
-            self.audit = Some(audit.clone());
+            self.version = version;
             self.rows.clear();
         }
+        // A row still holding its saved value takes the session's cached score (a lookup);
+        // only a typed value, or a saved one no run has scored yet, is scored here.
+        let saved = s.unlocked_vault().and_then(|v| v.get(buffer.item.id));
         let passwords = || {
             buffer
                 .keys
@@ -450,10 +454,20 @@ impl IssueCache {
             {
                 continue;
             }
-            let bits = strength_bits(value);
+            let unchanged = saved.is_some_and(|item| {
+                item.fields
+                    .iter()
+                    .any(|f| f.id == field.id && f.value.expose_secret() == value)
+            });
+            let bits = unchanged
+                .then(|| s.cached_strength(value))
+                .flatten()
+                .unwrap_or_else(|| strength_bits(value));
             let issues = vault
                 .map(|v| audit::scored_value_issues(v, value, bits, buffer.item.id))
                 .unwrap_or_default();
+            #[cfg(test)]
+            ISSUE_ROWS_SCORED.with(|n| n.set(n.get() + 1));
             let value = field.value.clone();
             self.rows.insert(
                 *key,
@@ -474,6 +488,8 @@ impl IssueCache {
 #[cfg(test)]
 thread_local! {
     static ALL_ARROWS: Cell<bool> = const { Cell::new(false) };
+    /// Password rows the editor scored (strength and reuse scan) on this thread.
+    pub(super) static ISSUE_ROWS_SCORED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Tests only: while alive, ↑/↓ are drawn on every row, as the cursor audit's scan moves
@@ -1179,9 +1195,12 @@ impl Editor {
             ValueInput::None => None,
         };
         let notes = matches!(row.value, ValueInput::Area(_));
-        // A revealed secret copies through the concealed, auto-clearing pasteboard path.
+        // A revealed secret copies through the concealed, auto-clearing pasteboard path; so
+        // does a card number, by read mode's rule (security scan 2026-12-05, finding 24).
+        let protected =
+            field.kind.is_sensitive() || crate::listing::is_card_number(&buffer.item, field);
         let sensitive_input = match &row.value {
-            ValueInput::Line(input) if field.kind.is_sensitive() => Some(input.clone()),
+            ValueInput::Line(input) if protected => Some(input.clone()),
             _ => None,
         };
         let content = ui::h_flex()

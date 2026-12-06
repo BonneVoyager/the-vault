@@ -206,15 +206,8 @@ impl AppState {
             // Closed meanwhile: a password change the save adopted is recorded for the
             // vault it belongs to (its receiver went with the switch).
             let save_error = done.saved.err().map(|e| super::error_message(&e));
-            if let (true, Some((id, owner))) = (done.password_changed, owner)
-                && local::put(
-                    &mut self.settings.password_changed,
-                    id,
-                    owner,
-                    PasswordChangedMark {},
-                )
-            {
-                self.save_policy();
+            if done.password_changed {
+                self.record_password_changed_for(owner);
             }
             self.report_lock(save_error.as_deref(), &done.lock);
         } else {
@@ -241,6 +234,24 @@ impl AppState {
         }
         self.hold_toast_if_windowless(cx);
         cx.notify();
+    }
+}
+
+impl AppState {
+    /// A save of a vault no longer open adopted another Mac's password change: the
+    /// requirement is recorded for that vault (`owner`: its id and session), since its
+    /// event receiver went with the switch (lock's save, an attachment task's final save).
+    pub(super) fn record_password_changed_for(&mut self, owner: Option<(Uuid, LocalSession)>) {
+        if let Some((id, owner)) = owner
+            && local::put(
+                &mut self.settings.password_changed,
+                id,
+                owner,
+                PasswordChangedMark {},
+            )
+        {
+            self.save_policy();
+        }
     }
 }
 

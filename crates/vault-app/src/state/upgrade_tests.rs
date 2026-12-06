@@ -825,3 +825,78 @@ fn restore_old_backup(lock_meanwhile: bool, cx: &mut TestAppContext) {
         assert!(s.unlock_upgrade_notice().is_some());
     });
 }
+
+/// The format upgrade's toast carries an instruction ("Touch ID needs to be enabled
+/// again"): a "backup failed" of the same unlock follows it in the same toast instead of
+/// replacing it, and the toast stays up for the appended text's full time: the timer
+/// scheduled for the original toast fires and leaves it, the new one closes it. Copy
+/// feedback is never appended: it is the detail pill. (Today an upgrading unlock takes no
+/// first snapshot: the upgrade's save changed the verified bytes. The event is delivered
+/// directly, as any snapshot failure in that window would arrive.)
+#[gpui::test]
+fn a_backup_failure_never_replaces_the_upgrade_toast(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = package(dir.path(), V3_BASIC);
+    let (state, _) = opened(pkg, cx);
+    state.update(cx, |s, cx| s.unlock(pw(), cx));
+    cx.run_until_parked();
+    state.update(cx, |s, cx| {
+        assert!(!s.locked, "{:?}", s.error);
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.to_string()),
+            Some(upgraded_message())
+        );
+        // Shown now with its own dismissal, as when a window releases it.
+        s.toast_held = true;
+        s.release_held_toast(cx);
+    });
+    let one = Duration::from_secs(1);
+    cx.executor().advance_clock(TOAST_TTL - one);
+    state.update(cx, |s, cx| {
+        s.handle_sync_event(
+            vault_sync::SyncEvent::BackupFailed {
+                unsafe_dir: false,
+                message: "backup failed: Permission denied".into(),
+            },
+            cx,
+        );
+        let toast = s.toast.as_ref().expect("a toast");
+        let message = toast.message.to_string();
+        assert!(message.starts_with(&upgraded_message()), "{message}");
+        assert!(message.contains("Permission denied"), "{message}");
+        assert!(toast.keep && !toast.danger);
+    });
+    // Past the original dismissal: still up, with the appended text.
+    cx.executor().advance_clock(one * 2);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        let message = s.toast.as_ref().map(|t| t.message.to_string());
+        assert!(
+            message.is_some_and(|m| m.contains("Permission denied")),
+            "the original timer left it"
+        );
+    });
+    // Past the extended time: gone.
+    cx.executor().advance_clock(TOAST_TTL);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.toast.is_none(), "closed after its full time")
+    });
+
+    // A copy while the notice is up: the detail pill, not appended to the notice.
+    state.update(cx, |s, cx| {
+        s.set_toast(Toast {
+            keep: true,
+            ..Toast::window(upgraded_message())
+        });
+        s.copy_secret(SecretString::new("x".into()), cx);
+        let toast = s.toast.as_ref().expect("the pill");
+        assert_eq!(toast.place, crate::state::ToastPlace::Detail);
+        assert!(
+            !toast.message.contains("Vault upgraded"),
+            "{}",
+            toast.message
+        );
+    });
+}

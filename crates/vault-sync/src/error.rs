@@ -145,6 +145,14 @@ pub enum SyncError {
     /// not (an internal inconsistency; never expected). Nothing was changed.
     #[error("the backup is sealed under another vault key")]
     RestoreOtherKey,
+    /// `restore_from` (security scan 2026-12-05, finding 77): the backup is under another
+    /// vault key with a later `key_epoch` than the vault file now open, which is from before a
+    /// key replacement (a replayed old file). Restoring would seal the backup's newer content
+    /// under the retired key, so nothing was changed (no pre-restore copy either).
+    #[error(
+        "the backup is from a later vault key (replacement {backup_epoch}) than the vault file now open (replacement {vault_epoch}); not restoring it into the older file"
+    )]
+    RestoreFromLaterKey { backup_epoch: u64, vault_epoch: u64 },
     /// `unlock(password)` (security review 2026-11-28 I-15): the password does not open the
     /// vault file now on disk, but it does open the copy this handle last verified, so the
     /// file changed since (its header was edited, or the password was changed on another

@@ -71,7 +71,10 @@ fn package_at(dir: &Path, created_at: u64) -> PathBuf {
 fn open_at(path: &Path, root: &Path, password: &SecretString) -> SyncedVault {
     let mut v = SyncedVault::open(path, DEV_A, Arc::new(NoopHooks)).unwrap();
     v.set_backups_dir(Some(root.to_owned()));
+    // No first snapshot at this unlock (tests/first_snapshot.rs): the scenarios place their own.
+    v.set_backup_enabled(false);
     v.unlock(password).unwrap();
+    v.set_backup_enabled(true);
     v
 }
 

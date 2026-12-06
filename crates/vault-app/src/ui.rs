@@ -970,6 +970,28 @@ pub const WEAK_MASTER_PASSWORD: &str =
 pub const WRITE_IT_DOWN: &str = "Write it down. There is no recovery without it.";
 pub const PASSWORDS_DIFFER: &str = "The passwords do not match.";
 
+/// Draws of the default 4-word passphrase tried before falling back to 5 words.
+const SUGGEST_DRAWS: usize = 20;
+
+/// A passphrase "Suggest passphrase" offers for a new master password (create vault,
+/// change password): always at least [`MIN_MASTER_BITS`] by the same estimate the form
+/// checks, so the app's own suggestion never leaves Create disabled. zxcvbn now and then
+/// scores a random 4-word passphrase below the bar (common words): such a draw is dropped
+/// and another taken, up to [`SUGGEST_DRAWS`] times, then 5 words (which clear it).
+pub fn suggested_master_passphrase() -> SecretString {
+    let strong = |p: &SecretString| strength_bits(p.expose_secret()) >= MIN_MASTER_BITS;
+    let four = PassphraseSpec::default();
+    let five = PassphraseSpec {
+        words: 5,
+        ..PassphraseSpec::default()
+    };
+    (0..SUGGEST_DRAWS)
+        .map(|_| passphrase(&four))
+        .chain(std::iter::repeat_with(|| passphrase(&five)).take(SUGGEST_DRAWS))
+        .find(strong)
+        .unwrap_or_else(|| passphrase(&five))
+}
+
 /// Live checks on a new master password and its confirmation. Holds no secret text,
 /// only derived numbers and flags.
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -1036,7 +1058,7 @@ impl MasterPasswordCheck {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let phrase = passphrase(&PassphraseSpec::default());
+        let phrase = suggested_master_passphrase();
         for input in [password, confirm] {
             input.update(cx, |s, cx| s.set_value(phrase.expose_secret(), window, cx));
         }
@@ -1130,9 +1152,13 @@ pub fn quiet_link(
         .small()
         .accessibility_label(label)
         .child(text)
-        .children(
-            (!hint.is_empty()).then(|| gpui::div().text_color(theme.muted_foreground).child(hint)),
-        )
+        .children((!hint.is_empty()).then(|| {
+            gpui::div()
+                // Tests find it as "quiet-hint <id> <hint>".
+                .debug_selector(move || format!("quiet-hint {id} {hint}"))
+                .text_color(theme.muted_foreground)
+                .child(hint)
+        }))
         .disabled(!enabled)
         .clickable_when(enabled)
 }
@@ -2550,5 +2576,24 @@ mod strength_tests {
         assert_eq!(strength_fill(32.), 0.5);
         assert_eq!(strength_fill(64.), 1.);
         assert_eq!(strength_fill(127.5), 1.);
+    }
+}
+
+#[cfg(test)]
+mod suggest_tests {
+    use super::*;
+
+    /// The app's own suggestion always clears its own bar (the defect behind the
+    /// intermittent `create_requires_a_strong_master_password` failure): 2 000 draws, each
+    /// checked with the form's estimate.
+    #[test]
+    fn suggested_passphrases_always_clear_the_master_minimum() {
+        for _ in 0..2_000 {
+            let phrase = suggested_master_passphrase();
+            let bits = strength_bits(phrase.expose_secret());
+            assert!(bits >= MIN_MASTER_BITS, "{bits} bits");
+            let words = phrase.expose_secret().split('-').count();
+            assert!(words == 4 || words == 5, "{words} words");
+        }
     }
 }

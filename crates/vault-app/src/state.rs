@@ -26,6 +26,7 @@ use crate::listing::{Counts, Listing};
 use crate::{cloud, persist};
 
 mod attachments;
+mod audit_run;
 mod confirm;
 mod deleted_edit;
 pub mod diagnostics;
@@ -49,6 +50,7 @@ mod transfer;
 mod trash;
 mod unlock_restore;
 mod viewer;
+pub use viewer::COPIED_WITHOUT_ATTACHMENTS;
 
 #[cfg(test)]
 pub(crate) use attachments::fake::FakeStore;
@@ -82,7 +84,12 @@ pub use rotation::{enter_final_for_tests, rotation_control_for_tests};
 pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
-pub use session::{COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, parse_totp};
+#[cfg(test)]
+pub(crate) use session::field_cache_test;
+pub use session::{
+    COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, NotePrep, PreparedNote, cached_note,
+    cached_totp, parse_totp,
+};
 #[cfg(test)]
 pub use sync::RESTORE_REPLACED;
 pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
@@ -281,6 +288,9 @@ pub struct Toast {
     pub ttl: Duration,
     /// Drawn in the danger colour: something the user must not miss (data at risk).
     pub danger: bool,
+    /// Carries an instruction (the format upgrade's "enable Touch ID again"): while it is
+    /// up, a later ordinary toast is appended to it instead of replacing it.
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -614,6 +624,8 @@ pub struct AppState {
 
     /// Derived from vault + query + filter + sort by `refresh`; never per frame.
     pub listing: Listing,
+    /// The password audit's score cache and background runs (finding 11).
+    audit: audit_run::AuditRun,
     pub counts: Counts,
     /// Bumped whenever `listing` is recomputed, so views know to reset their list state.
     pub listing_version: u64,
@@ -755,6 +767,14 @@ pub struct AppState {
     sync_events: Option<Receiver<SyncEvent>>,
     epoch: u64,
     lock_gen: u64,
+    /// Every lock trigger (⌘L, idle, sleep, screen lock, user switch, window close, quit),
+    /// counted before any early return: also while already locked or while a lock's task
+    /// runs. The unlock screen clears its typed passwords on each (findings 30/41).
+    lock_requests: u64,
+    /// Bumped by every `vault_changed` (the vault's contents may differ): derived data
+    /// keyed on the contents (the editor's reuse and strength rows) refreshes on it, not
+    /// on the identity of `listing.issues`, which each background audit run replaces.
+    content_version: u64,
     /// [`MIN_UNLOCK_HOLD`] in the app. Zero in tests unless a test opts in: gpui's
     /// `run_until_parked` does not fire timers, and most tests unlock that way.
     pub(crate) unlock_hold: Duration,
@@ -773,6 +793,10 @@ pub struct AppState {
     /// locked state right after `lock`). The L-55 tests turn it off.
     #[cfg(test)]
     pub(crate) lock_inline_for_tests: bool,
+    /// Runs where quit starts waiting for background work (tests of what is already
+    /// settled by then, finding 56).
+    #[cfg(test)]
+    pub(crate) on_quit_wait: Option<Box<dyn FnMut()>>,
     /// False in tests so they never touch the user's recent.json or settings.json.
     persist_recent: bool,
     /// This Mac's support folder, which holds the local backups root
@@ -798,6 +822,9 @@ pub struct AppState {
     /// Completion signal of the latest `run_bg` work, for the quit hook.
     background_done: Option<Receiver<()>>,
     toast_dismiss: Option<Task<()>>,
+    /// `set_toast` appended to a kept toast and restarted its clock: `toast_at` schedules
+    /// the new dismissal.
+    toast_restarted: bool,
     /// The window toast was set while no main window was up: its clock has not started
     /// (05 §3 "Toasts without a window"). The next main window releases it.
     toast_held: bool,
@@ -840,6 +867,7 @@ impl AppState {
             legacy_recents: legacy_files(&recent_vaults),
             recent_vaults,
             listing: Listing::default(),
+            audit: audit_run::AuditRun::default(),
             counts: Counts::default(),
             listing_version: 0,
             revealed: HashSet::new(),
@@ -931,7 +959,11 @@ impl AppState {
             fake_work_time: Duration::ZERO,
             #[cfg(test)]
             lock_inline_for_tests: true,
+            #[cfg(test)]
+            on_quit_wait: None,
             lock_gen: 0,
+            lock_requests: 0,
+            content_version: 0,
             local_dir: persist_recent
                 .then(persist::support_dir)
                 .flatten()
@@ -957,6 +989,7 @@ impl AppState {
             autosave_pending: false,
             background_done: None,
             toast_dismiss: None,
+            toast_restarted: false,
             toast_held: false,
             pending_unlock_toast: None,
             settings_reset_notice: false,
@@ -1166,6 +1199,27 @@ impl AppState {
             }
             return false;
         }
+        // An instruction still up (the upgrade notice) is never replaced by an ordinary
+        // window toast of the same unlock (a failed first snapshot's "backup failed", say):
+        // the newer text follows it, and the toast's clock restarts so the appended text
+        // gets its full time (a dismissal scheduled for the old `shown_at` then finds a
+        // different toast and does nothing; `toast_at` schedules the new one). Copy
+        // feedback (the detail pill, 05 §2.3: never held, never appended) is not this.
+        if !toast.danger
+            && toast.place == ToastPlace::Window
+            && let Some(current) = self.toast.as_mut()
+            && current.keep
+            && (self.toast_held || current.shown_at.elapsed() < current.ttl)
+        {
+            if !current.message.contains(toast.message.as_ref()) {
+                current.message = format!("{} {}", current.message, toast.message).into();
+                let left = current.ttl.saturating_sub(current.shown_at.elapsed());
+                current.shown_at = Instant::now();
+                current.ttl = left.max(toast.ttl);
+                self.toast_restarted = true;
+            }
+            return false;
+        }
         if !toast.danger && self.danger_toast_showing() {
             if !self.toast_held
                 && let Some(current) = self.toast.as_mut()
@@ -1261,9 +1315,18 @@ impl AppState {
             place,
             ttl,
             danger: false,
+            keep: false,
         });
         // Held (no main window): no dismiss task until a window releases it.
         if shown && !self.hold_toast_if_windowless(cx) {
+            self.dismiss_toast_after(shown_at, ttl, cx);
+        }
+        // Appended to a kept toast whose clock restarted: its dismissal, from now.
+        if std::mem::take(&mut self.toast_restarted)
+            && !self.toast_held
+            && let Some(t) = self.toast.as_ref()
+        {
+            let (shown_at, ttl) = (t.shown_at, t.ttl);
             self.dismiss_toast_after(shown_at, ttl, cx);
         }
         cx.notify();
@@ -1687,6 +1750,8 @@ impl AppState {
         // Last in here, and protected from the unlock's later toasts.
         self.release_unlock_toast();
         self.show_settings_reset_if_free(cx);
+        // The password audit's scoring, off the main thread (finding 11).
+        self.kick_audit(cx);
     }
 
     /// The settings-reset notice (scan 2026-12-04 C) once the vault is unlocked and the toast
@@ -1748,9 +1813,31 @@ impl AppState {
         self.lock_with(false, cx);
     }
 
+    /// See the `content_version` field: bumped by every `vault_changed`.
+    pub fn content_version(&self) -> u64 {
+        self.content_version
+    }
+
+    /// Lock triggers so far ([`Self::lock`] calls, the no-ops included, and the system
+    /// lock signals while "lock on sleep" is off: [`Self::clear_typed_passwords`]).
+    pub fn lock_requests(&self) -> u64 {
+        self.lock_requests
+    }
+
+    /// A system lock signal (sleep, screen lock, user switch) while "lock on sleep" is
+    /// off: the unlock screen drops a typed but unsent password; nothing else changes.
+    pub fn clear_typed_passwords(&mut self, cx: &mut Context<Self>) {
+        self.lock_requests = self.lock_requests.wrapping_add(1);
+        cx.notify();
+    }
+
     /// [`Self::lock`]; `inline`: the save and `SyncedVault::lock` run here, before this
     /// returns (quit, where blocking is the point).
     fn lock_with(&mut self, inline: bool, cx: &mut Context<Self>) {
+        // Counted first: the unlock screen drops a typed but unsent password on every
+        // trigger, whether or not a session was open (findings 30/41).
+        self.lock_requests = self.lock_requests.wrapping_add(1);
+        cx.notify();
         if self.busy == Some(Busy::Locking) {
             return;
         }
@@ -1810,9 +1897,7 @@ impl AppState {
         self.reset_security_forms();
         self.clear_session();
         self.refresh_format();
-        self.clipboard_clear = None;
-        self.clipboard_deadline = None;
-        self.clipboard.clear_if_ours();
+        self.clear_our_clipboard();
         if self.screen == Screen::Main {
             self.screen = Screen::Unlock;
         }
@@ -1885,12 +1970,28 @@ impl AppState {
     /// The quit hook (every quit path): wait for background work, lock (saves pending
     /// edits), then record a password change that save adopted, before the process ends.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
+        // Our clipboard entry (and its `clipboard.json` record) goes before any wait: the
+        // waits below can be long (a key replacement's final phase is unbounded) and the
+        // clear timer needs this thread (security scan 2026-12-05, finding 56).
+        self.clear_our_clipboard();
+        #[cfg(test)]
+        if let Some(probe) = self.on_quit_wait.as_mut() {
+            probe();
+        }
         // A lock's save already running is finished here, its result applied (L-55).
         self.finish_lock_task(true, cx);
         self.wait_for_background();
         // Inline: the save (or the Unsaved copy) is done before the process ends.
         self.lock_with(true, cx);
         self.handle_queued_password_change(cx);
+    }
+
+    /// Clears the pasteboard if it still holds our copy, removes the copy's record, and
+    /// drops the clear timer and deadline (lock, quit).
+    fn clear_our_clipboard(&mut self) {
+        self.clipboard_clear = None;
+        self.clipboard_deadline = None;
+        self.clipboard.clear_if_ours();
     }
 
     /// Quit hook: block until in-flight background work (unlock, re-verify, restore) has
@@ -1938,6 +2039,8 @@ impl AppState {
         }
         self.show_settings_reset_if_free(cx);
         self.poll_sync(cx);
+        // Password scoring queued by a change no other path started (a merge above).
+        self.kick_audit(cx);
     }
 
     /// Clears our copy if its deadline passed, sleep included (L-13).
@@ -2249,7 +2352,10 @@ impl AppState {
                 } else {
                     upgraded_message()
                 };
-                self.set_toast(Toast::window(message));
+                self.set_toast(Toast {
+                    keep: true,
+                    ..Toast::window(message)
+                });
             }
             Some(Upgrade::Failed { error, locked }) => {
                 match locked {

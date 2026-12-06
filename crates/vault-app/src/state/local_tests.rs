@@ -908,7 +908,12 @@ fn backups_root_per_session_and_old_unsaved_copies_move(cx: &mut TestAppContext)
     let copies = std::fs::read_dir(foreign_root.join(id.to_string()))
         .unwrap()
         .count();
-    assert_eq!(copies, 2, "the moved copy and the lock's");
+    // The moved copy, the impostor unlock's first snapshot (03 §4: its own key has no
+    // snapshot here) and the lock's Unsaved copy.
+    assert_eq!(
+        copies, 3,
+        "the moved copy, the unlock's snapshot and the lock's"
+    );
     // The real vault again: back to its own folder, its old copy moved and listed; the
     // link is never followed or moved, so the old folder stays with it alone.
     open_and_unlock(&state, &real, PW, cx);

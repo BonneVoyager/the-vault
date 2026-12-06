@@ -1,5 +1,7 @@
 //! 1PUX import (`import_1pux`).
 
+mod common;
+
 use std::io::Write;
 
 use serde_json::{Value, json};
@@ -1302,4 +1304,142 @@ fn import_errors_never_carry_secret_text() {
     )
     .unwrap_err();
     assert!(!shown(e).contains(MARK));
+}
+
+fn history_item(title: &str, times: &[Value]) -> Value {
+    let history: Vec<Value> = times
+        .iter()
+        .enumerate()
+        .map(|(i, t)| json!({"value": format!("old{i}"), "time": t}))
+        .collect();
+    json!({"uuid": title, "state": "active", "categoryUuid": "001",
+           "details": {"passwordHistory": history}, "overview": {"title": title}})
+}
+
+#[test]
+fn history_times_never_lie_after_now() {
+    let times = [
+        json!(u64::MAX),
+        json!(i64::MAX),
+        json!(NOW / 1000 + 1),
+        json!(0),
+        json!(-5),
+        json!(NOW / 1000 - 10),
+    ];
+    let items = import_1pux(
+        &archive(&export(vec![history_item("h", &times)])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    let stamps: Vec<(String, u64)> = items[0]
+        .history
+        .iter()
+        .map(|h| (h.value.expose_secret().clone(), h.replaced_at))
+        .collect();
+    assert!(stamps.iter().all(|(_, t)| *t <= NOW), "{stamps:?}");
+    // Future, saturated and overflowing values become distinct stamps just under `now`, in
+    // their order; the in-range one is unchanged, and zero and negative stay "unknown" (0).
+    let at = |v: &str| stamps.iter().find(|(n, _)| n == v).unwrap().1;
+    assert_eq!(
+        (at("old0"), at("old1"), at("old2")),
+        (NOW, NOW - 1, NOW - 2)
+    );
+    assert_eq!(at("old3"), 0);
+    assert_eq!(at("old4"), 0);
+    assert_eq!(at("old5"), NOW - 10_000);
+    // Newest first stays sorted.
+    assert!(stamps.windows(2).all(|w| w[0].1 >= w[1].1), "{stamps:?}");
+}
+
+#[test]
+fn created_at_in_the_future_is_clamped_to_now() {
+    let items = import_1pux(
+        &archive(&export(vec![
+            json!({"uuid": "f", "state": "active", "categoryUuid": "001",
+                   "createdAt": NOW / 1000 + 1, "details": {}, "overview": {"title": "Future"}}),
+            json!({"uuid": "m", "state": "active", "categoryUuid": "001",
+                   "createdAt": u64::MAX, "details": {}, "overview": {"title": "Max"}}),
+            json!({"uuid": "e", "state": "active", "categoryUuid": "001",
+                   "createdAt": NOW / 1000, "details": {}, "overview": {"title": "Edge"}}),
+            json!({"uuid": "p", "state": "active", "categoryUuid": "001",
+                   "createdAt": NOW / 1000 - 5, "details": {}, "overview": {"title": "Past"}}),
+        ])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.created_at).collect::<Vec<_>>(),
+        [Some(NOW), Some(NOW), Some(NOW), Some(NOW - 5_000)]
+    );
+}
+
+/// The consequence of the saturated stamp: restoring a backup that held the item was refused
+/// with `StampExhausted`.
+#[test]
+fn imported_history_does_not_block_a_restore() {
+    let times = [json!(u64::MAX), json!(i64::MAX), json!(1)];
+    let items = import_1pux(
+        &archive(&export(vec![history_item("h", &times)])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    let mut v = common::new_vault();
+    for item in items {
+        v.insert(item, NOW);
+    }
+    let backup = common::unlock(&v.serialize()).unwrap();
+    v.restore_content_from(&backup, vault_core::RestoreSource::SameKey, NOW + 1)
+        .expect("restore must not hit a saturated stamp");
+    let id = v.items().next().unwrap().id;
+    let values: Vec<String> = v
+        .get(id)
+        .unwrap()
+        .history
+        .iter()
+        .map(|h| h.value.expose_secret().clone())
+        .collect();
+    assert_eq!(values.len(), 3, "{values:?}");
+    for want in ["old0", "old1", "old2"] {
+        assert!(values.iter().any(|x| x == want), "{want} lost: {values:?}");
+    }
+}
+
+#[test]
+fn clamped_history_entries_get_distinct_stamps_and_delete_one_at_a_time() {
+    let future: Vec<Value> = (0..5).map(|_| json!(u64::MAX)).collect();
+    let mut times = future;
+    times.push(json!(NOW / 1000 - 1)); // NOW - 1000, in range
+    let items = import_1pux(
+        &archive(&export(vec![history_item("h", &times)])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap();
+    let hist = &items[0].history;
+    let stamps: Vec<u64> = hist.iter().map(|h| h.replaced_at).collect();
+    assert_eq!(
+        stamps,
+        [NOW, NOW - 1, NOW - 2, NOW - 3, NOW - 4, NOW - 1000],
+        "distinct, descending, in-range one unchanged"
+    );
+    let order: Vec<String> = hist
+        .iter()
+        .map(|h| h.value.expose_secret().clone())
+        .collect();
+    assert_eq!(order, ["old0", "old1", "old2", "old3", "old4", "old5"]);
+
+    let mut v = common::new_vault();
+    let id = v.insert(items.into_iter().next().unwrap(), NOW);
+    v.remove_history_entry(id, NOW - 2, NOW + 1).unwrap();
+    let left: Vec<String> = v
+        .get(id)
+        .unwrap()
+        .history
+        .iter()
+        .map(|h| h.value.expose_secret().clone())
+        .collect();
+    assert_eq!(left, ["old0", "old1", "old3", "old4", "old5"]);
 }

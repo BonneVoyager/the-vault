@@ -125,7 +125,11 @@ pub(crate) fn sidebar_column(parts: SidebarColumn, cx: &App) -> Div {
         nav_row(
             ("nav-tag", i),
             crate::templates::tag_icon(tag),
-            format!("#{tag}"),
+            // Display only, bounded; the filter keeps the full tag.
+            format!(
+                "#{}",
+                crate::text::truncate(tag, crate::listing::ROW_TEXT_CHARS)
+            ),
             Some(*n),
             matches!(filter, Filter::Tag(t) if crate::templates::tag_matches(t, tag)),
             pick(Filter::Tag(tag.clone())),

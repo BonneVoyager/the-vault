@@ -46,11 +46,17 @@ pub fn file_name(path: &std::path::Path) -> String {
 
 /// `YYYY-MM-DD HH:MM UTC` for a `SystemTime` (backup list, last saved).
 pub fn date_time(t: SystemTime) -> String {
+    format!("{} UTC", date_time_short(t))
+}
+
+/// [`date_time`] without the " UTC" (the unlock card's restore list, whose heading says
+/// the times are UTC).
+pub fn date_time_short(t: SystemTime) -> String {
     let ms = t
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mins = (ms / 60_000) % (24 * 60);
-    format!("{} {:02}:{:02} UTC", date(ms), mins / 60, mins % 60)
+    format!("{} {:02}:{:02}", date(ms), mins / 60, mins % 60)
 }
 
 /// "512 B", "12.3 KB", "4.1 MB" (decimal units, like Finder).
@@ -73,9 +79,20 @@ pub fn group_code(code: &str) -> String {
 
 /// Last four digits of a card number, ignoring spaces and dashes.
 pub fn last4(number: &str) -> Option<String> {
-    let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
+    // Only the tail is read: a crafted multi-MiB value costs no more than a real number.
+    let mut from = number.len().saturating_sub(LAST4_TAIL);
+    while !number.is_char_boundary(from) {
+        from += 1;
+    }
+    let digits: Vec<char> = number[from..]
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
     (digits.len() >= 4).then(|| digits[digits.len() - 4..].iter().collect())
 }
+
+/// Bytes at the end of a card number [`last4`] reads.
+const LAST4_TAIL: usize = 1024;
 
 /// `•••• •••• •••• 4242`, or plain dots if the number is too short.
 pub fn mask_card(number: &str) -> String {

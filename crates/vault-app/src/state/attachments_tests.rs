@@ -7,7 +7,7 @@ use vault_sync::NoopHooks;
 
 use super::fake::FakeStore;
 use super::*;
-use crate::state::Screen;
+use crate::state::{LocalSession, LocalTag, Screen};
 
 const PW: &str = "pw";
 
@@ -614,4 +614,124 @@ fn save_copy_temp_is_removed_on_cancel_and_rename_failure() {
     assert!(write_plain(&mut &b"plain"[..], &folder, &cancel).is_err());
     assert!(folder.join("keep").exists());
     assert_eq!(own_temps(), 0, "no temp after a failed rename");
+}
+
+/// Finding 64 setup: an attachment task holds the vault while another Mac changes the
+/// password; `before_switch` runs on the state, then the vault is closed and, with
+/// `other` set, that vault is opened in its place; then the task returns and its final
+/// save adopts the change. Returns the state and the first vault's id and tag.
+fn task_save_after_switch(
+    before_switch: impl FnOnce(&mut AppState),
+    other: Option<&Path>,
+    cx: &mut TestAppContext,
+) -> (Entity<AppState>, Uuid, LocalTag, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FakeStore::new();
+    let (state, _) = setup(dir.path(), store, cx);
+    let path = dir.path().join("t.vault");
+    let (id, tag) = state.read_with(cx, |s, _| (s.vault_id.unwrap(), s.local.unwrap().tag));
+    let a = file(dir.path(), "a.txt", b"hello");
+    let hold = std::time::Duration::from_secs(60);
+    state.update(cx, |s, cx| {
+        s.fake_work_time = hold;
+        s.add_attachment_files(vec![a], cx);
+        s.fake_work_time = std::time::Duration::ZERO;
+    });
+    // Another Mac changes the password (same data key, new wrap).
+    let mut mac = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    mac.unlock(&SecretString::new(PW.into())).unwrap();
+    mac.edit(|v| {
+        let kdf = KdfParams {
+            salt: KdfParams::recommended().salt,
+            ..v.header().kdf.clone()
+        };
+        v.change_password(
+            &SecretString::new(PW.into()),
+            &SecretString::new("new".into()),
+            kdf,
+            crate::text::now_millis(),
+        )
+    })
+    .unwrap()
+    .unwrap();
+    mac.save().unwrap();
+    drop(mac);
+    state.update(cx, |s, cx| {
+        before_switch(s);
+        s.close_vault(cx);
+        if let Some(other) = other {
+            s.open_vault(other.to_owned(), cx);
+        }
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.password_changed.contains_key(&id), "not yet");
+    });
+    cx.executor().advance_clock(hold);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.busy.is_none(), "the task returned"));
+    (state, id, tag, dir)
+}
+
+/// Finding 64: the vault is closed while an attachment task holds it, and the task's
+/// final save adopts a password change another Mac made meanwhile. Nobody listens to the
+/// closed vault's events any more: the `password_changed` mark is still recorded for its
+/// id and session, never under the vault opened in its place.
+#[gpui::test]
+fn a_task_save_after_close_records_a_password_change(cx: &mut TestAppContext) {
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = other_dir.path().join("o.vault");
+    drop(
+        SyncedVault::create(
+            &other,
+            &SecretString::new(PW.into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap(),
+    );
+    for switch in [None, Some(other.as_path())] {
+        let (state, id, tag, _dir) = task_save_after_switch(|_| {}, switch, cx);
+        state.read_with(cx, |s, _| {
+            let mark = s.settings.password_changed.get(&id);
+            assert_eq!(
+                mark.and_then(|m| m.tag),
+                Some(tag),
+                "recorded for the closed vault"
+            );
+            assert_eq!(s.settings.password_changed.len(), 1, "under no other id");
+            if switch.is_some() {
+                let new = s.vault_id.expect("the other vault is open");
+                assert_ne!(new, id);
+                assert!(!s.settings.password_changed.contains_key(&new));
+            }
+        });
+    }
+}
+
+/// A foreign session (another file's entries under this vault id, L-39): its task's save
+/// records no mark, as its lock's save would not.
+#[gpui::test]
+fn a_foreign_task_save_records_no_password_change(cx: &mut TestAppContext) {
+    let foreign = |s: &mut AppState| {
+        let id = s.vault_id.unwrap();
+        let other = LocalSession {
+            tag: LocalTag([0x5a; 32]),
+            epoch: 0,
+        };
+        let seen = crate::state::KdfSeen {
+            m_cost_kib: 8,
+            t_cost: 1,
+            p_cost: 1,
+        };
+        s.settings
+            .kdf_seen
+            .insert(id, crate::state::Tagged::new(other, seen));
+        assert!(s.local_foreign());
+    };
+    let (state, id, _, _dir) = task_save_after_switch(foreign, None, cx);
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.password_changed.contains_key(&id));
+    });
 }

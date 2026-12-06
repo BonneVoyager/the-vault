@@ -770,9 +770,11 @@ fn hs10_backup_now_own_state_only() {
 /// 03 §1: "A `backups/` folder left in a package by an earlier build is never read, listed, written,
 /// pruned or deleted ... and Repair leaves it alone". Question 2 angle: a Mac that only ever opened
 /// and unlocked a vault (never saved) holds no local backup, even when the package carries an old
-/// `backups/` folder full of snapshots.
+/// `backups/` folder full of snapshots. Since 03 §4 "First snapshot at unlock" (owner decision
+/// 2026-12-05) that Mac takes exactly ONE snapshot of the verified bytes at its first unlock; the
+/// old in-package folder is still ignored.
 #[test]
-fn hs11_never_saved_mac_has_no_backup_and_old_package_backups_ignored() {
+fn hs11_never_saved_mac_has_only_its_unlock_snapshot_and_old_package_backups_ignored() {
     let d = tempdir();
     let pkg = d.path().join("ns.vault");
     {
@@ -793,11 +795,16 @@ fn hs11_never_saved_mac_has_no_backup_and_old_package_backups_ignored() {
     b.unlock(&pw(PW)).unwrap();
     let _ = b.lock();
     let mut bad = vec![];
-    if !listed.is_empty() {
+    // First snapshot at unlock (03 §4, 2026-12-05): exactly one, identical to vault.bin.
+    if listed.len() != 1 {
         bad.push(format!(
-            "listed {} backups on a Mac that never saved",
+            "listed {} backups on a Mac that never saved (want its one unlock snapshot)",
             listed.len()
         ));
+    } else if listed[0].kind != vault_sync::BackupKind::Snapshot {
+        bad.push(format!("unlock snapshot has kind {:?}", listed[0].kind));
+    } else if std::fs::read(&listed[0].path).ok().as_deref() != Some(&snapb[..]) {
+        bad.push("the unlock snapshot is not byte-identical to vault.bin".into());
     }
     if ls(&old) != vec!["ns-2026-11-20T10-00-00Z.vault.bin".to_string()]
         || std::fs::read(old.join("ns-2026-11-20T10-00-00Z.vault.bin")).unwrap() != snapb

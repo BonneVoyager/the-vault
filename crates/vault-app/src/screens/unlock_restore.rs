@@ -182,7 +182,9 @@ impl UnlockScreen {
                 "unlock-restore-cancel",
                 "Cancel",
                 "Cancel",
-                "",
+                // Esc does the same in all three steps (the key handler below): the
+                // subdued hint, as "Back  esc" on the create form.
+                "esc",
                 cancel_live,
                 cx,
             )
@@ -352,8 +354,7 @@ fn list_inert(s: &AppState) -> bool {
     s.busy.is_some() || super::inert(s)
 }
 
-/// The Settings backups list's tag text (`screens/settings.rs`, private there).
-const UNSAVED_TAG: &str = "Unsaved edits";
+use crate::screens::settings::UNSAVED_TAG;
 
 /// The line under the list's heading: the rows' times are UTC (they drop the suffix).
 const TIMES_IN_UTC: &str = "Times in UTC";
@@ -367,19 +368,9 @@ const MIN_GAP: f32 = 4.;
 /// Characters of the tag that must show (with the ellipsis) for it to be drawn at all.
 const TAG_MIN_CHARS: usize = 4;
 
-/// A row's time without the " UTC" the Settings list adds: `YYYY-MM-DD HH:MM`, from the
-/// same timestamp and the same date formatter.
+/// A row's time without the " UTC" the Settings list adds (`text::date_time_short`).
 fn short_time(t: std::time::SystemTime) -> String {
-    let ms = t
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-    let mins = (ms / 60_000) % (24 * 60);
-    format!(
-        "{} {:02}:{:02}",
-        crate::text::date(ms),
-        mins / 60,
-        mins % 60
-    )
+    crate::text::date_time_short(t)
 }
 
 /// The drawn width of a `ui::notice_badge` holding `text` at the window's rem: the text

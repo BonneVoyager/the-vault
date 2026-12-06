@@ -45,6 +45,7 @@
 //! keyed by `header.slots_modified_at`; see [`UnlockedVault::merge_from`].
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 
 use ciborium::Value;
 use uuid::Uuid;
@@ -59,6 +60,9 @@ use crate::item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,
     Item, Millis,
 };
+
+#[cfg(test)]
+mod oracle;
 
 /// Whether a field of this kind keeps its previous values in the item's `history`:
 /// [`UnlockedVault::set_field`] pushes the replaced value and [`merge_live`] records a true
@@ -486,6 +490,12 @@ fn metadata_order(ours: &Item, theirs: &Item) -> Ordering {
         .cmp(&theirs.modified_at)
         .then_with(|| ours.device_id.cmp(&theirs.device_id))
         .then_with(|| {
+            // Items equal member for member have the same payload bytes; the comparison
+            // below would say `Equal` after encoding both (finding 39: an unchanged item
+            // is the common case, and the encoder is the cost of merging it).
+            if item_eq(ours, theirs) && ours.created_at == theirs.created_at {
+                return Ordering::Equal;
+            }
             format::encode_item_plain(ours)
                 .as_slice()
                 .cmp(format::encode_item_plain(theirs).as_slice())
@@ -535,20 +545,24 @@ fn record_keys_bytes(keys: &Extras) -> Vec<u8> {
 /// marker (edited after the removal) survives and the marker is dropped, so both sides
 /// converge on the resurrected field. History is the union on `(value, replaced_at)` plus,
 /// for every surviving history-keeping field (`keeps_history`: `password` or `pin`) that
-/// lost a true conflict (both sides present, different values), the losing value as `(value, replaced_at = loser field
-/// modified_at, field_id)` so nothing is lost (03 §5). A losing value already present by
-/// value in the union as it will be kept, i.e. after the removed stamps and the cap (the
-/// common "only one side edited" case, where the winner recorded it when replacing it), is
-/// not pushed again, so merging an untouched copy never changes history.
+/// lost a true conflict (both sides present, different values), the losing value as
+/// `(value, replaced_at, field_id)` so nothing is lost (03 §5), where `replaced_at` is the
+/// first free stamp from the losing field's `modified_at`: not in the merged
+/// `removed_history`, not used by another entry (finding 46b, 2026-12-06; until then it was
+/// that `modified_at` itself, where a marker placed for another value could swallow the
+/// entry and one future marker removed it together with its twin). A losing value already present by
+/// value, in an entry of the same field or one without `field_id`, in the union as it will
+/// be kept, i.e. after the removed stamps and the cap (the common "only one side edited"
+/// case, where the winner recorded it when replacing it), is not pushed again, so merging
+/// an untouched copy never changes history.
 /// Nor is a losing copy that is shown to be an ancestor of the kept one, replaced there by
 /// a change whose record the user then deleted ([`ConflictLoser::loser_is_ancestor`], with
 /// the limits in both directions), so a stale copy of a field does not bring a deleted
 /// history value back.
 /// `removed_history` is the union of both stamp lists (newest first, capped at
-/// [`HISTORY_CAP`]); every history entry whose `replaced_at` is in that set is then dropped
-/// (including a conflict loser that happens to carry such a stamp), so a deletion survives
-/// a merge with a peer that still holds the entry. The rest is kept newest first, capped at
-/// [`HISTORY_CAP`].
+/// [`HISTORY_CAP`]); every history entry of the union whose `replaced_at` is in that set is
+/// dropped, so a deletion survives a merge with a peer that still holds the entry. The rest
+/// is kept newest first, capped at [`HISTORY_CAP`].
 ///
 /// Attachment removal markers are the union by `id` with the greater `removed_at`, newest
 /// first, capped at [`ATTACHMENT_TOMBSTONE_CAP`] with the same discipline as field markers
@@ -580,17 +594,34 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
         {
             Ordering::Greater => true,
             Ordering::Less => false,
+            // Two copies equal member for member encode to the same bytes, so ours is
+            // kept without encoding either: the usual case for a field neither side
+            // touched, and what made an unchanged item of 10 000 fields cost 20 000
+            // encodings per merge (finding 39).
             Ordering::Equal => {
-                format::field_canonical_bytes(o).as_slice()
-                    >= format::field_canonical_bytes(t).as_slice()
+                field_eq(o, t)
+                    || format::field_canonical_bytes(o).as_slice()
+                        >= format::field_canonical_bytes(t).as_slice()
             }
         }
+    };
+
+    // Every lookup by id below goes through an index built once per merge (security scan
+    // 2026-12-05 finding 39): with linear scans an item of 10 000 fields, the importer's
+    // cap, cost about 10^8 id comparisons per merge, on the app's main thread. The indexes
+    // answer exactly what the scans did (`merge/oracle.rs` keeps those as the reference).
+    let ours_fields = FieldIndex::new(&ours.fields);
+    let theirs_fields = FieldIndex::new(&theirs.fields);
+    let (winner_fields, loser_fields) = if ours_wins {
+        (&ours_fields, &theirs_fields)
+    } else {
+        (&theirs_fields, &ours_fields)
     };
 
     let mut conflict_losers: Vec<ConflictLoser<'a>> = Vec::new();
     let mut fields = Vec::with_capacity(winner.fields.len() + loser.fields.len());
     for w in &winner.fields {
-        match loser.field_by_id(w.id) {
+        match loser_fields.get(w.id) {
             None => fields.push(w.clone()),
             Some(l) => {
                 let (o, t) = if ours_wins { (w, l) } else { (l, w) };
@@ -600,6 +631,7 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
                         kept_side: ours,
                         dropped: t,
                         dropped_side: theirs,
+                        kept_is_ours: true,
                     }
                 } else {
                     ConflictLoser {
@@ -607,6 +639,7 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
                         kept_side: theirs,
                         dropped: o,
                         dropped_side: ours,
+                        kept_is_ours: false,
                     }
                 };
                 fields.push(conflict.kept.clone());
@@ -619,7 +652,7 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
         }
     }
     for l in &loser.fields {
-        if winner.field_by_id(l.id).is_none() {
+        if !winner_fields.contains(l.id) {
             fields.push(l.clone());
         }
     }
@@ -628,12 +661,16 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
     let mut removed_fields = ours.removed_fields.clone();
     removed_fields.extend_from_slice(&theirs.removed_fields);
     normalize_field_tombstones(&mut removed_fields);
-    fields.retain(|f| {
-        !removed_fields
-            .iter()
-            .any(|t| t.id == f.id && t.removed_at >= f.modified_at)
-    });
-    removed_fields.retain(|t| !fields.iter().any(|f| f.id == t.id));
+    // One marker per id is left, the one with the greatest `removed_at`.
+    let removed_at: HashMap<Uuid, Millis> = removed_fields
+        .iter()
+        .map(|t| (t.id, t.removed_at))
+        .collect();
+    work(removed_fields.len() + fields.len());
+    fields.retain(|f| removed_at.get(&f.id).is_none_or(|at| *at < f.modified_at));
+    let surviving: HashSet<Uuid> = fields.iter().map(|f| f.id).collect();
+    work(removed_fields.len() + fields.len());
+    removed_fields.retain(|t| !surviving.contains(&t.id));
     // The cap is enforced only here, where both sides are known: an overflowing marker may
     // go only once neither input side still carries its field (so the peer just merged
     // cannot bring it back), oldest first. Markers for fields that one side still held
@@ -647,7 +684,7 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
     // newest 64 unconditionally, would converge faster but resurrects fields even with two
     // devices (merge_hunt L1), so the predicate stays.
     cap_field_tombstones(&mut removed_fields, |id| {
-        ours.field_by_id(id).is_none() && theirs.field_by_id(id).is_none()
+        !ours_fields.contains(id) && !theirs_fields.contains(id)
     });
 
     let mut removed_history = ours.removed_history.clone();
@@ -662,28 +699,61 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
     history.extend(theirs.history.iter().cloned());
     history.retain(|h| !removed_history.contains(&h.replaced_at));
     normalize_history(&mut history);
+    // What the ancestor rule reads of each side's history, built only when a field lost.
+    let evidence = (!conflict_losers.is_empty()).then(|| {
+        (
+            HistoryIndex::new(ours, &removed_history),
+            HistoryIndex::new(theirs, &removed_history),
+        )
+    });
+    // The entries recorded so far are the first `recorded` (the capped union; any field,
+    // some without `field_id`) and the losers pushed in this loop, found by field id.
+    let recorded = history.len();
+    let mut pushed: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    let mut free = FreeStamps::new(&removed_history, &history, !conflict_losers.is_empty());
     for conflict in conflict_losers {
         let lost = conflict.dropped;
-        if !fields.iter().any(|f| f.id == lost.id) {
+        work(1);
+        if !surviving.contains(&lost.id) {
             continue; // the field itself was removed; its losing value is not history
         }
-        if conflict.loser_is_ancestor(&removed_history) {
+        let (of_ours, of_theirs) = evidence.as_ref().expect("built when a field lost");
+        let (of_kept, of_dropped) = if conflict.kept_is_ours {
+            (of_ours, of_theirs)
+        } else {
+            (of_theirs, of_ours)
+        };
+        if conflict.loser_is_ancestor(of_kept, of_dropped) {
             continue; // shown to be an ancestor whose record the user deleted
         }
-        if removed_history.contains(&lost.modified_at) {
-            // The loser's own stamp was removed (03 §5: markers are keyed by stamp alone),
-            // so its entry would not survive. It is left out here rather than pushed and
-            // dropped afterwards, so that another field losing the same value in this
-            // merge is not taken for "already present" on the strength of it.
-            continue;
-        }
-        let present = history
+        // "Already recorded" is per field: an entry of another field with the same value
+        // does not stand in for this one (it can be removed on its own, by a marker for
+        // its stamp, and this field's value would then be recorded nowhere; found
+        // 2026-12-06 by `no_current_secret_value_is_lost`). An entry without `field_id`
+        // (version 1) may be this field's and counts, as before.
+        let same_value = |h: &HistoryEntry| h.value.expose_secret() == lost.value.expose_secret();
+        work(recorded + 1);
+        let present = history[..recorded]
             .iter()
-            .any(|h| h.value.expose_secret() == lost.value.expose_secret());
+            .any(|h| h.field_id.is_none_or(|id| id == lost.id) && same_value(h))
+            || pushed
+                .get(&lost.id)
+                .is_some_and(|at| at.iter().any(|i| same_value(&history[*i])));
         if !present {
+            // Recorded under the loser's own field stamp if that stamp is free, else under
+            // the next free one (finding 46b, owner decision 2026-12-06): a stamp in the
+            // merged removed set would swallow the entry (the marker was placed for
+            // another value, e.g. the entry the losing `set_field` itself made; had the
+            // kept side placed it and deleted something since, B3 said "ancestor"), and a stamp
+            // another entry uses would tie the two together under one future marker.
+            // Out of stamps (`u64::MAX`): not recorded, never a spin.
+            let Some(at) = free.from(lost.modified_at) else {
+                continue;
+            };
+            pushed.entry(lost.id).or_default().push(history.len());
             history.push(HistoryEntry {
                 value: lost.value.clone(),
-                replaced_at: lost.modified_at,
+                replaced_at: at,
                 field_id: Some(lost.id),
             });
         }
@@ -781,7 +851,171 @@ struct ConflictLoser<'a> {
     kept_side: &'a Item,
     dropped: &'a Field,
     dropped_side: &'a Item,
+    /// Which of the two [`HistoryIndex`]es is the kept side's.
+    kept_is_ours: bool,
 }
+
+/// The fields of one side by id, built once per merge: [`FieldIndex::get`] answers what
+/// [`Item::field_by_id`] does, the first field carrying the id, without the scan.
+struct FieldIndex<'a> {
+    fields: &'a [Field],
+    first: HashMap<Uuid, usize>,
+}
+
+impl<'a> FieldIndex<'a> {
+    fn new(fields: &'a [Field]) -> Self {
+        work(fields.len());
+        let mut first = HashMap::with_capacity(fields.len());
+        for (at, field) in fields.iter().enumerate() {
+            first.entry(field.id).or_insert(at);
+        }
+        Self { fields, first }
+    }
+
+    fn get(&self, id: Uuid) -> Option<&'a Field> {
+        work(1);
+        self.first.get(&id).map(|at| &self.fields[*at])
+    }
+
+    fn contains(&self, id: Uuid) -> bool {
+        work(1);
+        self.first.contains_key(&id)
+    }
+}
+
+/// What [`ConflictLoser::loser_is_ancestor`] reads of one side's history and removal stamps,
+/// built once per merge so that each losing field costs a few lookups instead of a scan of
+/// both histories. Values are borrowed, never copied.
+struct HistoryIndex<'a> {
+    /// The side's `removed_history` stamps that are still in the merged set.
+    removed: Vec<Millis>,
+    /// Per field id its newest entry, the one `Iterator::max_by_key` on `replaced_at`
+    /// picks: of several entries at the greatest stamp, the last in the list.
+    newest: HashMap<Uuid, &'a HistoryEntry>,
+    /// `(field_id, replaced_at, value)` of every entry that carries a `field_id`.
+    held: HashSet<(Uuid, Millis, &'a str)>,
+    /// `replaced_at` of every entry without a `field_id`.
+    without_id: HashSet<Millis>,
+    /// Every stamp of the side's own `removed_history`, merged set or not.
+    own_removed: std::collections::BTreeSet<Millis>,
+    /// The least `modified_at` among the side's fields: no field of the item was written
+    /// before it, so an entry stamped after it was made by a write after the item's first.
+    oldest_field: Millis,
+}
+
+impl<'a> HistoryIndex<'a> {
+    fn new(side: &'a Item, merged_removed: &[Millis]) -> Self {
+        work(side.removed_history.len() + side.history.len() + side.fields.len());
+        let removed = side
+            .removed_history
+            .iter()
+            .copied()
+            .filter(|s| merged_removed.contains(s))
+            .collect();
+        let mut newest: HashMap<Uuid, &'a HistoryEntry> = HashMap::new();
+        let mut held = HashSet::new();
+        let mut without_id = HashSet::new();
+        for entry in &side.history {
+            let Some(id) = entry.field_id else {
+                without_id.insert(entry.replaced_at);
+                continue;
+            };
+            held.insert((id, entry.replaced_at, entry.value.expose_secret().as_str()));
+            newest
+                .entry(id)
+                .and_modify(|e| {
+                    if entry.replaced_at >= e.replaced_at {
+                        *e = entry;
+                    }
+                })
+                .or_insert(entry);
+        }
+        Self {
+            removed,
+            newest,
+            held,
+            without_id,
+            own_removed: side.removed_history.iter().copied().collect(),
+            oldest_field: side.fields.iter().map(|f| f.modified_at).min().unwrap_or(0),
+        }
+    }
+}
+
+/// The stamps a conflict loser of this merge may not be recorded under: those in the merged
+/// `removed_history` and those the merged history already uses, the losers recorded so far
+/// included. [`FreeStamps::from`] hands out the smallest free stamp at or after a given one
+/// and takes it. That stamp depends on the two inputs only, so both devices of a merge and
+/// a later device merging the same two states record the same entry; a device that merges
+/// the losing copy into a different state may pick a neighbouring stamp, but once an entry
+/// of the loser's field with its value is in the history the loser is not recorded again
+/// (the check before the push), so a second record can only come from two devices
+/// recording it independently before they meet. The walk is at most the two caps long
+/// plus the losers of this merge. Runs of taken stamps are jumped over once they have been walked, so many
+/// losers starting at one stamp (an item whose fields were all written in one save) cost a
+/// near-constant number of steps each instead of a walk past every earlier one.
+struct FreeStamps {
+    taken: HashSet<Millis>,
+    /// For a stamp that was found taken: a later stamp such that every stamp in between
+    /// is taken as well.
+    jump: HashMap<Millis, Millis>,
+}
+
+impl FreeStamps {
+    /// `needed` is false when no field lost, to spare the common merge the set.
+    fn new(removed: &[Millis], history: &[HistoryEntry], needed: bool) -> Self {
+        let mut taken = HashSet::new();
+        if needed {
+            work(removed.len() + history.len());
+            taken.extend(removed.iter().copied());
+            taken.extend(history.iter().map(|h| h.replaced_at));
+        }
+        Self {
+            taken,
+            jump: HashMap::new(),
+        }
+    }
+
+    /// The smallest stamp `>= at` that is not taken, now taken; `None` past `u64::MAX`.
+    fn from(&mut self, at: Millis) -> Option<Millis> {
+        let mut walked = Vec::new();
+        let mut free = at;
+        loop {
+            work(1);
+            if let Some(next) = self.jump.get(&free) {
+                walked.push(free);
+                free = *next;
+            } else if self.taken.contains(&free) {
+                walked.push(free);
+                free = free.checked_add(1)?;
+            } else {
+                break;
+            }
+        }
+        for stamp in walked {
+            self.jump.insert(stamp, free);
+        }
+        self.taken.insert(free);
+        Some(free)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // The steps counted by `work`, per test thread.
+    static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: counts the steps the merge spends on lookups by id and on building the
+/// indexes for them, so a test can assert that they grow linearly with the field count
+/// (finding 39). Compiled to nothing outside this crate's unit tests.
+#[cfg(test)]
+fn work(steps: usize) {
+    WORK.with(|w| w.set(w.get() + steps));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn work(_steps: usize) {}
 
 impl ConflictLoser<'_> {
     /// Whether the dropped copy is shown to be an **ancestor** of the kept one rather than a
@@ -795,99 +1029,151 @@ impl ConflictLoser<'_> {
     ///
     /// 1. **A deletion in the window.** The side that supplied the kept field carries a
     ///    `removed_history` stamp `s` with `d < s <= k` that is still in the merged set
-    ///    `merged_removed` (the union after its cap). [`UnlockedVault::set_field`] stamps the
-    ///    field and the history entry of the value it replaced alike, so such a stamp says
-    ///    the kept side replaced a value after the dropped copy was written and the user
-    ///    deleted that record. A marker has no `field_id`, so on its own this proves nothing
-    ///    about this field; it only opens the question that point 2 answers.
+    ///    (the union after its cap; [`HistoryIndex::removed`]). [`UnlockedVault::set_field`]
+    ///    stamps the field and the history entry of the value it replaced alike, so such a
+    ///    stamp says the kept side replaced a value after the dropped copy was written and
+    ///    the user deleted that record. A marker has no `field_id`, so on its own this
+    ///    proves nothing about this field; it only opens the question that point 2 answers.
     /// 2. **Ancestry is shown**, one of:
     ///    - **B1, a write the kept side has taken in.** The dropped side's newest history
     ///      entry for this field is stamped exactly `d` (the record `set_field` made when
     ///      it wrote the dropped value, and nothing has written the field since), and the
     ///      kept side holds that entry: same `field_id`, value and stamp.
+    ///    - **B3, a write whose record the kept side deleted.** The kept side carries `d`
+    ///      itself in its `removed_history`, still in the merged set: it held an entry
+    ///      stamped `d`, the record of the write that made the dropped copy, and its user
+    ///      deleted it. (This is what keeps a value deleted for a user who deletes the
+    ///      old entry after every change; until finding 46b was fixed, 2026-12-06, the
+    ///      loser was recorded under `d` and any marker for `d`, on either side, removed
+    ///      it. A marker only the dropped side holds was placed for another value, the
+    ///      entry its own `set_field` made, and shows nothing.)
     ///    - **B2, unwritten since the item was created.** The dropped side holds no history
-    ///      entry for this field, and `d` is not above any of the title, favorite, tags and
-    ///      icon stamps stored on both sides, all eight present. `insert` pins those four
-    ///      at the insert stamp and every later write of a field is stamped above its
-    ///      previous stamp, so a field at or below all of them still has the value the item
-    ///      was created or imported with (`created_at` cannot serve: an import carries the
-    ///      source's date).
+    ///      entry for this field, nor one without `field_id` stamped exactly `d` (a
+    ///      version 1 `set_field` record, which may be this field's), nor in its own
+    ///      `removed_history` the stamp `d` or any stamp after its oldest field's
+    ///      `modified_at` and up to `d` (a record made after the item's first write existed
+    ///      and was deleted; it may have been this field's); both sides carry
+    ///      `created_at`; and `d` is not above any of the title, favorite, tags and icon
+    ///      stamps stored on both sides, all eight present. `insert` pins those four at
+    ///      the insert stamp and every later write of a field is stamped above its
+    ///      previous stamp, so a field at or below all of them still has the value the
+    ///      item was created or imported with. (`created_at` cannot serve as the bound,
+    ///      an import carries the source's date; it is required because an item from
+    ///      before it has no attribute stamps of its own: 01 §4 pins them at the item's
+    ///      stamp on its first later mutation, above every field written until then.)
     ///
-    /// Everything else is recorded exactly as before the fix. The two cannot both be had:
-    /// "B wrote the field through `update`, that reached A, A then changed it and deleted
-    /// the record" and "A changed it and deleted the record while B concurrently wrote it
-    /// through `update`" leave byte-identical items on both devices, and the value must
-    /// stay away in the first and be kept in the second.
+    /// Everything else is recorded, under the first free stamp from `d` (see
+    /// [`FreeStamps`]). The two aims cannot both be had: "B wrote the field through
+    /// `update`, that reached A, A then changed it and deleted the record" and "A changed
+    /// it and deleted the record while B concurrently wrote it through `update`" leave
+    /// byte-identical items on both devices, and the value must stay away in the first and
+    /// be kept in the second.
     ///
     /// **A deleted value still returns** (03 §5 limits) when the stale copy
     /// - was written through `update` after the item was created (a rename, a section,
-    ///   icon or kind change, a value written without `set_field`, a field added later, a
-    ///   restore): the entry of B1 is missing or not at `d`, and B2 fails;
-    /// - was last written by `set_field` but the kept side no longer holds that entry (its
+    ///   icon or kind change, a value written without `set_field`, a field added later):
+    ///   the entry of B1 is missing or not at `d`, and B2 fails;
+    /// - was last written by `set_field` but the kept side holds neither that entry (its
     ///   history cap of [`HISTORY_CAP`] dropped it, or it only has a copy without
-    ///   `field_id` from a version 1 file);
-    /// - belongs to an item on which one of the eight attribute stamps is missing (written
-    ///   before per-attribute stamps);
+    ///   `field_id` from a version 1 file) nor a marker for `d`;
+    /// - belongs to an item without `created_at` or without one of the eight attribute
+    ///   stamps (written before those existed), or sits beside a version 1 entry stamped
+    ///   exactly `d` or a marker of its own side stamped `d` or between its oldest field
+    ///   and `d`;
     /// - or when no marker of the kept side survives in the window (ten newer markers, all
     ///   stamped after `k`, or `purge_tombstones_older_than`), or another device recorded
-    ///   the same value itself under its own stamp (that entry arrives by the union).
+    ///   the same value for that field itself under its own stamp (that entry arrives by
+    ///   the union);
+    /// - was a true conflict loser, recorded, and the user deleted that record: merged
+    ///   again, the copy is recorded again unless B1, B2 or B3 holds for it (owner
+    ///   decision 2026-12-06: accepted, the value that returns is a conflict loser).
     ///
     /// **A true conflict loser is still lost** (accepted residuals, 03 §5), each only
     /// together with a marker of the kept side in the window:
-    /// - two devices wrote the same field at the same stamp (a same-millisecond
-    ///   `set_field` from the same base makes identical entries, so "the kept side holds
-    ///   it" proves nothing);
-    /// - the losing value was written through `update` at or below all eight attribute
-    ///   stamps: both devices changed title, favorite, tags and icon at or after that
-    ///   write, or the field was created with a stamp below the item's insert stamp, or a
-    ///   restore lifted every stamp of the item at once.
+    /// - the kept side also carries a marker for the very stamp of the losing copy that
+    ///   was placed for another entry with that stamp (B3): two devices wrote the item at
+    ///   the same stamp, or a loser was recorded one past a field's stamp, deleted, and
+    ///   the losing device's next write of that field got that same stamp because its
+    ///   clock had not moved past it;
+    /// - the kept side holds an entry identical to the record of the losing write without
+    ///   having seen that write (B1): two devices changed the same field at the same
+    ///   stamp from the same base, or the kept side recorded the losing device's previous
+    ///   value as a loser one past that field's stamp and the device's next `set_field`
+    ///   got that same stamp because its clock had not moved past it;
+    /// - the losing value was written without a trace on its side (through `update`; or
+    ///   through `set_field` whose entry was deleted, when every field of the item has
+    ///   been written since at or after that entry's stamp and this one was renamed or
+    ///   moved afterwards), at a stamp that is not above any of the eight attribute
+    ///   stamps (B2). B2 reads the stamps, not how they got there, so this covers every
+    ///   way they can sit at or above a field written after the item was created: both
+    ///   devices changed title, favorite, tags and icon at or after that write; those
+    ///   stamps were merged in from another device that changed all four (the write
+    ///   itself can then come later in real time, from a clock that is behind them); a
+    ///   restore lifted every stamp at once; the item carries `created_at` but was
+    ///   written before per-attribute stamps, so they were pinned later at the item's
+    ///   stamp (01 §4); or the field was created with a stamp below the item's insert
+    ///   stamp and written before the clock passed it.
+    ///
+    /// Without such a marker a loser is lost only when no stamp is free at or after `d`
+    /// (`u64::MAX`).
     ///
     /// Only markers of the kept side that survive the merged cap count, and the merged
     /// item's attribute stamps are never below either input's, so a second merge of the
     /// same peer decides from the same evidence or more and the merge stays idempotent.
-    /// Symmetric in ours/theirs, since kept and dropped are. Equal field stamps (a
-    /// same-millisecond tie) leave the window empty: recorded as before, and removed
-    /// together with the entry sharing that stamp (03 §5).
-    fn loser_is_ancestor(&self, merged_removed: &[Millis]) -> bool {
+    /// Symmetric in ours/theirs, since kept and dropped are.
+    fn loser_is_ancestor(&self, of_kept: &HistoryIndex, of_dropped: &HistoryIndex) -> bool {
         let (kept, dropped) = (self.kept, self.dropped);
         let since = dropped.modified_at;
-        let deleted_in_window = self
-            .kept_side
-            .removed_history
+        work(of_kept.removed.len() + 3);
+        let deleted_in_window = of_kept
+            .removed
             .iter()
-            .any(|s| since < *s && *s <= kept.modified_at && merged_removed.contains(s));
+            .any(|s| since < *s && *s <= kept.modified_at);
         if !deleted_in_window {
             return false;
         }
-        let of_field = |e: &&HistoryEntry| e.field_id == Some(dropped.id);
-        match self
-            .dropped_side
-            .history
-            .iter()
-            .filter(of_field)
-            .max_by_key(|e| e.replaced_at)
-        {
+        // B3.
+        if of_kept.removed.contains(&since) {
+            return true;
+        }
+        match of_dropped.newest.get(&dropped.id) {
             // B1.
             Some(e) => {
                 e.replaced_at == since
-                    && self
-                        .kept_side
-                        .history
-                        .iter()
-                        .filter(of_field)
-                        .any(|h| history_key_eq(h, e))
+                    && of_kept.held.contains(&(
+                        dropped.id,
+                        e.replaced_at,
+                        e.value.expose_secret().as_str(),
+                    ))
             }
-            // B2.
-            None => [self.kept_side, self.dropped_side].into_iter().all(|item| {
-                [
-                    item.title_modified_at,
-                    item.favorite_modified_at,
-                    item.tags_modified_at,
-                    item.icon_modified_at,
-                ]
-                .into_iter()
-                .all(|stamp| stamp.is_some_and(|stamp| since <= stamp))
-            }),
+            // B2. An entry without `field_id` at exactly this stamp may be the record of
+            // the `set_field` that wrote the dropped value (version 1). A marker of the
+            // dropped side for this stamp, or for any stamp after its oldest field's and up
+            // to this one, says a record made after the item's first write was deleted,
+            // possibly this field's (and the field renamed since): no proof then.
+            None => {
+                !of_dropped.without_id.contains(&since)
+                    && !of_dropped.own_removed.contains(&since)
+                    && of_dropped
+                        .own_removed
+                        .range((
+                            std::ops::Bound::Excluded(of_dropped.oldest_field),
+                            std::ops::Bound::Included(since),
+                        ))
+                        .next()
+                        .is_none()
+                    && [self.kept_side, self.dropped_side].into_iter().all(|item| {
+                        item.created_at.is_some()
+                            && [
+                                item.title_modified_at,
+                                item.favorite_modified_at,
+                                item.tags_modified_at,
+                                item.icon_modified_at,
+                            ]
+                            .into_iter()
+                            .all(|stamp| stamp.is_some_and(|stamp| since <= stamp))
+                    })
+            }
         }
     }
 }

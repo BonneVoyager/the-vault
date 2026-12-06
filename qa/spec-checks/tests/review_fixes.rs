@@ -5,6 +5,7 @@
 use spec_checks::dev::*;
 use spec_checks::*;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -395,10 +396,13 @@ fn rf08_seventy_megabyte_attachment_end_to_end() {
 /// the sealed size computed from the reference and every chunk authenticates under the reference's
 /// key ...; a bad blob is skipped with a warning and nothing is written. An existing blob is never
 /// replaced."
+/// Security scan 2026-12-05 finding 3 (03 §6 step 4) refines the last sentence: an existing blob of
+/// ours that does NOT authenticate against its reference is quarantined in `attachments/orphaned/`
+/// and the package's authenticating copy is published; one that DOES authenticate is never replaced.
 #[test]
 fn rf09_blob_publication_authenticated() {
     let mut bad = vec![];
-    for case in ["flip", "short", "long", "swap", "existing"] {
+    for case in ["flip", "short", "long", "swap", "existing", "existing_good"] {
         let d = tempdir();
         let (pkg, mut a, id) = base_pkg(d.path(), "pub.vault");
         let st = d.path().join("stage.vault");
@@ -428,8 +432,16 @@ fn rf09_blob_publication_authenticated() {
                 std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
                 std::fs::write(&ours, b"pre-existing junk").unwrap();
             }
+            "existing_good" => {
+                // Ours authenticates; the package's copy is corrupt: ours must stay as it is.
+                std::fs::create_dir_all(ours.parent().unwrap()).unwrap();
+                std::fs::write(&ours, &b).unwrap();
+                b[1_048_576 + 20] ^= 1;
+            }
             _ => unreachable!(),
         }
+        let good_bytes = std::fs::read(&ours).ok();
+        let ino_before = std::fs::metadata(&ours).ok().map(|m| m.ino());
         std::fs::write(&sb, &b).unwrap();
         std::fs::rename(&st, d.path().join("pub 2.vault")).unwrap();
         a.s.start_watching().unwrap();
@@ -441,8 +453,26 @@ fn rf09_blob_publication_authenticated() {
         let published = std::fs::read(&ours).ok();
         match case {
             "existing" => {
-                if published.as_deref() != Some(&b"pre-existing junk"[..]) {
-                    bad.push("existing blob replaced".into());
+                // Junk of ours does not authenticate: quarantined (not deleted), the package's
+                // right-sized, authenticating copy is published in its place.
+                if published.as_deref() != Some(&b[..]) {
+                    bad.push("existing: the authenticating package copy was not published".into());
+                }
+                let q = pkg.join("attachments").join("orphaned");
+                let kept = ls(&q).iter().any(|n| {
+                    std::fs::read(q.join(n)).ok().as_deref() == Some(&b"pre-existing junk"[..])
+                });
+                if !kept {
+                    bad.push(
+                        "existing: the replaced junk blob is not in attachments/orphaned/".into(),
+                    );
+                }
+            }
+            "existing_good" => {
+                if published != good_bytes
+                    || std::fs::metadata(&ours).ok().map(|m| m.ino()) != ino_before
+                {
+                    bad.push("existing_good: an authenticating blob of ours was replaced".into());
                 }
             }
             _ => {

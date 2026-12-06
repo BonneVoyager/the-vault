@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use common::*;
 use proptest::prelude::*;
+use proptest::test_runner::FileFailurePersistence;
 use vault_core::vault::merge::item_eq;
 use vault_core::vault::{FIELD_TOMBSTONE_CAP, HISTORY_CAP, MergeReport};
 use vault_core::{
@@ -59,6 +60,10 @@ enum Op {
     // Change the field's kind (password, pin or text) through `update`, with or without
     // a new value in the same save.
     Kind { at: At, kind: u8, v: Option<u8> },
+    // `recover` an item from the trash.
+    Recover { item: u8 },
+    // Change title, favorite, tags and icon in one `update`.
+    Attributes { item: u8, n: u8 },
 }
 
 #[derive(Debug, Clone)]
@@ -127,8 +132,11 @@ fn history_steps(n: u8, allow_merge: bool, quiet: bool) -> impl Strategy<Value =
 /// The widest history script (security review 2026-12-05): on two items that each hold two
 /// passwords, a PIN and a text field, any field is written through `set_field` or through
 /// `update`, renamed, moved between sections or changed in kind (with or without a new
-/// value in the same save); history entries are deleted; devices merge. Never changes
-/// favorite or icon, deletes an item or removes a field: see the exemptions of
+/// value in the same save); history entries are deleted; title, favorite, tags and icon
+/// change, one at a time and all four in one save (the stamps B2 of the ancestor rule
+/// reads; the latter is what lets a script reach its residual); items are deleted and
+/// recovered;
+/// devices merge. Never removes a field: see the exemptions of
 /// `no_current_secret_value_is_lost`.
 fn wide_steps(n: u8) -> impl Strategy<Value = Vec<Step>> {
     let (item, at) = (0u8..2, (0u8..2, 0u8..4));
@@ -141,7 +149,15 @@ fn wide_steps(n: u8) -> impl Strategy<Value = Vec<Step>> {
             .prop_map(|(at, kind, v)| Op::Kind { at, kind, v }),
         4 => (item.clone(), any::<u8>()).prop_map(|(item, entry)| Op::RemoveHistory { item, entry }),
         1 => item.clone().prop_map(|item| Op::ClearHistory { item }),
-        1 => (item, 0u8..4).prop_map(|(item, t)| Op::Title { item, t }),
+        1 => (item.clone(), 0u8..4).prop_map(|(item, t)| Op::Title { item, t }),
+        1 => (item.clone(), any::<bool>()).prop_map(|(item, v)| Op::Favorite { item, v }),
+        1 => (item.clone(), prop::collection::vec(0u8..4, 0..3))
+            .prop_map(|(item, tags)| Op::Tags { item, tags }),
+        1 => (item.clone(), prop::option::of(0u8..3))
+            .prop_map(|(item, icon)| Op::Icon { item, icon }),
+        2 => (item.clone(), 0u8..4).prop_map(|(item, n)| Op::Attributes { item, n }),
+        1 => item.clone().prop_map(|item| Op::Delete { item }),
+        1 => item.prop_map(|item| Op::Recover { item }),
         3 => any::<u8>().prop_map(|from| Op::Merge { from }),
     ];
     prop::collection::vec(
@@ -193,15 +209,34 @@ struct Secrets {
     /// `(item, field, value)` a password or PIN field held as its current value on some
     /// device, with the field stamps it carried while holding it.
     held: BTreeMap<(Uuid, Uuid, String), BTreeSet<u64>>,
-    /// Every history entry any device ever held: `(item, value, replaced_at)`.
-    seen: BTreeSet<(Uuid, String, u64)>,
+    /// Every history entry any device ever held: `(item, field_id, value, replaced_at)`.
+    seen: BTreeSet<(Uuid, Option<Uuid>, String, u64)>,
+    /// `(item, field_id, value)` that a merge with a tombstone on either side took away: a
+    /// current value or a history entry one input held and the result holds nowhere (03
+    /// §5: with a tombstone one whole side is taken).
+    taken: BTreeSet<(Uuid, Option<Uuid>, String)>,
+    /// `(item, field, value)` that met, in some merge of two live copies, the conditions
+    /// of B2 of the ancestor rule: the other side held another value, the side holding it
+    /// showed no trace of a write of the field (no entry of the field, none without
+    /// `field_id` at the field's stamp, no marker at that stamp or between its oldest
+    /// field's stamp and it), both carried `created_at`, and the field's stamp was not
+    /// above any of the eight attribute stamps of the two inputs.
+    below: BTreeSet<(Uuid, Uuid, String)>,
     /// History stamps a user removed (`remove_history_entry`, `clear_history`), per item.
     removed: BTreeSet<(Uuid, u64)>,
-    /// `(item, field, value)` that a device overwrote without a history entry, or that
-    /// the field held on some device while its kind kept none.
+    /// `(item, field, stamp)` with the values the field held on the devices that removed
+    /// that history stamp, at the time they did.
+    removed_while: BTreeMap<(Uuid, Uuid, u64), BTreeSet<String>>,
+    /// `(item, field, value)` that met, in some merge of two live copies, the condition of
+    /// B3 of the ancestor rule: the other side held another value and carried both a
+    /// marker for this copy's field stamp and one in the window after it.
+    marked: BTreeSet<(Uuid, Uuid, String)>,
+    /// `(item, field, value)` that a device overwrote without a history entry, that the
+    /// field held on some device while its kind kept none, or whose write left a record
+    /// another device already held.
     unrecorded: BTreeSet<(Uuid, Uuid, String)>,
     /// The device that wrote `(item, field)` at a stamp, to find two devices writing one
-    /// field at the same stamp.
+    /// field (or the title) at the same stamp: see [`Secrets::run`].
     writes: BTreeMap<(Uuid, Uuid, u64), usize>,
     tied: BTreeSet<(Uuid, Uuid)>,
     /// Items whose history reached the cap on some device.
@@ -212,13 +247,35 @@ impl Secrets {
     /// Record device `dev` after a step. `local` is the step's op and the device's items
     /// before it, for a step that was not a merge.
     fn observe(&mut self, dev: usize, local: Option<(&Op, &[Item])>, after: &UnlockedVault) {
+        // A write whose record (the replaced value, the new field stamp, the field) is an
+        // entry some device held before this step: see exemption 4 of the law.
+        for b in local.map_or(&[][..], |(_, before)| before) {
+            let Some(a) = after.get(b.id) else { continue };
+            for (bf, af) in b
+                .fields
+                .iter()
+                .filter_map(|bf| Some((bf, a.field_by_id(bf.id)?)))
+            {
+                let record = (
+                    b.id,
+                    Some(bf.id),
+                    bf.value.expose_secret().clone(),
+                    af.modified_at,
+                );
+                if af.modified_at != bf.modified_at && self.seen.contains(&record) {
+                    self.unrecorded
+                        .insert((b.id, bf.id, af.value.expose_secret().clone()));
+                }
+            }
+        }
         for item in after.items_including_deleted() {
             if item.history.len() >= HISTORY_CAP {
                 self.capped.insert(item.id);
             }
             for h in &item.history {
+                let value = h.value.expose_secret().clone();
                 self.seen
-                    .insert((item.id, h.value.expose_secret().clone(), h.replaced_at));
+                    .insert((item.id, h.field_id, value, h.replaced_at));
             }
             for f in &item.fields {
                 let key = (item.id, f.id, f.value.expose_secret().clone());
@@ -231,16 +288,45 @@ impl Secrets {
         }
         let Some((op, before)) = local else { return };
         for b in before {
-            let a = after.get(b.id).expect("no step removes an item");
+            let Some(a) = after.get(b.id) else { continue };
+            // Title, favorite, tags and icon: ids 0 to 3 stand for them among the field
+            // ids.
+            let attrs = |i: &Item| {
+                [
+                    i.title_modified_at,
+                    i.favorite_modified_at,
+                    i.tags_modified_at,
+                    i.icon_modified_at,
+                ]
+            };
+            for (k, (was, now)) in attrs(b).into_iter().zip(attrs(a)).enumerate() {
+                let attr = Uuid::from_u128(k as u128);
+                if let Some(at) = now.filter(|_| was != now)
+                    && self
+                        .writes
+                        .insert((b.id, attr, at), dev)
+                        .is_some_and(|other| other != dev)
+                {
+                    self.tied.insert((b.id, attr));
+                }
+            }
             if matches!(op, Op::RemoveHistory { .. } | Op::ClearHistory { .. }) {
                 for h in &b.history {
                     if !a.history.iter().any(|x| x.replaced_at == h.replaced_at) {
                         self.removed.insert((b.id, h.replaced_at));
+                        for f in &b.fields {
+                            self.removed_while
+                                .entry((b.id, f.id, h.replaced_at))
+                                .or_default()
+                                .insert(f.value.expose_secret().clone());
+                        }
                     }
                 }
             }
             for bf in &b.fields {
-                let af = a.field_by_id(bf.id).expect("no step removes a field");
+                let Some(af) = a.field_by_id(bf.id) else {
+                    continue;
+                };
                 if af.modified_at != bf.modified_at
                     && self
                         .writes
@@ -262,26 +348,175 @@ impl Secrets {
         }
     }
 
+    /// Record what one merge did to device `dst`: `before` are its items before the merge,
+    /// `src` the vault merged in, `after` the device afterwards.
+    fn observe_merge(&mut self, before: &[Item], src: &UnlockedVault, after: &UnlockedVault) {
+        let attributes = |i: &Item| {
+            [
+                i.title_modified_at,
+                i.favorite_modified_at,
+                i.tags_modified_at,
+                i.icon_modified_at,
+            ]
+        };
+        for b in before {
+            let (Some(s), Some(a)) = (src.get(b.id), after.get(b.id)) else {
+                continue;
+            };
+            if b.is_deleted() || s.is_deleted() {
+                for side in [b, s] {
+                    for f in side.fields.iter().filter(|f| keeps_history(f.kind)) {
+                        let value = f.value.expose_secret();
+                        if !holds(a, f.id, value) {
+                            self.taken.insert((b.id, Some(f.id), value.clone()));
+                        }
+                    }
+                    for h in &side.history {
+                        let value = h.value.expose_secret();
+                        let kept = match h.field_id {
+                            Some(field) => holds(a, field, value),
+                            None => a.history.iter().any(|x| x.value.expose_secret() == value),
+                        };
+                        if !kept {
+                            self.taken.insert((b.id, h.field_id, value.clone()));
+                        }
+                    }
+                }
+                continue;
+            }
+            for (dropped, kept) in [(b, s), (s, b)] {
+                let oldest = dropped.fields.iter().map(|f| f.modified_at).min();
+                for f in dropped.fields.iter().filter(|f| keeps_history(f.kind)) {
+                    let other = kept.field_by_id(f.id);
+                    let d = f.modified_at;
+                    if other.is_some_and(|k| {
+                        k.value.expose_secret() != f.value.expose_secret()
+                            && kept.removed_history.contains(&d)
+                            && kept
+                                .removed_history
+                                .iter()
+                                .any(|r| d < *r && *r <= k.modified_at)
+                    }) {
+                        self.marked
+                            .insert((b.id, f.id, f.value.expose_secret().clone()));
+                    }
+                    let traceless = !dropped
+                        .history
+                        .iter()
+                        .any(|h| h.field_id.map_or(h.replaced_at == d, |of| of == f.id))
+                        && !dropped
+                            .removed_history
+                            .iter()
+                            .any(|r| *r == d || (oldest.unwrap_or(0) < *r && *r <= d));
+                    if other.is_some_and(|k| k.value.expose_secret() != f.value.expose_secret())
+                        && traceless
+                        && [dropped, kept].into_iter().all(|i| {
+                            i.created_at.is_some()
+                                && attributes(i)
+                                    .into_iter()
+                                    .all(|at| at.is_some_and(|at| f.modified_at <= at))
+                        })
+                    {
+                        self.below
+                            .insert((b.id, f.id, f.value.expose_secret().clone()));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run `steps` on `sim` (law 4 is checked per step when `sim.check` is set), then laws
+    /// 2, 1 and 3 ([`pairwise_laws`], N rounds in the generated orders, all devices equal,
+    /// nothing left to do), recording every state a device passes through on the way,
+    /// those inside the rounds included: an entry can be recorded by one merge of a round
+    /// and removed by the next.
+    ///
+    /// **Same-stamp ties.** When two devices wrote one field, or one attribute, at the same
+    /// stamp, the strict laws do not hold: such a tie is broken by the owning items'
+    /// `device_id` (03 §5), and a merged item takes the item winner's `device_id`, so a
+    /// second merge of the same peer can find the two ids equal, fall through to the
+    /// canonical bytes and pick the other copy. It changes the record again (pre-existing,
+    /// found 2026-12-06; owner decision the same day: deferred, the tie-break stays as the
+    /// spec states it; pinned in `history_ancestor.rs`
+    /// `pre_existing_same_stamp_tie_lets_a_second_merge_of_the_same_peer_change_the_field`).
+    /// Ties are systematic, not same-millisecond luck: two devices whose clocks are behind
+    /// a field's stamp both write it at `stamp + 1`. For a script with such a tie the law
+    /// asserted instead is the one that does hold (measured by the security reviewer over
+    /// 7 776 tie configurations of two and three devices): after 2N rounds every device is
+    /// equal and a further round changes nothing.
+    fn run(
+        &mut self,
+        sim: &mut Sim,
+        steps: &[Step],
+        keys: &[Vec<u32>],
+    ) -> Result<(), TestCaseError> {
+        for (d, v) in sim.devs.iter().enumerate() {
+            self.observe(d, None, v);
+        }
+        let n = sim.devs.len();
+        for step in steps {
+            let d = usize::from(step.dev);
+            let before: Vec<Item> = sim.devs[d].items_including_deleted().cloned().collect();
+            sim.apply(step)?;
+            if let Op::Merge { from } = &step.op {
+                let src = merge_source(d, *from, n);
+                self.observe_merge(&before, &sim.devs[src], &sim.devs[d]);
+                self.observe(d, None, &sim.devs[d]);
+            } else {
+                self.observe(d, Some((&step.op, &before[..])), &sim.devs[d]);
+            }
+        }
+        let tied = !self.tied.is_empty();
+        if !tied {
+            pairwise_laws(&sim.devs)?;
+        }
+        for k in keys
+            .iter()
+            .take(n)
+            .cycle()
+            .take(if tied { 2 * n } else { n })
+        {
+            for (i, j) in ordered(n, k) {
+                let before: Vec<Item> = sim.devs[i].items_including_deleted().cloned().collect();
+                let (dst, src) = two(&mut sim.devs, i, j);
+                dst.merge_from(src).unwrap();
+                self.observe_merge(&before, &sim.devs[j], &sim.devs[i]);
+                self.observe(i, None, &sim.devs[i]);
+            }
+        }
+        all_same(&sim.devs)?;
+        for (i, j) in pairs(n) {
+            let (dst, src) = two(&mut sim.devs, i, j);
+            prop_assert!(!dst.merge_from(src).unwrap().changed());
+        }
+        Ok(())
+    }
+
     /// The law, on a device after convergence.
     fn check(&self, v: &UnlockedVault) -> Result<(), TestCaseError> {
-        for ((item, field, value), stamps) in &self.held {
+        for (key @ (item, field, value), stamps) in &self.held {
+            let it = v.get(*item).expect("an item never leaves the vault");
             let removed = |at: &u64| self.removed.contains(&(*item, *at));
             let exempt = self.capped.contains(item)
+                || self.taken.contains(&(*item, Some(*field), value.clone()))
+                || self.taken.contains(&(*item, None, value.clone()))
                 || self.tied.contains(&(*item, *field))
-                || self.unrecorded.contains(&(*item, *field, value.clone()))
-                || stamps.iter().any(removed)
-                || self
-                    .seen
-                    .iter()
-                    .any(|(i, val, at)| i == item && val == value && removed(at));
+                || self.unrecorded.contains(key)
+                || self.seen.iter().any(|(i, of, val, at)| {
+                    i == item && of.is_none_or(|of| of == *field) && val == value && removed(at)
+                })
+                || self.below.contains(key)
+                || (self.marked.contains(key)
+                    && stamps.iter().any(|at| {
+                        self.removed_while
+                            .get(&(*item, *field, *at))
+                            .is_some_and(|held| held.iter().any(|other| other != value))
+                    }));
             if exempt {
                 continue;
             }
-            let it = v.get(*item).expect("no step removes an item");
-            let current = it.field_by_id(*field).expect("no step removes a field");
             prop_assert!(
-                current.value.expose_secret() == value
-                    || it.history.iter().any(|h| h.value.expose_secret() == value),
+                holds(it, *field, value),
                 "{:?} was the current value of field {} of item {} (at {:?}) and is gone; \
                  history {:?}, removed {:?}",
                 value,
@@ -294,6 +529,35 @@ impl Secrets {
         }
         Ok(())
     }
+}
+
+/// Whether `item` still holds `value` for `field`: as the field's current value, or in a
+/// history entry of that field or one without `field_id` (which may be that field's).
+fn holds(item: &Item, field: Uuid, value: &str) -> bool {
+    item.field_by_id(field)
+        .is_some_and(|f| f.value.expose_secret() == value)
+        || item
+            .history
+            .iter()
+            .any(|h| h.field_id.is_none_or(|of| of == field) && h.value.expose_secret() == value)
+}
+
+/// The body of `no_current_secret_value_is_lost`: run a wide script on `n` devices with the
+/// laws checked on the way, then the value law on every device. Returns what was recorded.
+fn wide_law(
+    n: usize,
+    steps: &[Step],
+    skews: &[u64],
+    keys: &[Vec<u32>],
+) -> Result<Secrets, TestCaseError> {
+    let mut sim = Sim::with_devs(wide_devs(n), skews, false);
+    sim.check = true;
+    let mut log = Secrets::default();
+    log.run(&mut sim, steps, keys)?;
+    for v in &sim.devs {
+        log.check(v)?;
+    }
+    Ok(log)
 }
 
 /// Laws 2 and 1 on copies of the first two devices: a second merge of the same peer
@@ -311,21 +575,6 @@ fn pairwise_laws(devs: &[UnlockedVault]) -> Result<(), TestCaseError> {
     a.merge_from(&b).unwrap();
     b.merge_from(&a_snap).unwrap();
     same(&a, &b)
-}
-
-/// Law 3: N rounds of pairwise merges in the generated orders make all devices equal, and
-/// a further pass changes nothing.
-fn converge(devs: &mut [UnlockedVault], keys: &[Vec<u32>]) -> Result<(), TestCaseError> {
-    let n = devs.len();
-    for k in keys.iter().take(n) {
-        round(devs, &ordered(n, k));
-    }
-    all_same(devs)?;
-    for (i, j) in pairs(n) {
-        let (dst, src) = two(devs, i, j);
-        prop_assert!(!dst.merge_from(src).unwrap().changed());
-    }
-    Ok(())
 }
 
 /// Every history entry of every item, as `(item, value, replaced_at)`.
@@ -805,6 +1054,11 @@ fn edit_field(
     })
 }
 
+/// The device that device `d` of `n` merges from in an `Op::Merge { from }` step.
+fn merge_source(d: usize, from: u8, n: usize) -> usize {
+    (d + 1 + usize::from(from) % (n - 1)) % n
+}
+
 struct Sim {
     devs: Vec<UnlockedVault>,
     clocks: Vec<u64>,
@@ -1037,6 +1291,15 @@ impl Sim {
                         }
                     })
                 }),
+                Op::Recover { item } => pick(*item).map_or(Ok(()), |id| v.recover(id, now)),
+                Op::Attributes { item, n } => pick(*item).map_or(Ok(()), |id| {
+                    v.update(id, now, |i| {
+                        i.title = format!("all{n}");
+                        i.favorite = !i.favorite;
+                        i.tags = vec![format!("all{n}")];
+                        i.icon = Some(ItemIcon::new("symbol", format!("all{n}")));
+                    })
+                }),
                 Op::Merge { .. } => {
                     merged = true;
                     Ok::<(), VaultError>(())
@@ -1045,7 +1308,7 @@ impl Sim {
         }
         if let Op::Merge { from } = &step.op {
             debug_assert!(merged);
-            let src = (d + 1 + usize::from(*from) % (n - 1)) % n;
+            let src = merge_source(d, *from, n);
             let (dst, other) = two(&mut self.devs, d, src);
             let stamp_before = dst.header().slots_stamp();
             let report = dst.merge_from(other).unwrap();
@@ -1134,8 +1397,28 @@ fn cases() -> u32 {
         .unwrap_or(CASES)
 }
 
+/// The configuration of every law in this file. Failures are persisted to, and pinned
+/// seeds replayed from, `merge_props.proptest-regressions` beside this source file, stated
+/// explicitly: the default (`SourceParallel`) looks for a `lib.rs` or `main.rs` above the
+/// source, finds none for an integration test, prints a warning that reads as "not
+/// persisted" and then falls back to this same path. The path is the same whether cargo
+/// is run from the workspace root or from the crate directory (cargo runs the test binary
+/// in the crate directory either way, and proptest walks up from there to resolve the
+/// workspace-relative source path). Shrinking is given a fixed budget, so a failure at the
+/// default case count is reported as small as one at a large count.
+fn config() -> ProptestConfig {
+    ProptestConfig {
+        cases: cases(),
+        max_shrink_iters: 4_096,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource(
+            "proptest-regressions",
+        ))),
+        ..ProptestConfig::default()
+    }
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(cases()))]
+    #![proptest_config(config())]
 
     /// Law 1: after one exchange the vaults are equal up to `modified_at` (|delta| <= 1),
     /// after a second exchange fully equal.
@@ -1330,7 +1613,9 @@ proptest! {
     /// and through `update`) and history deletions, with merges in between: the rule that
     /// keeps a deleted history value from returning as a conflict loser (03 §5, security
     /// scan 2026-12-05 finding 46) reads `history` and `removed_history` of both sides, which
-    /// the scripts of the laws above never fill with deletions.
+    /// the scripts of the laws above never fill with deletions. For a script in which two
+    /// devices wrote one field or attribute at the same stamp, laws 1 to 3 give way to "all
+    /// equal and quiet after 2N rounds" ([`Secrets::run`], "Same-stamp ties").
     #[test]
     fn laws_hold_with_history_deletions(
         (n, steps) in prop_oneof![Just(2u8), Just(3u8)]
@@ -1339,38 +1624,58 @@ proptest! {
         base in 1u64..=3,
         keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
     ) {
-        let n = usize::from(n);
-        // Law 4, per step.
-        let mut sim = Sim::new(n, &skews, base);
+        let mut sim = Sim::new(usize::from(n), &skews, base);
         sim.check = true;
-        sim.run(&steps)?;
-        pairwise_laws(&sim.devs)?;
-        converge(&mut sim.devs, &keys)?;
+        Secrets::default().run(&mut sim, &steps, &keys)?;
     }
 
     /// No value of a password or PIN is lost by a merge (03 §5 "nothing is lost"; security
     /// review 2026-12-05 of the finding 46 fix). Over [`wide_steps`], with laws 1 to 4
     /// checked on the way: every value that a field held as its current value on some
     /// device while its kind was password or pin is, on every device after N rounds of
-    /// merges, either that field's current value or the value of a history entry of the
-    /// item. Exemptions, each a loss that is by design or a listed limit:
+    /// merges, either that field's current value or the value of a history entry of that
+    /// field (or of one without `field_id`). Exemptions, each a loss that is by design or
+    /// a listed limit:
     ///
     /// 1. a device overwrote the value without a history entry (through `update`), or the
     ///    field also held it, on some device, while its kind kept no history: such a copy
     ///    is written and merged without history (02: only `set_field` on a password or
     ///    PIN writes history; 03 §5: only a password or PIN loser is recorded);
-    /// 2. a user removed a history stamp under which the value was recorded, or the stamp
-    ///    the field carried while holding it (markers hold stamps, not values; the second
-    ///    half is finding 46b, a conflict loser recorded onto the stamp of the deleted
-    ///    entry that its own `set_field` made);
+    /// 2. a user removed a history stamp under which the value was recorded for that field
+    ///    (or in an entry without `field_id`) on some device at some time, states inside
+    ///    the merge rounds included (markers hold stamps, not values). Since the fix of
+    ///    finding 46b a marker for the stamp the field carried while holding the value no
+    ///    longer exempts it;
     /// 3. the item's history reached the cap of 10 on some device;
     /// 4. two devices wrote that field at the same stamp (03 §5 accepted residual: the
-    ///    entry the ancestor rule looks for can then be another device's twin).
+    ///    entry the ancestor rule looks for can then be another device's twin), or the
+    ///    record of the write that made the value current (the replaced value, the field's
+    ///    new stamp, the field) is an entry another device already held: a loser recorded
+    ///    one past the field's stamp, when the losing device's next write got that same
+    ///    stamp because its clock had not moved past it (same residual, B1). In a script
+    ///    with a same-stamp tie, on a field or an attribute, the strict laws 1 to 3 give
+    ///    way to "all equal and quiet after 2N rounds" ([`Secrets::run`]);
+    /// 5. in some merge of two live copies where the other side held another value, the
+    ///    copy holding this one met the conditions of B2 of the ancestor rule, read off
+    ///    the two inputs of that very merge: no trace of a write on its side (no entry of
+    ///    the field, none without `field_id` at its stamp, no marker of its own at that
+    ///    stamp or between its oldest field's stamp and it), `created_at` on both, and a
+    ///    field stamp not above any of the eight attribute stamps (03 §5 accepted
+    ///    residual; whether a kept-side marker stood in the window is not asked, so this
+    ///    exempts at least every case B2 can lose);
+    /// 6. in some merge of two live copies the other side held another value and carried
+    ///    both a marker for this copy's field stamp and a marker in the window after it
+    ///    (the condition of B3 of the ancestor rule, read off the two inputs of that very
+    ///    merge), AND a user removed that field stamp on a device whose copy of the field
+    ///    held another value at the time (03 §5 accepted residual: a kept-side marker for
+    ///    the losing copy's stamp that was placed for another entry). The device that
+    ///    holds the value removing the entry its own change made is finding 46b and is
+    ///    NOT exempt;
+    /// 7. a merge with a tombstone on either side took the value away: one input held it,
+    ///    as a current value or in its history, and the result holds it nowhere (03 §5:
+    ///    with a tombstone one whole side is taken).
     ///
-    /// The scripts never change favorite or icon, so no `update` write can sit at or below
-    /// all eight attribute stamps (the other accepted residual, pinned in
-    /// `history_ancestor.rs`), and they never delete an item or remove a field (a tombstone
-    /// or a field removal takes the values with it, 03 §5).
+    /// The scripts never remove a field (a field removal takes its values with it, 03 §5).
     #[test]
     fn no_current_secret_value_is_lost(
         (n, steps) in prop_oneof![Just(2u8), Just(3u8)]
@@ -1378,28 +1683,7 @@ proptest! {
         skews in prop::collection::vec(0u64..2_000, 3),
         keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
     ) {
-        let n = usize::from(n);
-        let mut sim = Sim::with_devs(wide_devs(n), &skews, false);
-        sim.check = true;
-        let mut log = Secrets::default();
-        for (d, v) in sim.devs.iter().enumerate() {
-            log.observe(d, None, v);
-        }
-        for step in &steps {
-            let d = usize::from(step.dev);
-            let before: Vec<Item> = sim.devs[d].items_including_deleted().cloned().collect();
-            sim.apply(step)?;
-            let local = (!matches!(step.op, Op::Merge { .. })).then_some((&step.op, &before[..]));
-            log.observe(d, local, &sim.devs[d]);
-        }
-        pairwise_laws(&sim.devs)?;
-        converge(&mut sim.devs, &keys)?;
-        for (d, v) in sim.devs.iter().enumerate() {
-            log.observe(d, None, v);
-        }
-        for v in &sim.devs {
-            log.check(v)?;
-        }
+        wide_law(usize::from(n), &steps, &skews, &keys)?;
     }
 
     /// An older copy of a vault is an ancestor, not a conflict: merging it mints no history
@@ -1655,6 +1939,86 @@ fn the_two_merge_law_has_teeth_on_version_3() {
             );
         }
     }
+}
+
+/// The seed the security reviewer's 4000-case run of `no_current_secret_value_is_lost`
+/// found on 2026-12-06 (`cc 8cebbec0..`), as the input proptest reported at the default case
+/// count. Three devices: the password and the PIN of one item both lose with the value
+/// "pw5", and a user removes the stamp of the entry the password's own change made. The
+/// PIN's loser was taken for recorded because of the password's entry, which a later merge
+/// removed with that marker. Fixed in the merge the same day (a loser counts as recorded
+/// only by an entry of its own field); `history_ancestor.rs`
+/// `each_field_keeps_its_own_loser_when_two_fields_lose_the_same_value` is the plain form.
+/// Replayed here by hand because the seed stopped meaning this input when `wide_steps`
+/// gained operations; its line is no longer in the regressions file.
+#[test]
+fn replay_two_fields_lose_the_same_value() {
+    let step = |dev, dt, op| Step { dev, dt, op };
+    let secret = |at, v| Op::Secret {
+        at,
+        v,
+        quiet: false,
+    };
+    let steps = [
+        step(1, 0, secret((0, 0), 5)),
+        step(2, 0, Op::Merge { from: 7 }),
+        step(0, 0, secret((0, 0), 0)),
+        step(0, 0, secret((0, 2), 0)),
+        step(2, 0, secret((0, 2), 5)),
+        step(1, 10, Op::ClearHistory { item: 0 }),
+    ];
+    let keys = [
+        vec![
+            2167417365, 308551827, 3630600132, 3110736934, 754858272, 2547415329,
+        ],
+        vec![
+            334182881, 902335732, 1833734484, 3249834731, 1506519214, 3117456330,
+        ],
+        vec![
+            2088433366, 1625621493, 2547512294, 2113819526, 3654029789, 2103355141,
+        ],
+    ];
+    let log = wide_law(3, &steps, &[1939, 1304, 1556], &keys).unwrap();
+    assert!(log.tied.is_empty(), "laws 1 to 3 were asserted as well");
+}
+
+/// The same seed as proptest shrank it at a large case count: no value is lost, but two
+/// devices whose clocks are behind the password's stamp both write it at `stamp + 1`, one
+/// by a rename and one by `set_field`, and a second merge of the same peer then changes the
+/// record again (the same-stamp tie of [`Secrets::run`]; pre-existing, pinned in
+/// `history_ancestor.rs`). Such a script is held to "all equal and quiet after 2N rounds".
+#[test]
+fn replay_same_stamp_tie_in_a_wide_script() {
+    let step = |dev, op| Step { dev, dt: 0, op };
+    let secret = Op::Secret {
+        at: (1, 0),
+        v: 0,
+        quiet: false,
+    };
+    let steps = [
+        step(
+            0,
+            Op::Kind {
+                at: (1, 0),
+                kind: 0,
+                v: Some(0),
+            },
+        ),
+        step(2, Op::Merge { from: 8 }),
+        step(1, secret.clone()),
+        step(1, Op::Merge { from: 6 }),
+        step(2, Op::Rename { at: (1, 0), n: 0 }),
+        step(0, Op::Merge { from: 1 }),
+        step(1, secret),
+    ];
+    let log = wide_law(
+        3,
+        &steps,
+        &[1555, 0, 0],
+        &[vec![0; 6], vec![0; 6], vec![0; 6]],
+    )
+    .unwrap();
+    assert_eq!(log.tied.len(), 1, "the script holds exactly the one tie");
 }
 
 /// Regression for `devices_converge_in_n_rounds` (shrunk by hand): three devices each add a

@@ -49,9 +49,15 @@ log = "^0.4.34"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
 # Wipes decrypted attachment previews and copy buffers. Already in the graph via vault-core.
 zeroize = "^1.8.1"
+# Keys the password strength cache (finding 11): a keyed hash of each value, never the value.
+# Same version line as vault-sync's, so nothing new in Cargo.lock.
+blake3 = "^1.5.4"
 # Canonical CBOR of the Touch ID policy entry's MAC message (04 §2). Same version as
 # vault-core and vault-macos, so no second copy in Cargo.lock.
 ciborium = "^0.2.2"
+# Parses a formatted note once per version to weigh its layout cost (finding 17 review):
+# the same parser and version gpui-base's TextView uses, so nothing new in Cargo.lock.
+markdown = "=1.0.0"
 
 # Compile Metal shaders at launch instead of in build.rs. Building them ahead of time
 # needs Xcode's separate Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`),

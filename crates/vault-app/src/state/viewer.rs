@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use gpui::{AnyWindowHandle, App, Context};
-use vault_core::{Item, SecretString, Uuid};
+use vault_core::{Item, SecretString, UnlockedVault, Uuid};
 
 use super::AppState;
 use super::edit::edit_result;
@@ -83,9 +83,28 @@ impl AppState {
         self.copy_value_for_window(value, cx)
     }
 
-    /// "Copy to current vault": inserts a clone of `item` under a fresh id (so it never
-    /// overwrites the live item it came from) and autosaves. Returns the new id.
-    pub fn copy_item_into_vault(&mut self, item: &Item, cx: &mut Context<Self>) -> Option<Uuid> {
+    /// "Copy to current vault" from the opened `backup`: inserts a clone of `item` under a
+    /// fresh id (so it never overwrites the live item it came from) and autosaves; returns
+    /// the new id (finding 69, owner decision
+    /// 2026-12-05). Under the same vault key as the open vault (equal `local_state_tag`s, the
+    /// test `restore_from` uses) the item is copied whole, as before. Under another key (a
+    /// backup from before a key replacement) it arrives without its attachment references
+    /// and their removal markers, and an image icon pointing at one of them falls back to
+    /// automatic: those references name blobs and per-attachment keys the replacement
+    /// retired. Record-level unknown keys never travel with a copied item (they belong to the
+    /// backup's record, not to the `Item`).
+    pub fn copy_backup_item(
+        &mut self,
+        item: &Item,
+        backup: &UnlockedVault,
+        cx: &mut Context<Self>,
+    ) -> Option<Uuid> {
+        let live_tag = self.vault.as_ref()?.vault()?.local_state_tag();
+        let same_key = backup.local_state_tag() == live_tag;
+        self.copy_item(item, same_key, cx)
+    }
+
+    fn copy_item(&mut self, item: &Item, same_key: bool, cx: &mut Context<Self>) -> Option<Uuid> {
         if !self.main_active() {
             self.show_toast("Unlock the vault to copy items into it", cx);
             return None;
@@ -93,6 +112,11 @@ impl AppState {
         let mut copy = item.clone();
         copy.id = Uuid::new_v4();
         copy.deleted_at = None;
+        let dropped = if same_key {
+            false
+        } else {
+            strip_other_key_attachments(&mut copy)
+        };
         let now = text::now_millis();
         let title = copy.title.clone();
         let result = self.vault.as_mut()?.edit(|v| Ok(v.insert(copy, now)));
@@ -100,10 +124,12 @@ impl AppState {
             Ok(id) => {
                 self.vault_changed();
                 self.schedule_autosave(cx);
-                self.show_toast(
-                    format!("Copied \u{2018}{title}\u{2019} into the current vault"),
-                    cx,
-                );
+                let message = if dropped {
+                    COPIED_WITHOUT_ATTACHMENTS.to_owned()
+                } else {
+                    format!("Copied \u{2018}{title}\u{2019} into the current vault")
+                };
+                self.show_toast(message, cx);
                 Some(id)
             }
             Err(e) => {
@@ -117,6 +143,30 @@ impl AppState {
     }
 }
 
+/// Toast for an item copied from a backup under an earlier vault key that held attachments.
+pub const COPIED_WITHOUT_ATTACHMENTS: &str = "Copied to the current vault. Attachments were not \
+     copied: this backup is from before the vault key was replaced.";
+
+/// Drops what an item from under another vault key must not bring into the open vault
+/// (finding 69): its attachment references, their removal markers, and an image icon naming
+/// one of them (automatic again). Through the public `Item` fields: core's equivalent is
+/// private to `restore_content_from`. Returns whether a reference was dropped.
+fn strip_other_key_attachments(item: &mut Item) -> bool {
+    let dropped: Vec<Uuid> = item.attachments.iter().map(|a| a.id).collect();
+    let icon_dropped = item.icon.as_ref().is_some_and(|icon| {
+        icon.kind == "image"
+            && Uuid::parse_str(&icon.value).is_ok_and(|id| {
+                dropped.contains(&id) || item.removed_attachments.iter().any(|m| m.id == id)
+            })
+    });
+    if icon_dropped {
+        item.icon = None;
+    }
+    item.attachments.clear();
+    item.removed_attachments.clear();
+    !dropped.is_empty()
+}
+
 /// Closes `handles`. Deferred, because `lock` can run inside one of those windows' own
 /// updates; a window the user already closed is skipped.
 fn close_windows(handles: impl IntoIterator<Item = AnyWindowHandle>, cx: &mut App) {
@@ -125,6 +175,177 @@ fn close_windows(handles: impl IntoIterator<Item = AnyWindowHandle>, cx: &mut Ap
             handle
                 .update(cx, |_, window, _| window.remove_window())
                 .ok();
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use gpui::{AppContext as _, Entity, TestAppContext};
+    use vault_core::{ExposeSecret as _, ItemIcon, KdfParams, LockedVault};
+    use vault_sync::{NoopHooks, ResealControl, SyncedVault};
+
+    use super::*;
+
+    const PW: &str = "correct horse";
+
+    fn secret(s: &str) -> SecretString {
+        SecretString::new(s.to_owned())
+    }
+
+    /// A live vault holding "Docs" with two attachments and an image icon on the first, a
+    /// backup of it, and (with `rotate`) a key replacement after the backup. Returns the
+    /// state, the backup opened with its password and the item's id.
+    fn setup(
+        dir: &std::path::Path,
+        rotate: bool,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppState>, UnlockedVault, Uuid) {
+        let mut vault = SyncedVault::create(
+            &dir.join("t.vault"),
+            &secret(PW),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        crate::state::test_backups_root(&mut vault);
+        let now = text::now_millis();
+        let id = vault
+            .edit(|v| {
+                let mut item = Item::new("Docs", Uuid::nil(), now);
+                item.fields = vec![vault_core::Field::new(
+                    "password",
+                    vault_core::FieldKind::Password,
+                    secret("first password"),
+                    now,
+                )];
+                let id = v.insert(item, now);
+                // The replaced value goes to the item's history.
+                v.set_field_named(id, "password", secret("second password"), now + 1)
+                    .unwrap();
+                id
+            })
+            .unwrap();
+        let a = vault
+            .add_attachment(id, "a.png", &b"first"[..], 5, now)
+            .unwrap();
+        vault
+            .add_attachment(id, "b.txt", &b"second"[..], 6, now)
+            .unwrap();
+        // A third one removed again: the item carries its removal marker.
+        let gone = vault
+            .add_attachment(id, "c.txt", &b"third"[..], 5, now)
+            .unwrap();
+        vault.remove_attachment(id, gone, now).unwrap();
+        vault
+            .edit(|v| {
+                v.update(id, now + 1, |i| {
+                    i.icon = Some(ItemIcon::new("image", a.to_string()));
+                })
+            })
+            .unwrap()
+            .unwrap();
+        vault.save().unwrap();
+        let backup_path = vault.backup_now().unwrap();
+        if rotate {
+            vault
+                .rotate_key(&secret(PW), None, None, text::now_millis(), &mut |_| {
+                    ResealControl::Continue
+                })
+                .unwrap();
+        }
+        let backup = LockedVault::parse(&std::fs::read(backup_path).unwrap())
+            .unwrap()
+            .unlock(&secret(PW))
+            .unwrap();
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, _| s.install_unlocked_for_tests(vault));
+        (state, backup, id)
+    }
+
+    /// Finding 69: from a backup under the replaced key, the copy carries no attachment
+    /// reference, no removal marker and no image icon naming one, and the toast says why.
+    #[gpui::test]
+    fn copy_from_a_backup_under_an_earlier_key_drops_its_attachments(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), true, cx);
+        let item = backup.get(id).unwrap().clone();
+        assert_eq!(item.attachments.len(), 2);
+        assert_eq!(item.removed_attachments.len(), 1);
+        let copy = state
+            .update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx))
+            .expect("copied");
+        state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap().vault().unwrap();
+            let c = v.get(copy).unwrap();
+            assert!(c.attachments.is_empty());
+            assert!(c.removed_attachments.is_empty());
+            assert!(c.icon.is_none(), "automatic icon");
+            assert_eq!(c.title, "Docs");
+            // Everything else of the item survives the strip.
+            let fields = |i: &Item| {
+                i.fields
+                    .iter()
+                    .map(|f| (f.id, f.name.clone(), f.value.expose_secret().to_owned()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(fields(c), fields(&item));
+            assert_eq!(c.fields[0].value.expose_secret(), "second password");
+            let history = |i: &Item| {
+                i.history
+                    .iter()
+                    .map(|h| (h.replaced_at, h.value.expose_secret().to_owned()))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(history(&item).len(), 1);
+            assert_eq!(history(c), history(&item));
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Copied to the current vault. Attachments were not copied: this backup is from \
+                 before the vault key was replaced."
+            );
+        });
+    }
+
+    /// The same key: copied whole, as before (references and icon kept, the old toast).
+    #[gpui::test]
+    fn copy_from_a_same_key_backup_keeps_its_attachments(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), false, cx);
+        let item = backup.get(id).unwrap().clone();
+        let copy = state
+            .update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx))
+            .expect("copied");
+        state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap().vault().unwrap();
+            let c = v.get(copy).unwrap();
+            let ids = |i: &Item| i.attachments.iter().map(|a| a.id).collect::<Vec<_>>();
+            assert_eq!(ids(c), ids(&item));
+            assert_eq!(c.icon, item.icon);
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Copied \u{2018}Docs\u{2019} into the current vault"
+            );
+        });
+    }
+
+    /// An item without attachments from an earlier-key backup: the usual toast.
+    #[gpui::test]
+    fn earlier_key_item_without_attachments_keeps_the_usual_toast(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), true, cx);
+        let mut item = backup.get(id).unwrap().clone();
+        item.attachments.clear();
+        item.icon = None;
+        state.update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx));
+        state.read_with(cx, |s, _| {
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "Copied \u{2018}Docs\u{2019} into the current vault"
+            );
         });
     }
 }

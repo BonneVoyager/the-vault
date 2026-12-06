@@ -1135,12 +1135,18 @@ fn lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error(cx: &mut Te
     mode(0o700);
     let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
     let folder = local.path().join("backups").join(id.to_string());
-    let copies: Vec<_> = std::fs::read_dir(&folder)
+    let all: Vec<_> = std::fs::read_dir(&folder)
         .expect("this Mac's folder for this vault")
         .filter_map(Result::ok)
         .map(|e| e.path())
         .collect();
-    assert_eq!(copies.len(), 1, "{copies:?}");
+    // The unlock's first snapshot (03 §4) and the lock's Unsaved copy.
+    assert_eq!(all.len(), 2, "{all:?}");
+    let copies: Vec<_> = all
+        .into_iter()
+        .filter(|p| p.to_string_lossy().ends_with("-unsaved.vault.bin"))
+        .collect();
+    assert_eq!(copies.len(), 1, "one Unsaved copy");
     assert!(!path.join("backups").exists(), "nothing in the package");
     state.update(cx, |s, cx| s.unlock(SecretString::new(PW.into()), cx));
     cx.run_until_parked();
@@ -1172,8 +1178,10 @@ fn lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error(cx: &mut Te
             s.save_blocked().is_none(),
             "Repair cannot fix this Mac's folder"
         );
-        // The first save after the unlock wants a snapshot, which fails on the link: the
-        // save succeeds, no toast, no strip.
+        // The first save after the unlock wants its own snapshot (03 §4: the unlock's
+        // snapshot does not count toward the 1-hour rule in its session), which fails on
+        // the link: the save succeeds, the failure is an unsafe-folder one, so no toast and
+        // no strip, only the backups list's error.
         let vault = s.vault.as_mut().unwrap();
         let device = vault.device_id();
         vault
@@ -1186,6 +1194,11 @@ fn lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error(cx: &mut Te
         assert_eq!(s.sync.last_event.map(|(l, _)| l), Some("backup failed"));
         let toast = s.toast.as_ref().map(|t| t.message.to_string());
         assert!(toast.is_none(), "no backup-failed toast: {toast:?}");
+        assert_eq!(
+            s.sync_status,
+            SyncStatus::Idle,
+            "no status-line error either"
+        );
         assert!(s.save_blocked().is_none());
         assert!(s.sync.backups_error.is_some());
     });
@@ -2235,9 +2248,27 @@ fn lock_with_an_unwritable_local_folder_warns(cx: &mut TestAppContext) {
     let path = create(dir.path()).path().to_owned();
     let state = new_state(cx);
     state.update(cx, |s, _| s.set_local_dir(local.path().to_owned()));
-    open_and_unlock(&state, &path, cx);
+    // Unwritable before the unlock: the unlock's first snapshot (03 §4) cannot create the
+    // `<vault id>` folder either.
     std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // The file on disk now claims a newer format: every save is refused.
+    open_and_unlock(&state, &path, cx);
+    state.update(cx, |s, cx| {
+        s.poll_sync(cx);
+        assert_eq!(s.sync.last_event.map(|(l, _)| l), Some("backup failed"));
+        // Not an unsafe (linked) folder: the existing rule applies, a sync-problem toast
+        // and the status line, right after the unlock.
+        let toast = s.toast.as_ref().map(|t| t.message.to_string());
+        assert!(
+            toast
+                .as_deref()
+                .is_some_and(|t| t.contains("backup failed")),
+            "{toast:?}"
+        );
+        assert!(matches!(s.sync_status, SyncStatus::Error(_)));
+        s.toast = None;
+    });
+    // The file on disk now claims a newer format: every save is refused (the test's own
+    // header edit: "format 65535" is this, not a defect).
     let bin = path.join("vault.bin");
     let mut bytes = std::fs::read(&bin).unwrap();
     bytes[4..6].copy_from_slice(&u16::MAX.to_be_bytes());
@@ -2283,4 +2314,49 @@ fn damaged_package_entry_message(cx: &mut TestAppContext) {
         "This vault package has a damaged entry (\u{201c}a\u{fffd}b\u{201d}) and cannot be \
          opened yet."
     );
+}
+
+/// A snapshot that fails because this Mac's `<vault id>` backups folder is a link (an
+/// unsafe folder, L-05) is silent: no toast, no status-line error, no Repair strip; the
+/// backups list carries the error instead. Pinned here since the save in
+/// `lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error` no longer takes a
+/// snapshot (03 §4: the unlock's first snapshot counts toward the 1-hour rule).
+#[gpui::test]
+fn a_snapshot_failing_on_a_linked_folder_is_silent(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let local = tempfile::tempdir().unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let state = new_state(cx);
+    state.update(cx, |s, _| s.set_local_dir(local.path().to_owned()));
+    open_and_unlock(&state, &path, cx);
+    let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+    // The `<vault id>` folder replaced by a link to a look-alike elsewhere.
+    let folder = local.path().join("backups").join(id.to_string());
+    let moved = local.path().join("moved");
+    std::fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &folder).unwrap();
+    for locked in [false, true] {
+        state.update(cx, |s, cx| {
+            if locked {
+                s.lock(cx);
+            }
+            s.toast = None;
+            s.handle_sync_event(
+                SyncEvent::BackupFailed {
+                    message: "backup failed: the backups folder is a link".into(),
+                    unsafe_dir: true,
+                },
+                cx,
+            );
+            assert!(s.toast.is_none(), "locked {locked}: {:?}", s.toast);
+            assert_eq!(s.sync_status, SyncStatus::Idle, "locked {locked}");
+            assert!(s.save_blocked().is_none());
+            if !locked {
+                assert_eq!(
+                    s.sync.backups_error.as_deref(),
+                    Some("The backups folder on this Mac cannot be used.")
+                );
+            }
+        });
+    }
 }

@@ -134,13 +134,45 @@ fn drain_signals(
                 {
                     state.lock(cx);
                 }
-                Signal::ScreenLocked | Signal::WillSleep | Signal::UserSwitched => {}
+                // Setting off: nothing locks, but a password typed into the unlock screen
+                // (or the restore flow) and not sent is dropped all the same (owner
+                // decision 6, findings 30/41). An unlocked session is left as it is.
+                Signal::ScreenLocked | Signal::WillSleep | Signal::UserSwitched => {
+                    state.clear_typed_passwords(cx);
+                }
             });
             if alive.is_err() {
                 break;
             }
         }
     })
+}
+
+/// The three system signals, for tests elsewhere in the crate.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum TestSignal {
+    ScreenLocked,
+    WillSleep,
+    UserSwitched,
+}
+
+/// Delivers `signal` through the same channel and handler the AppKit observers feed.
+/// Keep the returned task until the test has run until parked.
+#[cfg(test)]
+pub(crate) fn deliver_for_tests(
+    state: &Entity<AppState>,
+    signal: TestSignal,
+    cx: &mut App,
+) -> Task<()> {
+    let (tx, rx) = mpsc::unbounded();
+    let task = drain_signals(state, rx, cx);
+    let _ = tx.unbounded_send(match signal {
+        TestSignal::ScreenLocked => Signal::ScreenLocked,
+        TestSignal::WillSleep => Signal::WillSleep,
+        TestSignal::UserSwitched => Signal::UserSwitched,
+    });
+    task
 }
 
 #[cfg(test)]

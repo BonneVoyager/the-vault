@@ -55,10 +55,10 @@ pub struct SettingsView {
     _subscriptions: Vec<Subscription>,
 }
 
-/// A backup row's date and its "Unsaved edits" tag, then a spacer: the line the Settings
-/// list and the unlock card's restore list (L-47) share. Tests find it by
-/// `"<key> <ix>: <tag or nothing>"`.
-pub(crate) fn backup_line(key: &'static str, ix: usize, b: &BackupInfo, cx: &App) -> gpui::Div {
+/// A Settings backup row's date and its "Unsaved edits" tag, then a spacer (the unlock
+/// card's restore list draws its own fitted row, `unlock_restore.rs`, with the same tag
+/// and date). Tests find it by `"<key> <ix>: <tag or nothing>"`.
+fn backup_line(key: &'static str, ix: usize, b: &BackupInfo, cx: &App) -> gpui::Div {
     // The only tag a row carries (owner decision 2026-12-01).
     let tag = (b.kind == BackupKind::Unsaved).then_some(UNSAVED_TAG);
     ui::h_flex()
@@ -161,8 +161,9 @@ fn auto_lock_label(minutes: Option<u32>) -> SharedString {
     }
 }
 
-/// Tag on an Unsaved row of the backups list.
-const UNSAVED_TAG: &str = "Unsaved edits";
+/// Tag on an Unsaved row of the backups lists (Settings and the unlock card's restore
+/// list).
+pub(crate) const UNSAVED_TAG: &str = "Unsaved edits";
 
 const BACKUP_HINT: &str = "Keeps a copy on this Mac after changes, at most once an hour.";
 

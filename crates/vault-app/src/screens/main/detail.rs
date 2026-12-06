@@ -4,8 +4,9 @@
 //!
 //! Secrets are exposed only for a revealed field, a TOTP code, or the copy actions.
 
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
-use std::{collections::HashSet, rc::Rc};
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Context, Entity, ExternalPaths, FontWeight,
@@ -28,7 +29,9 @@ use super::prompts;
 use super::sync_banners;
 use crate::actions::{DETAIL_CONTEXT, DeleteItem, EditItem, RecoverItem, ToggleFavorite};
 use crate::audit::FieldIssue;
-use crate::state::{AppState, CopyTarget, HistoryKey, Mode, ToastPlace, expiry_text, parse_totp};
+use crate::state::{
+    AppState, CopyTarget, HistoryKey, Mode, ToastPlace, cached_totp, expiry_text, parse_totp,
+};
 use crate::ui::Clickable as _;
 use crate::{text, ui};
 
@@ -849,10 +852,23 @@ impl ReadDetail<'_> {
                 )
             });
 
+        // Grouped once per render, not per row (findings 67 and 75: an import may give
+        // an item 10 000 fields).
+        let history = history_by_row(&item.fields, &item.history);
+        let live;
+        let all_issues: &[FieldIssue] = match self.source {
+            ItemSource::Backup(issues) => issues.get(&item.id).map_or(&[], Vec::as_slice),
+            ItemSource::Live => {
+                live = self.state.read(cx);
+                live.listing.issues(item.id)
+            }
+        };
+        let issues = issues_by_field(all_issues);
         let mut fields: Vec<AnyElement> = Vec::with_capacity(item.fields.len() + 1);
         for (ix, field) in item.fields.iter().enumerate() {
-            fields.push(self.render_field(ix, field, item, now, fit, cx));
-            if let Some(history) = self.render_history(item, ix, now, cx) {
+            let field_issues = issues.get(&field.id).map_or(&[][..], Vec::as_slice);
+            fields.push(self.render_field(ix, field, item, now, fit, field_issues, cx));
+            if let Some(history) = self.render_history(item, ix, &history[ix], now, cx) {
                 fields.push(history);
             }
         }
@@ -897,11 +913,11 @@ impl ReadDetail<'_> {
                         .overflow_y_scroll()
                         .gap(px(6.))
                         .flex_wrap()
-                        .children(
-                            item.tags
-                                .iter()
-                                .map(|t| Tag::secondary().small().child(format!("#{t}"))),
-                        ),
+                        .children(item.tags.iter().map(|t| {
+                            // Display only, bounded like the sidebar's.
+                            let t = text::truncate(t, crate::listing::ROW_TEXT_CHARS);
+                            Tag::secondary().small().child(format!("#{t}"))
+                        })),
                 )
             })
             .child(ui::divider(cx).debug_selector(|| "detail-fields-rule".into()));
@@ -949,6 +965,7 @@ impl ReadDetail<'_> {
         ui::v_flex().size_full().child(pinned).child(scroll)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_field(
         &self,
         ix: usize,
@@ -956,6 +973,7 @@ impl ReadDetail<'_> {
         item: &Item,
         now: u64,
         fit: Option<Pixels>,
+        issues: &[FieldIssue],
         cx: &App,
     ) -> AnyElement {
         if field.kind == FieldKind::Section {
@@ -1014,7 +1032,7 @@ impl ReadDetail<'_> {
                         .into_any_element()
                 }
             }
-            FieldKind::Totp => self.render_totp(ix, field, now, cx),
+            FieldKind::Totp => self.render_totp(ix, item.id, field, now, cx),
             FieldKind::Url => {
                 let actions = self.actions.clone();
                 buttons.push(
@@ -1035,7 +1053,14 @@ impl ReadDetail<'_> {
                 .debug_selector(move || format!("field-notes {ix}"))
                 .w_full()
                 .min_w_0()
-                .child(super::notes::notes_view(("notes", ix), value, self.state))
+                .child(super::notes::field_notes(
+                    ix,
+                    item.id,
+                    field,
+                    self.state,
+                    !self.state.read(cx).locked,
+                    cx,
+                ))
                 .into_any_element(),
             // Rendered as a heading before this match (see `render_field`); unreachable.
             FieldKind::Section => div().into_any_element(),
@@ -1060,19 +1085,6 @@ impl ReadDetail<'_> {
         } else {
             copy_on_click(ix, field.id, &field.name, shown, &self.actions, cx).into_any_element()
         };
-        let live;
-        let all: &[FieldIssue] = match self.source {
-            ItemSource::Backup(issues) => issues.get(&item.id).map_or(&[], Vec::as_slice),
-            ItemSource::Live => {
-                live = self.state.read(cx);
-                live.listing.issues(item.id)
-            }
-        };
-        let issues: Vec<FieldIssue> = all
-            .iter()
-            .filter(|fi| fi.field == field.id)
-            .copied()
-            .collect();
         field_row(
             ix,
             field.name.clone().into(),
@@ -1080,15 +1092,29 @@ impl ReadDetail<'_> {
             fit,
             value,
             buttons,
-            &issues,
+            issues,
             cx,
         )
         .into_any_element()
     }
 
-    fn render_totp(&self, ix: usize, field: &Field, now_ms: u64, cx: &App) -> AnyElement {
+    fn render_totp(
+        &self,
+        ix: usize,
+        item: Uuid,
+        field: &Field,
+        now_ms: u64,
+        cx: &App,
+    ) -> AnyElement {
         let theme = cx.theme();
-        let Some(totp) = parse_totp(&field.value) else {
+        // Parsed once per field version (finding 48); a tick only computes the code.
+        // Never cached while locked: the cache must not outlive the session.
+        let totp = if self.state.read(cx).locked {
+            parse_totp(&field.value).map(Rc::new)
+        } else {
+            cached_totp(item, field)
+        };
+        let Some(totp) = totp else {
             return ui::muted("Invalid one-time code setup", cx)
                 .debug_selector(|| "totp-invalid".into())
                 .into_any_element();
@@ -1151,19 +1177,22 @@ impl ReadDetail<'_> {
             .into_any_element()
     }
 
-    /// The history disclosure under row `row`, when it owns any entries.
-    fn render_history(&self, item: &Item, row: usize, now: u64, cx: &App) -> Option<AnyElement> {
-        let entries: Vec<&HistoryEntry> = item
-            .history
-            .iter()
-            .filter(|h| history_row(&item.fields, h) == Some(row))
-            .collect();
+    /// The history disclosure under row `row`, when it owns any entries (`entries`, its
+    /// group from [`history_by_row`]).
+    fn render_history(
+        &self,
+        item: &Item,
+        row: usize,
+        entries: &[&HistoryEntry],
+        now: u64,
+        cx: &App,
+    ) -> Option<AnyElement> {
         if entries.is_empty() {
             return None;
         }
         Some(history_view(
             History {
-                entries: &entries,
+                entries,
                 fields: &item.fields,
                 row,
             },
@@ -1194,6 +1223,54 @@ pub(super) fn history_row(fields: &[Field], h: &HistoryEntry) -> Option<usize> {
         })
         .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Password))
         .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Pin))
+}
+
+/// Every history entry under its row ([`history_row`]), grouped in one pass over the
+/// fields and one over the history, in history order: `[row]` is that row's entries.
+pub(super) fn history_by_row<'a>(
+    fields: &[Field],
+    history: &'a [HistoryEntry],
+) -> Vec<Vec<&'a HistoryEntry>> {
+    #[cfg(test)]
+    tests::GROUPINGS.with(|g| g.set(g.get() + 1));
+    let mut rows: Vec<Vec<&HistoryEntry>> = vec![Vec::new(); fields.len()];
+    if history.is_empty() {
+        return rows;
+    }
+    // The first password or PIN row of each field id (ids should be unique; the first
+    // wins, as in `history_row`).
+    let mut owner: HashMap<Uuid, usize> = HashMap::new();
+    for (ix, f) in fields.iter().enumerate() {
+        if matches!(f.kind, FieldKind::Password | FieldKind::Pin) {
+            owner.entry(f.id).or_insert(ix);
+        }
+    }
+    let fallback = fields
+        .iter()
+        .position(|f| f.kind == FieldKind::Password)
+        .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Pin));
+    for h in history {
+        let row = h
+            .field_id
+            .and_then(|id| owner.get(&id).copied())
+            .or(fallback);
+        if let Some(row) = row {
+            rows[row].push(h);
+        }
+    }
+    rows
+}
+
+/// An item's password notices by field id, each field's in list order (weak before
+/// reused), grouped in one pass.
+fn issues_by_field(issues: &[FieldIssue]) -> HashMap<Uuid, Vec<FieldIssue>> {
+    #[cfg(test)]
+    tests::GROUPINGS.with(|g| g.set(g.get() + 1));
+    let mut by_field: HashMap<Uuid, Vec<FieldIssue>> = HashMap::new();
+    for fi in issues {
+        by_field.entry(fi.field).or_default().push(*fi);
+    }
+    by_field
 }
 
 /// Password history disclosure (§2.3): a toggle and, when open, the previous values

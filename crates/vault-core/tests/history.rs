@@ -306,8 +306,10 @@ fn removed_entry_stays_removed_after_merge_both_ways() {
     assert_eq!(a.get(id).unwrap().removed_history, vec![2_003, 2_001]);
     assert!(item_eq(a.get(id).unwrap(), b.get(id).unwrap()));
 
-    // A conflict loser whose stamp was removed is dropped too: B's password change at 2_002
-    // loses to A's at 2_010, but A removed stamp 2_002 so the loser never lands.
+    // A conflict loser whose own stamp was removed is not swallowed by that marker (finding
+    // 46b, 2026-12-06): B's password change at 2_002 loses to A's at 2_010, and A removed
+    // stamp 2_002, the entry of another value (pw-1). The loser is recorded under the next
+    // free stamp, 2_004 (2_003 is used by an entry); pw-1 stays deleted.
     let (mut a, mut b) = two_copies(&v);
     a.remove_history_entry(id, 2_002, 5_000).unwrap();
     a.set_field_named(id, "password", secret("a-new"), 2_010)
@@ -331,8 +333,15 @@ fn removed_entry_stays_removed_after_merge_both_ways() {
         .iter()
         .map(|h| h.value.expose_secret().as_str())
         .collect();
-    assert!(!values.contains(&"b-loser"), "{values:?}");
     assert!(!values.contains(&"pw-1"), "{values:?}");
+    let loser = a
+        .get(id)
+        .unwrap()
+        .history
+        .iter()
+        .find(|h| h.value.expose_secret() == "b-loser")
+        .expect("the loser is recorded");
+    assert_eq!(loser.replaced_at, 2_004);
     assert!(item_eq(a.get(id).unwrap(), b.get(id).unwrap()));
 
     // Item tombstone cases clone wholesale: a tombstone keeps its history as-is.

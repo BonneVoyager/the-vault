@@ -893,8 +893,10 @@ fn convert_1pux_item(
     let mut item = Item::new(title, device_id, now);
     // 1PUX `createdAt` is unix seconds; keep it as the creation time when present, else
     // `Item::new`'s `now`. A zero or missing value means "unknown".
+    // No source-derived stamp may lie after the import (`now`): an overflowing value is `now`
+    // too, never `u64::MAX` (a stamp restore could not go past, security scan 2026-12-05 #6).
     if let Some(created) = src.created_at.0.filter(|s| *s > 0) {
-        item.created_at = Some(created.saturating_mul(1000));
+        item.created_at = Some(created.checked_mul(1000).map_or(now, |ms| ms.min(now)));
     }
     item.favorite = src.fav_index.0.unwrap_or(0) > 0;
     for tag in overview.tags.0.iter().map(String::as_str) {
@@ -964,17 +966,39 @@ fn convert_1pux_item(
         }
     }
 
-    // `Hist` already holds only the ten newest values.
+    // `Hist` already holds only the ten newest values, newest first. Entries dated after `now`
+    // (or saturated) cannot keep that stamp, and history deletion is keyed by stamp, so they get
+    // distinct ones in their order: `now`, `now - 1`, ... stepping past any stamp another entry
+    // of the item already uses. In-range entries (and 0 = unknown) keep their stamp.
+    let mut used: std::collections::HashSet<Millis> = details
+        .password_history
+        .0
+        .iter()
+        .map(|(t, _)| *t)
+        .filter(|t| *t <= now)
+        .collect();
+    let mut next = now;
     for (replaced_at, v) in &details.password_history.0 {
         budget.charge_history(v.expose_secret())?;
+        let at = if *replaced_at > now {
+            while used.contains(&next) && next > 1 {
+                next -= 1;
+            }
+            used.insert(next);
+            next
+        } else {
+            *replaced_at
+        };
         item.history.push(HistoryEntry {
             value: SecretString::new(v.expose_secret().clone()),
-            replaced_at: *replaced_at,
+            replaced_at: at,
             // Imported history is not tied to a field id (lead decision: importers only
             // gain ids through `Field::new`, nothing else changes).
             field_id: None,
         });
     }
+    // The normal form every other writer keeps: sorted, no duplicate (value, stamp).
+    crate::vault::merge::normalize_history(&mut item.history);
     Ok(item)
 }
 
@@ -1084,7 +1108,8 @@ impl Drop for SinkGuard {
 ///
 /// Archived items (`state != "active"`) are skipped. Imported items get fresh ids and
 /// `modified_at = now` on the item and every field; `created_at` is the source's `createdAt`
-/// (seconds, converted to millis) when present, else `now`. Unknown keys are ignored. Errors
+/// (seconds, converted to millis, at most `now`) when present, else `now`; password-history
+/// times are likewise at most `now`. Unknown keys are ignored. Errors
 /// never contain item values. More than 100 000 active items, or more than 64 MiB of imported
 /// text, is [`ImportError::TooLarge`] (security review 2026-11-26 L-16).
 pub fn import_1pux(bytes: &[u8], device_id: Uuid, now: Millis) -> Result<Vec<Item>, ImportError> {

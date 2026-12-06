@@ -70,7 +70,7 @@
 //! version 3 binds is bound the same way. See [`ManifestEntry`] for why the three-element
 //! entries of versions 3 and 4 cannot be taken for one another.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 
 use ciborium::Value;
@@ -80,7 +80,7 @@ use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::attachment::validate_ref;
-use crate::crypto::{KEY_LEN, NONCE_LEN, WRAPPED_KEY_LEN};
+use crate::crypto::{KEY_LEN, NONCE_LEN, TAG_LEN, WRAPPED_KEY_LEN};
 use crate::error::VaultError;
 use crate::item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,
@@ -258,8 +258,19 @@ pub fn extras_digest(extras: &Extras) -> [u8; DIGEST_LEN] {
 /// record without them has no such element (absence means "none", so the manifest does not
 /// grow for ordinary items). Always `None` below version 3 (such entries are two elements).
 pub fn item_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
-    (format_version >= PLAINTEXT_BINDING_VERSION && !extras.is_empty())
-        .then(|| extras_digest(extras))
+    has_item_record_digest(format_version, extras).then(|| extras_digest(extras))
+}
+
+/// Whether [`item_record_digest`] is `Some`: the one statement of when a manifest entry
+/// carries the element, read by the writer and by [`FileLen`], which needs to know that
+/// the 32 bytes are there without hashing anything.
+fn has_item_record_digest(format_version: u16, extras: &Extras) -> bool {
+    format_version >= PLAINTEXT_BINDING_VERSION && !extras.is_empty()
+}
+
+/// Whether [`record_hash`] is `Some` (see [`has_item_record_digest`]).
+fn has_record_hash(format_version: u16) -> bool {
+    format_version >= RECORD_HASH_VERSION
 }
 
 /// The digest the manifest AAD carries for the manifest record's own unknown plaintext keys:
@@ -280,7 +291,7 @@ pub fn record_hash(
     nonce: &[u8; NONCE_LEN],
     ct: &[u8],
 ) -> Option<[u8; DIGEST_LEN]> {
-    (format_version >= RECORD_HASH_VERSION).then(|| {
+    has_record_hash(format_version).then(|| {
         let mut hasher = Sha256::new();
         hasher.update(nonce);
         hasher.update(ct);
@@ -402,6 +413,26 @@ pub(crate) fn encode(value: &Value) -> Vec<u8> {
     let mut out = Vec::with_capacity(estimate_len(value));
     ciborium::into_writer(value, &mut out).expect("CBOR encoding into a Vec cannot fail");
     out
+}
+
+/// Bytes of the head of a CBOR item whose argument is `argument`: an unsigned integer's
+/// value, a string's length in bytes, an array's or map's element count (RFC 8949 §3). The
+/// shortest form, which canonical CBOR requires (§4.2.1) and [`encode`] writes: the
+/// argument sits in the initial byte below 24 and in 1, 2, 4 or 8 bytes after it otherwise.
+pub(crate) const fn head_len(argument: u64) -> usize {
+    match argument {
+        0..24 => 1,
+        24..0x100 => 2,
+        0x100..0x1_0000 => 3,
+        0x1_0000..0x1_0000_0000 => 5,
+        _ => 9,
+    }
+}
+
+/// [`head_len`] of a length or count held as a `usize`.
+const fn head_len_of(len: usize) -> usize {
+    // Lossless: `usize` is at most 64 bits on every target Rust supports.
+    head_len(len as u64)
 }
 
 /// Decode exactly one CBOR item from `bytes`; trailing bytes are `Malformed`.
@@ -1937,16 +1968,47 @@ pub struct ItemRecord {
     pub extras: Extras,
 }
 
+/// The map of an item record (01 §4) from its parts, not yet canonicalised. The one place
+/// the shape is written down: [`ItemRecord::to_value`] passes the record's own parts and
+/// [`FileLen`] an empty `ct`, to measure everything around the ciphertext.
+fn item_record_value(
+    id: Uuid,
+    modified_at: Millis,
+    nonce: &Nonce,
+    ct: &[u8],
+    extras: &Extras,
+) -> Value {
+    build_map(
+        vec![
+            ("t", text(RECORD_ITEM)),
+            ("id", bytes(id.as_bytes())),
+            ("modified_at", Value::from(modified_at)),
+            ("nonce", bytes(nonce)),
+            ("ct", bytes(ct)),
+        ],
+        extras,
+    )
+}
+
+/// The map of the manifest record (01 §4) from its parts; see [`item_record_value`].
+fn manifest_record_value(nonce: &Nonce, ct: &[u8], extras: &Extras) -> Value {
+    build_map(
+        vec![
+            ("t", text(RECORD_MANIFEST)),
+            ("nonce", bytes(nonce)),
+            ("ct", bytes(ct)),
+        ],
+        extras,
+    )
+}
+
 impl ItemRecord {
     fn to_value(&self) -> Value {
-        build_map(
-            vec![
-                ("t", text(RECORD_ITEM)),
-                ("id", bytes(self.id.as_bytes())),
-                ("modified_at", Value::from(self.modified_at)),
-                ("nonce", bytes(&self.nonce)),
-                ("ct", bytes(&self.ct)),
-            ],
+        item_record_value(
+            self.id,
+            self.modified_at,
+            &self.nonce,
+            &self.ct,
             &self.extras,
         )
     }
@@ -1979,14 +2041,7 @@ pub struct ManifestRecord {
 
 impl ManifestRecord {
     fn to_value(&self) -> Value {
-        build_map(
-            vec![
-                ("t", text(RECORD_MANIFEST)),
-                ("nonce", bytes(&self.nonce)),
-                ("ct", bytes(&self.ct)),
-            ],
-            &self.extras,
-        )
+        manifest_record_value(&self.nonce, &self.ct, &self.extras)
     }
 
     fn from_reader(mut m: MapReader) -> Result<Self, VaultError> {
@@ -2135,6 +2190,94 @@ impl VaultFile {
         out.extend_from_slice(&header);
         out.extend_from_slice(&body);
         out
+    }
+}
+
+/// The exact length of the file [`VaultFile::to_bytes`] writes for a vault, from the
+/// lengths of its plaintexts alone: nothing is sealed, hashed or keyed, and no ciphertext
+/// is allocated (`UnlockedVault::serialized_len`).
+///
+/// It is the writer's own code wherever a length depends on content: the header is
+/// [`Header::to_bytes`], a record is the map [`ItemRecord::to_value`] and
+/// [`ManifestRecord::to_value`] build ([`item_record_value`], [`manifest_record_value`])
+/// encoded with an empty `ct`, a manifest entry is [`manifest_entry_value`], and whether an
+/// entry carries a hash or a digest is asked of the predicates the writer uses. So a key
+/// added to a record, an entry element added for a new version or a change to which
+/// unknown keys are written is measured without a change here. What is stated a second
+/// time, and only here, is arithmetic the format fixes:
+///
+/// - an AEAD ciphertext is its plaintext plus the 16-byte tag ([`crate::crypto::TAG_LEN`]);
+/// - a byte string of `n` bytes is [`head_len`]`(n) + n` bytes, so a record with a real
+///   ciphertext is the record with an empty one, less that one-byte head, plus this;
+/// - an array is [`head_len`] of its element count followed by its elements, for the
+///   manifest payload (one entry per item) and the body (the items and the manifest);
+/// - hashes and digests are [`DIGEST_LEN`] bytes whatever they cover, nonces
+///   [`NONCE_LEN`] whatever their value.
+///
+/// `serialize` asserts the agreement on every call in debug builds, and
+/// `tests/serialized_len.rs` holds the property over every fixture and across the head
+/// boundaries.
+pub(crate) struct FileLen {
+    version: u16,
+    header: usize,
+    /// Item records measured so far.
+    items: usize,
+    /// Their encoded length.
+    records: usize,
+    /// The encoded length of their manifest entries.
+    entries: usize,
+}
+
+impl FileLen {
+    /// For a file written with `header` (its version decides the manifest entry shape).
+    pub(crate) fn new(header: &Header) -> Self {
+        Self {
+            version: header.format_version,
+            header: header.to_bytes().len(),
+            items: 0,
+            records: 0,
+            entries: 0,
+        }
+    }
+
+    /// Count the record of one item whose `ItemPlain` encodes to `plain_len` bytes, and
+    /// its manifest entry. `extras` are the record's unknown plaintext keys.
+    pub(crate) fn item(
+        &mut self,
+        id: Uuid,
+        modified_at: Millis,
+        extras: &Extras,
+        plain_len: usize,
+    ) {
+        let record = item_record_value(id, modified_at, &[0; NONCE_LEN], &[], extras);
+        self.records += Self::sealed_record_len(record, plain_len);
+        // Placeholders of the right size: the elements' values never change a length.
+        let entry = ManifestEntry {
+            id,
+            modified_at,
+            record_hash: has_record_hash(self.version).then_some([0; DIGEST_LEN]),
+            extras_digest: has_item_record_digest(self.version, extras).then_some([0; DIGEST_LEN]),
+        };
+        self.entries += encode(&manifest_entry_value(&entry)).len();
+        self.items += 1;
+    }
+
+    /// The length of the whole file; `manifest_extras` are the manifest record's unknown
+    /// plaintext keys.
+    pub(crate) fn finish(self, manifest_extras: &Extras) -> usize {
+        let manifest_plain = head_len_of(self.items) + self.entries;
+        let manifest = manifest_record_value(&[0; NONCE_LEN], &[], manifest_extras);
+        let manifest = Self::sealed_record_len(manifest, manifest_plain);
+        let body = head_len_of(self.items + 1) + self.records + manifest;
+        PREFIX_LEN + self.header + body
+    }
+
+    /// The encoded length of `record`, a record map built with an empty `ct`, once its
+    /// `ct` is the ciphertext of a `plain_len`-byte plaintext.
+    fn sealed_record_len(record: Value, plain_len: usize) -> usize {
+        let ct_len = plain_len + TAG_LEN;
+        let empty_ct = head_len(0);
+        encode(&canonicalize(record)).len() - empty_ct + head_len_of(ct_len) + ct_len
     }
 }
 
@@ -2300,6 +2443,35 @@ fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), 
     ))
 }
 
+/// By position, [`Field::derived_id`] of every decoded field that carries no id of its own
+/// (`false` in the pair) and the nil id, which the caller never reads, for one that does.
+/// The ordinal of a field is the number of earlier fields of the same name (01 §9), ids
+/// present or not, kept as one running count per name: one map update per field. The count
+/// used to be taken over the whole prefix again for every field, quadratic in the length of
+/// an item that only a key holder can write but that any supplied version 1 vault may hold
+/// (security scan 2026-12-05, finding 37). Names are compared as exact bytes, as before, so
+/// the ids are the same ones. Empty when every field has an id (every item of a version 2
+/// or later file): that path builds no map. The names are borrowed, never copied.
+fn derived_field_ids(decoded: &[(Field, bool)], item_id: Uuid) -> Vec<Uuid> {
+    if decoded.iter().all(|(_, explicit)| *explicit) {
+        return Vec::new();
+    }
+    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(decoded.len());
+    decoded
+        .iter()
+        .map(|(field, explicit)| {
+            let earlier = seen.entry(field.name.as_str()).or_insert(0);
+            let ordinal = *earlier;
+            *earlier += 1;
+            if *explicit {
+                Uuid::nil()
+            } else {
+                Field::derived_id(item_id, &field.name, ordinal)
+            }
+        })
+        .collect()
+}
+
 /// Decode `item.fields`. Fields of a version 1 file that carry no `id` get
 /// [`Field::derived_id`] with the ordinal counted over *all* earlier fields of the same
 /// name in the array (ids present or not, so the ordinal of a given field never depends on
@@ -2315,14 +2487,12 @@ fn fields_from_value(
         .into_iter()
         .map(|f| field_from_value(f, format_version))
         .collect::<Result<Vec<_>, _>>()?;
+    let derived = derived_field_ids(&decoded, item_id);
     let mut fields = Vec::with_capacity(decoded.len());
     for (i, (mut field, explicit)) in decoded.into_iter().enumerate() {
         if !explicit {
-            let ordinal = fields[..i]
-                .iter()
-                .filter(|earlier: &&Field| earlier.name == field.name)
-                .count();
-            field.id = Field::derived_id(item_id, &field.name, ordinal);
+            // `derived` is empty only when every field is explicit.
+            field.id = derived[i];
         }
         fields.push(field);
     }
@@ -2631,16 +2801,18 @@ pub fn encode_manifest(pairs: &[(Uuid, Millis)]) -> Vec<u8> {
 /// the file's version with [`record_hash`] and [`item_record_digest`], which return `None`
 /// exactly where that version has no such element.
 pub fn encode_manifest_entries(entries: &[ManifestEntry]) -> Vec<u8> {
-    let arr = entries
-        .iter()
-        .map(|e| {
-            let mut v = vec![bytes(e.id.as_bytes()), Value::from(e.modified_at)];
-            v.extend(e.record_hash.iter().map(|h| bytes(h)));
-            v.extend(e.extras_digest.iter().map(|d| bytes(d)));
-            Value::Array(v)
-        })
-        .collect();
-    encode(&Value::Array(arr))
+    encode(&Value::Array(
+        entries.iter().map(manifest_entry_value).collect(),
+    ))
+}
+
+/// One entry of the manifest payload as [`encode_manifest_entries`] writes it; also what
+/// [`FileLen`] measures an entry with.
+fn manifest_entry_value(e: &ManifestEntry) -> Value {
+    let mut v = vec![bytes(e.id.as_bytes()), Value::from(e.modified_at)];
+    v.extend(e.record_hash.iter().map(|h| bytes(h)));
+    v.extend(e.extras_digest.iter().map(|d| bytes(d)));
+    Value::Array(v)
 }
 
 /// Decode a decrypted manifest payload of a file **below [`RECORD_HASH_VERSION`]**,
@@ -3740,6 +3912,144 @@ mod tests {
 
     /// The manifest entry shapes by version (01 §4): what each decoder accepts, what it
     /// refuses, and that a three-element entry is read by the version's own rule.
+    /// [`head_len`] is the head `ciborium` writes, on both sides of every point where it
+    /// grows, for each major type the writer uses.
+    #[test]
+    fn head_len_is_the_head_the_encoder_writes() {
+        let edges = [
+            0u64,
+            1,
+            23,
+            24,
+            255,
+            256,
+            65_535,
+            65_536,
+            u32::MAX as u64,
+            u32::MAX as u64 + 1,
+            u64::MAX,
+        ];
+        let lens: Vec<usize> = edges.iter().map(|n| head_len(*n)).collect();
+        assert_eq!(lens, [1, 1, 1, 2, 2, 3, 3, 5, 5, 9, 9]);
+        for n in edges {
+            assert_eq!(encode(&Value::from(n)).len(), head_len(n), "integer {n}");
+        }
+        for n in [0usize, 23, 24, 255, 256, 65_535, 65_536] {
+            let head = head_len_of(n);
+            assert_eq!(encode(&bytes(&vec![0; n])).len(), head + n, "bytes {n}");
+            assert_eq!(encode(&text(&"t".repeat(n))).len(), head + n, "text {n}");
+            let array = Value::Array(vec![Value::Null; n]);
+            assert_eq!(encode(&array).len(), head + n, "array {n}");
+            let map = Value::Map((0..n).map(|_| (Value::Null, Value::Null)).collect());
+            assert_eq!(encode(&map).len(), head + 2 * n, "map {n}");
+        }
+    }
+
+    /// [`FileLen`] against [`VaultFile::to_bytes`] and [`encode_manifest_entries`], with
+    /// ciphertexts that are only lengths: every version's entry shape, records with and
+    /// without unknown keys, stamps of every integer width, ciphertexts of 16 to 65 536
+    /// bytes, and item counts on both sides of the 1-, 2- and 4-byte array heads of the
+    /// body (items + 1) and of the manifest payload. No key, no cipher: this is the
+    /// arithmetic that `FileLen` states a second time, held against the writer.
+    #[test]
+    fn file_len_is_the_length_of_the_file_across_every_head() {
+        let header = |format_version: u16| Header {
+            format_version,
+            vault_id: Uuid::from_u128(0x11),
+            created_at: 1,
+            kdf: KdfParams {
+                m_cost_kib: 8192,
+                t_cost: 1,
+                p_cost: 1,
+                salt: [3; 32],
+            },
+            kdf_extras: Vec::new(),
+            slots: vec![Slot::Key(KeySlot {
+                id: Uuid::from_u128(0x22),
+                kind: SlotKind::Password,
+                nonce: [7; NONCE_LEN],
+                wrapped_key: [9; WRAPPED_KEY_LEN],
+                created_at: 5,
+                extras: Vec::new(),
+            })],
+            slots_modified_at: Some(9),
+            slots_device_id: None,
+            key_epoch: 0,
+            extras: vec![(text("zz-header"), Value::from(1u64))],
+        };
+        let stamps = [0u64, 23, 24, 255, 256, 65_535, 65_536, 1 << 32, u64::MAX];
+        // Plaintext lengths whose ciphertexts are 16, 23, 24, 255, 256 bytes.
+        let short = [0usize, 7, 8, 239, 240];
+        let check = |version: u16, count: usize, plains: &[usize], manifest_extras: Extras| {
+            let header = header(version);
+            let mut len = FileLen::new(&header);
+            let mut items = Vec::with_capacity(count);
+            let mut entries = Vec::with_capacity(count);
+            for i in 0..count {
+                let id = Uuid::from_u128(i as u128);
+                let modified_at = stamps[i % stamps.len()];
+                let plain_len = plains[i % plains.len()];
+                // Every fifth record has unknown keys, one of them under a known name,
+                // which the writer drops.
+                let extras: Extras = match i % 5 {
+                    0 => vec![
+                        (text("zz-record"), bytes(&[1; 40])),
+                        (text("ct"), Value::from(7u64)),
+                    ],
+                    _ => Vec::new(),
+                };
+                len.item(id, modified_at, &extras, plain_len);
+                let record = ItemRecord {
+                    id,
+                    modified_at,
+                    nonce: [0; NONCE_LEN],
+                    ct: vec![0; plain_len + TAG_LEN],
+                    extras,
+                };
+                entries.push(ManifestEntry {
+                    id,
+                    modified_at,
+                    record_hash: record_hash(version, &record.nonce, &record.ct),
+                    extras_digest: item_record_digest(version, &record.extras),
+                });
+                items.push(record);
+            }
+            let manifest = ManifestRecord {
+                nonce: [0; NONCE_LEN],
+                ct: vec![0; encode_manifest_entries(&entries).len() + TAG_LEN],
+                extras: manifest_extras.clone(),
+            };
+            let file = VaultFile {
+                header,
+                items,
+                manifest,
+            };
+            let what = format!("version {version}, {count} items");
+            assert_eq!(
+                len.finish(&manifest_extras),
+                file.to_bytes().len(),
+                "{what}"
+            );
+        };
+        for version in MIN_FORMAT_VERSION..=FORMAT_VERSION {
+            for count in [0, 1, 4, 5, 22, 23, 24, 25, 254, 255, 256, 257, 1_100, 2_500] {
+                check(version, count, &short, Vec::new());
+                check(
+                    version,
+                    count,
+                    &short,
+                    vec![(text("zz-manifest"), Value::Array(vec![Value::Null; 30]))],
+                );
+            }
+            // Item ciphertexts of exactly 65 535 and 65 536 bytes.
+            check(version, 6, &[65_519, 65_520, 65_521], Vec::new());
+        }
+        // The four-byte heads: the body array at 65 535 items, the payload at 65 536.
+        for count in [65_534, 65_535, 65_536] {
+            check(FORMAT_VERSION, count, &[0, 8], Vec::new());
+        }
+    }
+
     #[test]
     fn manifest_entry_shapes_by_version() {
         let (hash, digest) = ([0xA1; DIGEST_LEN], [0xB2; DIGEST_LEN]);

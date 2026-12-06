@@ -8,7 +8,6 @@
 //! rotate the key (`rotate_vault_key`), and a cached copy would then be stale. While locked
 //! there is no key at all.
 
-use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::fs;
 use std::io::ErrorKind;
@@ -19,7 +18,7 @@ use vault_core::{
     Header, KdfParams, LockedVault, MergeReport, Slot, SlotKind, UnlockedVault, Uuid, VaultError,
 };
 
-use super::attachments::wanted_blobs;
+use super::attachments::{sealed_len, wanted_blobs};
 use super::{
     DOWNLOAD_TIMEOUT, MAX_VAULT_FILE_SIZE, SyncedVault, fingerprint, read_error, read_handle_capped,
 };
@@ -47,6 +46,17 @@ pub(crate) enum SiblingReport {
     Foreign,
     /// Our vault, but it does not open with our key: [`SyncEvent::Error`].
     Unmergeable,
+}
+
+/// Whether a merged conflicted package may be discarded ([`SyncedVault::blob_missing_both_sides`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobGate {
+    /// Every referenced blob is ours (or cannot be recovered from the package either).
+    Complete,
+    /// Deleting the package could lose this blob: wait for it (`WaitingForBlobs`).
+    Missing(Uuid),
+    /// Some of our blobs are not checked yet (the poll's budget is spent): continue later.
+    Deferred,
 }
 
 impl SyncedVault {
@@ -159,8 +169,22 @@ impl SyncedVault {
             self.note_attachments_changed();
         }
         let processed = batch.len();
+        // Own-blob authentications are budgeted per poll (finding 3 follow-up); a package
+        // whose checks were put off is queued again, so the next poll continues it (and
+        // returns more than 0) without waiting for a filesystem event.
+        self.set_blob_budget(true);
+        let mut again = Vec::new();
         for path in batch {
             self.on_candidate_conflict(&path);
+            if self.take_blob_deferred() {
+                again.push(path);
+            }
+        }
+        self.set_blob_budget(false);
+        if let Some(watcher) = &mut self.watcher {
+            for path in again {
+                watcher.queue.push(path);
+            }
         }
         drained + processed
     }
@@ -625,7 +649,16 @@ impl SyncedVault {
         // A blob the package's items reference may still be arriving inside it: deleting the
         // package now would strand it. Keep the package until the blob shows up (its arrival
         // is an event for this package).
-        if let Some(id) = self.blob_missing_both_sides(&opened) {
+        let gate = self.blob_missing_both_sides(path, &opened);
+        if gate == BlobGate::Deferred {
+            // Our blobs are not all checked yet (this poll's budget is spent): neither
+            // absorbed nor waiting; the next poll continues. The merge report is carried to
+            // the eventual `ConflictAbsorbed`.
+            tracing::debug!(path = %path.display(), "conflicted package merged; checking our blobs continues next poll");
+            self.stash_unreported(path, report);
+            return;
+        }
+        if let BlobGate::Missing(id) = gate {
             tracing::info!(path = %path.display(), attachment = %id, "conflicted package merged; waiting for its blobs before deleting it");
             // Once per deferred package, not on every re-check while nothing arrived; again
             // when a re-check merged something new (the copy's `vault.bin` was replaced).
@@ -837,18 +870,68 @@ impl SyncedVault {
         self.unreported_merges.insert(key, report);
     }
 
-    /// An attachment that `theirs` references and our merged vault still references, whose
-    /// blob is in neither our `attachments/` nor (after `copy_missing_blobs`) theirs.
-    fn blob_missing_both_sides(&self, theirs: &UnlockedVault) -> Option<Uuid> {
-        let ours = self.unlocked.as_ref()?;
-        let merged: HashSet<Uuid> = ours.attachment_ids().collect();
-        theirs
-            .attachment_ids()
-            .filter(|id| merged.contains(id))
-            .find(|&id| {
-                let local = attachments::blob_path(&self.path, id);
-                fs::symlink_metadata(&local).is_err() && !self.hooks.is_evicted(&local)
-            })
+    /// An attachment that `theirs` (the conflicted copy at `path`) references and our merged
+    /// vault still references, for which deleting the package could lose the only good blob:
+    /// ours is absent (and not evicted) after `copy_missing_blobs`, as before; or, security
+    /// scan 2026-12-05 finding 3, ours is present but does not authenticate against the
+    /// reference while the package's copy authenticates (it could not be published) or is a
+    /// right-sized copy that cannot be checked because it is evicted. An evicted blob of ours is
+    /// taken as present (never downloaded to be checked); when the package's copy is bad too,
+    /// nothing is waited for. Checks are memoised per file stamp ([`Refs`]) and, inside
+    /// `poll`, budgeted: a check put off makes the answer [`BlobGate::Deferred`] unless some
+    /// blob is already known missing.
+    fn blob_missing_both_sides(&self, path: &Path, theirs: &UnlockedVault) -> BlobGate {
+        let Some(ours) = self.unlocked.as_ref() else {
+            return BlobGate::Complete;
+        };
+        let refs = wanted_blobs(&[ours]);
+        let checks = self.blob_refs(refs.clone());
+        let src_dir = package::attachments_dir(path);
+        let mut deferred = false;
+        for id in theirs.attachment_ids().filter(|id| refs.contains_key(id)) {
+            let local = attachments::blob_path(&self.path, id);
+            if self.hooks.is_evicted(&local) {
+                continue;
+            }
+            match fs::symlink_metadata(&local) {
+                Err(_) => return BlobGate::Missing(id),
+                // A directory is never moved aside; nothing to compare (as before).
+                Ok(m) if m.is_dir() => continue,
+                Ok(_) => {}
+            }
+            // Only when the package holds a right-sized copy is ours checked at all (cost
+            // follows what could be recovered, I-18).
+            let src = src_dir.join(vault_core::attachment::blob_file_name(id));
+            let right_sized = refs.get(&id).is_some_and(|r| {
+                fs::symlink_metadata(&src).is_ok_and(|m| m.is_file() && m.len() == sealed_len(r))
+            });
+            if !right_sized {
+                continue;
+            }
+            match self.verify_budgeted(&checks, id, &local) {
+                Some(true) => continue,
+                None => {
+                    deferred = true;
+                    continue;
+                }
+                Some(false) => {}
+            }
+            // Ours is damaged: wait for a package copy that is good, or that cannot be
+            // checked only because it is evicted.
+            if self.hooks.is_evicted(&src) {
+                return BlobGate::Missing(id);
+            }
+            match self.verify_budgeted(&checks, id, &src) {
+                Some(true) => return BlobGate::Missing(id),
+                Some(false) => {}
+                None => deferred = true,
+            }
+        }
+        if deferred {
+            BlobGate::Deferred
+        } else {
+            BlobGate::Complete
+        }
     }
 
     /// [`SyncEvent::UnreadableConflict`] for candidate `path` once per content: a replacement
@@ -919,8 +1002,26 @@ impl SyncedVault {
                 self.pending_conflicts.push(path);
             }
         }
+        // The same own-blob budget as one `poll` (finding 3 follow-up): a package whose checks
+        // are put off goes to the watcher's queue, so the following polls finish it (nothing
+        // discarded or reported before); without a watcher it waits in `pending_conflicts`
+        // (a later `start_watching` scan or the next unlock finds it).
+        self.set_blob_budget(true);
+        let mut again = Vec::new();
         for path in std::mem::take(&mut self.pending_conflicts) {
             self.on_candidate_conflict(&path);
+            if self.take_blob_deferred() {
+                again.push(path);
+            }
+        }
+        self.set_blob_budget(false);
+        match &mut self.watcher {
+            Some(watcher) => {
+                for path in again {
+                    watcher.queue.push(path);
+                }
+            }
+            None => self.pending_conflicts.extend(again),
         }
     }
 

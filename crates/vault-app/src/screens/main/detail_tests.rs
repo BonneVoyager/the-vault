@@ -95,6 +95,13 @@ fn select(state: &Entity<AppState>, id: Uuid, vcx: &mut VisualTestContext) {
     vcx.run_until_parked();
 }
 
+/// Runs the background password audit to its end (finding 11: weak notices appear when a
+/// run finishes; reuse shows at once).
+fn score(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
+    state.update(vcx, |s, cx| s.kick_audit(cx));
+    vcx.run_until_parked();
+}
+
 fn shown(key: &'static str, vcx: &mut VisualTestContext) -> bool {
     vcx.debug_bounds(key).is_some()
 }
@@ -143,11 +150,16 @@ fn weak_password_shows_badge_and_strip_until_fixed(cx: &mut TestAppContext) {
     let (state, ids, mut vcx) = open(dir.path(), &[("Bank", "123")], cx);
     select(&state, ids[0], &mut vcx);
     let pw = field_id(&state, ids[0], 1, &vcx);
+    // Before the background run: no weak notice yet.
+    assert!(!shown("issue-badge Weak password", &mut vcx));
+    assert!(strip(pw, "Weak Password", &mut vcx).is_none());
+    score(&state, &mut vcx);
     assert!(shown("issue-badge Weak password", &mut vcx));
     assert!(strip(pw, "Weak Password", &mut vcx).is_some());
     assert!(strip(pw, "Reused Password", &mut vcx).is_none());
 
     change_password(&state, STRONG, &mut vcx);
+    score(&state, &mut vcx);
     assert!(!shown("issue-badge Weak password", &mut vcx));
     assert!(strip(pw, "Weak Password", &mut vcx).is_none());
 }
@@ -190,6 +202,7 @@ fn only_the_weak_field_gets_a_strip(cx: &mut TestAppContext) {
         cx,
     );
     select(&state, ids[0], &mut vcx);
+    score(&state, &mut vcx);
     let (weak, strong) = (
         field_id(&state, ids[0], 1, &vcx),
         field_id(&state, ids[0], 2, &vcx),
@@ -219,6 +232,11 @@ fn weak_and_reused_field_shows_two_strips_weak_first(cx: &mut TestAppContext) {
     let (state, ids, mut vcx) = open(dir.path(), &[("Alpha", "123"), ("Beta", "123")], cx);
     select(&state, ids[0], &mut vcx);
     let pw = field_id(&state, ids[0], 1, &vcx);
+    // Before the run: the reuse is known at once, the weakness not yet.
+    assert!(strip(pw, "Reused Password", &mut vcx).is_some());
+    assert!(strip(pw, "Weak Password", &mut vcx).is_none());
+    assert!(shown("issue-badge Reused password", &mut vcx));
+    score(&state, &mut vcx);
     let weak = strip(pw, "Weak Password", &mut vcx).unwrap();
     let reused = strip(pw, "Reused Password", &mut vcx).unwrap();
     assert!(weak.bottom() < reused.top(), "{weak:?} {reused:?}");
@@ -247,6 +265,7 @@ fn badge_for_two_weak_fields_names_weak_once(cx: &mut TestAppContext) {
         cx,
     );
     select(&state, ids[0], &mut vcx);
+    score(&state, &mut vcx);
     let issues = state.read_with(&vcx, |s, _| s.listing.issues(ids[0]).len());
     assert_eq!(issues, 2, "both fields audited");
     assert!(shown("issue-badge Weak password", &mut vcx));
@@ -281,6 +300,7 @@ fn item_level_issue_banner_is_gone() {
 fn search_reuses_the_audit_and_edits_redo_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, ids, mut vcx) = open(dir.path(), &[("Alpha", "123"), ("Beta", STRONG)], cx);
+    score(&state, &mut vcx);
     let before = state.read_with(&vcx, |s, _| s.listing.issues.clone());
     vcx.update(|_, cx| state.update(cx, |s, cx| s.set_query("Al".into(), cx)));
     let after = state.read_with(&vcx, |s, _| s.listing.issues.clone());
@@ -290,6 +310,7 @@ fn search_reuses_the_audit_and_edits_redo_it(cx: &mut TestAppContext) {
     vcx.update(|_, cx| state.update(cx, |s, cx| s.set_query(String::new(), cx)));
     select(&state, ids[0], &mut vcx);
     change_password(&state, STRONG, &mut vcx);
+    score(&state, &mut vcx);
     let edited = state.read_with(&vcx, |s, _| s.listing.issues.clone());
     assert!(!std::rc::Rc::ptr_eq(&before, &edited));
     // Alpha now shares Beta's password.
@@ -1133,6 +1154,54 @@ fn holding_option_reveals_masked_values_until_release(cx: &mut TestAppContext) {
     assert!(shown("field-masked 1", &mut vcx));
 }
 
+/// Finding 29: on a card, a TOTP field named "Number" is a one-time code (no reveal
+/// toggle, nothing revealed under ⌥) and a PIN named "Number" is masked by the PIN rule;
+/// a Text "number" keeps the card-number mask. Item windows and the backup viewer draw the
+/// same rows (`ReadDetail`).
+#[gpui::test]
+fn card_fields_named_number_follow_their_own_kind(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids, mut vcx) = open_items(
+        dir.path(),
+        |device| {
+            let mut card =
+                crate::templates::tagged(crate::templates::Template::Card, "Visa", device, 1);
+            let f = |kind, v: &str| Field::new("Number", kind, SecretString::new(v.into()), 1);
+            card.fields = vec![
+                f(FieldKind::Totp, TOTP_URI),
+                f(FieldKind::Pin, "4821"),
+                f(FieldKind::Text, "4242 4242 4242 4242"),
+            ];
+            vec![card]
+        },
+        cx,
+    );
+    select(&state, ids[0], &mut vcx);
+    for held in [false, true] {
+        if held {
+            hold(option(), &mut vcx);
+        }
+        assert!(
+            !shown("field-reveal 0", &mut vcx),
+            "held {held}: no reveal for a TOTP"
+        );
+        assert!(
+            !shown("totp-invalid", &mut vcx),
+            "held {held}: shown as a code"
+        );
+        assert!(shown("field-reveal 1", &mut vcx), "the PIN's own toggle");
+        assert_eq!(
+            shown("field-masked 1", &mut vcx),
+            !held,
+            "PIN by the PIN rule"
+        );
+        assert!(
+            shown("field-reveal 2", &mut vcx),
+            "the card number's toggle"
+        );
+    }
+}
+
 /// ⌥ released while focus sits in an overlay under Root (a dialog): the key-up never
 /// reaches the main screen, so leaving the screen already ended the reveal.
 #[gpui::test]
@@ -1412,6 +1481,7 @@ fn trashed_item_shows_no_password_notices(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, ids, mut vcx) = open(dir.path(), &[("Bank", "123"), ("Keep", STRONG)], cx);
     select(&state, ids[0], &mut vcx);
+    score(&state, &mut vcx);
     let pw = field_id(&state, ids[0], 1, &vcx);
     assert!(
         strip(pw, "Weak Password", &mut vcx).is_some(),
@@ -1659,6 +1729,7 @@ fn issue_strip_dot_centres_on_the_first_line(cx: &mut TestAppContext) {
         // Wide enough that the notice is one line: the text box is the line box.
         vcx.simulate_resize(gpui::size(px(1600.), px(900.)));
         select(&state, ids[0], &mut vcx);
+        score(&state, &mut vcx);
         if larger {
             state.update(&mut vcx, |s, cx| {
                 s.update_settings(cx, |st| st.text_size = crate::state::TextSize::Larger)
@@ -1710,3 +1781,12 @@ fn issue_strip_dot_centres_on_the_first_line(cx: &mut TestAppContext) {
 
 #[path = "detail_history_tests.rs"]
 mod history;
+
+thread_local! {
+    /// Groupings built by `history_by_row` and `issues_by_field` on this thread (findings
+    /// 67 and 75: once per render each, not once per row).
+    pub(super) static GROUPINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[path = "detail_cost_tests.rs"]
+mod cost;

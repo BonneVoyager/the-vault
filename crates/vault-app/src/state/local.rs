@@ -480,7 +480,13 @@ impl AppState {
         let Some(id) = self.vault_id else {
             return false;
         };
-        let (s, tag) = (&self.settings, self.local_tag());
+        self.foreign_for(id, self.local_tag())
+    }
+
+    /// [`Self::local_foreign`] for vault `id` unlocked with `tag` (also a vault no longer
+    /// open: an attachment task's, returned after a switch).
+    pub(super) fn foreign_for(&self, id: Uuid, tag: Option<LocalTag>) -> bool {
+        let s = &self.settings;
         foreign_in(&s.touch_id, id, tag)
             || foreign_in(&s.kdf_seen, id, tag)
             || foreign_in(&s.freshness_seen, id, tag)

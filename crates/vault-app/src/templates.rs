@@ -129,7 +129,19 @@ pub fn add_tag(tags: &mut Vec<String>, tag: &str) {
 /// The one rule for comparing tags: surrounding whitespace ignored, Unicode
 /// case-insensitive. Used by `has_tag`, `tag_icon`, card masking and the editor's dedupe.
 pub fn tag_matches(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
+    let (a, b) = (a.trim(), b.trim());
+    // `str::to_lowercase` maps character by character except for one context rule: a
+    // word-final capital sigma becomes "ς", not "σ" (so "ΟΔΟΣ" matches "οδος"). Without
+    // a "Σ" on either side the lazy comparison below gives exactly the same answer.
+    if a.contains('\u{3a3}') || b.contains('\u{3a3}') {
+        return a.to_lowercase() == b.to_lowercase();
+    }
+    // Lazily, without allocating: a mismatch stops at its first differing character, so a
+    // multi-MiB tag compared against the template tags (sidebar, every frame) costs a few
+    // characters.
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 /// Whether `tags` holds `tag` (see `tag_matches`).
@@ -175,6 +187,55 @@ pub fn tagged(template: Template, title: impl Into<String>, device_id: Uuid, now
 mod tests {
     use super::*;
     use vault_core::ExposeSecret as _;
+
+    /// The whole-string rule `tag_matches` must agree with.
+    fn old_tag_matches(a: &str, b: &str) -> bool {
+        a.trim().to_lowercase() == b.trim().to_lowercase()
+    }
+
+    /// The final-sigma rule (review of wave A follow-ups): "ΟΔΟΣ" lower-cases to "οδος".
+    #[test]
+    fn tags_match_with_a_final_sigma() {
+        assert!(tag_matches("ΟΔΟΣ", "οδος"));
+        assert!(tag_matches(" οδος ", "ΟΔΟΣ"));
+        assert!(!tag_matches("ΟΔΟΣ", "οδοσ"));
+        assert!(tag_matches("Card", "card") && !tag_matches("card", "cards"));
+    }
+
+    /// Agrees with the whole-string rule on a pseudo-random mix of ASCII, Greek (final
+    /// sigma included), Turkish dotted I, Kelvin sign, German sharp s and spaces.
+    #[test]
+    fn tag_matching_agrees_with_the_whole_string_rule() {
+        let pieces = [
+            "a", "A", "Σ", "σ", "ς", "Ο", "ο", "İ", "i", "\u{212a}", "k", "K", "ß", "SS", " ", "x",
+        ];
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let word = |next: &mut dyn FnMut() -> u64| -> String {
+            let n = next() % 5;
+            (0..n)
+                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
+                .collect()
+        };
+        for _ in 0..20_000 {
+            let a = word(&mut next);
+            let b = if next() % 3 == 0 {
+                a.to_lowercase()
+            } else {
+                word(&mut next)
+            };
+            assert_eq!(
+                tag_matches(&a, &b),
+                old_tag_matches(&a, &b),
+                "{a:?} vs {b:?}"
+            );
+        }
+    }
 
     #[test]
     fn templates_add_their_fields_and_one_tag() {

@@ -2053,6 +2053,119 @@ fn revealed_secret_copies_through_the_concealed_path(cx: &mut TestAppContext) {
     );
 }
 
+/// Finding 24: a card number (a Text field, by read mode's card rule) copies and cuts
+/// through the concealed, auto-clearing path in edit mode too; another Text field on the
+/// card keeps the toolkit's plain copy; Cut with no selection does nothing.
+#[gpui::test]
+fn card_number_copies_through_the_concealed_path(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, main, mut vcx) = open(dir.path(), cx);
+    let device = state.read_with(&vcx, |s, _| s.device_id());
+    let mut item = crate::templates::tagged(crate::templates::Template::Card, "Visa", device, 10);
+    let text = |name: &str, value: &str| {
+        vault_core::Field::new(name, FieldKind::Text, SecretString::new(value.into()), 10)
+    };
+    item.fields = vec![text("number", "4242424242424242"), text("holder", "C Doe")];
+    insert_and_select(&state, item, &mut vcx);
+    let board = crate::clipboard::fake::FakePasteboard::default();
+    state.update(&mut vcx, |s, _| s.set_pasteboard(Box::new(board.clone())));
+    state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+    vcx.run_until_parked();
+    let (number_key, holder_key) = state.read_with(&vcx, |s, _| {
+        let b = s.edit_buffer().unwrap();
+        let key = |name: &str| {
+            let ix = b.item.fields.iter().position(|f| f.name == name).unwrap();
+            b.keys[ix]
+        };
+        (key("number"), key("holder"))
+    });
+    let toolkit = |vcx: &mut VisualTestContext| {
+        vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+    };
+    let take_toast = |vcx: &mut VisualTestContext| {
+        state.update(vcx, |s, _| s.toast.take().map(|t| t.message.to_string()))
+    };
+    let number = value_input(&main, number_key, &mut vcx);
+    vcx.update(|window, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        ui::focus_input(&number, window, cx);
+    });
+    take_toast(&mut vcx);
+
+    // ⌘C: concealed, with the clear scheduled (the toast names it); never the toolkit's.
+    vcx.simulate_keystrokes("cmd-a cmd-c");
+    vcx.run_until_parked();
+    assert_eq!(board.contents().as_deref(), Some("4242424242424242"));
+    assert!(board.0.borrow().concealed, "concealed type");
+    assert_eq!(toolkit(&mut vcx).as_deref(), Some("before"));
+    assert_eq!(
+        take_toast(&mut vcx).as_deref(),
+        Some("Copied — clears in 30 s")
+    );
+
+    // ⌘X with nothing selected: nothing anywhere, value intact.
+    board.set("");
+    vcx.simulate_keystrokes("right cmd-x");
+    vcx.run_until_parked();
+    assert_eq!(board.contents().as_deref(), Some(""));
+    assert_eq!(toolkit(&mut vcx).as_deref(), Some("before"));
+    vcx.update(|_, cx| assert_eq!(ui::input_text(&number, cx), "4242424242424242"));
+
+    // ⌘X on a selection: concealed, then deleted.
+    vcx.simulate_keystrokes("cmd-a cmd-x");
+    vcx.run_until_parked();
+    assert_eq!(board.contents().as_deref(), Some("4242424242424242"));
+    assert!(board.0.borrow().concealed);
+    assert_eq!(toolkit(&mut vcx).as_deref(), Some("before"));
+    assert!(take_toast(&mut vcx).is_some());
+    vcx.update(|_, cx| assert_eq!(ui::input_text(&number, cx), ""));
+
+    // Another Text field on the card: the toolkit's copy, as before.
+    board.set("");
+    let holder = value_input(&main, holder_key, &mut vcx);
+    vcx.update(|window, cx| ui::focus_input(&holder, window, cx));
+    vcx.simulate_keystrokes("cmd-a cmd-c");
+    vcx.run_until_parked();
+    assert_eq!(toolkit(&mut vcx).as_deref(), Some("C Doe"));
+    assert_eq!(board.contents().as_deref(), Some(""));
+}
+
+/// Finding 11 follow-up: a background audit run replacing the listing's issues does not
+/// make the editor score the edited item's saved passwords again (no zxcvbn, no reuse
+/// scan); a vault change does. The saved value's strength comes from the session cache.
+#[gpui::test]
+fn audit_runs_do_not_rescore_the_edited_item(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _main, mut vcx) = open(dir.path(), cx);
+    let item = pw_login("Bank", "123", &state, &vcx);
+    insert_and_select(&state, item, &mut vcx);
+    state.update(&mut vcx, |s, cx| s.kick_audit(cx));
+    vcx.run_until_parked();
+    assert!(
+        state
+            .read_with(&vcx, |s, _| s.cached_strength("123"))
+            .is_some(),
+        "scored by the run"
+    );
+    state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+    vcx.run_until_parked();
+    let scored = || super::ISSUE_ROWS_SCORED.with(std::cell::Cell::get);
+    let before = scored();
+    // A run finishing elsewhere: new issues, same vault contents.
+    state.update(&mut vcx, |s, cx| {
+        s.listing.issues = std::rc::Rc::new((*s.listing.issues).clone());
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(scored(), before, "no rescoring for a new issues map");
+    state.update(&mut vcx, |s, cx| {
+        s.vault_changed();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert!(scored() > before, "a vault change rescored");
+}
+
 /// The key-mismatch banner's master password (sync_banners): revealed, it never reaches
 /// the pasteboard.
 #[gpui::test]
@@ -2100,6 +2213,9 @@ fn password_notices_follow_the_typed_value(cx: &mut TestAppContext) {
     let id = insert_and_select(&state, item, &mut vcx);
     let weak = leak(format!("issue-strip {field} Weak Password"));
     let reused = leak(format!("issue-strip {field} Reused Password"));
+    // The saved value's weakness comes from the background audit (finding 11).
+    state.update(&mut vcx, |s, cx| s.kick_audit(cx));
+    vcx.run_until_parked();
     state.update(&mut vcx, |s, cx| s.begin_edit(cx));
     vcx.run_until_parked();
     assert!(vcx.debug_bounds(weak).is_some(), "weak strip in edit mode");

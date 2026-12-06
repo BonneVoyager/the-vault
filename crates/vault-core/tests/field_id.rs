@@ -472,6 +472,155 @@ fn v1_migration_is_deterministic_and_matches_the_uuid_v5_formula() {
     );
 }
 
+/// The version 1 derivation as the reader did it until 2026-12-06, kept as the oracle: for
+/// every field without an id, count the earlier fields of the same name over the whole
+/// prefix (quadratic; security scan 2026-12-05, finding 37). `explicit[i]` is the id the
+/// field map carries, if any.
+fn ids_by_prefix_count(item: Uuid, names: &[String], explicit: &[Option<Uuid>]) -> Vec<Uuid> {
+    (0..names.len())
+        .map(|i| {
+            explicit[i].unwrap_or_else(|| {
+                let ordinal = names[..i].iter().filter(|n| **n == names[i]).count();
+                Field::derived_id(item, &names[i], ordinal)
+            })
+        })
+        .collect()
+}
+
+/// Finding 37: the running count per name gives every id-less field of a wide version 1
+/// item exactly the id the prefix count gave it. 6 000 fields: long runs of one name, names
+/// that differ only in case, in a trailing space or in normalisation form, the empty name,
+/// names holding the derivation's ":" separator,
+/// a few hundred names used once, and every eleventh field with an id of its own (which
+/// counts for the ordinals of the fields after it).
+#[test]
+fn a_wide_version_1_item_gets_the_ids_the_prefix_count_gave() {
+    const FIELDS: usize = 6_000;
+    let pool = [
+        "username",
+        "Username",
+        "username ",
+        "",
+        "password",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "url",
+        // The derivation hashes "field:" || name || ":" || ordinal, so names that
+        // contain the separator, or end like another name's ordinal, are in the pool too.
+        "username:1",
+        "user:name",
+    ];
+    let mut item = Item::new("wide", device(), 5);
+    let mut names = Vec::with_capacity(FIELDS);
+    for i in 0..FIELDS {
+        // A deterministic scramble, so the names interleave instead of coming in blocks.
+        let pick = (i * 7 + i / 13) % 23;
+        let name = match pick {
+            0..=9 => pool[pick].to_owned(),
+            10..=19 => "username".to_owned(),
+            _ => format!("once-{i}"),
+        };
+        item.fields.push(Field::new(
+            name.as_str(),
+            FieldKind::Text,
+            secret(format!("v{i}")),
+            5,
+        ));
+        names.push(name);
+    }
+    let explicit: Vec<Option<Uuid>> = item
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (i % 11 == 3).then_some(f.id))
+        .collect();
+    let migrated = reencode(&item, 1, |e| {
+        for (i, id) in explicit.iter().enumerate() {
+            if id.is_none() {
+                edit_field(e, i, |f| del_key(f, "id"));
+            }
+        }
+    })
+    .unwrap();
+
+    let got: Vec<Uuid> = migrated.fields.iter().map(|f| f.id).collect();
+    let expected = ids_by_prefix_count(item.id, &names, &explicit);
+    assert_eq!(got.len(), FIELDS);
+    assert_eq!(got, expected);
+    // The oracle is not vacuous: the last `username` has a four-digit ordinal, the ids are
+    // all different, and the explicit ones are the fields' own.
+    let last = names.iter().rposition(|n| n == "username").unwrap();
+    let ordinal = names[..last].iter().filter(|n| *n == "username").count();
+    assert!(ordinal > 3_000, "{ordinal}");
+    assert_eq!(got[last], Field::derived_id(item.id, "username", ordinal));
+    assert_eq!(
+        got.iter().collect::<std::collections::BTreeSet<_>>().len(),
+        FIELDS
+    );
+    // "username:1" at ordinal 0 hashes "field:username:1:0", not the "field:username:1" of
+    // the second `username`.
+    let colon = names.iter().position(|n| n == "username:1").unwrap();
+    assert!(explicit[colon].is_none());
+    assert_eq!(got[colon], Field::derived_id(item.id, "username:1", 0));
+    assert_ne!(got[colon], Field::derived_id(item.id, "username", 1));
+    assert_eq!(got[3], item.fields[3].id);
+    assert_eq!(got[3].get_version_num(), 4);
+    assert_eq!(got[4].get_version_num(), 5);
+
+    // With no field carrying an id (what every version 1 file before field ids holds) the
+    // ordinals are the plain per-name positions.
+    let none = vec![None; FIELDS];
+    let all = reencode(&item, 1, |e| {
+        for i in 0..FIELDS {
+            edit_field(e, i, |f| del_key(f, "id"));
+        }
+    })
+    .unwrap();
+    let got: Vec<Uuid> = all.fields.iter().map(|f| f.id).collect();
+    assert_eq!(got, ids_by_prefix_count(item.id, &names, &none));
+
+    // The same payload under version 2 is refused as before: ids are required there.
+    let r = reencode(&item, 2, |e| {
+        edit_field(e, FIELDS - 1, |f| del_key(f, "id"))
+    });
+    assert!(matches!(r, Err(VaultError::Malformed(_))));
+}
+
+/// Finding 37, the committed files: every field of every version 1 fixture still has the id
+/// the prefix count gives it. That every one of them is derived is checked, not assumed:
+/// a derived id is a UUIDv5, an id a file carries is a random v4.
+#[test]
+fn every_version_1_fixture_keeps_its_field_ids() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut checked = 0;
+    let mut derived = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !name.starts_with("v1-") || !name.ends_with(".vault") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let vault = unlock(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(vault.header().format_version, 1, "{name}");
+        for item in vault.items_including_deleted() {
+            let names: Vec<String> = item.fields.iter().map(|f| f.name.clone()).collect();
+            // No committed version 1 file carries field ids (they were all written before
+            // field ids existed, or by hand without them), so every one is derived.
+            let none = vec![None; names.len()];
+            let expected = ids_by_prefix_count(item.id, &names, &none);
+            for (f, want) in item.fields.iter().zip(&expected) {
+                assert_eq!(f.id, *want, "{name}: {}/{}", item.title, f.name);
+                assert_eq!(f.id.get_version_num(), 5, "{name}: derived, not carried");
+                derived += 1;
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 8, "items checked: {checked}");
+    assert!(derived >= 20, "fields checked: {derived}");
+}
+
 #[test]
 fn new_vaults_are_current_version_and_version_1_still_reads() {
     assert_eq!(FORMAT_VERSION, 4);
@@ -1175,6 +1324,8 @@ fn history_carries_field_id_and_its_on_disk_shape() {
         .iter()
         .find(|h| h.value.expose_secret() == "from-A")
         .unwrap();
-    assert_eq!(lost.replaced_at, 5_000);
+    // One past the loser's field stamp: 5_000 is used by the entry A's own change made
+    // (03 §5, finding 46b: a recorded loser never shares a stamp).
+    assert_eq!(lost.replaced_at, 5_001);
     assert_eq!(lost.field_id, Some(password));
 }

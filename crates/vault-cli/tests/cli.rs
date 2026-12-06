@@ -1515,3 +1515,199 @@ fn export_without_force_refuses_existing_and_leaves_only_out() {
     );
     assert!(std::fs::read_to_string(&out).unwrap().contains("GitHub"));
 }
+
+/// The `id:` line of `get <key>`.
+fn item_id(f: &Path, key: &str) -> String {
+    let out = ok(&vault(f, PW, &["get", key]));
+    out.lines()
+        .find_map(|l| l.strip_prefix("id:"))
+        .unwrap()
+        .trim()
+        .to_owned()
+}
+
+fn stderr_of(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+/// Security scan 2026-12-05 finding 71: a full UUID is only ever an id. A deleted item's UUID
+/// must not fall through to a live item whose title is that UUID.
+#[test]
+fn deleted_uuid_never_falls_through_to_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", "Victim", "--totp", TOTP_URI],
+    ));
+    let a = item_id(&f, "Victim");
+    ok(&vault(&f, PW, &["rm", &a]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", &a, "--totp", TOTP_URI, "--username", "b"],
+    ));
+    let b_before = std::fs::read(f.join("vault.bin")).unwrap();
+    let want = format!("item {a} is deleted");
+    let urn = format!("urn:uuid:{a}");
+    let braced = format!("{{{a}}}");
+    let upper = a.to_uppercase();
+    let att = dir.path().join("att.txt");
+    std::fs::write(&att, "x").unwrap();
+    let att = att.to_str().unwrap().to_owned();
+    let out = dir.path().join("out.bin").to_str().unwrap().to_owned();
+    let att_id = "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
+    for args in [
+        vec!["get", a.as_str()],
+        vec!["edit", a.as_str(), "--set", "username=evil"],
+        vec!["rm", a.as_str()],
+        vec!["totp", a.as_str()],
+        vec!["get", a.as_str(), "--reveal"],
+        vec!["get", urn.as_str()],
+        vec!["get", braced.as_str()],
+        vec!["get", upper.as_str()],
+        vec!["attach", "add", a.as_str(), att.as_str()],
+        vec!["attach", "get", a.as_str(), att_id, out.as_str()],
+        vec!["attach", "rm", a.as_str(), att_id],
+    ] {
+        let o = vault(&f, PW, &args);
+        assert!(!o.status.success(), "{args:?} succeeded");
+        assert_eq!(
+            stderr_of(&o).lines().last().unwrap(),
+            format!("error: {want}"),
+            "{args:?}"
+        );
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(
+        std::fs::read(f.join("vault.bin")).unwrap(),
+        b_before,
+        "a refused command must not touch the vault"
+    );
+}
+
+#[test]
+fn unknown_uuid_is_not_found_not_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    let ghost = "5f0c1d2e-3a4b-4c5d-8e6f-7a8b9c0d1e2f";
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", ghost, "--username", "b"],
+    ));
+    let before = std::fs::read(f.join("vault.bin")).unwrap();
+    for args in [
+        vec!["get", ghost],
+        vec!["edit", ghost, "--set", "username=evil"],
+        vec!["rm", ghost],
+        vec!["totp", ghost],
+    ] {
+        let o = vault(&f, PW, &args);
+        assert!(!o.status.success(), "{args:?} succeeded");
+        assert!(
+            stderr_of(&o).contains(&format!("no item matches \"{ghost}\"")),
+            "{args:?}: {}",
+            stderr_of(&o)
+        );
+    }
+    assert_eq!(std::fs::read(f.join("vault.bin")).unwrap(), before);
+}
+
+#[test]
+fn live_item_lookup_by_uuid_title_and_prefix_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", "Alpha", "--username", "u"],
+    ));
+    let id = item_id(&f, "Alpha");
+    let want = ok(&vault(&f, PW, &["get", "Alpha"]));
+    let simple = id.replace('-', "");
+    for key in [
+        id.clone(),
+        id.to_uppercase(),
+        simple.clone(),
+        "alpha".to_owned(),
+        id[..8].to_owned(),
+        id[..13].to_owned(),
+        simple[..10].to_owned(),
+    ] {
+        assert_eq!(ok(&vault(&f, PW, &["get", &key])), want, "{key}");
+    }
+}
+
+fn set_up_deleted(f: &Path) -> String {
+    ok(&vault(f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        f,
+        PW,
+        &["add", "--title", "Victim", "--username", "a"],
+    ));
+    let a = item_id(f, "Victim");
+    ok(&vault(f, PW, &["rm", &a]));
+    a
+}
+
+#[test]
+fn deleted_id_prefix_is_ambiguous_with_live_title_match() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    let a = set_up_deleted(&f);
+    let prefix = &a[..8];
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", prefix, "--username", "b"],
+    ));
+    let before = std::fs::read(f.join("vault.bin")).unwrap();
+    for args in [
+        vec!["get", prefix],
+        vec!["edit", prefix, "--set", "username=evil"],
+        vec!["rm", prefix],
+        vec!["totp", prefix],
+    ] {
+        let o = vault(&f, PW, &args);
+        assert!(!o.status.success(), "{args:?} succeeded");
+        let e = stderr_of(&o);
+        assert!(e.contains("ambiguous"), "{args:?}: {e}");
+        assert!(e.contains(&format!("{a} (deleted)")), "{args:?}: {e}");
+        assert!(!e.contains("Victim"), "deleted title leaked: {e}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+    }
+    assert_eq!(std::fs::read(f.join("vault.bin")).unwrap(), before);
+}
+
+#[test]
+fn deleted_id_prefix_alone_reports_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    let a = set_up_deleted(&f);
+    let o = vault(&f, PW, &["get", &a[..8]]);
+    assert!(!o.status.success());
+    assert_eq!(
+        stderr_of(&o).lines().last().unwrap(),
+        format!("error: item {a} is deleted")
+    );
+}
+
+#[test]
+fn hex_looking_title_without_deleted_match_still_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    let a = set_up_deleted(&f);
+    // Pick short hex titles that are not a prefix of the deleted id.
+    for t in ["cafe", "bad", "deadbeef"] {
+        if a.starts_with(t) {
+            continue;
+        }
+        ok(&vault(&f, PW, &["add", "--title", t, "--username", t]));
+        assert!(ok(&vault(&f, PW, &["get", t])).contains(&format!("title: {t}")));
+    }
+}

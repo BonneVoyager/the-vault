@@ -819,11 +819,20 @@ fn ra15_import_created_at_rules() {
     let items = import_csv(csv, &CsvMapping::default(), Uuid::new_v4(), 123_456).unwrap();
     assert_eq!(items[0].created_at, Some(123_456), "CSV created_at = now");
     let mut bad = vec![];
+    // Security scan 2026-12-05 finding 6: no import time lies after `now`, so `now` is realistic
+    // (after the largest in-range createdAt) and a future or overflowing createdAt becomes `now`.
+    const NOW: u64 = 1_700_000_000_000;
+    let future = (NOW / 1000 + 1).to_string();
+    let max = u64::MAX.to_string();
     for (ca, want) in [
         ("1600000000", Some(1_600_000_000_000u64)),
-        ("0", Some(777_000)),
-        ("-5", Some(777_000)),
-        ("\"abc\"", Some(777_000)),
+        ("0", Some(NOW)),
+        ("-5", Some(NOW)),
+        ("\"abc\"", Some(NOW)),
+        (future.as_str(), Some(NOW)), // one second after now: clamped
+        ("1700000000", Some(NOW)),    // exactly now: unchanged
+        (max.as_str(), Some(NOW)),    // overflows the ms conversion
+        ("9223372036854775807", Some(NOW)),
     ] {
         let json = format!(
             r#"{{"accounts":[{{"vaults":[{{"items":[{{"uuid":"a1","createdAt":{ca},"updatedAt":1600000001,"state":"active","categoryUuid":"001","details":{{"loginFields":[],"notesPlain":"","sections":[],"passwordHistory":[]}},"overview":{{"title":"T","url":""}}}}]}}]}}]}}"#
@@ -838,7 +847,7 @@ fn ra15_import_created_at_rules() {
             z.write_all(b"{}").unwrap();
             z.finish().unwrap();
         }
-        match import_1pux(&buf.into_inner(), Uuid::new_v4(), 777_000) {
+        match import_1pux(&buf.into_inner(), Uuid::new_v4(), NOW) {
             Ok(v) if v.len() == 1 && v[0].created_at == want => {}
             Ok(v) => bad.push(format!(
                 "createdAt {ca}: {:?} (want {want:?})",

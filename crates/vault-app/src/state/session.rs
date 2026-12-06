@@ -94,12 +94,353 @@ impl HistoryKey {
     }
 }
 
-/// Parses a TOTP field value: an `otpauth://` URI, or a bare base32 secret.
+/// Longest TOTP field value parsed, in bytes (security scan 2026-12-05, finding 48). A
+/// real `otpauth://` URI is a few hundred bytes; a CSV cell can be tens of MiB. A longer
+/// value is "not a valid one-time code" without being read.
+pub const MAX_TOTP_VALUE: usize = 4 * 1024;
+
+/// Parses a TOTP field value: an `otpauth://` URI, or a bare base32 secret. `None` for
+/// a value over [`MAX_TOTP_VALUE`].
 pub fn parse_totp(value: &SecretString) -> Option<Totp> {
     let raw = value.expose_secret();
+    if raw.len() > MAX_TOTP_VALUE {
+        return None;
+    }
+    #[cfg(test)]
+    field_cache::PARSES.with(|n| n.set(n.get() + 1));
     Totp::parse_uri(raw)
         .or_else(|_| Totp::from_secret_base32(raw))
         .ok()
+}
+
+/// The parsed TOTP of `field` of item `item`, parsed once per field version: the
+/// detail column, item windows and the backup viewer redraw every second while a code
+/// shows, and a tick then only computes the code. `None` for an invalid (or oversized)
+/// value, also cached.
+pub fn cached_totp(item: Uuid, field: &Field) -> Option<Rc<Totp>> {
+    field_cache::TOTP.with(|c| c.get(item, field, |f| parse_totp(&f.value).map(Rc::new)))
+}
+
+/// How a notes field renders (`screens::main::notes::prepare`), decided once per note
+/// version.
+#[derive(Clone)]
+pub enum PreparedNote {
+    /// The rewritten Markdown source.
+    Markdown(gpui::SharedString),
+    /// Too large to format: the beginning of the stored text (at most
+    /// `notes::MAX_PLAIN_SHOWN` bytes, never a copy of the whole of a huge note), and
+    /// whether it was cut.
+    Plain { text: gpui::SharedString, cut: bool },
+    /// Passed the main thread's checks; its parse and weighing run in the background
+    /// ([`NotePrep::Parse`]). Shown as plain text without a notice until it is decided.
+    Pending { text: gpui::SharedString },
+}
+
+/// What the main thread's `prepare` decided for a note: final, or pending a background
+/// job that parses and weighs it (`screens::main::notes`, owner decision on the review of
+/// finding 17: a shape the cheap checks miss can no longer freeze the window).
+pub enum NotePrep {
+    Ready(PreparedNote),
+    Parse {
+        pending: PreparedNote,
+        /// Owns its copy of the note's text (vault content): dropped when cancelled.
+        job: Box<dyn FnOnce() -> PreparedNote + Send>,
+    },
+}
+
+/// `prepare(note)` for notes field `field` of item `item`, computed once per field
+/// version (security scan 2026-12-05, finding 17). A pending note's job is queued on the
+/// session's note parser; the cache entry becomes final when it returns.
+pub fn cached_note(
+    item: Uuid,
+    field: &Field,
+    prepare: fn(&str) -> NotePrep,
+    cx: &gpui::App,
+) -> PreparedNote {
+    let mut job = None;
+    let mut new_version = false;
+    let note = field_cache::NOTES.with(|c| {
+        c.get(item, field, |f| {
+            new_version = true;
+            #[cfg(test)]
+            field_cache::PREPARES.with(|n| n.set(n.get() + 1));
+            match prepare(f.value.expose_secret()) {
+                NotePrep::Ready(note) => note,
+                NotePrep::Parse { pending, job: j } => {
+                    job = Some(j);
+                    pending
+                }
+            }
+        })
+    });
+    let key = field_cache::key_of(item, field);
+    if new_version {
+        // An edit or a merge made a new version: the old ones' entries and waiting jobs go,
+        // so only the current version is ever parsed (a running one's result is dropped:
+        // its entry is gone).
+        field_cache::NOTES.with(|c| c.forget_other_versions(&key));
+        note_parser::forget_other_versions(&key);
+    }
+    if let Some(job) = job {
+        note_parser::enqueue(key, job, cx);
+    }
+    note
+}
+
+/// The session's background note parser: at most ONE parse in flight (the parser cannot
+/// be interrupted: a runaway keeps its worker until it returns, as the QR decoder, 05
+/// §2.3); further notes wait, newest first. A result is kept only for the session it was
+/// started in and only while its note is still pending (lock, vault switch and a new note
+/// version drop it); views are redrawn when one lands.
+mod note_parser {
+    use std::cell::RefCell;
+
+    use super::PreparedNote;
+    use super::field_cache::{Key, NOTES};
+
+    type Job = Box<dyn FnOnce() -> PreparedNote + Send>;
+
+    #[derive(Default)]
+    struct Parser {
+        in_flight: bool,
+        /// Waiting jobs, the newest last.
+        queue: Vec<(Key, Job)>,
+        /// Bumped by `clear`: results of an older session are dropped.
+        session: u64,
+    }
+
+    thread_local! {
+        static PARSER: RefCell<Parser> = RefCell::new(Parser::default());
+    }
+
+    pub fn enqueue(key: Key, job: Job, cx: &gpui::App) {
+        let start = PARSER.with(|p| {
+            let mut p = p.borrow_mut();
+            if p.in_flight {
+                p.queue.retain(|(k, _)| *k != key);
+                p.queue.push((key, job));
+                None
+            } else {
+                p.in_flight = true;
+                Some((job, p.session))
+            }
+        });
+        if let Some((job, session)) = start {
+            run(key, job, session, cx);
+        }
+    }
+
+    fn run(key: Key, job: Job, session: u64, cx: &gpui::App) {
+        cx.spawn(async move |cx| {
+            let result = cx.background_executor().spawn(async move { job() }).await;
+            cx.update(|cx| finished(key, session, result, cx));
+        })
+        .detach();
+    }
+
+    fn finished(key: Key, session: u64, result: PreparedNote, cx: &mut gpui::App) {
+        let current = PARSER.with(|p| p.borrow().session);
+        if session == current {
+            NOTES.with(|c| c.replace_pending(&key, result));
+        }
+        // The next job: the newest whose note is still pending.
+        let next = PARSER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.in_flight = false;
+            while let Some((key, job)) = p.queue.pop() {
+                if NOTES.with(|c| c.is_pending(&key)) {
+                    p.in_flight = true;
+                    return Some((key, job, p.session));
+                }
+            }
+            None
+        });
+        if let Some((key, job, session)) = next {
+            run(key, job, session, cx);
+        }
+        cx.refresh_windows();
+    }
+
+    /// Waiting jobs for other versions of `key`'s field go (with their copies of the text).
+    pub fn forget_other_versions(key: &Key) {
+        let old = PARSER.with(|p| {
+            let mut p = p.borrow_mut();
+            let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut p.queue)
+                .into_iter()
+                .partition(|(k, _)| k.0 == key.0 && k.1 == key.1 && k != key);
+            p.queue = kept;
+            gone
+        });
+        drop(old);
+    }
+
+    /// Lock, vault close, switch: waiting jobs (and their copies of note text) go; a
+    /// running parse finishes on its own and its result is dropped.
+    pub fn clear() {
+        let old = PARSER.with(|p| {
+            let mut p = p.borrow_mut();
+            p.session = p.session.wrapping_add(1);
+            std::mem::take(&mut p.queue)
+        });
+        drop(old);
+    }
+
+    #[cfg(test)]
+    pub fn state() -> (bool, usize) {
+        PARSER.with(|p| {
+            let p = p.borrow();
+            (p.in_flight, p.queue.len())
+        })
+    }
+}
+
+/// Per-field-version caches of what views derive from a field (findings 48 and 17): the
+/// parsed TOTP configurations (secret material: `Totp` zeroizes its secret on drop) and
+/// the prepared notes. Emptied by `clear_session` (lock, vault close, vault switch);
+/// never logged. Thread-locals, not `AppState` fields, because views fill them while
+/// rendering with `&App`; gpui renders on the main thread only.
+mod field_cache {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    use vault_core::totp::Totp;
+    use vault_core::{ExposeSecret, Field, Uuid};
+
+    use super::PreparedNote;
+
+    /// (item id, field id, field `modified_at`, value length): the length guards a
+    /// rewrite that kept the stamp (an import, a backup's copy of the item).
+    pub type Key = (Uuid, Uuid, u64, usize);
+
+    pub fn key_of(item: Uuid, field: &Field) -> Key {
+        (
+            item,
+            field.id,
+            field.modified_at,
+            field.value.expose_secret().len(),
+        )
+    }
+
+    /// Entries kept before a cache starts over: above the most fields one item can hold
+    /// (02 import caps: 10 000), so one item never thrashes it, and a bound on a crafted
+    /// vault.
+    const MAX_ENTRIES: usize = 16_384;
+
+    pub struct Cache<V>(RefCell<HashMap<Key, V>>);
+
+    impl<V: Clone> Cache<V> {
+        fn new() -> Self {
+            Self(RefCell::new(HashMap::new()))
+        }
+
+        /// The cached value of `field`, or `make(field)` stored for next time.
+        pub fn get(&self, item: Uuid, field: &Field, make: impl FnOnce(&Field) -> V) -> V {
+            let key = key_of(item, field);
+            if let Some(hit) = self.0.borrow().get(&key).cloned() {
+                return hit;
+            }
+            let value = make(field);
+            let mut map = self.0.borrow_mut();
+            if map.len() >= MAX_ENTRIES {
+                map.clear();
+            }
+            map.insert(key, value.clone());
+            value
+        }
+
+        pub fn clear(&self) {
+            // Taken out first, so the borrow ends before anything is dropped.
+            let old = std::mem::take(&mut *self.0.borrow_mut());
+            drop(old);
+        }
+
+        #[cfg(test)]
+        pub fn len(&self) -> usize {
+            self.0.borrow().len()
+        }
+    }
+
+    impl Cache<PreparedNote> {
+        /// Drops the entries of other versions of `key`'s field (same item and field).
+        pub fn forget_other_versions(&self, key: &Key) {
+            let old: Vec<_> = {
+                let mut map = self.0.borrow_mut();
+                let stale: Vec<Key> = map
+                    .keys()
+                    .filter(|k| k.0 == key.0 && k.1 == key.1 && *k != key)
+                    .copied()
+                    .collect();
+                stale.into_iter().filter_map(|k| map.remove(&k)).collect()
+            };
+            drop(old);
+        }
+
+        /// Whether `key`'s note is still waiting for its background parse.
+        pub fn is_pending(&self, key: &Key) -> bool {
+            matches!(self.0.borrow().get(key), Some(PreparedNote::Pending { .. }))
+        }
+
+        /// The background result for `key`, kept only if the note is still pending (not
+        /// cleared, not replaced by a newer version's entry).
+        pub fn replace_pending(&self, key: &Key, result: PreparedNote) {
+            let mut map = self.0.borrow_mut();
+            if let Some(entry @ PreparedNote::Pending { .. }) = map.get_mut(key) {
+                *entry = result;
+            }
+        }
+    }
+
+    thread_local! {
+        pub static TOTP: Cache<Option<Rc<Totp>>> = Cache::new();
+        pub static NOTES: Cache<PreparedNote> = Cache::new();
+    }
+
+    pub fn clear() {
+        TOTP.with(Cache::clear);
+        NOTES.with(Cache::clear);
+        super::note_parser::clear();
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        /// Calls of `parse_totp` that got past the size cap (tests).
+        pub static PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Notes prepared through the cache (tests).
+        pub static PREPARES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+}
+
+/// Test views of the field caches on this thread.
+#[cfg(test)]
+pub(crate) mod field_cache_test {
+    pub use super::MAX_TOTP_VALUE;
+    use super::field_cache::{NOTES, PARSES, PREPARES, TOTP};
+
+    /// Calls of `parse_totp` that parsed (past the size cap).
+    pub fn parses() -> usize {
+        PARSES.with(std::cell::Cell::get)
+    }
+    /// Entries in the TOTP cache.
+    pub fn cached_totps() -> usize {
+        TOTP.with(|c| c.len())
+    }
+    /// Notes prepared through the cache.
+    pub fn prepares() -> usize {
+        PREPARES.with(std::cell::Cell::get)
+    }
+    /// Entries in the notes cache.
+    pub fn cached_notes() -> usize {
+        NOTES.with(|c| c.len())
+    }
+    /// The note parser: whether a parse is in flight, and how many wait.
+    pub fn note_parser() -> (bool, usize) {
+        super::note_parser::state()
+    }
+    /// What a lock does to the caches (`clear_session`).
+    pub fn clear() {
+        super::field_cache::clear();
+    }
 }
 
 fn first_of(item: &Item, kind: FieldKind) -> Option<&Field> {
@@ -138,6 +479,10 @@ impl AppState {
         // The preview is often the newest saved password; it must not outlive the
         // session. `open_generator` regenerates, so this costs no UX.
         self.generator.clear_preview();
+        // Parsed one-time-code secrets and formatted notes (findings 48, 17).
+        field_cache::clear();
+        // The password scores and their key; a running scorer stops (finding 11).
+        self.reset_audit();
     }
 
     /// The decrypted vault, only while the session is unlocked.
@@ -167,6 +512,7 @@ impl AppState {
         if self.defer_while_frozen() {
             return;
         }
+        self.content_version = self.content_version.wrapping_add(1);
         self.icon_images.invalidate();
         self.counts = self
             .unlocked_vault()
@@ -176,10 +522,14 @@ impl AppState {
         if self.filter == Filter::RecentlyDeleted && self.counts.deleted == 0 {
             self.filter = Filter::All;
         }
-        // Password warnings depend only on the contents, so audit here, not per refresh.
-        self.listing.issues = Rc::new(
+        // Password warnings depend only on the contents, so audit here, not per refresh:
+        // reuse at once, strength from the cache; unscored values are scored off the main
+        // thread (finding 11, `audit_run.rs`).
+        self.listing.issues = Rc::new(self.audit_issues());
+        // Row titles and subtitles likewise: never derived per frame (05 §3).
+        self.listing.texts = Rc::new(
             self.unlocked_vault()
-                .map(crate::audit::audit)
+                .map(listing::row_texts)
                 .unwrap_or_default(),
         );
         self.refresh();
@@ -198,7 +548,8 @@ impl AppState {
             return;
         };
         let issues = self.listing.issues.clone();
-        let new_listing = listing::compute(vault, &self.query, &self.filter, self.sort, issues);
+        let mut new_listing = listing::compute(vault, &self.query, &self.filter, self.sort, issues);
+        new_listing.texts = self.listing.texts.clone();
         self.listing = new_listing;
         self.listing_version = self.listing_version.wrapping_add(1);
         let keep = self
@@ -314,6 +665,9 @@ impl AppState {
 
     /// Restarts the autosave timer; the save runs `AUTOSAVE_DEBOUNCE` after the last edit.
     pub fn schedule_autosave(&mut self, cx: &mut Context<Self>) {
+        // Every edit comes through here: its new passwords are scored now, off the main
+        // thread (finding 11).
+        self.kick_audit(cx);
         self.autosave_pending = true;
         self.autosave = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(AUTOSAVE_DEBOUNCE).await;

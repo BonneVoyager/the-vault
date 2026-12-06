@@ -406,7 +406,7 @@ pub(crate) fn prune(
 /// Move the orphan `path` (blob `id`) into `qdir` (created 0700) as `<id>.bin`, or the lowest
 /// free `<id>.bin.<n>` if that is taken, never replacing anything. Returns whether it moved;
 /// on any failure the blob stays where it is (logged), it is never deleted here.
-fn quarantine_blob(qdir: &Path, path: &Path, id: Uuid) -> bool {
+pub(crate) fn quarantine_blob(qdir: &Path, path: &Path, id: Uuid) -> bool {
     if let Err(e) = crate::package::ensure_dir(qdir) {
         tracing::warn!(path = %qdir.display(), error = %e, "cannot create the attachment quarantine");
         return false;
@@ -549,7 +549,8 @@ pub(crate) trait Wanted {
 
 /// Per-session memo of blob authentications (L-31): path -> (stamp checked, result). Keys are
 /// `attachments/<id>.bin` and `orphaned/<id>.bin[.n]` of referenced ids only, so bounded by
-/// 18 per referenced attachment.
+/// 18 per referenced attachment, plus the copy of a referenced id inside a conflicted package
+/// whose own blob does not authenticate (finding 3), at most one per id and package.
 #[derive(Debug, Default)]
 pub(crate) struct BlobChecks {
     seen: HashMap<PathBuf, (FileStamp, bool)>,
@@ -569,6 +570,24 @@ pub(crate) struct Refs<'a> {
 impl Refs<'_> {
     fn checks(&self) -> std::sync::MutexGuard<'_, BlobChecks> {
         self.checks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The memoised verdict for the file now at `path`, if it was checked at its current
+    /// stamp (no read).
+    pub(crate) fn cached(&self, path: &Path) -> Option<bool> {
+        let stamp = FileStamp::of(path)?;
+        self.checks()
+            .seen
+            .get(path)
+            .and_then(|&(s, ok)| (s == stamp).then_some(ok))
+    }
+
+    /// Record the file now at `path` as authentic: its bytes were authenticated while this
+    /// process wrote them (a blob copied from a conflicted package, finding 3).
+    pub(crate) fn trust(&self, path: &Path) {
+        if let Some(stamp) = FileStamp::of(path) {
+            self.checks().seen.insert(path.to_owned(), (stamp, true));
+        }
     }
 }
 

@@ -7,6 +7,8 @@ mod restore;
 mod rotate;
 
 #[cfg(any(test, feature = "test-support"))]
+pub use attachments::set_own_blob_budget_for_tests;
+#[cfg(any(test, feature = "test-support"))]
 pub use restore::before_next_restore_lock_for_tests;
 pub use restore::{CLOCK_AHEAD_LIMIT, RestoreMode, RestoreOutcome};
 pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
@@ -216,10 +218,17 @@ pub struct SyncedVault {
     backup_checks: Mutex<backup::Checks>,
     /// Attachment blob authentication results for this session (L-31).
     blob_checks: Mutex<crate::attachments::BlobChecks>,
+    /// Per-poll budget of own-blob authentications (finding 3 follow-up).
+    blob_budget: Mutex<attachments::BlobBudget>,
     /// App policy run on the in-memory vault right before it is serialised for a write.
     before_write: Option<BeforeWrite>,
     /// The first damaged copy kept since the last unlock: never pruned by later ones.
     first_damaged: Option<PathBuf>,
+    /// First snapshot at unlock (owner decision 2026-12-05): the blake3 of the vault file this
+    /// unlock verified, while the check for an authentic snapshot is pending
+    /// (it waits for automatic backups to be on and a backups root to be set). Cleared by the
+    /// check, by `lock` and by every other install.
+    first_snapshot_due: Option<[u8; 32]>,
 }
 
 impl fmt::Debug for SyncedVault {
@@ -291,8 +300,10 @@ impl SyncedVault {
             orphan_pass: None,
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
+            blob_budget: Mutex::default(),
             before_write: None,
             first_damaged: None,
+            first_snapshot_due: None,
         };
         let written = match this.write(&bytes, Mode::NoReplace) {
             Ok(durable) => durable.map_err(|e| (e, true)),
@@ -310,6 +321,10 @@ impl SyncedVault {
             return Err(e);
         }
         this.hooks.pin(&this.file);
+        // Not a first snapshot here (owner decision 2026-12-05, first snapshot at unlock):
+        // the first save takes one by the hourly rule, so a snapshot of the empty vault would
+        // only hold the first real content back from a backup for an hour. A vault never
+        // edited gets one at its next unlock.
         tracing::info!(path = %this.path.display(), "created vault");
         Ok(this)
     }
@@ -406,8 +421,10 @@ impl SyncedVault {
             orphan_pass: None,
             backup_checks: Mutex::default(),
             blob_checks: Mutex::default(),
+            blob_budget: Mutex::default(),
             before_write: None,
             first_damaged: None,
+            first_snapshot_due: None,
         })
     }
 
@@ -618,6 +635,19 @@ impl SyncedVault {
         } else if changed_since_verified {
             tracing::info!("vault file changed while locked; skipping orphan cleanup this unlock");
         }
+        // First snapshot at unlock: only for the file this unlock read and verified (not the
+        // verified copy opened over a tampered file), with nothing pending a write.
+        if disk_read
+            && !verified
+            && !self.dirty
+            && !self.key_mismatch
+            && self.save_blocked.is_none()
+            && !self.needs_password_unlock
+            && !self.primary_missing
+        {
+            self.first_snapshot_due = self.last_written.map(|lw| lw.hash);
+            self.maybe_first_snapshot();
+        }
         Ok(())
     }
 
@@ -641,6 +671,7 @@ impl SyncedVault {
         self.key_mismatch = false;
         self.orphan_pass = None;
         self.first_damaged = None;
+        self.first_snapshot_due = None;
         self.reset_truncation_note();
     }
 
@@ -716,6 +747,7 @@ impl SyncedVault {
         self.dirty = false;
         self.key_mismatch = false;
         self.primary_missing = false;
+        self.first_snapshot_due = None;
         self.reset_truncation_note();
     }
 
@@ -1038,6 +1070,7 @@ impl SyncedVault {
             vault_id: self.locked.vault_id(),
             checks: &self.backup_checks,
             authenticate,
+            open: None,
         }
     }
 
@@ -1131,8 +1164,19 @@ impl SyncedVault {
             (l.vault_id() == vault_id && l.unlock_with_key(k, device).is_ok())
                 .then(|| Freshness::of(&l))
         };
+        // The retention content test (finding 79) needs the opened vault itself.
+        let open = |bytes: &[u8]| {
+            let k = key.as_ref()?;
+            let l = LockedVault::parse(bytes).ok()?;
+            if l.vault_id() != vault_id {
+                return None;
+            }
+            l.unlock_with_key(k, device).ok()
+        };
         let auth: Option<backup::Authenticate<'_>> = key.is_some().then_some(&authenticate);
-        f(&self.expect(auth))
+        let mut expect = self.expect(auth);
+        expect.open = key.is_some().then_some(&open as backup::Open<'_>);
+        f(&expect)
     }
 
     /// [`SyncedVault::snapshot`], reporting the directory fsync separately: an inner `Err`
@@ -1240,6 +1284,9 @@ impl SyncedVault {
     /// empty.
     pub fn set_backups_dir(&mut self, root: Option<PathBuf>) {
         self.backups_root = root;
+        // A first snapshot pending since the unlock (the app sets the root only after it
+        // judged the unlock) is decided now.
+        self.maybe_first_snapshot();
     }
 
     /// `<backups root>/<vault id>`, if a backups folder is set.
@@ -1566,6 +1613,69 @@ impl SyncedVault {
     /// the pre-restore snapshot still happen.
     pub fn set_backup_enabled(&mut self, enabled: bool) {
         self.backup_enabled = enabled;
+    }
+
+    /// First snapshot at unlock (03 §4, owner decision 2026-12-05). Pending after a successful
+    /// unlock that read and verified the file on disk until the end of that unlock or, when
+    /// no backups root is set then, the next [`set_backups_dir`](Self::set_backups_dir) with
+    /// automatic backups on (the app sets the root only after it judged the unlock); then, once: if the vault is still clean and
+    /// saveable, the local folder holds no snapshot that authenticates under the session's
+    /// key ([`backup::authentic_snapshot_exists`] says so for certain; unknown takes none) and
+    /// the file on disk still hashes to what was verified, its exact bytes become a snapshot
+    /// like an automatic one (retention after it), except that it does not count for the
+    /// hourly rule in this handle: the next save takes its own snapshot as without the feature. A failure is
+    /// [`SyncEvent::BackupFailed`]; the next save's hourly rule retries. Never fails anything.
+    fn maybe_first_snapshot(&mut self) {
+        let Some(hash) = self.first_snapshot_due else {
+            return;
+        };
+        if self.unlocked.is_none() {
+            self.first_snapshot_due = None;
+            return;
+        }
+        let Some(dir) = self.backups_vault_dir().filter(|_| self.backup_enabled) else {
+            return;
+        };
+        self.first_snapshot_due = None;
+        if self.dirty
+            || self.key_mismatch
+            || self.save_blocked.is_some()
+            || self.needs_password_unlock
+            || self.primary_missing
+            || self.last_written.map(|lw| lw.hash) != Some(hash)
+        {
+            return;
+        }
+        let exists =
+            self.with_authentication(|expect| backup::authentic_snapshot_exists(&dir, expect));
+        if exists != Some(false) {
+            return;
+        }
+        // The exact bytes verified: re-read, kept only if they still hash the same.
+        let read = match self.read_parsed(&self.file) {
+            Ok(Some(read)) if read.id.hash() == Some(hash) => read,
+            Ok(_) => return,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the vault file for its first snapshot");
+                return;
+            }
+        };
+        tracing::info!("no snapshot of this vault opens with its key here; taking one");
+        match self.snapshot(&read.bytes, SystemTime::now(), BackupKind::Snapshot, true) {
+            // Not counted for the hourly rule: the next save still takes its own (hs15).
+            Ok(path) => self
+                .backup_checks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .exempt_from_hourly(&path),
+            Err(e) => {
+                tracing::warn!(error = %e, "first snapshot after unlock failed");
+                self.emit(SyncEvent::BackupFailed {
+                    unsafe_dir: matches!(e, SyncError::UnsafePackageDir(_)),
+                    message: format!("backup failed: {e}"),
+                });
+            }
+        }
     }
 
     pub fn backup_enabled(&self) -> bool {

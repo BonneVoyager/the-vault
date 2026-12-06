@@ -81,14 +81,45 @@ fn owner_at(path: &Path, local: &Path, cx: &mut TestAppContext) -> (PathBuf, Pat
     let state = new_state(local, cx);
     open(&state, &path, cx);
     try_unlock(&state, PW, cx);
-    let backup = state.update(cx, |s, cx| {
+    // The unlock took this Mac's first snapshot (03 §4): the owner's one backup.
+    let backup = state.update(cx, |s, _| {
         assert!(!s.locked);
-        s.backup_now(cx);
+        s.refresh_backups();
+        assert_eq!(s.sync.backups.len(), 1, "the unlock's first snapshot");
         s.sync.backups[0].path.clone()
     });
-    add_and_save(&state, "After the backup", cx);
+    // The save takes its own snapshot as well (03 §4: the unlock's does not count toward
+    // the 1-hour rule in its session), holding the edit.
+    add_and_save(&state, AFTER, cx);
     state.update(cx, |s, cx| s.close_vault(cx));
     (path, backup)
+}
+
+/// The item [`owner_at`] saves after the unlock's snapshot.
+const AFTER: &str = "After the backup";
+
+/// The backup these tests restore: the unlock's snapshot, picked by content (the listed
+/// snapshot that opens with [`PW`] and lacks the item saved after it), not by its place
+/// in the list or its name: the save's own snapshot (with the edit) is listed too. When
+/// no listed snapshot opens with `PW` (a look-alike's list), the oldest snapshot.
+fn the_backup(s: &AppState) -> PathBuf {
+    let snapshots: Vec<&vault_sync::BackupInfo> = s
+        .unlock_restore_backups()
+        .iter()
+        .filter(|b| b.kind == BackupKind::Snapshot)
+        .collect();
+    let before_edit = snapshots.iter().find(|b| {
+        std::fs::read(&b.path)
+            .ok()
+            .and_then(|bytes| LockedVault::parse(&bytes).ok())
+            .and_then(|locked| locked.unlock(&secret(PW)).ok())
+            .is_some_and(|v| v.items().all(|i| i.title != AFTER))
+    });
+    before_edit
+        .or_else(|| snapshots.iter().min_by_key(|b| b.taken_at))
+        .expect("a snapshot")
+        .path
+        .clone()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,7 +173,7 @@ fn run_flow(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-/// The link, the first listed snapshot and `pw`, up to the confirm (the password's own
+/// The link, [`the_backup`] and `pw`, up to the confirm (the password's own
 /// unlock attempt failed first, then `pw` opened the backup). An Unsaved copy that an
 /// earlier restore kept is the planted file, which `pw` does not open: skipped.
 fn to_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
@@ -150,13 +181,7 @@ fn to_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     state.update(cx, |s, cx| {
         assert!(s.unlock_restore_offered(), "the link");
         s.open_unlock_restore(cx);
-        let backup = s
-            .unlock_restore_backups()
-            .iter()
-            .find(|b| b.kind == BackupKind::Snapshot)
-            .unwrap()
-            .path
-            .clone();
+        let backup = the_backup(s);
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret(pw), cx);
         assert_eq!(
@@ -182,13 +207,13 @@ fn to_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     });
 }
 
-/// The link, the first listed backup and `pw` submitted, run to the end of the check.
+/// The link, [`the_backup`] and `pw` submitted, run to the end of the check.
 fn submit_in_flow(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     state.update(cx, |s, cx| {
         if s.unlock_restore.is_none() {
             s.open_unlock_restore(cx);
         }
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = the_backup(s);
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret(pw), cx);
     });
@@ -213,12 +238,12 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
-/// Puts the flow at its confirm for the first listed backup and `pw` without the check:
+/// Puts the flow at its confirm for [`the_backup`] and `pw` without the check:
 /// the state the race leaves (the file became openable after the check).
 fn raced_confirm(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     state.update(cx, |s, cx| {
         s.open_unlock_restore(cx);
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = the_backup(s);
         s.unlock_restore.as_mut().unwrap().step = UnlockRestoreStep::Confirm {
             backup,
             password: secret(pw),
@@ -256,8 +281,9 @@ fn unopenable_file_is_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
         state.read_with(cx, |s, _| {
             assert!(s.locked && s.error.is_some(), "{form:?}");
             assert!(s.unlock_restore_offered(), "{form:?}");
-            assert_eq!(s.unlock_restore_backups().len(), 1);
-            assert_eq!(s.unlock_restore_backups()[0].path, backup);
+            // The unlock's snapshot and the save's (03 §4), both listed.
+            assert_eq!(s.unlock_restore_backups().len(), 2);
+            assert_eq!(the_backup(s), backup);
         });
         assert_eq!(handle_root(&state, cx), None, "{form:?}: listing only");
         run_flow(&state, PW, cx);
@@ -311,7 +337,7 @@ fn the_right_password_in_the_flow_is_a_plain_unlock(cx: &mut TestAppContext) {
     let file = std::fs::read(bin(&path)).unwrap();
     state.update(cx, |s, cx| {
         s.open_unlock_restore(cx);
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = the_backup(s);
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret(PW), cx);
     });
@@ -455,7 +481,7 @@ fn wrong_backup_password_changes_nothing(cx: &mut TestAppContext) {
     let card_failures = state.read_with(cx, |s, _| s.unlock_failures);
     state.update(cx, |s, cx| {
         s.open_unlock_restore(cx);
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = the_backup(s);
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret("not the backup's"), cx);
     });
@@ -572,7 +598,7 @@ fn lock_or_close_during_the_backup_check_drops_it(cx: &mut TestAppContext) {
             if s.unlock_restore.is_none() {
                 s.open_unlock_restore(cx);
             }
-            let backup = s.unlock_restore_backups()[0].path.clone();
+            let backup = the_backup(s);
             s.choose_unlock_restore_backup(&backup, cx);
             s.submit_unlock_restore_password(secret(PW), cx);
         });
@@ -800,7 +826,7 @@ fn a_look_alike_cannot_restore_without_the_backups_password(cx: &mut TestAppCont
     assert_eq!(owner_files(local.path(), &state, cx), before);
     assert_eq!(handle_root(&state, cx), None);
     state.update(cx, |s, cx| {
-        let backup = s.unlock_restore_backups()[0].path.clone();
+        let backup = the_backup(s);
         s.choose_unlock_restore_backup(&backup, cx);
         s.submit_unlock_restore_password(secret(OTHER_PW), cx);
     });
@@ -811,11 +837,26 @@ fn a_look_alike_cannot_restore_without_the_backups_password(cx: &mut TestAppCont
             "a plain unlock of its file"
         );
     });
-    assert_eq!(owner_files(local.path(), &state, cx), before);
+    // That unlock is a session in its own right (a fresh app has no entries telling it
+    // apart): its first snapshot (03 §4, its own key has none here) joins the folder.
+    // Nothing of the owner's is changed or removed.
+    let after = owner_files(local.path(), &state, cx);
+    assert!(before.iter().all(|f| after.contains(f)), "{after:?}");
+    let new: Vec<_> = after.iter().filter(|f| !before.contains(f)).collect();
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        new[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("look-alike-"),
+        "{new:?}"
+    );
 }
 
 /// A claimed FOREIGN session (the look-alike unlocked in this process: root
-/// `backups/other`) keeps that root: the owner's backups are not listed, so no link.
+/// `backups/other`) keeps that root: the owner's backups are never listed. Its own unlock
+/// took its first snapshot there (03 §4), so the link offers that one alone.
 #[gpui::test]
 fn a_foreign_session_never_gets_the_owner_root(cx: &mut TestAppContext) {
     let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -836,7 +877,14 @@ fn a_foreign_session_never_gets_the_owner_root(cx: &mut TestAppContext) {
     try_unlock(&state, "a guess", cx);
     state.read_with(cx, |s, _| {
         assert!(s.locked && s.error.is_some());
-        assert!(!s.unlock_restore_offered(), "nothing in backups/other");
+        assert!(s.unlock_restore_offered(), "its own first snapshot");
+        let listed = s.unlock_restore_backups();
+        assert_eq!(listed.len(), 1);
+        assert!(
+            listed[0].path.starts_with(&foreign_root),
+            "{:?}",
+            listed[0].path
+        );
     });
     assert_eq!(handle_root(&state, cx), Some(foreign_root));
 }
@@ -945,7 +993,7 @@ fn events_mid_flow(cx: &mut TestAppContext) {
     std::fs::write(bin(&path), newer).unwrap();
     state.update(cx, |s, cx| {
         s.unlock_restore.as_mut().unwrap().step = UnlockRestoreStep::Checking {
-            backup: s.unlock_restore_backups()[0].path.clone(),
+            backup: the_backup(s),
             password: secret(PW),
         };
         s.unlock_blocked = None;

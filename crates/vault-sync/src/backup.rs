@@ -20,11 +20,11 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vault_core::format::{FORMAT_VERSION, Header, MAGIC, MIN_FORMAT_VERSION, PREFIX_LEN};
-use vault_core::{LockedVault, Uuid};
+use vault_core::{LockedVault, UnlockedVault, Uuid};
 
 use crate::atomic::{Mode, write_atomic_stat};
 use crate::attachments::MAX_DIR_ENTRIES;
@@ -493,6 +493,11 @@ pub(crate) struct Checks {
     pub(crate) truncation_notices: usize,
     /// `local_state_tag` of the vault key the authentication verdicts were reached under.
     key_tag: Option<[u8; 32]>,
+    /// The snapshot this handle took at unlock (first snapshot, owner decision 2026-12-05):
+    /// it never counts for the hourly rule, so the first save after it still takes its own
+    /// snapshot, as without the feature (bug-hunt ledger hs15). For this handle only: after a
+    /// restart the file is an ordinary snapshot.
+    hourly_exempt: Option<PathBuf>,
 }
 
 impl Checks {
@@ -535,6 +540,15 @@ impl Checks {
         }
     }
 
+    /// `path` (just written by the first-snapshot path) is not counted by the hourly rule:
+    /// neither as this session's newest own snapshot nor from the listing.
+    pub(crate) fn exempt_from_hourly(&mut self, path: &Path) {
+        if self.own_newest.as_ref().is_some_and(|(p, _, _)| p == path) {
+            self.own_newest = None;
+        }
+        self.hourly_exempt = Some(path.to_owned());
+    }
+
     pub(crate) fn wrote(&mut self, path: &Path, taken_at: SystemTime, kind: BackupKind) {
         let Some(stamp) = FileStamp::of(path) else {
             return;
@@ -559,6 +573,10 @@ impl Checks {
 /// Full authentication of a backup's bytes under the unlocked vault key: the file's
 /// [`Freshness`] if every record authenticates, `None` otherwise.
 pub(crate) type Authenticate<'a> = &'a dyn Fn(&[u8]) -> Option<Freshness>;
+
+/// Open a backup's bytes under the unlocked vault key (full authentication): the vault, or
+/// `None` when they are another vault's or do not open (security scan 2026-12-05, finding 79).
+pub(crate) type Open<'a> = &'a dyn Fn(&[u8]) -> Option<UnlockedVault>;
 
 /// The covering test of [`Expect::find_covering`]: `None` when the bytes do not authenticate,
 /// else their [`Freshness`] and whether they already hold the state to preserve.
@@ -597,6 +615,9 @@ pub(crate) struct Expect<'a> {
     /// Full authentication of a file's bytes under the unlocked vault key; `None` while
     /// locked, when retention deletes nothing.
     pub authenticate: Option<Authenticate<'a>>,
+    /// Opening a file's bytes under the unlocked vault key, for the retention content test
+    /// ([`holds_everything`]); `None` while locked.
+    pub open: Option<Open<'a>>,
 }
 
 impl Expect<'_> {
@@ -714,11 +735,12 @@ impl Expect<'_> {
         fresh
     }
 
-    /// `(item id -> modified_at)` of every record (tombstones included) of `info`, an
-    /// [`Verdict::Authentic`] snapshot whose file is unchanged since it authenticated, so the
-    /// pairs (bound into each record's AAD) are authenticated too (L-49). `None` when it is
-    /// not, cannot be read, or the pass's byte `budget` would be exceeded.
-    fn pairs(&self, info: &BackupInfo, budget: &mut u64) -> Option<Pairs> {
+    /// `info` opened under the current vault key (finding 79): an [`Verdict::Authentic`]
+    /// snapshot whose file is unchanged since it authenticated. `None` when it is not, cannot
+    /// be read or opened, or the pass's byte `budget` would be exceeded. Counted as a freshness
+    /// read.
+    fn content(&self, info: &BackupInfo, budget: &mut u64) -> Option<UnlockedVault> {
+        let open = self.open?;
         let (Some(stamp), Some(seen)) = self.cached(&info.path) else {
             return None;
         };
@@ -731,8 +753,7 @@ impl Expect<'_> {
         if FileStamp::of(&info.path) != Some(stamp) {
             return None;
         }
-        let locked = LockedVault::parse(&bytes).ok()?;
-        Some(Arc::new(locked.item_summaries().collect()))
+        open(&bytes)
     }
 
     /// The first Unsaved entry of `list` (in its order: validated newest first) whose bytes
@@ -801,15 +822,14 @@ impl Expect<'_> {
     }
 }
 
-/// Item id -> `modified_at` of a snapshot's records (L-49).
-type Pairs = Arc<HashMap<Uuid, u64>>;
-
-/// Whether `holder` has every record of `lost` at the same or a later stamp (L-49). An id
-/// recorded twice keeps its greatest stamp (`collect` keeps the last; records are unique by
-/// id in a vault file).
-fn holds_all(holder: &HashMap<Uuid, u64>, lost: &HashMap<Uuid, u64>) -> bool {
-    lost.iter()
-        .all(|(id, at)| holder.get(id).is_some_and(|h| h >= at))
+/// Whether `holder` already holds everything `lost` holds (L-49, refined by the security
+/// scan 2026-12-05 finding 79): merging `lost` into `holder` changes nothing (no item added,
+/// updated or deleted, header not taken), the same test as the covering check for Unsaved
+/// copies. Per field, not per item: a holder whose item carries a later stamp (a title edit
+/// after a rollback) but an older password field does not hold the snapshot's password. A
+/// merge that changes anything leaves `holder` altered: the caller must not reuse it.
+fn holds_everything(holder: &mut UnlockedVault, lost: &UnlockedVault) -> bool {
+    holder.merge_from(lost).is_ok_and(|r| !r.changed())
 }
 
 /// The prefix and header of the file at `path` name a supported version and `vault_id`.
@@ -885,6 +905,7 @@ pub(crate) fn newest_snapshot(dir: &Path, expect: &Expect, now: SystemTime) -> O
             // Only past snapshots: a future-dated name (the clock was set back) must not
             // shadow the real newest. Unsaved copies are not backups of the disk.
             .filter(|b| b.kind == BackupKind::Snapshot && b.taken_at <= now)
+            .filter(|b| expect.checks().hourly_exempt.as_deref() != Some(b.path.as_path()))
             .take(NEWEST_PROBES)
             .find(|b| match expect.authenticate {
                 Some(_) => expect.admits(b) && expect.authentic(b, &mut budget).is_some(),
@@ -897,6 +918,50 @@ pub(crate) fn newest_snapshot(dir: &Path, expect: &Expect, now: SystemTime) -> O
         }
     };
     listed.max(expect.own_newest(now))
+}
+
+/// Whether `dir` holds a snapshot that authenticates under the session's key (first snapshot
+/// at unlock, owner decision 2026-12-05): `Some(true)` at the first one found, newest first;
+/// `Some(false)` only when every header-validated snapshot was checked and none
+/// authenticates (including when there are none, or the folder does not exist yet); `None`
+/// (unknown, take no snapshot) when locked, when the folder cannot be listed or the listing
+/// was cut at [`MAX_DIR_ENTRIES`], or when a validated candidate could not be checked within
+/// [`AUTH_BUDGET`] bytes or [`NEWEST_PROBES`] candidates. Headers and verdicts come from and
+/// go to the same per-session cache as retention.
+pub(crate) fn authentic_snapshot_exists(dir: &Path, expect: &Expect) -> Option<bool> {
+    expect.authenticate?;
+    let (list, truncated) = match scan(dir) {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not list backups");
+            return None;
+        }
+    };
+    if truncated {
+        return None;
+    }
+    let mut budget = AUTH_BUDGET;
+    let mut unknown = false;
+    let mut probes = 0;
+    for b in list.iter().filter(|b| b.kind == BackupKind::Snapshot) {
+        if !expect.admits(b) {
+            continue;
+        }
+        if probes == NEWEST_PROBES {
+            return None;
+        }
+        probes += 1;
+        if expect.authentic(b, &mut budget).is_some() {
+            return Some(true);
+        }
+        // Not authentic, or not checked (budget, read error): only a verdict settles it.
+        let settled = expect
+            .cached(&b.path)
+            .1
+            .is_some_and(|seen| matches!(seen.verdict, Verdict::NotAuthentic | Verdict::Unknown));
+        unknown |= !settled;
+    }
+    (!unknown).then_some(false)
 }
 
 /// The backup names in `dir`, all unvalidated, newest first, and whether the directory held
@@ -1145,7 +1210,11 @@ pub(crate) fn keep_damaged(
 /// header copied onto garbage passes the header check), and only if every such holder's
 /// authenticated content is not older than the snapshot's own ([`not_older`] over their
 /// [`Freshness`]; L-30: any authentic old copy of this vault, planted under a later name,
-/// would otherwise evict the snapshots of every bucket it lands in). The snapshot's freshness
+/// would otherwise evict the snapshots of every bucket it lands in), and only if every such
+/// holder already holds everything the snapshot holds ([`holds_everything`]: merging the
+/// snapshot, opened under the key, into the holder changes nothing; L-49, finding 79). Both
+/// are opened from bytes read within the pass's budget; an opened holder is reused for the
+/// next snapshot it displaces while no merge has changed it. The snapshot's freshness
 /// comes from its plaintext; a forged value can only make it look newer, so kept. Otherwise it
 /// is kept: when a holder fails (a forged body, or a snapshot sealed under a since-rotated
 /// key), is older, or carries a stamp later than its own name plus [`NAME_SKEW`]
@@ -1183,7 +1252,9 @@ pub(crate) fn apply_retention(
         .filter(|i| expect.authentic(i, &mut budget).is_some())
         .collect();
     snaps.sort_by_key(|a| a.order_key());
-    let mut pairs: HashMap<usize, Option<Pairs>> = HashMap::new();
+    // Holders opened this pass (finding 79), each paid once from the budget while a merge
+    // into it changes nothing; an entry is dropped as soon as one does.
+    let mut opened: HashMap<usize, Option<UnlockedVault>> = HashMap::new();
     let mut deleted = 0;
     for (i, fate) in decide(&snaps, now, multiplier).into_iter().enumerate() {
         let Fate::Delete(holders) = fate else {
@@ -1217,23 +1288,36 @@ pub(crate) fn apply_retention(
             tracing::debug!(path = %path.display(), "kept a snapshot whose bucket holder is older");
             continue;
         }
-        // L-49: three summary numbers do not show a rolled-back holder (an old file plus one
-        // edit) lacking the loser's change: every record of the loser must be in each holder
-        // at the same or a later stamp.
-        let mut pairs_of = |k: usize, budget: &mut u64| {
-            pairs
-                .entry(k)
-                .or_insert_with(|| expect.pairs(snaps[k], budget))
-                .clone()
-        };
-        let Some(lost) = pairs_of(i, &mut budget) else {
+        // L-49 / finding 79: three summary numbers, or per-item stamps, do not show a
+        // rolled-back holder (an old file plus one edit, even to the same item) lacking the
+        // loser's change: merging the loser into each holder must change nothing.
+        let Some(lost) = expect.content(snaps[i], &mut budget) else {
             continue;
         };
-        let covered = holders
-            .iter()
-            .all(|&w| pairs_of(w, &mut budget).is_some_and(|h| holds_all(&h, &lost)));
+        let mut covered = true;
+        for &w in &holders {
+            let held = opened
+                .entry(w)
+                .or_insert_with(|| expect.content(snaps[w], &mut budget));
+            let (holds, altered) = match held.as_mut() {
+                Some(h) => {
+                    let holds = holds_everything(h, &lost);
+                    (holds, !holds)
+                }
+                None => (false, false),
+            };
+            if altered {
+                // The merge changed it: opened afresh if it is needed again.
+                opened.remove(&w);
+            }
+            if !holds {
+                covered = false;
+                break;
+            }
+        }
+        drop(lost);
         if !covered {
-            tracing::debug!(path = %path.display(), "kept a snapshot holding records its bucket holder lacks");
+            tracing::debug!(path = %path.display(), "kept a snapshot holding content its bucket holder lacks");
             continue;
         }
         match fs::remove_file(path) {
