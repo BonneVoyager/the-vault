@@ -85,10 +85,12 @@ pub use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
 pub use security::{SECURITY_TAB, SecurityForm, SecurityUi};
 use security::{kdf_seen_of, on_disk_kdf};
 #[cfg(test)]
+pub(crate) use session::HISTORY_HASHES;
+#[cfg(test)]
 pub(crate) use session::field_cache_test;
 pub use session::{
     COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, NotePrep, PreparedNote, cached_note,
-    cached_totp, parse_totp,
+    cached_totp, history_rev, parse_totp,
 };
 pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
 #[cfg(test)]
@@ -273,6 +275,9 @@ pub enum Mode {
     New(crate::templates::Template, EditBuffer),
 }
 
+/// What a stored history revision is valid for: `(AppState::history_gen(), item id)`.
+type HistoryRevKey = ((u64, bool), Uuid);
+
 /// Where a toast is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastPlace {
@@ -293,6 +298,39 @@ pub struct Toast {
     /// Carries an instruction (the format upgrade's "enable Touch ID again"): while it is
     /// up, a later ordinary toast is appended to it instead of replacing it.
     pub keep: bool,
+    /// The part of `message` a lock keeps (scan 2026-12-05 finding 76): the toast's own
+    /// words and any danger text appended to it, without the ordinary text appended after
+    /// (which can name an item). `None`: all of `message`.
+    pub own: Option<SharedString>,
+}
+
+impl Toast {
+    /// Appends `other`'s text, if not already there. Danger text joins the part a lock
+    /// keeps; ordinary text is shown only until then.
+    fn append(&mut self, other: &Toast) {
+        if self.message.contains(other.message.as_ref()) {
+            return;
+        }
+        let joined = |a: &str| SharedString::from(format!("{a} {}", other.message));
+        if other.danger {
+            self.own = match (&self.own, self.danger) {
+                (Some(own), true) => Some(joined(own)),
+                (None, true) => None,
+                // Ordinary words before the danger text: only the danger text is kept.
+                (_, false) => Some(other.message.clone()),
+            };
+        } else if self.own.is_none() {
+            self.own = Some(self.message.clone());
+        }
+        self.message = joined(&self.message);
+    }
+
+    /// Drops the ordinary text appended after the toast was first shown (a lock).
+    fn drop_appended(&mut self) {
+        if let Some(own) = self.own.take() {
+            self.message = own;
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -777,6 +815,10 @@ pub struct AppState {
     /// keyed on the contents (the editor's reuse and strength rows) refreshes on it, not
     /// on the identity of `listing.issues`, which each background audit run replaces.
     content_version: u64,
+    /// See [`AppState::history_gen`] (finding 43).
+    history_gen: u64,
+    /// The shown item's history revision under `(history_gen, item id)`.
+    shown_history_rev: std::cell::Cell<Option<(HistoryRevKey, u64)>>,
     /// [`MIN_UNLOCK_HOLD`] in the app. Zero in tests unless a test opts in: gpui's
     /// `run_until_parked` does not fire timers, and most tests unlock that way.
     pub(crate) unlock_hold: Duration,
@@ -966,6 +1008,8 @@ impl AppState {
             lock_gen: 0,
             lock_requests: 0,
             content_version: 0,
+            history_gen: 0,
+            shown_history_rev: std::cell::Cell::new(None),
             local_dir: persist_recent
                 .then(persist::support_dir)
                 .flatten()
@@ -1195,7 +1239,7 @@ impl AppState {
             && let Some(current) = self.toast.as_mut()
         {
             if toast.danger && !current.message.contains(toast.message.as_ref()) {
-                current.message = format!("{} {}", current.message, toast.message).into();
+                current.append(&toast);
                 current.danger = true;
                 current.ttl = current.ttl.max(toast.ttl);
             }
@@ -1214,7 +1258,7 @@ impl AppState {
             && (self.toast_held || current.shown_at.elapsed() < current.ttl)
         {
             if !current.message.contains(toast.message.as_ref()) {
-                current.message = format!("{} {}", current.message, toast.message).into();
+                current.append(&toast);
                 let left = current.ttl.saturating_sub(current.shown_at.elapsed());
                 current.shown_at = Instant::now();
                 current.ttl = left.max(toast.ttl);
@@ -1227,7 +1271,7 @@ impl AppState {
                 && let Some(current) = self.toast.as_mut()
                 && !current.message.contains(toast.message.as_ref())
             {
-                current.message = format!("{} {}", current.message, toast.message).into();
+                current.append(&toast);
             }
             return false;
         }
@@ -1246,14 +1290,26 @@ impl AppState {
         if self.danger_toast_showing()
             && let Some(current) = self.toast.as_mut()
         {
-            if !current.message.contains(toast.message.as_ref()) {
-                current.message = format!("{} {}", current.message, toast.message).into();
-            }
+            current.append(&toast);
             return;
         }
         toast.shown_at = Instant::now();
         self.set_toast(toast);
         self.protect_toast = true;
+    }
+
+    /// A lock: a standing danger toast stays with its own words only
+    /// ([`Toast::drop_appended`]); any other toast goes.
+    fn keep_only_danger_toast(&mut self) {
+        if self.danger_toast_showing() {
+            if let Some(toast) = self.toast.as_mut() {
+                toast.drop_appended();
+            }
+        } else {
+            self.toast = None;
+            self.toast_dismiss = None;
+            self.toast_held = false;
+        }
     }
 
     /// The unlock that released a held result is over: toasts behave as usual again.
@@ -1318,6 +1374,7 @@ impl AppState {
             ttl,
             danger: false,
             keep: false,
+            own: None,
         });
         // Held (no main window): no dismiss task until a window releases it.
         if shown && !self.hold_toast_if_windowless(cx) {
@@ -1855,12 +1912,9 @@ impl AppState {
         (self.icon_images.cancel_chooser)();
         self.abandon_qr_scan();
         // Overlays of the unlocked session go first, so a "could not save" toast set
-        // below survives onto the unlock screen. A standing danger toast stays.
-        if !self.danger_toast_showing() {
-            self.toast = None;
-            self.toast_dismiss = None;
-            self.toast_held = false;
-        }
+        // below survives onto the unlock screen. A standing danger toast stays, without
+        // what was appended to it (finding 76: an item title must not show while locked).
+        self.keep_only_danger_toast();
         self.settings_open = false;
         self.close_backup_windows(cx);
         self.close_item_windows(cx);
@@ -2370,6 +2424,9 @@ impl AppState {
                     None => self.resubscribe(),
                     Some(outcome) => {
                         // The session cannot go on: show it locked, like `lock` would.
+                        // A panel of the session closes with it, as on `lock`.
+                        (self.icon_images.cancel_chooser)();
+                        self.keep_only_danger_toast();
                         self.report_lock(None, &outcome);
                         self.locked = true;
                         self.unlocked_with_password_at = None;

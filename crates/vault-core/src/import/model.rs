@@ -1001,10 +1001,12 @@ lenient_struct!(PSection {
 pub(super) struct PLogin {
     pub(super) value: SStr,
     pub(super) designation: OStr,
+    pub(super) field_type: OStr,
 }
 lenient_struct!(PLogin {
     value = "value",
     designation = "designation",
+    field_type = "fieldType",
 });
 
 #[derive(Debug, Default)]
@@ -1168,6 +1170,19 @@ mod tests {
                 tags: 0
             }
         );
+    }
+
+    #[test]
+    fn a_login_field_type_is_charged_and_a_repeat_releases_the_earlier_value() {
+        fresh();
+        let l: PLogin = serde_json::from_str(r#"{"fieldType":"PPPP"}"#).unwrap();
+        assert_eq!(l.field_type.as_str(), "PPPP");
+        assert_eq!(spent().text, 4);
+        fresh();
+        let l: PLogin =
+            serde_json::from_str(r#"{"fieldType":"TTTTTTTT","fieldType":"P"}"#).unwrap();
+        assert_eq!(l.field_type.as_str(), "P");
+        assert_eq!(spent().text, 1);
     }
 
     /// The escaping of `write_json_str` is serde_json's own, byte for byte.

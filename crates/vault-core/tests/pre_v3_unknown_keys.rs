@@ -913,6 +913,11 @@ fn with_ballast_slot(f: &mut VaultFile) {
 /// exactly as read when the header is stamped and holds none when it is not, saves as the
 /// same version, and that save reopens on every path. The `LockedVault` still shows the
 /// file as it is.
+///
+/// The enclave slot follows the path when the header was never stamped (security scan
+/// 2026-12-05 finding 25): the password unlock holds the password slot alone, and its
+/// save no longer knows the enclave slot's id; the KEK and key paths keep it. Under a
+/// stamp every path keeps it.
 #[test]
 fn pre_v3_files_with_planted_keys_open_on_every_path_hold_none_and_save_clean() {
     let fixtures = [
@@ -963,6 +968,16 @@ fn pre_v3_files_with_planted_keys_open_on_every_path_hold_none_and_save_clean() 
 
         for (path, v) in open_on_every_path(&planted, Some(slot_id), &clean) {
             let what = format!("{name} via {path}");
+            // A password verifies password slots only: from a header nothing vouches for
+            // it keeps no slot of another kind.
+            let password_slots_only = !stamped && path == "password";
+            let mut want = want.clone();
+            if password_slots_only {
+                want.slots.retain(|s| s.is_key_of(SlotKind::Password));
+                assert_eq!(want.slots.len(), 1, "{what}");
+            } else {
+                assert!(want.slots.iter().any(|s| s.id() == slot_id), "{what}");
+            }
             assert_eq!(v.header(), &want, "{what}: the header held");
             assert_vaults_eq(&v, &clean);
 
@@ -976,7 +991,17 @@ fn pre_v3_files_with_planted_keys_open_on_every_path_hold_none_and_save_clean() 
             assert_eq!(out.header.vault_id, file.header.vault_id);
             assert_eq!(out.header.created_at, file.header.created_at);
             assert_eq!(out.header.kdf, file.header.kdf);
-            for (again, reopened) in open_on_every_path(&saved, Some(slot_id), &v) {
+            let enclave = (!password_slots_only).then_some(slot_id);
+            if password_slots_only {
+                let by_kek = LockedVault::parse(&saved)
+                    .unwrap()
+                    .unlock_with_kek(slot_id, &kek());
+                assert!(
+                    matches!(by_kek, Err(VaultError::Malformed(m)) if m.contains("no such slot")),
+                    "{what}: the save does not hold the enclave slot"
+                );
+            }
+            for (again, reopened) in open_on_every_path(&saved, enclave, &v) {
                 assert_vaults_eq(&reopened, &clean);
                 assert_eq!(reopened.header(), &out.header, "{what}, then {again}");
             }
@@ -989,7 +1014,9 @@ fn pre_v3_files_with_planted_keys_open_on_every_path_hold_none_and_save_clean() 
 /// plaintext view is unchanged (the slot is listed, and unlocking through it is
 /// `NoUsableSlot` as before); the open vault lists only the slots it can use, saves a
 /// small header, and slot management, key rotation, the upgrade and the header merge all
-/// work on what is left.
+/// work on what is left. What is left after a PASSWORD unlock is the password slot alone:
+/// the enclave slot of such a header goes too (security scan 2026-12-05 finding 25); the
+/// KEK and key paths keep it.
 #[test]
 fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
     let ballast_id = ballast_slot().id();
@@ -1021,12 +1048,18 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
         for (path, mut v) in open_on_every_path(&planted, Some(enclave), &clean) {
             let what = format!("{name} via {path}");
             let kinds: Vec<SlotKind> = v.slots().map(|(_, kind)| kind).collect();
-            assert_eq!(kinds, [SlotKind::Password, SlotKind::Enclave], "{what}");
+            let by_password = path == "password";
+            if by_password {
+                assert_eq!(kinds, [SlotKind::Password], "{what}");
+            } else {
+                assert_eq!(kinds, [SlotKind::Password, SlotKind::Enclave], "{what}");
+            }
             let saved = v.serialize();
             assert!(header_len(&saved) < 1024, "{what}: {}", header_len(&saved));
             assert!(opaque_slots(&VaultFile::parse(&saved).unwrap()).is_empty());
+            let enclave_kept = (!by_password).then_some(enclave);
             assert_eq!(
-                open_on_every_path(&saved, Some(enclave), &v).len(),
+                open_on_every_path(&saved, enclave_kept, &v).len(),
                 kinds.len() + { usize::from(cfg!(feature = "sync")) }
             );
             // The slot is not there to remove, and the saved file does not know its id.
@@ -1041,7 +1074,13 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
                 relocked.unlock_with_kek(ballast_id, &kek()).unwrap_err()
             ));
             // Slot management, rotation and the upgrade on what is left.
-            v.remove_slot(enclave, T_EDIT).unwrap();
+            if by_password {
+                assert!(gone(v.remove_slot(enclave, T_EDIT).unwrap_err()), "{what}");
+                let relocked = LockedVault::parse(&saved).unwrap();
+                assert!(gone(relocked.unlock_with_kek(enclave, &kek()).unwrap_err()));
+            } else {
+                v.remove_slot(enclave, T_EDIT).unwrap();
+            }
             v.change_password(&pw(), &pw(), KdfParams::for_tests(), T_EDIT + 1)
                 .unwrap();
             assert_vaults_eq(&unlock(&v.serialize()).unwrap(), &clean);
@@ -1060,7 +1099,8 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
 
         // Header merge. The planted file's header is unstamped, so it is never adopted;
         // after that device's first save it is (stamp 1, L-02), and the slot set that
-        // arrives is the one without the opaque slot.
+        // arrives is the one a password unlock kept: the password slot, without the
+        // opaque slot and without the enclave slot.
         let mut ours = unlock(fixture).unwrap();
         ours.set_device_id(device());
         let mut peer = unlock(&planted).unwrap();
@@ -1073,6 +1113,7 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
         );
         assert_eq!(ours.header(), peer_saved.header(), "{name}");
         assert!(ours.header().slots.iter().all(|s| s.as_key().is_some()));
+        assert_eq!(ours.header().slots.len(), 1, "{name}");
         assert!(unlock(&ours.serialize()).is_ok(), "{name}");
     }
 }

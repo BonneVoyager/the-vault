@@ -91,6 +91,9 @@ pub(crate) struct ReadDetail<'a> {
     pub peek: bool,
     /// Where the item comes from (the open vault, or a backup in the backup viewer).
     pub source: ItemSource<'a>,
+    /// [`history_rev`](crate::state::history_rev) of the item drawn, as stored beside it
+    /// by the window (never hashed per frame, finding 43).
+    pub history_rev: u64,
     /// Header buttons in place of Favorite / Delete / Edit, for standalone windows only
     /// (the main detail column draws its own; both would duplicate the header buttons).
     /// `None` shows none.
@@ -646,6 +649,7 @@ impl MainScreen {
                 standalone: false,
                 rows_width,
                 source: ItemSource::Live,
+                history_rev: s.shown_history_rev().unwrap_or(0),
                 header_buttons: None,
                 // Also checked against the window's live modifiers and the focus, so a
                 // key-up that went to another dispatch path cannot leave values revealed.
@@ -1195,6 +1199,7 @@ impl ReadDetail<'_> {
                 entries,
                 fields: &item.fields,
                 row,
+                rev: self.history_rev,
             },
             None,
             self.state,
@@ -1306,6 +1311,8 @@ pub(super) struct History<'a> {
     pub entries: &'a [&'a HistoryEntry],
     pub fields: &'a [Field],
     pub row: usize,
+    /// [`history_rev`] of the history the copy and reveal actions look entries up in.
+    pub rev: u64,
 }
 
 /// The disclosure's view state: open, the entries revealed by their own toggle, and
@@ -1321,6 +1328,7 @@ fn history_view(
         entries: history,
         fields,
         row,
+        rev,
     }: History<'_>,
     removed: Option<usize>,
     state: &Entity<AppState>,
@@ -1403,7 +1411,7 @@ fn history_view(
         .iter()
         .take(HISTORY_SHOWN)
         .enumerate()
-        .filter_map(|(j, h)| Some((j, h, HistoryKey::of(history, j)?)))
+        .filter_map(|(j, h)| Some((j, h, HistoryKey::of(history, j, rev)?)))
         .map(|(j, h, key)| {
             let stamp = h.replaced_at;
             let shown_plain = peek || revealed.contains(&key);

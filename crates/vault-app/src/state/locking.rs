@@ -78,6 +78,10 @@ impl AppState {
         let owner = self.vault_id.zip(self.write_owner());
         let pending = self.touch.seal_pending.take();
         let boot = self.boot_secs();
+        // The stored entry, whose MAC decides whether its slot id is carried (finding 78).
+        let entry = self
+            .vault_id
+            .and_then(|id| self.settings.touch_id.get(&id).cloned());
         let events = vault.subscribe();
         self.lock_saving_slow = false;
         let work = move || {
@@ -89,7 +93,11 @@ impl AppState {
             // is not the one this Mac's proof was for.
             let seal = pending
                 .filter(|_| saved.is_ok() && !password_changed)
-                .and_then(|at| vault.vault().map(|v| Seal::of(v, at, boot)));
+                .and_then(|at| {
+                    vault
+                        .vault()
+                        .map(|v| Seal::proof(v, at, boot, entry.as_ref()))
+                });
             let lock = lock_vault(&mut vault);
             Locked {
                 vault,

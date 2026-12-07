@@ -454,15 +454,17 @@ fn danger_toast_outlives_later_toasts_until_its_ttl(cx: &mut TestAppContext) {
         s.show_toast("Copied", cx);
         s.handle_sync_event(SyncEvent::ForeignVault, cx);
         s.handle_sync_event(SyncEvent::Error("boom".into()), cx);
-        // A second lock (auto-lock while locked) keeps it too.
+        assert!(
+            s.toast.as_ref().unwrap().message.contains("Copied"),
+            "shown: later text is appended"
+        );
+        // A second lock (auto-lock while locked) keeps it too, without the appended text
+        // (finding 76).
         s.lock(cx);
         let toast = s.toast.as_ref().expect("still up");
         assert!(toast.danger);
         assert!(toast.message.starts_with(LOCK_LOST), "{}", toast.message);
-        assert!(
-            toast.message.contains("Copied"),
-            "shown: later text is appended"
-        );
+        assert!(!toast.message.contains("Copied"), "{}", toast.message);
         assert_eq!(toast.ttl, Duration::from_secs(10));
         s.release_held_toast(cx);
         // Its 10 s run out: the tick removes it and ordinary toasts show again.
@@ -472,6 +474,35 @@ fn danger_toast_outlives_later_toasts_until_its_ttl(cx: &mut TestAppContext) {
         s.show_toast("Copied", cx);
         assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), "Copied");
     });
+}
+
+/// Finding 76: what a lock keeps of a toast with appended text. Danger text stays (also
+/// when it follows a held result), ordinary text goes.
+#[test]
+fn lock_keeps_only_the_danger_words_of_a_toast() {
+    let ordinary = |m: &str| Toast::window(m.to_owned());
+    // Danger, then ordinary, then danger: both danger sentences stay.
+    let mut t = Toast::danger("Lost.");
+    t.append(&ordinary("Copied \u{2018}Zebra\u{2019}."));
+    t.append(&Toast::danger("Also lost."));
+    assert_eq!(
+        t.message.as_ref(),
+        "Lost. Copied \u{2018}Zebra\u{2019}. Also lost."
+    );
+    t.drop_appended();
+    assert_eq!(t.message.as_ref(), "Lost. Also lost.");
+    // An ordinary toast (a held result naming an item) that a danger toast joined: only
+    // the danger text stays.
+    let mut t = ordinary("Can't replace the vault key: in Zebra.");
+    t.append(&Toast::danger("Lost."));
+    t.danger = true;
+    t.drop_appended();
+    assert_eq!(t.message.as_ref(), "Lost.");
+    // Nothing appended: unchanged; text already there is not appended twice.
+    let mut t = Toast::danger("Lost.");
+    t.append(&Toast::danger("Lost."));
+    t.drop_appended();
+    assert_eq!(t.message.as_ref(), "Lost.");
 }
 
 #[gpui::test]
@@ -2359,4 +2390,67 @@ fn a_snapshot_failing_on_a_linked_folder_is_silent(cx: &mut TestAppContext) {
             }
         });
     }
+}
+
+/// Review of finding 43: a task that took the vault swapped two same-stamp, same-length
+/// history entries (the old Vec freed, a new one allocated) and returned WITHOUT a
+/// `vault_changed`: after the thaw the stored revision is the new history's, so the reveal
+/// made before goes and an old key reveals and copies nothing.
+#[gpui::test]
+fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestAppContext) {
+    use vault_core::{ExposeSecret as _, HistoryEntry};
+    let dir = tempfile::tempdir().unwrap();
+    let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+    let entry = |v: &str| HistoryEntry {
+        value: SecretString::new(v.into()),
+        replaced_at: 2000,
+        field_id: None,
+    };
+    state.update(cx, |s, cx| {
+        let mut vault = create(dir.path());
+        let device = vault.device_id();
+        let id = vault
+            .edit(|v| {
+                let mut item = Item::new("GitHub", device, 1);
+                item.history = vec![entry("aa"), entry("bb")];
+                v.insert(item, 1)
+            })
+            .unwrap();
+        s.install_unlocked_for_tests(vault);
+        s.select(id, cx);
+        s.toggle_history(cx);
+        let rev = s.shown_history_rev().unwrap();
+        let item = s.shown_item().unwrap();
+        let all: Vec<&HistoryEntry> = item.history.iter().collect();
+        let key = HistoryKey::of(&all, 1, rev).unwrap();
+        s.toggle_reveal_history(key, cx);
+        assert_eq!(s.revealed_history.len(), 1);
+
+        // The task: takes the vault, rewrites the item's history, returns, thaws.
+        let task = (s.epoch, s.lock_gen);
+        let mut vault = s.take_vault().unwrap();
+        vault
+            .edit(|v| {
+                let mut item = v.get(id).unwrap().clone();
+                item.history = vec![entry("bb"), entry("aa")];
+                item.modified_at += 1;
+                v.insert(item, 2)
+            })
+            .unwrap();
+        s.vault = Some(vault);
+        s.thaw(task);
+        s.refresh();
+
+        let history = s.shown_item().unwrap().history.clone();
+        assert_eq!(history[1].value.expose_secret(), "aa", "swapped");
+        assert_eq!(
+            s.shown_history_rev(),
+            Some(history_rev(&history)),
+            "the stored revision is the live history's"
+        );
+        assert!(s.revealed_history.is_empty(), "the old reveal went");
+        s.toggle_reveal_history(key, cx);
+        assert!(s.revealed_history.is_empty(), "an old key reveals nothing");
+        assert!(key.find(&history).is_none(), "an old key copies nothing");
+    });
 }

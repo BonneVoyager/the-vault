@@ -36,7 +36,11 @@
 //!    that opened no password slot (an `enclave` slot, the vault key) can verify none and
 //!    keeps them all. See `UnlockedVault::drop_unverified_password_slots` (security review
 //!    2026-12-04 L-52), which every rewrite of the password slots of a header below
-//!    version 3 applies too, stamped or not.
+//!    version 3 applies too, stamped or not. The same unlock (one that opened a password
+//!    slot, never-stamped header below version 3) also drops every slot of another known
+//!    kind (`enclave`, `recovery`): no credential it holds can verify one. An unlock that
+//!    opened no password slot keeps those as well. See
+//!    `UnlockedVault::drop_unverifiable_key_slots` (security scan 2026-12-05 finding 25).
 //!
 //! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-6.
 //! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-6; because no
@@ -306,6 +310,16 @@ impl LockedVault {
     /// could have added it. A second password that genuinely opened such a file stops
     /// opening it at the next save. A stamped header, and every header from version 3 on,
     /// keeps all of its password slots here.
+    ///
+    /// **Slots of the other known kinds in a never-stamped file below version 3** (security
+    /// scan 2026-12-05 finding 25, owner decision 2026-12-07): the vault returned here
+    /// holds no `enclave` or `recovery` slot of such a header either. A password verifies
+    /// only password slots, nothing in the file vouches for the others, and a save would
+    /// stamp the header and bind them from then on (255 planted ones made a 36 KiB header
+    /// that no slot could be added to). The cost: a Touch ID enrolment that a build from
+    /// before the header stamp wrote into such a file stops working at the next save and
+    /// is made again. A stamped header keeps its `enclave` and `recovery` slots, as does
+    /// every header from version 3 on.
     pub fn unlock(&self, password: &SecretString) -> Result<UnlockedVault, VaultError> {
         let (kek, vault_key) = verify_password_slots(&self.file.header, password)?;
         self.unlock_with_vault_key(vault_key, false, Some(&kek))
@@ -336,6 +350,12 @@ impl LockedVault {
     /// refuses to save such a session at all before one password verification, 03 §3).
     /// When `slot_id` names a `password` slot, `kek` is a password KEK and the rule of
     /// [`LockedVault::unlock`] applies with it.
+    ///
+    /// The `enclave` and `recovery` slots of such a header follow the same split (security
+    /// scan 2026-12-05 finding 25). Through an `enclave` or `recovery` slot they are all
+    /// kept: dropping them would remove the very slot this unlock came in through, and the
+    /// others cannot be told from it. Through a `password` slot they are all dropped, as
+    /// [`LockedVault::unlock`] drops them.
     pub fn unlock_with_kek(
         &self,
         slot_id: Uuid,
@@ -401,7 +421,8 @@ impl LockedVault {
         key: &VaultKeyHandle,
         device_id: Uuid,
     ) -> Result<UnlockedVault, VaultError> {
-        // No slot is opened on this path, so no password slot is verified: all are kept.
+        // No slot is opened on this path, so no password slot is verified: all are kept,
+        // and with them the slots of every other known kind.
         let mut vault = self.unlock_with_vault_key(key.0.clone(), true, None)?;
         vault.device_id = device_id;
         Ok(vault)
@@ -416,7 +437,8 @@ impl LockedVault {
     /// `password_kek` is the KEK that opened a `password` slot for this unlock, `None` when
     /// the key came from a slot of another kind or from the caller. Step 6 uses it to tell
     /// which `password` slots of a never-stamped header below version 3 this unlock
-    /// verified ([`UnlockedVault::drop_unverified_password_slots`]).
+    /// verified ([`UnlockedVault::drop_unverified_password_slots`]), and that it verified
+    /// no slot of another kind ([`UnlockedVault::drop_unverifiable_key_slots`]).
     fn unlock_with_vault_key(
         &self,
         vault_key: crypto::Key32,
@@ -566,14 +588,17 @@ impl LockedVault {
         if version < format::PLAINTEXT_BINDING_VERSION {
             vault.drop_unbound_plaintext_keys();
             // The same goes for the `password` slots of a never-stamped header that the
-            // credential of this unlock did not open (L-52). Without a password KEK
-            // nothing can be said about any of them and they all stay.
+            // credential of this unlock did not open (L-52), and for the slots of every
+            // other known kind in that header, which a password KEK cannot open at all
+            // (finding 25). Without a password KEK nothing can be said about any slot,
+            // one of them may be the slot this unlock came in through, and they all stay.
             if let Some(kek) = password_kek
                 && vault.header.slots_modified_at.is_none()
             {
                 let verified =
                     password_slots_verified_by(&vault.header, kek, &vault.keys.local_state_tag);
                 vault.drop_unverified_password_slots(&verified);
+                vault.drop_unverifiable_key_slots(&verified);
             }
         }
         Ok(vault)
@@ -1886,6 +1911,57 @@ impl UnlockedVault {
             .retain(|s| !s.is_key_of(SlotKind::Password) || verified.contains(&s.id()));
     }
 
+    /// Remove every slot of a known kind other than `password` (`enclave`, `recovery`, and
+    /// any kind a later build of this crate learns); `password` slots and opaque slots are
+    /// left alone and the kept slots keep their order. `verified` is the set
+    /// [`password_slots_verified_by`] returned for the password KEK of the unlock.
+    ///
+    /// One caller: an unlock that opened a `password` slot, for a never-stamped header
+    /// below version 3 (unlock step 6), right after
+    /// [`UnlockedVault::drop_unverified_password_slots`] and under the same condition
+    /// (security scan 2026-12-05 finding 25, owner decision 2026-12-07). The manifest of
+    /// such a file carries no `header_digest`, so anyone able to write the file can add
+    /// `enclave` and `recovery` slots to it, up to the slot cap, and a password KEK can
+    /// verify none of them: their KEKs are held elsewhere (01 §2). Kept, they were stamped
+    /// and bound by the first save ([`UnlockedVault::header_for_write`]): 255 of them gave
+    /// a 36 KiB header on which [`UnlockedVault::try_add_enclave_slot`] failed at the cap.
+    /// So such an unlock keeps the slots its password verified and nothing else. A genuine
+    /// Touch ID enrolment written into such a file by a build from before the header stamp
+    /// looks the same as a planted slot and is the accepted loser of this rule; its owner
+    /// enrolls again, as after `upgrade_format` or `rotate_vault_key`.
+    ///
+    /// Not applied, deliberately:
+    ///
+    /// - by an unlock through a slot of another kind or with the vault key: one of these
+    ///   slots may be the one the session came in through, and the session could not tell
+    ///   which;
+    /// - under a stamped header below version 3: the slot set is inside the v1.1 digest,
+    ///   and two devices must not hold different sets under one stamp depending on how
+    ///   each was opened (`upgrade_format` and the rotations drop these slots anyway);
+    /// - from version 3 on: the manifest binds the whole header;
+    /// - by `change_password`: it leaves the other kinds alone in every version (02
+    ///   guarantee 8). After a password unlock of a never-stamped file none is left for
+    ///   it to keep. **Residual:** a session opened through an `enclave` or `recovery`
+    ///   slot, or with the vault key, still holds every slot of those kinds that the
+    ///   never-stamped file carried, planted ones included, and a `change_password` in
+    ///   such a session stamps the header with them in it: they are then bound under a
+    ///   real stamp, kept by every later unlock, and leave only at `upgrade_format` or a
+    ///   rotation (01 §2 "Residuals", security review of this fix, 2026-12-07). The same
+    ///   holds for a plain save of such a session ([`UnlockedVault::header_for_write`]).
+    ///
+    /// An empty `verified` set changes nothing, as in
+    /// [`UnlockedVault::drop_unverified_password_slots`]: slots go only from a header in
+    /// which this unlock verified a password slot, so a save of what is left always opens
+    /// with that password. No caller passes one.
+    fn drop_unverifiable_key_slots(&mut self, verified: &BTreeSet<Uuid>) {
+        if verified.is_empty() {
+            return;
+        }
+        self.header
+            .slots
+            .retain(|s| !matches!(s, Slot::Key(k) if k.kind != SlotKind::Password));
+    }
+
     /// Plaintext `(id, kind)` of every key slot, in header order, opaque slots included (as
     /// [`SlotKind::Other`]).
     pub fn slots(&self) -> impl Iterator<Item = (Uuid, SlotKind)> + '_ {
@@ -2036,7 +2112,8 @@ impl UnlockedVault {
     ///
     /// **Also if the header already holds [`format::MAX_SLOTS`] slots.** That one is not a
     /// caller bug: a file can arrive with its slot list full (anyone able to write a
-    /// never-stamped file below version 3 can fill it), and this signature cannot say so.
+    /// never-stamped file below version 3 can fill it, and a session opened through a key
+    /// slot or with the vault key keeps what it finds), and this signature cannot say so.
     /// A slot past the cap would save a file this build refuses to parse, and returning
     /// an id for a slot that was not added would be a lie, so the call panics, changing
     /// nothing. Callers that must not panic use [`UnlockedVault::try_add_enclave_slot`].
@@ -3128,5 +3205,47 @@ mod tests {
         let t = v.get(top).unwrap();
         assert_eq!((t.deleted_at, t.modified_at), (Some(u64::MAX), u64::MAX));
         assert!(t.is_trashed(), "documented residual on Item::is_trashed");
+    }
+
+    /// `drop_unverifiable_key_slots` on a header built by hand (security scan 2026-12-05
+    /// finding 25). What no unlock can show: with an empty verified set nothing is removed
+    /// (no unlock passes one), and the call owns the known non-password kinds only, so
+    /// `password` slots (verified or not: `drop_unverified_password_slots` owns those) and
+    /// opaque slots (`drop_unbound_plaintext_keys` owns those) stay, in their order.
+    #[test]
+    fn dropping_unverifiable_key_slots_takes_the_known_non_password_kinds_only() {
+        let pw = SecretString::new("correct horse battery staple".into());
+        let bytes = include_bytes!("../tests/fixtures/v1-empty.vault");
+        let mut v = LockedVault::parse(bytes).unwrap().unlock(&pw).unwrap();
+        let genuine = v.header.slots[0].id();
+        let key_slot = |id: u128, kind: SlotKind| {
+            Slot::Key(KeySlot {
+                id: Uuid::from_u128(id),
+                kind,
+                nonce: [0x5A; 24],
+                wrapped_key: [0xA5; 48],
+                created_at: 0,
+                extras: Vec::new(),
+            })
+        };
+        let opaque = format::OpaqueSlot::new(Uuid::from_u128(4), "future-kind", vec![]).unwrap();
+        v.header.slots.insert(0, key_slot(1, SlotKind::Enclave));
+        v.header.slots.push(key_slot(2, SlotKind::Recovery));
+        v.header.slots.push(key_slot(3, SlotKind::Password));
+        v.header.slots.push(Slot::Opaque(opaque));
+        v.header.slots.push(key_slot(5, SlotKind::Enclave));
+        let ids = |v: &UnlockedVault| v.slots().map(|(id, _)| id).collect::<Vec<_>>();
+        let all = ids(&v);
+        assert_eq!(all.len(), 6);
+
+        v.drop_unverifiable_key_slots(&BTreeSet::new());
+        assert_eq!(ids(&v), all, "an empty verified set changes nothing");
+
+        v.drop_unverifiable_key_slots(&BTreeSet::from([genuine]));
+        let kept = [genuine, Uuid::from_u128(3), Uuid::from_u128(4)];
+        assert_eq!(ids(&v), kept, "password and opaque slots, in header order");
+        // The save of what is left parses and opens with the password.
+        let saved = v.serialize();
+        assert!(LockedVault::parse(&saved).unwrap().unlock(&pw).is_ok());
     }
 }

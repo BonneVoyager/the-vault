@@ -552,6 +552,9 @@ impl AppState {
         result: Result<(), SyncError>,
         cx: &mut Context<Self>,
     ) {
+        // The save's pre-write merge may have changed histories in memory, failed or not;
+        // its `Merged` event waits for the next poll (finding 43).
+        self.bump_history_gen();
         let busy = matches!(result, Err(SyncError::SaveLockTimeout(_)));
         let changed = matches!(result, Err(SyncError::PrimaryChangedDuringSave(_)));
         let too_large = matches!(result, Err(SyncError::VaultTooLarge { .. }));
@@ -607,6 +610,10 @@ impl AppState {
             return;
         }
         let drained = self.vault.as_mut().map_or(0, SyncedVault::poll);
+        // A reload may have merged; its event is handled below, this covers it at once.
+        if drained > 0 {
+            self.bump_history_gen();
+        }
         let events: Vec<SyncEvent> = self
             .sync_events
             .as_ref()
@@ -1022,7 +1029,10 @@ impl AppState {
         let Some(vault) = self.vault.as_mut() else {
             return;
         };
-        match vault.backup_now() {
+        let result = vault.backup_now();
+        // A file that is not this session's state is merged and saved first (finding 43).
+        self.bump_history_gen();
+        match result {
             Ok(path) => {
                 let name = disk_name(&path);
                 self.show_toast(format!("Backed up to {name}"), cx);
@@ -1637,6 +1647,7 @@ impl Toast {
             ttl: TOAST_TTL,
             danger: false,
             keep: false,
+            own: None,
         }
     }
 

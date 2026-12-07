@@ -1826,3 +1826,82 @@ fn attach_add_refuses_fifo_promptly_and_symlink() {
     ));
     assert!(ok(&vault(&f, PW, &["attach", "list", "Docs"])).contains(id.trim()));
 }
+
+#[test]
+fn edit_set_env_creates_password_fields_and_fills_adds() {
+    use vault_core::{ExposeSecret, FieldKind};
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("se.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", "It", "--username", "u0"],
+    ));
+    let edit_raw = |args: &[&str]| {
+        bin()
+            .env("VAULT_BACKUPS_DIR", backups_root(&f))
+            .args([
+                "--vault",
+                f.to_str().unwrap(),
+                "--password-env",
+                "VAULT_TEST_PW",
+            ])
+            .args(["edit", "It"])
+            .args(args)
+            .env("VAULT_TEST_PW", PW)
+            .env("SE_SECRET", "env-value")
+            .env("VAULT_DEV_KDF", "1")
+            .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111")
+            .output()
+            .unwrap()
+    };
+    let edit = |args: &[&str]| {
+        ok(&edit_raw(args));
+    };
+    let fields = |name: &str| -> Vec<(FieldKind, String)> {
+        core_item(&f, "It")
+            .fields
+            .iter()
+            .filter(|x| x.name == name)
+            .map(|x| (x.kind, x.value.expose_secret().to_owned()))
+            .collect()
+    };
+    // Missing name via --set-env: one masked password field.
+    edit(&["--set-env", "token=SE_SECRET"]);
+    assert_eq!(
+        fields("token"),
+        [(FieldKind::Password, "env-value".to_owned())]
+    );
+    // Declared by a same-command --add: that one field, of the declared kind.
+    edit(&["--add", "password:pw", "--set-env", "pw=SE_SECRET"]);
+    assert_eq!(
+        fields("pw"),
+        [(FieldKind::Password, "env-value".to_owned())]
+    );
+    edit(&["--add", "text:u", "--set", "u=x"]);
+    assert_eq!(fields("u"), [(FieldKind::Text, "x".to_owned())]);
+    // Existing field keeps its kind; plain --set on a missing name is still text.
+    let before = fields("token")[0].0;
+    edit(&["--set-env", "token=SE_SECRET", "--set", "plain=p"]);
+    assert_eq!(fields("token")[0].0, before);
+    assert_eq!(fields("plain"), [(FieldKind::Text, "p".to_owned())]);
+    // The same field through --set and --set-env, in either order: refused, nothing created.
+    for args in [
+        ["--set-env", "dupe=SE_SECRET", "--set", "dupe=plainA"],
+        ["--set", "dupe=plainA", "--set-env", "dupe=SE_SECRET"],
+    ] {
+        let o = edit_raw(&args);
+        assert!(!o.status.success());
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(
+            err.contains("conflicting --set and --set-env for field \"dupe\"; give the value once"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("env-value") && !err.contains("plainA"),
+            "{err}"
+        );
+        assert!(fields("dupe").is_empty());
+    }
+}

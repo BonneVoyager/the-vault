@@ -173,19 +173,23 @@ impl AppState {
         }
         let name = format!("{}.csv", self.vault_name());
         let session = self.panel_session();
-        let task = ui::pick_new_path(&export_start_dir(), &name, cx);
-        cx.spawn(async move |this, cx| {
-            if let Some(path) = task.await {
-                let provider = export_provider(&path);
-                this.update(cx, |s, cx| {
-                    if s.panel_session() == session {
-                        s.export_picked(path, provider, cx);
-                    }
-                })
-                .ok();
-            }
-        })
-        .detach();
+        // The native save panel, which a lock closes (finding 54); its answer only
+        // schedules this update.
+        let chooser = self.icon_images.save_chooser.clone();
+        super::icon_images::open_save_panel(
+            &chooser,
+            &name,
+            &export_start_dir(),
+            cx,
+            move |s, path, cx| {
+                if let Some(path) = path
+                    && s.panel_session() == session
+                {
+                    let provider = export_provider(&path);
+                    s.export_picked(path, provider, cx);
+                }
+            },
+        );
     }
 
     /// The save panel answered `path`, in `provider`'s folder or a local one (`None`). A
@@ -925,11 +929,20 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
         let csv = dir.path().join("out.csv");
+        let panel = fake_save_panel(&state, cx);
+        // The panel's answer arrives late (a cancel that raced a click on Save).
+        state.update(cx, |s, _| {
+            s.icon_images.cancel_chooser = std::rc::Rc::new(|| {})
+        });
+        let answer = |path: &PathBuf, cx: &mut TestAppContext| {
+            let (_, _, done) = panel.borrow_mut().take().expect("panel up");
+            done(Some(path.clone()));
+            cx.run_until_parked();
+        };
 
         state.update(cx, |s, cx| s.choose_export_path(cx));
         relock(&state, cx);
-        cx.simulate_new_path_selection(|_| Some(csv.clone()));
-        cx.run_until_parked();
+        answer(&csv, cx);
         assert!(
             !csv.exists(),
             "lock while the panel was open voids the export"
@@ -937,15 +950,53 @@ pub(crate) mod tests {
 
         state.update(cx, |s, cx| s.choose_export_path(cx));
         switch_vault(&state, &dir.path().join("b.vault"), cx);
-        cx.simulate_new_path_selection(|_| Some(csv.clone()));
-        cx.run_until_parked();
+        answer(&csv, cx);
         assert!(!csv.exists(), "a vault switch voids the export");
 
         // Control: an undisturbed panel exports.
         state.update(cx, |s, cx| s.choose_export_path(cx));
-        cx.simulate_new_path_selection(|_| Some(csv.clone()));
-        cx.run_until_parked();
+        answer(&csv, cx);
         assert!(csv.exists());
+    }
+
+    /// The panel "up" in [`fake_save_panel`]: suggested name, start folder, callback.
+    type FakeSave = std::rc::Rc<
+        std::cell::RefCell<Option<(String, Option<PathBuf>, Box<dyn FnOnce(Option<PathBuf>)>)>>,
+    >;
+
+    /// A fake save panel that stays up until the test answers; lock's cancel answers `None`.
+    fn fake_save_panel(state: &Entity<AppState>, cx: &mut TestAppContext) -> FakeSave {
+        let held: FakeSave = std::rc::Rc::default();
+        let (h, h2) = (held.clone(), held.clone());
+        state.update(cx, |s, _| {
+            s.icon_images.save_chooser =
+                std::rc::Rc::new(move |name: &str, dir: Option<&Path>, _: &str, done| {
+                    if h.borrow().is_some() {
+                        return false;
+                    }
+                    *h.borrow_mut() = Some((name.to_owned(), dir.map(Path::to_owned), done));
+                    true
+                });
+            s.icon_images.cancel_chooser = std::rc::Rc::new(move || {
+                let up = h2.borrow_mut().take();
+                if let Some((_, _, done)) = up {
+                    done(None);
+                }
+            });
+        });
+        held
+    }
+
+    /// Finding 54: lock closes the export's save panel too.
+    #[gpui::test]
+    fn lock_closes_the_export_panel(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["x"], cx);
+        let panel = fake_save_panel(&state, cx);
+        state.update(cx, |s, cx| s.choose_export_path(cx));
+        assert!(panel.borrow().is_some());
+        state.update(cx, |s, cx| s.lock(cx));
+        assert!(panel.borrow().is_none(), "cancelled by the lock");
     }
 
     /// I-20: an export remembers its folder (only the folder) before writing, and the next
@@ -1001,14 +1052,11 @@ pub(crate) mod tests {
         assert_ne!(Some(export_start_dir()), dirs::document_dir());
         let dir = tempfile::tempdir().unwrap();
         let state = unlocked_state(&dir.path().join("a.vault"), &["x"], cx);
+        let panel = fake_save_panel(&state, cx);
         state.update(cx, |s, cx| s.choose_export_path(cx));
-        let mut seen = None;
-        cx.simulate_new_path_selection(|start| {
-            seen = Some(start.to_owned());
-            None
-        });
-        cx.run_until_parked();
+        let (name, seen, _) = panel.borrow_mut().take().expect("panel up");
         assert_eq!(seen, Some(downloads));
+        assert_eq!(name, "a.csv", "named after the vault");
     }
 
     /// L-12: the create flow's provider classification names cloud folders; the hint

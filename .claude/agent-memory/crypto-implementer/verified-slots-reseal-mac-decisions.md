@@ -49,10 +49,10 @@ planted under the planter's own password (they can derive that KEK, salt is plai
 `upgrade_format(planter's password)` used to pass and wrap the REAL key under it.
 `LockedVault::unlock` still takes the first slot that unwraps (unchanged).
 
-**Unchanged, pinned:** enclave/recovery slots planted in a never-stamped pre-3 file survive
-unlock and saves (no credential can verify them; a genuine enrolment looks the same) and go
-at upgrade/rotation; opaque slots go at unlock. So the ballast window for known non-password
-kinds remains until the upgrade (100 such slots = 14 KiB header).
+**SUPERSEDED 2026-12-07 by [[unverifiable-key-slots-decisions]]:** enclave/recovery slots
+planted in a never-stamped pre-3 file used to survive a password unlock and its saves; a
+password unlock now drops them with the unverified password slots and the opaque ones. They
+still survive an unlock through a key slot or the vault key, and a stamped header.
 
 **Header sizes measured:** from a planted pre-3 file, after upgrade or `change_password`:
 338 bytes (one password slot + stamp); after a rotation 349 (`key_epoch` 1). Core's only

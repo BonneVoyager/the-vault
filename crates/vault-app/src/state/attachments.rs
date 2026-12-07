@@ -667,12 +667,20 @@ impl AppState {
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let (lock_gen, epoch) = (self.lock_gen, self.epoch);
-        let pick = crate::ui::pick_new_path(&dir, &name, cx);
-        cx.spawn(async move |this, cx| {
-            let Some(path) = pick.await else {
-                return;
-            };
-            this.update(cx, |this, cx| {
+        // The native save panel (finding 54): a lock closes it, and its answer only
+        // schedules this update. Not shown (another panel of ours is up, off macOS):
+        // nothing happens, as for the icon picker and the QR scan.
+        let chooser = self.icon_images.save_chooser.clone();
+        let suggested = name.clone();
+        super::icon_images::open_save_panel(
+            &chooser,
+            &suggested,
+            &dir,
+            cx,
+            move |this, path, cx| {
+                let Some(path) = path else {
+                    return;
+                };
                 let request = SaveRequest {
                     item,
                     id,
@@ -683,10 +691,8 @@ impl AppState {
                     target: None,
                 };
                 this.save_path_chosen(request, cx);
-            })
-            .ok();
-        })
-        .detach();
+            },
+        );
     }
 
     /// The save panel returned `request.path`: bind its folder, then ask before writing
@@ -696,6 +702,7 @@ impl AppState {
             || self.epoch != request.epoch
             || self.selection != Some(request.item)
             || self.locked
+            || self.shown_attachment(request.id).is_none()
         {
             return;
         }
@@ -1066,20 +1073,62 @@ fn consume(
             };
             match kind {
                 PreviewKind::Text => decode_text(bytes),
-                PreviewKind::Image(format) => {
-                    if !image_fits(format, &bytes) {
-                        return ReadResult::Unavailable("No preview: this image is too large.");
-                    }
-                    // gpui takes ownership of the encoded bytes; they are freed, not wiped.
-                    let image = gpui::Image::from_bytes(format, bytes.to_vec());
-                    match image.to_image_data(svg) {
-                        Ok(render) => ReadResult::Image(render),
-                        Err(_) => ReadResult::Unavailable("This image could not be displayed."),
-                    }
-                }
+                PreviewKind::Image(format) => preview_image(format, bytes, svg),
             }
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What the last [`preview_image`] on this thread handed to the decoder (finding 51).
+    static DECODER_INPUT: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Shown when the decoder (or the PNG metadata stripper) refuses the bytes.
+const NOT_DISPLAYED: &str = "This image could not be displayed.";
+
+/// An image preview of the decrypted `bytes`: the pixel cap from the header, then the
+/// decode of [`decoder_input`].
+fn preview_image(
+    format: gpui::ImageFormat,
+    bytes: Zeroizing<Vec<u8>>,
+    svg: SvgRenderer,
+) -> ReadResult {
+    if !image_fits(format, &bytes) {
+        return ReadResult::Unavailable("No preview: this image is too large.");
+    }
+    let Some(input) = decoder_input(format, bytes) else {
+        return ReadResult::Unavailable(NOT_DISPLAYED);
+    };
+    #[cfg(test)]
+    DECODER_INPUT.with(|c| c.replace(input.to_vec()));
+    // gpui takes ownership of the encoded bytes; they are freed, not wiped.
+    let image = gpui::Image::from_bytes(format, input.to_vec());
+    match image.to_image_data(svg) {
+        Ok(render) => ReadResult::Image(render),
+        Err(_) => ReadResult::Unavailable(NOT_DISPLAYED),
+    }
+}
+
+/// The bytes the image decoder sees: a PNG without its compressed or free-form metadata
+/// chunks ([`crate::icon_image::strip_png_metadata`]), so an ICC profile deflate bomb is
+/// never inflated (scan 2026-12-05 finding 51); other formats as they are. `None`: a PNG
+/// the stripper refuses (a chunk length runs past the end).
+fn decoder_input(
+    format: gpui::ImageFormat,
+    bytes: Zeroizing<Vec<u8>>,
+) -> Option<Zeroizing<Vec<u8>>> {
+    if format != gpui::ImageFormat::Png {
+        return Some(bytes);
+    }
+    // The stripper writes into a buffer sized to the input: it never reallocates, so the
+    // only copy of the decrypted picture it makes is this one, wiped on drop.
+    let stripped = match crate::icon_image::strip_png_metadata(&bytes).ok()? {
+        std::borrow::Cow::Owned(v) => Some(Zeroizing::new(v)),
+        std::borrow::Cow::Borrowed(_) => None,
+    };
+    Some(stripped.unwrap_or(bytes))
 }
 
 /// Reads the whole decrypted stream into a zeroizing buffer, checking `cancel` (lock)

@@ -11,7 +11,8 @@
 //! sidebar column (`sidebar_column`) at its left, under one strip in the title-bar band. It closes, dropping the decrypted backup, as soon as the
 //! live vault locks.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -85,6 +86,9 @@ pub struct BackupWindow {
     /// History entries revealed by their own toggle (cleared with `revealed` and when
     /// the disclosure closes).
     revealed_history: HashSet<HistoryKey>,
+    /// History revisions of this backup's items, by item id, hashed once each: the
+    /// backup never changes after it opens; emptied when it closes or another opens.
+    history_revs: RefCell<HashMap<Uuid, u64>>,
     history_open: bool,
     /// Why the backup could not be opened, other than a wrong password (unreadable,
     /// refused, newer format): shown as text under the field.
@@ -317,6 +321,7 @@ impl BackupWindow {
             selection: None,
             revealed: HashSet::new(),
             revealed_history: HashSet::new(),
+            history_revs: RefCell::default(),
             history_open: false,
             error: None,
             failures: 0,
@@ -378,6 +383,21 @@ impl BackupWindow {
         self.item(self.selection?, cx)
     }
 
+    /// The selected item's history revision, hashed once per item and open backup.
+    fn selected_history_rev(&self, cx: &App) -> u64 {
+        let Some(id) = self.selection else {
+            return 0;
+        };
+        if let Some(rev) = self.history_revs.borrow().get(&id) {
+            return *rev;
+        }
+        let rev = self
+            .selected_item(cx)
+            .map_or(0, |i| crate::state::history_rev(&i.history));
+        self.history_revs.borrow_mut().insert(id, rev);
+        rev
+    }
+
     /// Plans the backup's audit (no scoring) and scores its distinct password values on
     /// the background executor with a fresh [`audit::Scores`]; the issues known now (reuse)
     /// are returned, the weak ones arrive with [`Self::audit_scored`].
@@ -433,6 +453,7 @@ impl BackupWindow {
     fn forget(&mut self) {
         self.stop_audit();
         self.vault = None;
+        self.history_revs.get_mut().clear();
         self.session = None;
         self.listing = Listing::default();
         self.counts = Counts::default();
@@ -492,6 +513,7 @@ impl BackupWindow {
         let texts = Rc::new(listing::row_texts(&vault));
         self.counts = listing::counts(&vault);
         self.vault = Some(vault);
+        self.history_revs.get_mut().clear();
         self.session = Some(session);
         let state = self.state.read(cx);
         (self.sort, self.tags_open) = (state.sort, state.tags_open);
@@ -1028,6 +1050,7 @@ impl BackupWindow {
             && self.focus.contains_focused(window, cx);
         let [side, list] = Self::widths(window);
         let column = window.viewport_size().width.as_f32() - side - list;
+        let history_rev = self.selected_history_rev(cx);
         let content = match self.selected_item(cx) {
             Some(item) => ReadDetail {
                 state: &self.state,
@@ -1039,6 +1062,7 @@ impl BackupWindow {
                 rows_width: rows_width(column),
                 peek,
                 source: ItemSource::Backup(&self.listing.issues),
+                history_rev,
                 header_buttons: Some(copy_across),
             }
             .render_item(item, self.state.read(cx), window, cx)
@@ -2205,6 +2229,7 @@ mod tests {
                 field_id: item.history[0].field_id,
                 nth: 0,
                 len: item.history[0].value.expose_secret().len(),
+                rev: crate::state::history_rev(&item.history),
             });
             w.act(DetailAction::RevealHistory(key.unwrap()), cx);
             w.select(other, cx);
@@ -2317,11 +2342,16 @@ mod tests {
         });
         board.set("x");
         view.update(&mut vcx, |w, cx| {
+            let rev = w
+                .selected_item(cx)
+                .map(|item| crate::state::history_rev(&item.history))
+                .unwrap();
             let key = |replaced_at| HistoryKey {
                 replaced_at,
                 field_id: Some(pw),
                 nth: 0,
                 len: "Old-passphrase-42".len(),
+                rev,
             };
             w.act(DetailAction::CopyHistory(key(5)), cx);
             // No such entry: nothing copied.

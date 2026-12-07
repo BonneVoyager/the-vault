@@ -832,7 +832,7 @@ fn format_date(secs: i64) -> String {
 fn section_value(
     value: &model::FieldValue,
     name: &str,
-) -> Option<(String, FieldKind, Zeroizing<String>)> {
+) -> Option<(String, FieldKind, Zeroizing<String>, bool)> {
     let (key, v) = value.0.as_ref()?;
     let text = |v: &model::FieldVal| {
         Zeroizing::new(match v {
@@ -866,7 +866,8 @@ fn section_value(
     if val.is_empty() {
         None
     } else {
-        Some((name, kind, val))
+        // The flag: the value came from a typed card-number field (`creditCardNumber`).
+        Some((name, kind, val, key == "creditCardNumber"))
     }
 }
 
@@ -913,6 +914,8 @@ fn convert_1pux_item(
             continue;
         }
         let (name, kind) = match lf.designation.as_str() {
+            // A password-typed field designated as the username is still a secret (L-42).
+            "username" if lf.field_type.as_str() == "P" => ("username", FieldKind::Password),
             "username" => ("username", FieldKind::Text),
             "password" => ("password", FieldKind::Password),
             _ => continue,
@@ -951,7 +954,7 @@ fn convert_1pux_item(
                 t => t,
             };
             let name = if name.is_empty() { "field" } else { name };
-            if let Some((name, kind, val)) = section_value(&f.value, name) {
+            if let Some((name, kind, val, typed_number)) = section_value(&f.value, name) {
                 push_field(
                     &mut item,
                     &mut names,
@@ -962,6 +965,17 @@ fn convert_1pux_item(
                     Some(title),
                     now,
                 )?;
+                // A typed card number outside the card rule would show in full (security scan
+                // 2026-12-05 finding 32): the tags and the claimed name are final here, so the
+                // rule is asked of the finished item and anything it does not cover is a Pin.
+                if typed_number {
+                    let last = item.fields.len() - 1;
+                    if !item.fields[last].kind.is_sensitive()
+                        && !item.is_card_number(&item.fields[last])
+                    {
+                        item.fields[last].kind = FieldKind::Pin;
+                    }
+                }
             }
         }
     }

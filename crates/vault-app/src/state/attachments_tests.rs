@@ -413,6 +413,119 @@ fn missing_blob_refuses_preview(cx: &mut TestAppContext) {
     });
 }
 
+/// The callback of the save panel that is "up" in [`held_save_panel`].
+type HeldSave = std::rc::Rc<std::cell::RefCell<Option<Box<dyn FnOnce(Option<PathBuf>)>>>>;
+
+/// A fake save panel that stays up until the test answers, recording what it was asked
+/// to show, plus a counter of `cancel_chooser` calls (a cancel answers `None`).
+#[allow(clippy::type_complexity)]
+fn held_save_panel(
+    state: &Entity<AppState>,
+    cx: &mut TestAppContext,
+) -> (
+    HeldSave,
+    std::rc::Rc<std::cell::RefCell<Vec<(String, Option<PathBuf>, String)>>>,
+    std::rc::Rc<std::cell::Cell<usize>>,
+) {
+    let held: HeldSave = std::rc::Rc::default();
+    let asked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cancels = std::rc::Rc::new(std::cell::Cell::new(0));
+    let (h, h2, a, c) = (held.clone(), held.clone(), asked.clone(), cancels.clone());
+    state.update(cx, |s, _| {
+        s.icon_images.save_chooser =
+            std::rc::Rc::new(move |name: &str, dir: Option<&Path>, prompt: &str, done| {
+                if h.borrow().is_some() {
+                    return false;
+                }
+                a.borrow_mut()
+                    .push((name.to_owned(), dir.map(Path::to_owned), prompt.to_owned()));
+                *h.borrow_mut() = Some(done);
+                true
+            });
+        s.icon_images.cancel_chooser = std::rc::Rc::new(move || {
+            c.set(c.get() + 1);
+            let done = h2.borrow_mut().take();
+            if let Some(done) = done {
+                done(None);
+            }
+        });
+    });
+    (held, asked, cancels)
+}
+
+/// Finding 54: "Save decrypted copy…" uses the save panel a lock closes. The answer goes
+/// through the confirm and `plain_temps` as before; lock cancels a panel that is up, and a
+/// path that arrives after a lock writes nothing.
+#[gpui::test]
+fn save_copy_panel_closes_on_lock_and_drops_a_late_path(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids) = setup(dir.path(), FakeStore::new(), cx);
+    add(
+        &state,
+        vec![file(dir.path(), "a\u{202e}txt.exe", b"secret notes")],
+        cx,
+    );
+    let id = refs(&state, ids[0], cx)[0].0;
+    let out = dir.path().join("copy.txt");
+    let (held, asked, cancels) = held_save_panel(&state, cx);
+
+    // The normal path: suggested leaf without the override, "Save", then the confirm.
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    let (name, start, prompt) = asked.borrow()[0].clone();
+    assert_eq!(name, "atxt.exe");
+    assert_eq!(prompt, "Save");
+    assert!(start.is_some(), "the Downloads (or home) folder");
+    // A second click while it is up: no second panel, nothing else.
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    assert_eq!(asked.borrow().len(), 1);
+    let done = held.borrow_mut().take().expect("panel up");
+    done(Some(out.clone()));
+    cx.run_until_parked();
+    assert!(state.read_with(cx, |s, _| s.attachments.save_confirm.is_some()));
+    state.update(cx, |s, cx| s.confirm_save_copy(cx));
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(&out).unwrap(), b"secret notes");
+
+    // Lock while the panel is up: cancelled, nothing pending.
+    let late = dir.path().join("late.txt");
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    assert!(held.borrow().is_some());
+    state.update(cx, |s, cx| s.lock(cx));
+    assert_eq!(cancels.get(), 1, "lock cancels the panel");
+    assert!(held.borrow().is_none(), "the cancel answered");
+    cx.run_until_parked();
+
+    // A path that arrives after a lock (the cancel raced a click on Save).
+    state.update(cx, |s, cx| s.unlock(SecretString::new(PW.into()), cx));
+    cx.run_until_parked();
+    state.update(cx, |s, cx| {
+        s.icon_images.cancel_chooser = std::rc::Rc::new(|| {});
+        s.select(ids[0], cx);
+        s.save_attachment_copy(id, cx);
+    });
+    let done = held.borrow_mut().take().expect("panel up");
+    state.update(cx, |s, cx| {
+        s.lock(cx);
+        s.unlock(SecretString::new(PW.into()), cx);
+    });
+    cx.run_until_parked();
+    state.update(cx, |s, cx| s.select(ids[0], cx));
+    done(Some(late.clone()));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.attachments.save_confirm.is_none()));
+    state.update(cx, |s, cx| s.confirm_save_copy(cx));
+    cx.run_until_parked();
+    assert!(!late.exists(), "nothing written");
+
+    // Another attachment selected meanwhile: dropped too.
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    let done = held.borrow_mut().take().expect("panel up");
+    state.update(cx, |s, cx| s.select(ids[1], cx));
+    done(Some(late.clone()));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.attachments.save_confirm.is_none()));
+}
+
 #[gpui::test]
 fn save_copy_asks_first_and_writes_0600(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -668,6 +781,70 @@ fn image_headers_give_pixel_counts() {
 
     assert_eq!(image_pixels(Png, b"not a png"), None);
     assert!(!image_fits(Gif, &gif[..20]), "truncated header is refused");
+}
+
+/// Scan 2026-12-05 finding 51: a PNG preview's decoder never sees its metadata chunks, so
+/// an ICC profile deflate bomb is not inflated; ordinary PNGs still preview with the same
+/// pixels; a truncated PNG gets the existing refusal.
+#[test]
+fn png_preview_strips_metadata_before_decoding() {
+    use crate::icon_image::test_images::{insert_after_ihdr, png, png_iccp_bomb};
+    use gpui::ImageFormat::{Jpeg, Png};
+    let svg = || SvgRenderer::new(Arc::new(()));
+    let z = |b: &[u8]| Zeroizing::new(b.to_vec());
+    let pixels = |r: &ReadResult| match r {
+        ReadResult::Image(img) => img.as_bytes(0).unwrap().to_vec(),
+        _ => panic!("no image preview"),
+    };
+
+    // 64 MB of profile in a file of a few hundred KB.
+    let bomb = png_iccp_bomb(64 * 1024 * 1024);
+    let input = decoder_input(Png, z(&bomb)).expect("stripped, not refused");
+    assert!(input.len() < 100, "{} bytes reach the decoder", input.len());
+    for kind in [b"iCCP", b"tEXt", b"zTXt", b"iTXt", b"eXIf"] {
+        assert!(!input.windows(4).any(|w| w == kind));
+    }
+    // Header only (no pixel data): refused, after nothing was inflated.
+    assert!(matches!(
+        preview_image(Png, z(&bomb), svg()),
+        ReadResult::Unavailable(NOT_DISPLAYED)
+    ));
+
+    // A real picture carrying the bomb previews, pixel for pixel like the plain one: the
+    // decoder never applied the profile, so dropping it changes no colour.
+    let plain = png(8, 8, [9, 8, 7, 255]);
+    let real = insert_after_ihdr(&plain, &bomb);
+    let shown = preview_image(Png, z(&real), svg());
+    // Through `preview_image` itself: what reached the decoder carries no metadata chunk.
+    let seen = DECODER_INPUT.with(|c| c.borrow().clone());
+    assert!(
+        seen.len() < real.len() / 10,
+        "{} of {} bytes decoded",
+        seen.len(),
+        real.len()
+    );
+    for kind in [b"iCCP", b"tEXt", b"zTXt", b"iTXt", b"eXIf"] {
+        assert!(
+            !seen.windows(4).any(|w| w == kind),
+            "the decoder saw the bomb"
+        );
+    }
+    assert_eq!(
+        pixels(&shown),
+        pixels(&preview_image(Png, z(&plain), svg()))
+    );
+
+    // A chunk length running past the end: the existing refusal.
+    let cut = &real[..real.len() - 20];
+    assert!(decoder_input(Png, z(cut)).is_none());
+    assert!(matches!(
+        preview_image(Png, z(cut), svg()),
+        ReadResult::Unavailable("This image could not be displayed.")
+    ));
+
+    // Other formats reach the decoder as they are.
+    let jpeg = crate::icon_image::test_images::jpeg(4, 4);
+    assert_eq!(*decoder_input(Jpeg, z(&jpeg)).unwrap(), jpeg);
 }
 
 #[test]

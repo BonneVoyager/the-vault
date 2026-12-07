@@ -742,7 +742,12 @@ pub const MAX_HEADER_LEN: usize = 1 << 20;
 /// (security review of format 4, second round).
 ///
 /// Why a count and not only [`MAX_HEADER_LEN`]: slots of a known kind are small (at most
-/// 149 bytes) and survive every unlock, also of a file nothing authenticates. Without a
+/// 149 bytes) and can survive an unlock of a file nothing authenticates. A password
+/// unlock of a never-stamped file below version 3 keeps only the `password` slots it
+/// verified and drops the `enclave` and `recovery` ones (security review 2026-12-04 L-52,
+/// security scan 2026-12-05 finding 25); an unlock through an `enclave` or `recovery`
+/// slot or with the vault key keeps every slot of a known kind, as does any unlock of a
+/// stamped header or of a version 3 or 4 file. Without a
 /// count, anyone able to write a never-stamped file below version 3 could fill its header
 /// to the length cap with about 7,400 worthless `password` slots; the file opened with the
 /// real password, and the next save (which adds the stamp), upgrade or rotation wrote a

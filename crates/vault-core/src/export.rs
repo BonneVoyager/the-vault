@@ -20,9 +20,16 @@ impl Drop for PlaintextExport {
 
 /// The value of the first field named `name` (ASCII case-insensitive), else the first field
 /// of `kind`, else empty. [`FieldKind::Section`] headings are skipped on both lookups: a
-/// section named `notes` is a heading, not the notes.
+/// section named `notes` is a heading, not the notes. For a visible column (not
+/// [`is_secret_kind`]) a field whose kind [`FieldKind::is_sensitive`] is skipped on both
+/// lookups too: a masked value never lands in a cell the importer reads back as plain text
+/// (security scan 2026-12-05 finding 34).
 fn value<'a>(item: &'a Item, name: &str, kind: FieldKind) -> &'a str {
-    let mut fields = item.fields.iter().filter(|f| f.kind != FieldKind::Section);
+    let visible = !is_secret_kind(kind);
+    let mut fields = item
+        .fields
+        .iter()
+        .filter(|f| f.kind != FieldKind::Section && !(visible && f.kind.is_sensitive()));
     fields
         .clone()
         .find(|f| f.name.eq_ignore_ascii_case(name))

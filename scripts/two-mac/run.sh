@@ -107,6 +107,17 @@ cli() {
 # devices changed vault.bin from the same parent revision".
 now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time() * 1000'; }
 hex8() { LC_ALL=C tr -dc '0-9a-f' </dev/urandom | head -c 8; }
+# blob_copy_snippet SRC_DIR DST_DIR: shell code (one line) that copies the regular files `*.bin` directly
+# inside SRC_DIR into DST_DIR without overwriting and without following links. Refuses (non-zero) when
+# SRC_DIR or DST_DIR is a symlink or DST_DIR exists and is not a directory; SRC_DIR absent = nothing to do.
+blob_copy_snippet() {
+  local s d t
+  s="$(q "$1")"; d="$(q "$2")"
+  # a failed copy fails the snippet; an existing name (file or link) is left alone, not an error
+  t='( set -o pipefail; s=%s; d=%s; if [ -L "$s" ]; then exit 1; fi; [ -d "$s" ] || exit 0; if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then exit 1; fi; mkdir -p "$d" && find "$s" -maxdepth 1 -type f -name \*.bin -print0 | while IFS= read -r -d "" f; do b="${f##*/}"; if [ -e "$d/$b" ] || [ -L "$d/$b" ]; then continue; fi; cp -n "$f" "$d/" || exit 1; done )'
+  # shellcheck disable=SC2059
+  printf "$t" "$s" "$d"
+}
 off_hash() { local h; h="$(sh_on "$1" "shasum -a 256 $(q "$(off_dir "$1")/vault.bin") 2>/dev/null | awk '{print \$1}'")"; echo "${h:-none}"; }
 
 offline_discard() { # remove the scratch copies (only under the scratch dir, only offline-tmtest-*.vault)
@@ -131,7 +142,7 @@ offline_begin() {
   for x in A B; do
     src="$(spkg "$x")"; od="$(off_dir "$x")"
     step "$x goes offline: the package is copied to scratch (outside Dropbox); edits go to the copy"
-    sh_on "$x" "rm -rf $(q "$od") && mkdir -p $(q "$od") && cp $(q "$src/vault.bin") $(q "$od")/ && { [ ! -d $(q "$src/attachments") ] || cp -R $(q "$src/attachments") $(q "$od")/; }" ||
+    sh_on "$x" "rm -rf $(q "$od") && mkdir -p $(q "$od") && cp $(q "$src/vault.bin") $(q "$od")/ && $(blob_copy_snippet "$src/attachments" "$od/attachments")" ||
       { fail "could not copy the package to scratch on $x"; return 1; }
   done
   OFFLINE=1
@@ -185,7 +196,7 @@ putback() {
     hx="$(hex8)"
     if [ "$x" = A ]; then PB_A="$(spkg A)/.vault.bin.tmp-$hx"; else PB_B="$(spkg B)/.vault.bin.tmp-$hx"; fi
     # blobs first (never overwriting), then the temp file the rename will use
-    sh_on "$x" "[ ! -d $(q "$(off_dir "$x")/attachments") ] || { mkdir -p $(q "$(spkg "$x")/attachments") && cp -Rn $(q "$(off_dir "$x")/attachments")/. $(q "$(spkg "$x")/attachments")/; }; cp $(q "$(off_dir "$x")/vault.bin") $(q "$(spkg "$x")/.vault.bin.tmp-$hx")" ||
+    sh_on "$x" "$(blob_copy_snippet "$(off_dir "$x")/attachments" "$(spkg "$x")/attachments") && cp $(q "$(off_dir "$x")/vault.bin") $(q "$(spkg "$x")/.vault.bin.tmp-$hx")" ||
       { pb_fail "could not prepare the temp file on $x"; return 1; }
   done
   t_a="$PB_A"; t_b="$PB_B"
@@ -679,8 +690,17 @@ phys_ok() {
   sh_on "$1" "d=\$(cd $(q "$(test_dir "$1")") 2>/dev/null && pwd -P) && [ \"\$(basename \"\$d\")\" = $TEST_NAME ]"
 }
 
+# check_skew T0 TB T1: TB is B's reply to `date +%s`, remote data: validated before any arithmetic.
+check_skew() {
+  local t0="$1" tb="$2" t1="$3" skew
+  [[ $tb =~ ^[0-9]{1,12}$ ]] || die "B's reply to 'date +%s' is not a plain number of seconds"
+  skew=$((10#$tb - (t0 + t1) / 2)); [ "$skew" -lt 0 ] && skew=$((-skew))
+  log "  clock skew between A and B: ${skew}s (limit ${CLOCK_SKEW_MAX}s)"
+  [ "$skew" -le "$CLOCK_SKEW_MAX" ] || die "clocks differ by ${skew}s"
+}
+
 preflight() {
-  local x ca cb t0 t1 tb skew fa fb pr o s
+  local x ca cb t0 t1 tb fa fb pr o s
   log "== preflight"
   for x in A B; do
     valid_test_dir "$(test_dir "$x")" "$((1 - SELF_TEST))" ||
@@ -694,6 +714,11 @@ preflight() {
   for x in A B; do
     if [ "$SELF_TEST" = 0 ]; then
       s="$(sh_on "$x" 'mktemp -d "${TMPDIR:-/tmp}/vault-two-mac-scratch.XXXXXX"')" || die "no scratch dir on $x"
+      case "$s" in # the reply of a remote command is data: only an absolute path of the expected shape
+        /*/vault-two-mac-scratch.?*) ;;
+        *) die "unexpected scratch dir reply from $x" ;;
+      esac
+      case "$s" in *[[:cntrl:]]*) die "unexpected scratch dir reply from $x" ;; esac
       if [ "$x" = A ]; then SCRATCH_A="$s"; else SCRATCH_B="$s"; fi
     fi
     sh_on "$x" "test -d $(q "$(test_dir "$x")")" || die "test folder missing on $x: $(test_dir "$x")"
@@ -719,9 +744,7 @@ $(echo "$o" | head -8)"; }
     log "  WARNING: git commit not readable on one side; relying on the format check"
   fi
   t0="$(date +%s)"; tb="$(sh_on B 'date +%s')"; t1="$(date +%s)"
-  skew=$((tb - (t0 + t1) / 2)); [ "$skew" -lt 0 ] && skew=$((-skew))
-  log "  clock skew between A and B: ${skew}s (limit ${CLOCK_SKEW_MAX}s)"
-  [ "$skew" -le "$CLOCK_SKEW_MAX" ] || die "clocks differ by ${skew}s"
+  check_skew "$t0" "$tb" "$t1"
   command -v perl >/dev/null || die "perl is needed on A for millisecond timestamps"
   sh_on B 'command -v perl >/dev/null' || die "perl is needed on B"
   log "  (the script does not look at or control the Dropbox app; the marker test below proves files are delivered)"
@@ -739,7 +762,8 @@ marker_check() {
   for x in A B; do
     y="$(other "$x")"
     n="tmtest-marker-$RUNID-$x.txt"
-    sh_on "$x" "printf %s marker-$RUNID-$x >$(q "$(test_dir "$x")/$n")" || die "cannot write into the test folder on $x"
+    # never through a planted file or symlink: refuse when the name exists, and write under noclobber
+    sh_on "$x" "p=$(q "$(test_dir "$x")/$n"); if [ -e \"\$p\" ] || [ -L \"\$p\" ]; then exit 1; fi; set -o noclobber; printf %s marker-$RUNID-$x >\"\$p\"" || die "cannot write into the test folder on $x (marker name already taken?)"
     start=$SECONDS
     until [ "$(sh_on "$y" "cat $(q "$(test_dir "$y")/$n") 2>/dev/null")" = "marker-$RUNID-$x" ]; do
       tick
@@ -1049,6 +1073,10 @@ self_checks() {
 }
 
 # ---- main -------------------------------------------------------------------------------------
+if [ "${VAULT_TWO_MAC_SOURCE_ONLY:-0}" = 1 ]; then # tests source the functions; an executed run must not look like a pass
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then echo "error: VAULT_TWO_MAC_SOURCE_ONLY is only for sourcing this file; nothing was run" >&2; exit 2; fi
+  return 0
+fi
 if [ "$PROBE" = 1 ]; then # hidden child of self-check G5: wait until signalled
   st_setup
   echo "ST=$ST"

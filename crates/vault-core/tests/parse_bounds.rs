@@ -1270,8 +1270,10 @@ fn key_epoch_is_a_known_scalar_for_the_pre_scan_in_every_version() {
 /// A vault whose every plaintext map sits at an unknown-entry cap: the header and the
 /// password slot at the item cap, the `kdf` map, the item records and the manifest record
 /// at the byte cap (`flip` swaps the two kinds). With `full_slots` the header also holds
-/// [`MAX_SLOTS`] slots: the real ones and worthless `enclave` slots (a known kind, so every
-/// unlock keeps them). With `margin` the unknown content of the whole header is brought to
+/// [`MAX_SLOTS`] slots: the real ones and worthless `enclave` slots (a known kind: every
+/// unlock keeps them except the password unlock of a never-stamped file below version 3,
+/// which keeps the password slot it verified and nothing else, security scan 2026-12-05
+/// finding 25). With `margin` the unknown content of the whole header is brought to
 /// exactly [`MAX_HEADER_FOREIGN_BYTES`] by opaque slots. Written by a key holder where the
 /// version binds the map, planted where nothing does.
 fn file_at_the_caps(base: &[u8], flip: bool, full_slots: bool, margin: bool) -> Vec<u8> {
@@ -1365,7 +1367,8 @@ fn file_at_the_caps(base: &[u8], flip: bool, full_slots: bool, margin: bool) -> 
 /// and no call adds an unknown entry. Run for a never-stamped and a stamped version 1
 /// file, a version 2, a version 3 and a version 4 file, each with every plaintext map at a
 /// cap, with and without a header that is also full of slots ([`MAX_SLOTS`], where a slot
-/// add is refused until one is removed), with and without the header's unknown content
+/// add is refused until one is removed; the never-stamped file opens with its one verified
+/// password slot instead, so there the add succeeds), with and without the header's unknown content
 /// filled up to exactly the margin ([`MAX_HEADER_FOREIGN_BYTES`], by opaque slots, which
 /// every unlock but that of a never-stamped file below version 3 keeps), and for every
 /// call alone and all of them in sequence. Every save parses, opens with the password that call left, and holds the same
@@ -1572,6 +1575,26 @@ fn with_slots(bytes: &[u8], total: usize, kind: SlotKind) -> Vec<u8> {
     })
 }
 
+/// A STAMPED version 1 file with one item whose header a holder of the vault key filled
+/// with garbage slots of `kind` up to `total`: the slot set is under the v1.1 digest, so a
+/// password unlock keeps all of it. (The same slots planted into a never-stamped file are
+/// dropped by that unlock, `tests/planted_slots.rs`.) This is the header an older build's
+/// blind first save of a planted file leaves, and the way to an open vault below version
+/// 3 whose slot list is full.
+fn stamped_v1_with_slots(total: usize, kind: SlotKind) -> Vec<u8> {
+    let mut v = unlock(&stamped_v1_bytes()).unwrap();
+    v.set_device_id(device());
+    populate(&mut v, 1);
+    let bytes = rewrite_with_key(&v.serialize(), |f| {
+        for i in f.header.slots.len()..total {
+            f.header.slots.push(garbage_slot(i, kind.clone()));
+        }
+    });
+    let header = accepted(&bytes).header;
+    assert!(header.format_version == 1 && header.slots_modified_at.is_some());
+    bytes
+}
+
 /// The reviewer's file: the never-stamped version 1 fixture with 7,434 worthless
 /// `password` slots beside the real one, 7,435 in all, which fill the header to the 1 MiB
 /// length cap. It used to parse and open with the real password with every slot kept, and
@@ -1645,28 +1668,43 @@ fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
     }
 }
 
-/// Exactly 256 slots, 255 of them worthless and written without any key into the
-/// never-stamped fixture: the file parses, opens with the real password, and a plain save
-/// (the first stamp), an upgrade, each rotation and a password change all write files that
-/// parse and open. Worthless `enclave` slots are of a known kind no password can check, so
-/// the unlock keeps them and a save writes them back; what it cannot do any more is carry
-/// the header past the length cap: 256 such slots are under 40 KiB. Worthless `password`
-/// slots are not kept any more (security review 2026-12-04 L-52, `tests/planted_slots.rs`):
-/// the password unlock of a never-stamped file keeps the one slot it verified.
+/// Exactly 256 slots, 255 of them worthless: the file parses, opens with the real
+/// password, and a plain save (the first stamp, where there is none), an upgrade, each
+/// rotation and a password change all write files that parse and open.
+///
+/// - Written without any key into the never-stamped fixture, as `password` slots or as
+///   `enclave` slots: the password unlock keeps the one slot it verified (security review
+///   2026-12-04 L-52 for the `password` slots, security scan 2026-12-05 finding 25 for the
+///   other known kinds; `tests/planted_slots.rs`), so every save is a small header.
+/// - Under a stamped version 1 header (a key holder's write, which is also what an older
+///   build's first save of the planted file left): the slot set is under the v1.1 digest,
+///   the unlock keeps all 256 and a save writes them back; what it cannot do is carry the
+///   header past the length cap: 256 such slots are under 40 KiB.
 #[test]
 fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
-    for kind in [SlotKind::Password, SlotKind::Enclave] {
-        let full = with_slots(V1_BASIC, MAX_SLOTS, kind.clone());
-        accepted(&full);
+    let cases = [
+        (
+            "never stamped, password slots",
+            with_slots(V1_BASIC, MAX_SLOTS, SlotKind::Password),
+            1,
+        ),
+        (
+            "never stamped, enclave slots",
+            with_slots(V1_BASIC, MAX_SLOTS, SlotKind::Enclave),
+            1,
+        ),
+        (
+            "stamped, enclave slots",
+            stamped_v1_with_slots(MAX_SLOTS, SlotKind::Enclave),
+            MAX_SLOTS,
+        ),
+    ];
+    for (kind, full, kept) in cases {
+        assert_eq!(accepted(&full).header.slots.len(), MAX_SLOTS, "{kind}");
         let open = || {
-            let mut v = unlock(&full).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
+            let mut v = unlock(&full).unwrap_or_else(|e| panic!("{kind}: {e}"));
             v.set_device_id(device());
-            let kept = if kind == SlotKind::Password {
-                1
-            } else {
-                MAX_SLOTS
-            };
-            assert_eq!(v.slots().count(), kept, "{kind:?}");
+            assert_eq!(v.slots().count(), kept, "{kind}");
             v
         };
         let items = open().items_including_deleted().count();
@@ -1698,13 +1736,17 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
             }),
         ];
         for (call, f) in calls {
-            let ctx = format!("{kind:?}: {call}");
+            let ctx = format!("{kind}: {call}");
             let mut v = open();
             let password = f(&mut v);
             let saved = v.serialize();
             let file = accepted(&saved);
             assert!(file.header.slots.len() <= MAX_SLOTS, "{ctx}");
             assert!(header_len(&saved) < 40_000, "{ctx}: {}", header_len(&saved));
+            if kept == 1 {
+                assert_eq!(file.header.slots.len(), 1, "{ctx}");
+                assert!(header_len(&saved) < 400, "{ctx}: {}", header_len(&saved));
+            }
             let reopened = LockedVault::parse(&saved)
                 .unwrap()
                 .unlock(&password)
@@ -1716,11 +1758,14 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
 
 /// The one call that adds a slot stops at the cap. `try_add_enclave_slot` fills a header
 /// up to 256 and then returns `Malformed`, changing nothing (no slot, no stamp); after a
-/// slot is removed it adds again. Every save on the way parses.
+/// slot is removed it adds again. Every save on the way parses. The 254 slots it starts
+/// from are under a stamped header, which an unlock keeps (planted into a never-stamped
+/// file they are gone after a password unlock, and the add simply succeeds).
 #[test]
 fn try_add_enclave_slot_refuses_the_257th_slot_and_changes_nothing() {
     let kek = SecretVec::new(vec![0x3C; 32]);
-    let mut v = unlock(&with_slots(V1_BASIC, 254, SlotKind::Enclave)).unwrap();
+    let mut v = unlock(&stamped_v1_with_slots(254, SlotKind::Enclave)).unwrap();
+    assert_eq!(v.slots().count(), 254);
     v.set_device_id(device());
     let a = v.try_add_enclave_slot(&kek, 1_800_000_000_000).unwrap();
     let b = v
@@ -1766,7 +1811,10 @@ fn try_add_enclave_slot_refuses_the_257th_slot_and_changes_nothing() {
 #[test]
 #[should_panic(expected = "header.slots: more than 256 slots")]
 fn add_enclave_slot_panics_at_the_slot_cap() {
-    let mut v = unlock(&with_slots(V1_BASIC, MAX_SLOTS, SlotKind::Enclave)).unwrap();
+    // A stamped header: the unlock keeps the full slot list (a failure of this setup has
+    // another message and fails the test).
+    let mut v = unlock(&stamped_v1_with_slots(MAX_SLOTS, SlotKind::Enclave)).unwrap();
+    assert_eq!(v.slots().count(), MAX_SLOTS, "the header is full");
     v.add_enclave_slot(&SecretVec::new(vec![0x3C; 32]), 1_800_000_000_000);
 }
 

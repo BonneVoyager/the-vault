@@ -338,6 +338,17 @@ pub(crate) mod test_images {
         png_with_chunks(16, 16, &[(b"iCCP", iccp)])
     }
 
+    /// `png` with `chunk` inserted right after IHDR.
+    pub fn insert_after_ihdr(png: &[u8], chunk_png: &[u8]) -> Vec<u8> {
+        // The IHDR chunk is always 8 + 4 + 4 + 13 + 4 = 33 bytes from the start; the
+        // donor's extra chunk sits between its own IHDR and its first IDAT.
+        let extra_end = chunk_png.len() - 12 - 12; // donor's empty IDAT and IEND
+        let mut out = png[..33].to_vec();
+        out.extend_from_slice(&chunk_png[33..extra_end]);
+        out.extend_from_slice(&png[33..]);
+        out
+    }
+
     fn crc32(data: &[u8]) -> u32 {
         let mut crc = 0xFFFF_FFFFu32;
         for b in data {
@@ -479,17 +490,6 @@ mod tests {
             Refusal::TooManyPixels.message(),
         ];
         assert!(msgs[0] != msgs[1] && msgs[1] != msgs[2] && msgs[0] != msgs[2]);
-    }
-
-    /// `png` with `chunk` inserted right after IHDR.
-    fn insert_after_ihdr(png: &[u8], chunk_png: &[u8]) -> Vec<u8> {
-        // The IHDR chunk is always 8 + 4 + 4 + 13 + 4 = 33 bytes from the start; the
-        // donor's extra chunk sits between its own IHDR and its first IDAT.
-        let extra_end = chunk_png.len() - 12 - 12; // donor's empty IDAT and IEND
-        let mut out = png[..33].to_vec();
-        out.extend_from_slice(&chunk_png[33..extra_end]);
-        out.extend_from_slice(&png[33..]);
-        out
     }
 
     /// The ICC profile the png decoder kept for `bytes` under `limits`.

@@ -52,12 +52,56 @@ pub enum CopyTarget {
 /// click: if it inserts an earlier entry of the same stamp and field, `nth` names another
 /// entry, whose length most likely differs, and the key then names nothing (no copy, no
 /// reveal) rather than the wrong entry. `Debug` leaves the length out.
+///
+/// `rev` is [`history_rev`] of the item's whole history when the key was made (security
+/// scan 2026-12-05 finding 43): a merge that reorders same-stamp, same-field entries of
+/// equal length keeps `nth` and `len` but changes `rev`, so a reveal or a copy made for
+/// the old order names nothing afterwards. `Debug` leaves it out too.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HistoryKey {
     pub replaced_at: u64,
     pub field_id: Option<Uuid>,
     pub nth: usize,
     pub len: usize,
+    pub rev: u64,
+}
+
+/// The revision of an item's history as a window sees it: a keyed hash (a per-process
+/// random SipHash key, never stored) of its `(value, replaced_at, field_id)` sequence.
+/// Equal histories give equal revisions; any change, a reorder included, almost surely a
+/// different one. Holds no plaintext.
+///
+/// Hashed fresh on every call: views do not call it per frame but read the revision
+/// stored beside the item they draw ([`AppState::shown_history_rev`], each item window's
+/// own, the backup viewer's per item), recomputed when [`AppState::history_gen`] moves.
+/// `find` always hashes (one click, a few entries).
+pub fn history_rev(history: &[HistoryEntry]) -> u64 {
+    hash_history(history)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Histories hashed (tests count them).
+    pub(crate) static HISTORY_HASHES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+fn hash_history(history: &[HistoryEntry]) -> u64 {
+    use std::hash::{BuildHasher as _, Hasher as _};
+    #[cfg(test)]
+    HISTORY_HASHES.with(|n| n.set(n.get() + 1));
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    let mut h = KEY.get_or_init(std::hash::RandomState::new).build_hasher();
+    h.write_usize(history.len());
+    for e in history {
+        let value = e.value.expose_secret().as_bytes();
+        h.write_usize(value.len());
+        h.write(value);
+        h.write_u64(e.replaced_at);
+        h.write(e.field_id.map_or([0; 16], |id| *id.as_bytes()).as_slice());
+        h.write_u8(u8::from(e.field_id.is_some()));
+    }
+    h.finish()
 }
 
 impl std::fmt::Debug for HistoryKey {
@@ -72,8 +116,9 @@ impl std::fmt::Debug for HistoryKey {
 
 impl HistoryKey {
     /// The key of `entries[i]`, ranked among the earlier entries of `entries` (the whole
-    /// history, or one disclosure's entries in history order).
-    pub fn of(entries: &[&HistoryEntry], i: usize) -> Option<Self> {
+    /// history, or one disclosure's entries in history order), for the item history whose
+    /// [`history_rev`] is `rev`.
+    pub fn of(entries: &[&HistoryEntry], i: usize, rev: u64) -> Option<Self> {
         let h = entries.get(i)?;
         let same = |e: &&&HistoryEntry| e.replaced_at == h.replaced_at && e.field_id == h.field_id;
         Some(Self {
@@ -81,11 +126,16 @@ impl HistoryKey {
             field_id: h.field_id,
             nth: entries[..i].iter().filter(same).count(),
             len: h.value.expose_secret().len(),
+            rev,
         })
     }
 
-    /// The entry this key names in `history`, if it is still there.
+    /// The entry this key names in `history`, if it is still there and `history` is the
+    /// one the key was made for (its revision).
     pub fn find(self, history: &[HistoryEntry]) -> Option<&HistoryEntry> {
+        if history_rev(history) != self.rev {
+            return None;
+        }
         history
             .iter()
             .filter(|h| h.replaced_at == self.replaced_at && h.field_id == self.field_id)
@@ -457,6 +507,8 @@ impl AppState {
     pub(super) fn clear_session(&mut self) {
         // The frozen view's copies are zeroized with it.
         self.frozen = None;
+        self.bump_history_gen();
+        self.shown_history_rev.set(None);
         self.selection = None;
         self.leave_edit_mode();
         self.revealed.clear();
@@ -509,6 +561,9 @@ impl AppState {
     /// The vault's contents changed (unlock, edit): recompute the sidebar counts and the
     /// listing. Query, filter and sort changes only need [`Self::refresh`].
     pub fn vault_changed(&mut self) {
+        // Before the frozen return: the views' stored history revisions recompute either
+        // way (finding 43).
+        self.bump_history_gen();
         if self.defer_while_frozen() {
             return;
         }
@@ -558,6 +613,41 @@ impl AppState {
         if !keep {
             self.set_selection(self.listing.items.first().copied());
         }
+        self.prune_revealed_history();
+    }
+
+    /// Finding 43: the shown item's history changed (a merge, a restore): reveals made
+    /// for its previous revision go. An unchanged history keeps them.
+    fn prune_revealed_history(&mut self) {
+        let rev = self.shown_history_rev();
+        self.revealed_history.retain(|k| Some(k.rev) == rev);
+    }
+
+    /// The generation the views key their stored history revisions on: bumped by every
+    /// `vault_changed` (also while frozen), by `take_vault` (a task may change the vault
+    /// it takes) and by `clear_session`; plus whether a frozen snapshot is drawn, so the
+    /// snapshot's items and the live items after the thaw never share a revision.
+    pub fn history_gen(&self) -> (u64, bool) {
+        (self.history_gen, self.frozen.is_some())
+    }
+
+    pub(super) fn bump_history_gen(&mut self) {
+        self.history_gen = self.history_gen.wrapping_add(1);
+    }
+
+    /// [`history_rev`] of the shown item (main detail and editor), hashed once per item
+    /// and [`Self::history_gen`], not per frame.
+    pub fn shown_history_rev(&self) -> Option<u64> {
+        let item = self.shown_item()?;
+        let key = (self.history_gen(), item.id);
+        if let Some((k, rev)) = self.shown_history_rev.get()
+            && k == key
+        {
+            return Some(rev);
+        }
+        let rev = history_rev(&item.history);
+        self.shown_history_rev.set(Some((key, rev)));
+        Some(rev)
     }
 
     pub(super) fn set_selection(&mut self, id: Option<Uuid>) {
@@ -709,7 +799,12 @@ impl AppState {
                 }),
                 "value",
             ),
-            CopyTarget::History(key) => (key.find(&item.history).map(|h| h.value.clone()), "value"),
+            CopyTarget::History(key) => match key.find(&item.history) {
+                Some(h) => (Some(h.value.clone()), "value"),
+                // Made for another revision of the history (finding 43), or the entry is
+                // gone: nothing at all, no pill, no toast.
+                None => return,
+            },
         };
         match value {
             Some(value) => self.copy_secret(value, cx),
@@ -817,6 +912,11 @@ impl AppState {
     /// Reveal toggle for one history entry; like a field's, transient (cleared with
     /// `revealed`, and when the disclosure closes).
     pub fn toggle_reveal_history(&mut self, key: HistoryKey, cx: &mut Context<Self>) {
+        // A toggle made for another revision of the history does nothing (finding 43).
+        self.prune_revealed_history();
+        if self.shown_history_rev() != Some(key.rev) {
+            return;
+        }
         if !self.revealed_history.remove(&key) {
             self.revealed_history.insert(key);
         }

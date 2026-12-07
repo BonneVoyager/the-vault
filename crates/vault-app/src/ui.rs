@@ -4,7 +4,7 @@
 //! so an upstream rename is a one-file fix.
 
 use std::cell::Cell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
@@ -609,22 +609,6 @@ fn pick_one(files: bool, directories: bool, prompt: &str, cx: &App) -> Task<Opti
                 None
             }
             _ => None,
-        }
-    })
-}
-
-/// Shows the native save panel in `dir` with `name` suggested; resolves to the chosen
-/// path, or `None` if cancelled.
-pub fn pick_new_path(dir: &Path, name: &str, cx: &App) -> Task<Option<PathBuf>> {
-    let rx = cx.prompt_for_new_path(dir, Some(name));
-    cx.background_executor().spawn(async move {
-        match rx.await {
-            Ok(Ok(path)) => path,
-            Ok(Err(e)) => {
-                eprintln!("vault: save panel failed: {e:#}");
-                None
-            }
-            Err(_) => None,
         }
     })
 }

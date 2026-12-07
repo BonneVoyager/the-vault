@@ -8,6 +8,8 @@ vault-macos layout (as of 2026-10-29, P4.2): lib.rs re-exports; appearance.rs (R
 
 Touch ID error mapping (2026-11-01): LAError BiometryNotAvailable (-6, lid closed) -> MacError::NotAvailable, never BiometryChanged (decrypt_error checks the nested -6 before domain_changed since stateHash may be nil then); BiometryNotEnrolled (-7) -> BiometryChanged; preflight() returns MacError via preflight_error (non-LA domain -> Other, never faked -6). vault-app touch_unlock has a NotAvailable arm (toast TOUCH_UNAVAILABLE, no stale, no failure count). vault-app test double: crates/vault-app/src/biometric.rs `next_unlock_error` (take()n once). vault-app tests take ~6 min.
 
+2026-12-07 (finding 54): panel.rs adds `choose_save_path_async(name, start_dir, prompt, done)` sharing the open panel's IN_PANEL/CURRENT slot, `cancel_panel()` (+ old `cancel_open_panel` alias) dismisses either and orderOut's; review round 1: slot = {panel, Rc<Cell<pending>>}, cancel clears nameField, then a FORCED path (take pending, endSheet_returnCode Cancel, child orderOut, done(None)) if AppKit ignored cancel: (replace-confirm sheet); a late handler finds pending taken; forced path untestable without a click (manual: replace sheet up + ⌘L); harness=false tests/save_panel.rs (GUI-gated, auto-cancels). vault-app wiring was a follow-up package.
+
 2026-12-07: acl.rs `strip_acl(&File)` (findings 40/81; callers in app/cli wired later); icloud pin is fd-based no-follow; qr read_capped adds O_NOFOLLOW. See [[macos-acl-fs-quirks]].
 
 **Why:** the lead wanted one cfg split per module so Linux builds get stubs.

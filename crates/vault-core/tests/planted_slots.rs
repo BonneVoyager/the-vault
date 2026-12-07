@@ -10,6 +10,13 @@
 //! - a session opened through a key slot keeps them (it can verify none and must not drop
 //!   the genuine one) and cannot move them into a version 3 or 4 header;
 //! - version 3 and 4 headers, which the manifest binds whole, keep every password slot.
+//!
+//! Security scan 2026-12-05 finding 25 (owner decision 2026-12-07): the same unlock, one
+//! that opened a password slot of a never-stamped file below version 3, also drops every
+//! slot of another known kind (`enclave`, `recovery`). A password verifies none of them,
+//! and the first save used to stamp the header and bind them (255 planted ones: a 36 KiB
+//! header no slot could be added to). An unlock through a key slot or with the vault key
+//! keeps them, a stamped header keeps them, version 3 and 4 keep them.
 
 mod common;
 
@@ -814,46 +821,370 @@ fn version_3_and_4_headers_keep_every_password_slot() {
 }
 
 // ---------------------------------------------------------------------------------------
-// Other slot kinds: the existing rule, unchanged
+// Other known slot kinds (security scan 2026-12-05 finding 25)
 // ---------------------------------------------------------------------------------------
 
-/// What this fix does NOT change, pinned: slots of the other known kinds (`enclave`,
-/// `recovery`) planted into a never-stamped file are kept by the unlock and written back
-/// by a save, because no credential offered here can verify them and a genuine Touch ID
-/// enrolment looks the same. They leave at the upgrade and at every rotation, which drop
-/// every non-password slot. Opaque slots (an unknown kind) of such a file are dropped at
-/// unlock, as before.
-#[test]
-fn planted_enclave_slots_stay_until_the_upgrade_and_opaque_ones_go_at_unlock() {
-    let genuine = genuine_id(V1_BASIC);
-    let file = rewrite(V1_BASIC, |f| {
-        for i in 0..100u128 {
+const V1_STAMPED: &[u8] = include_bytes!("fixtures/v1-stamped.vault");
+
+/// A well-formed slot of `kind` with a random nonce and a random wrapped key: what anyone
+/// can write, and what an `enclave` slot whose KEK sits in someone's Keychain looks like.
+fn random_slot_of(id: u128, kind: SlotKind) -> Slot {
+    let Slot::Key(mut slot) = random_slot(id) else {
+        unreachable!()
+    };
+    slot.kind = kind;
+    Slot::Key(slot)
+}
+
+/// `bytes` (never stamped) with `n` slots appended to its header, `enclave` and `recovery`
+/// in turn, ids from `0x9600`: a plain edit, no key.
+fn with_planted_key_slots(bytes: &[u8], n: u128) -> Vec<u8> {
+    let h = header_of(bytes);
+    assert!(h.format_version < 3 && h.slots_modified_at.is_none());
+    rewrite(bytes, |f| {
+        for i in 0..n {
             let kind = if i % 2 == 0 {
                 SlotKind::Enclave
             } else {
                 SlotKind::Recovery
             };
-            let Slot::Key(mut slot) = random_slot(0x9600 + i) else {
-                unreachable!()
-            };
-            slot.kind = kind;
-            f.header.slots.push(Slot::Key(slot));
+            f.header.slots.push(random_slot_of(0x9600 + i, kind));
         }
-        let opaque = vault_core::OpaqueSlot::new(Uuid::from_u128(0x9700), "future-kind", vec![]);
-        f.header.slots.push(Slot::Opaque(opaque.unwrap()));
-    });
-    let mut v = open(&file, &pw()).unwrap();
-    assert_eq!(
-        v.slots().count(),
-        101,
-        "100 of a known kind, the opaque one gone"
-    );
-    let saved = v.serialize();
-    assert_eq!(header_of(&saved).slots.len(), 101);
-    assert!(header_len(&saved) > 14_000, "{}", header_len(&saved));
-    v.upgrade_format(&pw(), NOW).unwrap();
+    })
+}
+
+fn kinds(header: &vault_core::Header) -> Vec<SlotKind> {
+    header.slots.iter().map(Slot::kind).collect()
+}
+
+fn enclave_kek() -> SecretVec<u8> {
+    SecretVec::new(vec![0x3E; 32])
+}
+
+/// The scan's reproduction, with 100 and with 255 planted slots (255 fill the header to
+/// the slot cap: 36 KiB). The locked vault shows the file as it is. The password opens it
+/// to the one slot the password verified; the save is a header of a few hundred bytes
+/// that parses, carries the first stamp over that one slot and opens with the password
+/// again; `try_add_enclave_slot` then has room, and the slot it adds opens the next save.
+/// An opaque slot planted beside them goes as before. Before this rule the unlock kept
+/// every planted slot, the save bound them, and at 255 the add failed at the cap.
+#[test]
+fn planted_enclave_and_recovery_slots_go_at_a_password_unlock_of_a_never_stamped_file() {
+    let genuine = genuine_id(V1_BASIC);
+    let clean = open(V1_BASIC, &pw()).unwrap();
+    for n in [100u128, 255] {
+        let mut file = with_planted_key_slots(V1_BASIC, n);
+        if n < 255 {
+            file = rewrite(&file, |f| {
+                let id = Uuid::from_u128(0x9700);
+                let opaque = vault_core::OpaqueSlot::new(id, "future-kind", vec![]).unwrap();
+                f.header.slots.push(Slot::Opaque(opaque));
+            });
+        }
+        let on_disk = 1 + n as usize + usize::from(n < 255);
+        let locked = LockedVault::parse(&file).unwrap();
+        assert_eq!(locked.slots().count(), on_disk, "{n}: as on disk");
+        assert_eq!(locked.header().slots_modified_at, None, "{n}");
+        assert!(
+            header_len(&file) > if n == 255 { 36_000 } else { 14_000 },
+            "{n}: the planted header is {} bytes",
+            header_len(&file)
+        );
+        // Decided from the file as it is: a planted slot is there, and no KEK opens it.
+        assert_eq!(
+            locked
+                .unlock_with_kek(Uuid::from_u128(0x9600), &enclave_kek())
+                .unwrap_err(),
+            VaultError::WrongPassword,
+            "{n}"
+        );
+
+        let mut v = open(&file, &pw()).unwrap();
+        assert_eq!(slot_ids(&v), [genuine], "{n}: the verified password slot");
+        assert_eq!(
+            v.header().slots_modified_at,
+            None,
+            "{n}: not stamped in memory"
+        );
+        assert_vaults_eq(&v, &clean);
+        assert_eq!(
+            locked.slots().count(),
+            on_disk,
+            "{n}: LockedVault unchanged"
+        );
+
+        let saved = assert_clean(&v, &pw(), &format!("{n} planted"));
+        assert!(header_len(&saved) < 400, "{n}: {}", header_len(&saved));
+        let header = header_of(&saved);
+        assert_eq!(header.format_version, 1, "{n}: a save never upgrades");
+        assert_eq!(header.slots_modified_at, Some(1), "{n}: the first stamp");
+        assert_eq!(kinds(&header), [SlotKind::Password], "{n}");
+        // No planted id is known to the saved file.
+        let relocked = LockedVault::parse(&saved).unwrap();
+        assert!(
+            matches!(
+                relocked.unlock_with_kek(Uuid::from_u128(0x9600), &enclave_kek()),
+                Err(VaultError::Malformed(m)) if m.contains("no such slot")
+            ),
+            "{n}"
+        );
+        // Three more saves bring nothing back.
+        let mut bytes = saved;
+        for save in 0..3 {
+            let v = open(&bytes, &pw()).unwrap();
+            assert_eq!(slot_ids(&v), [genuine], "{n}, save {save}");
+            bytes = v.serialize();
+            assert!(header_len(&bytes) < 400, "{n}, save {save}");
+        }
+
+        // Room for a Touch ID enrolment, straight after the unlock of the planted file.
+        let enclave = v
+            .try_add_enclave_slot(&enclave_kek(), NOW)
+            .unwrap_or_else(|e| panic!("{n}: {e}"));
+        let enrolled = v.serialize();
+        let header = header_of(&enrolled);
+        assert_eq!(kinds(&header), [SlotKind::Password, SlotKind::Enclave]);
+        assert_eq!(header.slots_modified_at, Some(NOW), "{n}");
+        assert!(
+            header_len(&enrolled) < 600,
+            "{n}: {}",
+            header_len(&enrolled)
+        );
+        let relocked = LockedVault::parse(&enrolled).unwrap();
+        let by_kek = relocked.unlock_with_kek(enclave, &enclave_kek()).unwrap();
+        assert_vaults_eq(&by_kek, &clean);
+        // The enrolment is under a stamp now: the next password unlock keeps it.
+        assert_eq!(
+            slot_ids(&open(&enrolled, &pw()).unwrap()),
+            [genuine, enclave]
+        );
+
+        // And the upgrade from the planted file ends with the one slot as well.
+        let mut v = open(&file, &pw()).unwrap();
+        v.upgrade_format(&pw(), NOW).unwrap();
+        assert_eq!(slot_ids(&v), [genuine], "{n}");
+        assert!(header_len(&v.serialize()) < 400, "{n}");
+    }
+}
+
+/// The same on every never-stamped fixture, and with planted `password` slots beside the
+/// planted `enclave` and `recovery` ones: one slot is left, whatever the mix.
+#[test]
+fn every_never_stamped_fixture_opens_with_the_password_to_its_one_verified_slot() {
+    for (name, fixture) in [
+        ("v1-basic", V1_BASIC),
+        ("v1-empty", V1_EMPTY),
+        ("v1-attach", V1_ATTACH),
+        ("v1-forward", V1_FORWARD),
+    ] {
+        let genuine = genuine_id(fixture);
+        let file = with_planted_key_slots(&planted(fixture), 40);
+        let v = open(&file, &pw()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(slot_ids(&v), [genuine], "{name}");
+        assert_vaults_eq(&v, &open(fixture, &pw()).unwrap());
+        let saved = assert_clean(&v, &pw(), name);
+        assert_eq!(header_of(&saved).slots.len(), 1, "{name}");
+        assert!(header_len(&saved) < 400, "{name}: {}", header_len(&saved));
+    }
+}
+
+/// `unlock_with_kek` pointed at the `password` slot with that slot's KEK is a password
+/// unlock by another door, here too: the planted `enclave` and `recovery` slots go.
+#[test]
+fn unlock_with_kek_on_the_password_slot_drops_the_other_kinds_like_a_password_unlock() {
+    let genuine = genuine_id(V1_BASIC);
+    let file = with_planted_key_slots(V1_BASIC, 100);
+    let kek = kek_of(PASSWORD, &header_of(&file).kdf);
+    let locked = LockedVault::parse(&file).unwrap();
+    let v = locked
+        .unlock_with_kek(genuine, &SecretVec::new(kek.to_vec()))
+        .unwrap();
     assert_eq!(slot_ids(&v), [genuine]);
     assert!(header_len(&v.serialize()) < 400);
+}
+
+/// A session that came in through a key slot of a never-stamped file keeps every slot of
+/// a known kind, planted or not: it verified no password slot, one of the `enclave` slots
+/// is the one it used, and it cannot tell the others from it. Its save writes them all
+/// back, and that stamped file keeps them at a password unlock too (the residual the
+/// rewrites close: `upgrade_format` and the rotations leave one password slot).
+///
+/// The accepted cost of the rule, pinned: a password unlock of the never-stamped file
+/// itself drops the genuine enclave slot with the planted ones. The slot stops opening the
+/// file at that session's first save and is enrolled again.
+#[test]
+fn a_key_slot_session_keeps_planted_key_slots_and_a_password_unlock_loses_the_genuine_one() {
+    let genuine = genuine_id(V1_BASIC);
+    let kek = [0x3Eu8; 32];
+    let vault_key = vault_key_with(V1_BASIC, &pw());
+    let slot = slot_wrapping(V1_BASIC, 0xE0C1, SlotKind::Enclave, &kek, &vault_key);
+    let enclave = slot.id();
+    let file = with_planted_key_slots(&rewrite(V1_BASIC, |f| f.header.slots.push(slot)), 100);
+
+    let locked = LockedVault::parse(&file).unwrap();
+    let mut session = locked.unlock_with_kek(enclave, &enclave_kek()).unwrap();
+    session.set_device_id(device());
+    assert_eq!(session.header().slots_modified_at, None);
+    assert_eq!(session.slots().count(), 102, "every slot of a known kind");
+    let saved = session.serialize();
+    assert_eq!(
+        header_of(&saved).slots.len(),
+        102,
+        "and a save writes them back"
+    );
+    assert_eq!(header_of(&saved).slots_modified_at, Some(1));
+    let relocked = LockedVault::parse(&saved).unwrap();
+    relocked.unlock_with_kek(enclave, &enclave_kek()).unwrap();
+    assert_eq!(
+        open(&saved, &pw()).unwrap().slots().count(),
+        102,
+        "under the stamp of that save a password unlock keeps them"
+    );
+    for (call, upgrades, rewrite) in rewrites() {
+        let mut v = open(&saved, &pw()).unwrap();
+        rewrite(&mut v, &pw()).unwrap_or_else(|e| panic!("{call}: {e}"));
+        // `change_password` leaves the other kinds alone in every version (guarantee 8).
+        let left = if upgrades { 1 } else { 102 };
+        assert_eq!(v.slots().count(), left, "{call}");
+    }
+
+    // The password unlock of the never-stamped file: the password slot alone.
+    let v = open(&file, &pw()).unwrap();
+    assert_eq!(slot_ids(&v), [genuine]);
+    let saved = assert_clean(&v, &pw(), "password unlock");
+    let relocked = LockedVault::parse(&saved).unwrap();
+    assert!(matches!(
+        relocked.unlock_with_kek(enclave, &enclave_kek()),
+        Err(VaultError::Malformed(m)) if m.contains("no such slot")
+    ));
+    // A merge never takes the never-stamped header the key-slot session holds.
+    let mut ours = open(&file, &pw()).unwrap();
+    assert!(!ours.merge_from(&session).unwrap().header_updated);
+    assert_eq!(slot_ids(&ours), [genuine]);
+}
+
+/// The vault-key path (`vault-sync` re-reading the file with the cached key) opens no slot
+/// at all and keeps the planted `enclave` and `recovery` slots, all 255 of them; a merge
+/// of that vault into the password session changes no slot.
+#[cfg(feature = "sync")]
+#[test]
+fn the_vault_key_path_keeps_planted_key_slots() {
+    let genuine = genuine_id(V1_BASIC);
+    for n in [100u128, 255] {
+        let file = with_planted_key_slots(V1_BASIC, n);
+        let mut ours = open(&file, &pw()).unwrap();
+        assert_eq!(slot_ids(&ours), [genuine], "{n}");
+        let locked = LockedVault::parse(&file).unwrap();
+        let by_key = locked
+            .unlock_with_key(&ours.export_vault_key(), device())
+            .unwrap();
+        assert_eq!(by_key.slots().count(), 1 + n as usize, "{n}: all kept");
+        assert_eq!(by_key.header().slots_modified_at, None, "{n}");
+        let report = ours.merge_from(&by_key).unwrap();
+        assert!(!report.header_updated, "{n}");
+        assert_eq!(slot_ids(&ours), [genuine], "{n}");
+        assert!(header_len(&ours.serialize()) < 400, "{n}");
+    }
+}
+
+/// A stamped header below version 3 keeps its `enclave` slot at a password unlock: the
+/// slot set is under the v1.1 digest. `v1-stamped.vault` and `v2-basic.vault` with a
+/// Touch ID enrolment made through the API, opened with the password, saved and opened
+/// again, three times over: the slot is there each time and its KEK opens every save.
+/// The same enrolment on a NEVER-stamped file is kept as well, because the call that
+/// adds the slot stamps the header: what the unlock drops is only what a file carries
+/// without any stamp.
+#[test]
+fn a_stamped_header_below_3_keeps_a_genuine_enclave_slot_across_password_unlocks() {
+    for (name, fixture, stamped) in [
+        ("v1-stamped", V1_STAMPED, true),
+        ("v2-basic", V2_BASIC, true),
+        ("v1-basic", V1_BASIC, false),
+    ] {
+        let genuine = genuine_id(fixture);
+        let version = header_of(fixture).format_version;
+        assert!(version < 3, "{name}");
+        assert_eq!(
+            header_of(fixture).slots_modified_at.is_some(),
+            stamped,
+            "{name}"
+        );
+        let mut v = open(fixture, &pw()).unwrap();
+        let enclave = v.add_enclave_slot(&enclave_kek(), NOW);
+        let mut bytes = v.serialize();
+        for round in 0..3 {
+            let what = format!("{name}, round {round}");
+            let header = header_of(&bytes);
+            assert_eq!(header.format_version, version, "{what}");
+            assert_eq!(header.slots_modified_at, Some(NOW), "{what}");
+            let v = open(&bytes, &pw()).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(slot_ids(&v), [genuine, enclave], "{what}");
+            assert_eq!(
+                kinds(v.header()),
+                [SlotKind::Password, SlotKind::Enclave],
+                "{what}"
+            );
+            let locked = LockedVault::parse(&bytes).unwrap();
+            let by_kek = locked.unlock_with_kek(enclave, &enclave_kek());
+            assert_vaults_eq(&by_kek.unwrap_or_else(|e| panic!("{what}: {e}")), &v);
+            bytes = v.serialize();
+        }
+        // The by-hand edit of the stamped file is what it always was.
+        let by_hand = rewrite(&bytes, |f| {
+            f.header
+                .slots
+                .push(random_slot_of(0x9600, SlotKind::Enclave));
+        });
+        assert!(
+            matches!(open(&by_hand, &pw()), Err(VaultError::Tampered(_))),
+            "{name}: planted without the key"
+        );
+        // A key holder's worthless enclave and recovery slots under the stamp are kept at
+        // unlock too (two devices must not hold different sets under one stamp); the
+        // upgrade drops them, as it drops every non-password slot.
+        let bound = rewrite_with_key(&bytes, |f| {
+            f.header
+                .slots
+                .push(random_slot_of(0x9600, SlotKind::Enclave));
+            f.header
+                .slots
+                .push(random_slot_of(0x9601, SlotKind::Recovery));
+        });
+        let mut v = open(&bound, &pw()).unwrap();
+        assert_eq!(v.slots().count(), 4, "{name}: kept under the stamp");
+        v.upgrade_format(&pw(), NOW + 1).unwrap();
+        assert_eq!(slot_ids(&v), [genuine], "{name}");
+    }
+}
+
+/// Version 3 and 4 headers are bound whole by the manifest: every slot of every kind a
+/// key holder wrote stays through a password unlock and a save.
+#[test]
+fn version_3_and_4_headers_keep_every_enclave_and_recovery_slot() {
+    let mut fresh = new_vault();
+    populate(&mut fresh, 2);
+    for (name, bytes) in [("v3", V3_BASIC.to_vec()), ("v4", fresh.serialize())] {
+        let genuine = genuine_id(&bytes);
+        let mut v = open(&bytes, &pw()).unwrap();
+        let enclave = v.add_enclave_slot(&enclave_kek(), NOW);
+        let file = rewrite_with_key(&v.serialize(), |f| {
+            for i in 0..20 {
+                let kind = if i % 2 == 0 {
+                    SlotKind::Enclave
+                } else {
+                    SlotKind::Recovery
+                };
+                f.header.slots.push(random_slot_of(0x9600 + i, kind));
+            }
+        });
+        let v = open(&file, &pw()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(v.slots().count(), 22, "{name}: unlock");
+        assert_eq!(slot_ids(&v)[..2], [genuine, enclave], "{name}");
+        let saved = v.serialize();
+        assert_eq!(header_of(&saved).slots.len(), 22, "{name}: save");
+        let locked = LockedVault::parse(&saved).unwrap();
+        locked.unlock_with_kek(enclave, &enclave_kek()).unwrap();
+    }
 }
 
 /// The header a file from below version 3 has after the upgrade or a rotation, measured:

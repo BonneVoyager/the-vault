@@ -332,6 +332,38 @@ mod tests {
         });
     }
 
+    /// Finding 76: a backup item's title appended to a standing danger toast is shown while
+    /// unlocked and gone after a lock; the danger text stays.
+    #[gpui::test]
+    fn copied_title_appended_to_a_danger_toast_is_dropped_at_lock(cx: &mut TestAppContext) {
+        use crate::state::{LOCK_LOST, Toast};
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), false, cx);
+        let mut item = backup.get(id).unwrap().clone();
+        item.title = "Zebra".into();
+        state.update(cx, |s, cx| {
+            s.set_toast(Toast::danger(LOCK_LOST));
+            s.copy_backup_item(&item, &backup, cx).expect("copied");
+            let toast = s.toast.as_ref().unwrap();
+            assert!(toast.danger);
+            assert!(toast.message.starts_with(LOCK_LOST), "{}", toast.message);
+            assert!(toast.message.contains("Zebra"), "{}", toast.message);
+            s.lock(cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(s.locked);
+            let toast = s.toast.as_ref().expect("the danger toast stays");
+            assert!(toast.danger);
+            assert_eq!(toast.message.as_ref(), LOCK_LOST);
+            assert!(
+                s.pending_unlock_toast
+                    .as_ref()
+                    .is_none_or(|t| !t.message.contains("Zebra"))
+            );
+        });
+    }
+
     /// An item without attachments from an earlier-key backup: the usual toast.
     #[gpui::test]
     fn earlier_key_item_without_attachments_keeps_the_usual_toast(cx: &mut TestAppContext) {

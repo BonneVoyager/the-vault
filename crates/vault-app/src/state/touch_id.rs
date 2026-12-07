@@ -30,7 +30,7 @@ use vault_core::{SecretString, SecretVec, SlotKind, Uuid, VaultError};
 use vault_macos::MacError;
 use vault_sync::{DiskFormat, SyncError, SyncEvent, SyncedVault};
 
-use super::local::{self, Claim, LocalSession, LocalTag, claim};
+use super::local::{self, Claim, LocalSession, LocalTag, Tagged, claim};
 use super::security::Failure;
 use super::touch_seal::{self, Hex32};
 use super::{AppState, Busy, Navigation, Outcome, Toast};
@@ -107,6 +107,14 @@ pub struct TouchIdPolicy {
         skip_serializing_if = "Option::is_none"
     )]
     pub salt_sha256: Option<Hex32>,
+    /// The seal's layout ([`touch_seal::SEAL_VERSION`]); an older one (or none) reads as
+    /// unsealed. Not in the MAC: a wrong value only makes the MAC fail.
+    #[serde(deserialize_with = "super::lenient")]
+    pub seal_version: u8,
+    /// `slot_id` is sealed (covered by the MAC). False until it is proven: enabled here,
+    /// or adopted from the Keychain item at a Touch ID unlock (finding 78).
+    #[serde(deserialize_with = "super::lenient")]
+    pub slot_sealed: bool,
     /// `local_state_mac` over [`touch_seal::encode`] of the sealed fields.
     #[serde(
         deserialize_with = "super::lenient",
@@ -120,6 +128,7 @@ impl TouchIdPolicy {
     /// build's, or edited) is not offered before the next password unlock seals it.
     fn sealed(&self) -> bool {
         self.mac.is_some()
+            && self.seal_version == touch_seal::SEAL_VERSION
             && self.password_slots.is_some()
             && self.salt_sha256.is_some()
             && !self.password_changed
@@ -218,17 +227,23 @@ fn unix(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
-/// Unenrolls and removes `slot` from the unlocked `vault`, then saves.
+/// Unenrolls (this Mac's Keychain item and enclave key) and, when the entry's MAC proves
+/// the slot id (`slot`, [`touch_seal::proven_slot`]), removes that slot from the unlocked
+/// `vault` and saves. An unproven id never touches the header (finding 78: it may name
+/// another Mac's slot); the orphan slot is dropped by the next upgrade or key replacement.
 fn remove_enrollment(
     vault: &mut SyncedVault,
     bio: &dyn Biometrics,
     vault_id: Uuid,
-    slot: Uuid,
+    slot: Option<Uuid>,
 ) -> Result<(), SyncError> {
     if let Err(e) = bio.unenroll(vault_id) {
         // The slot still goes: a leftover Keychain item can no longer open anything.
         eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
     }
+    let Some(slot) = slot else {
+        return Ok(());
+    };
     let present = vault.vault().is_some_and(|v| {
         v.slots()
             .any(|(id, kind)| id == slot && kind == SlotKind::Enclave)
@@ -262,6 +277,8 @@ pub(super) struct TouchCheck {
     policy: Option<PolicyCheck>,
     /// The session of this open vault's previous unlock.
     prev: Option<LocalSession>,
+    /// The stored entry, for the MAC that proves its slot id (finding 78).
+    entry: Option<Tagged<TouchIdPolicy>>,
 }
 
 #[derive(Clone, Copy)]
@@ -309,7 +326,8 @@ pub(super) fn clean_stale(
     if !check.claim(session)?.owns() || !(p.stale || p.suspect && gone()) {
         return None;
     }
-    Some(remove_enrollment(vault, bio, check.vault_id?, p.slot).map_err(|e| e.to_string()))
+    let proven = touch_seal::proven_slot(check.entry.as_ref(), vault.vault()?);
+    Some(remove_enrollment(vault, bio, check.vault_id?, proven).map_err(|e| e.to_string()))
 }
 
 impl AppState {
@@ -465,6 +483,9 @@ impl AppState {
             vault_id: self.vault_id,
             policy,
             prev: self.local,
+            entry: self
+                .vault_id
+                .and_then(|id| self.settings.touch_id.get(&id).cloned()),
         }
     }
 
@@ -642,7 +663,9 @@ impl AppState {
             move || {
                 let mut refused = None;
                 let mut old = None;
+                let mut used = None;
                 let result = bio.unlock(vault_id, &reason).map(|(slot, kek)| {
+                    used = Some(slot);
                     // 04 §2: judged on exactly the vault this unlock opened, before
                     // vault-sync merges a conflicted copy, cleans up, writes or announces
                     // anything; refused, the session stays locked.
@@ -668,12 +691,12 @@ impl AppState {
                         other => other,
                     }
                 });
-                (vault, result, refused, old)
+                (vault, result, refused, old, used)
             },
-            |(_, result, refused, old)| {
+            |(_, result, refused, old, _)| {
                 refused.is_none() && old.is_none() && matches!(result, Ok(Ok(())))
             },
-            move |this, (mut vault, result, refused, old), outcome, cx| {
+            move |this, (mut vault, result, refused, old, used), outcome, cx| {
                 if let Some(version) = old {
                     // Never unlocked; nothing counted, nothing removed: the card now asks
                     // for the password that upgrades the file.
@@ -705,6 +728,7 @@ impl AppState {
                     (Outcome::Fresh, true) => {
                         this.vault = Some(vault);
                         this.claim_local(session, false);
+                        this.adopt_touch_slot(used);
                         // The unlock may have merged a conflicted copy that carries a
                         // password change (the check passed on the primary's header): its
                         // event is handled before anything is shown.
@@ -833,9 +857,12 @@ impl AppState {
                         last_password_unlock_at: unix(password_at),
                         ..TouchIdPolicy::default()
                     };
-                    // Sealed as of this session's password unlock (04 §2).
-                    if let Some(seal) = this.seal_of(&vault, unix(password_at)) {
-                        seal.apply(&mut policy);
+                    // Sealed as of this session's password unlock (04 §2), with the slot
+                    // just enrolled: proven by this step (finding 78).
+                    let boot = this.boot_secs();
+                    if let Some(v) = vault.vault() {
+                        let at = unix(password_at);
+                        touch_seal::Seal::of(v, at, boot, Some(*slot_id)).apply(&mut policy);
                     }
                     if local::put(&mut this.settings.touch_id, vault_id, owner, policy) {
                         this.save_policy();
@@ -870,10 +897,10 @@ impl AppState {
     /// Settings toggle off, after the master password prompt: unenroll, remove the slot,
     /// save.
     pub fn disable_touch_id(&mut self, password: SecretString, cx: &mut Context<Self>) {
-        let (Some(vault_id), Some(slot)) = (self.vault_id, self.owned_policy().map(|p| p.slot_id))
-        else {
+        let Some(vault_id) = self.vault_id.filter(|_| self.owned_policy().is_some()) else {
             return;
         };
+        let entry = self.settings.touch_id.get(&vault_id).cloned();
         let tag = self.local_tag();
         let bio = self.biometrics.clone();
         self.security_task(
@@ -884,6 +911,10 @@ impl AppState {
                 // in memory (re-read first if the file changed) and keeps the in-memory
                 // vault; if another Mac re-keyed the file it adopts that key and merges.
                 vault.unlock(&password).map_err(Failure::refused)?;
+                // Only a slot id this Mac sealed leaves the header (finding 78).
+                let slot = vault
+                    .vault()
+                    .and_then(|v| touch_seal::proven_slot(entry.as_ref(), v));
                 remove_enrollment(vault, &*bio, vault_id, slot).map_err(Failure::Save)
             },
             move |this| {
@@ -903,6 +934,28 @@ impl AppState {
                 "Touch ID turned off".into()
             },
         );
+    }
+
+    /// A Touch ID unlock through the Keychain item's `slot` opened this vault: this vault's
+    /// own entry, authentic but without a sealed slot id (sealed before finding 78's fix),
+    /// seals that id now.
+    fn adopt_touch_slot(&mut self, slot: Option<Uuid>) {
+        let tag = self.local_tag();
+        let (Some(slot), Some(id), Some(_)) = (slot, self.vault_id, tag) else {
+            return;
+        };
+        if self.touch_foreign() {
+            return;
+        }
+        let Some(v) = self.vault.as_ref().and_then(SyncedVault::vault) else {
+            return;
+        };
+        let Some(entry) = self.settings.touch_id.get_mut(&id).filter(|e| e.tag == tag) else {
+            return;
+        };
+        if touch_seal::adopt_slot(entry, v, slot) {
+            self.save_policy();
+        }
     }
 
     /// The format was upgraded: core dropped every enclave slot, so forget ours (never

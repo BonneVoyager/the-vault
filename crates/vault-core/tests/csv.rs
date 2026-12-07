@@ -425,3 +425,46 @@ fn csv_column_cap_is_exact_in_the_header_row() {
         Err(ImportError::TooLarge(m)) if m == "a CSV row has more than 1000 columns"
     ));
 }
+
+/// Security scan 2026-12-05 finding 34: a sensitive field never lands in a visible column.
+#[test]
+fn sensitive_fields_never_fill_the_visible_columns() {
+    let mut i = Item::new("t", Uuid::nil(), 1);
+    i.fields
+        .push(field("username", FieldKind::Password, "SECRET-U"));
+    i.fields.push(field("notes", FieldKind::Pin, "SECRET-N"));
+    i.fields.push(field("URL", FieldKind::Password, "SECRET-L"));
+    let v = vault(vec![i]);
+    let out = export_csv(&v);
+    let mut rdr = csv::Reader::from_reader(out.0.as_slice());
+    let rec = rdr.records().next().unwrap().unwrap();
+    // title,username,password,url,notes,totp
+    assert_eq!((&rec[1], &rec[3], &rec[4]), ("", "", ""));
+    // Observation: the password column takes the first Password-kind field even when it is
+    // named `username` (the secret column, unchanged).
+    assert_eq!(&rec[2], "SECRET-U");
+    for (idx, cell) in rec.iter().enumerate() {
+        if idx != 2 && idx != 5 {
+            assert!(!cell.contains("SECRET-"), "column {idx}: {cell}");
+        }
+    }
+    let imported = import_csv(&out.0, &CsvMapping::default(), Uuid::nil(), 9).unwrap();
+    for f in &imported[0].fields {
+        let secret = ["SECRET-U", "SECRET-N", "SECRET-L"]
+            .iter()
+            .any(|s| f.value.expose_secret() == s);
+        assert!(!secret || f.kind.is_sensitive(), "{}: {:?}", f.name, f.kind);
+    }
+}
+
+#[test]
+fn a_later_text_field_is_exported_instead_of_a_sensitive_one() {
+    let mut i = Item::new("t", Uuid::nil(), 1);
+    i.fields
+        .push(field("username", FieldKind::Password, "SECRET"));
+    i.fields.push(field("Username", FieldKind::Text, "alice"));
+    let out = export_csv(&vault(vec![i]));
+    let mut rdr = csv::Reader::from_reader(out.0.as_slice());
+    let rec = rdr.records().next().unwrap().unwrap();
+    assert_eq!(&rec[1], "alice");
+}

@@ -39,11 +39,13 @@ const TABS: [&str; 5] = [
 /// columns (title, username, password, url, notes, totp; live items only) and what it
 /// leaves out (security review 2026-11-28 I-24). The final sentence covers the
 /// password and TOTP cells `export_csv` never formula-guards (scan 2026-12-05 finding 1).
+/// The masked-field sentence follows the owner decision of 2026-12-07 on finding 34.
 pub const EXPORT_WARNING: &str = "The CSV file contains every password in plain text. \
      Anyone who can read the file can read your passwords. The file holds titles, \
      usernames, passwords, one-time-code secrets, URLs and notes only: other fields, tags, \
-     history, attachments and Recently Deleted are not exported. Do not open it in a \
-     spreadsheet app: a password that starts with =, +, - or @ may be run as a formula.";
+     history, attachments and Recently Deleted are not exported. A username, URL or notes \
+     field that is masked is left out. Do not open it in a spreadsheet app: a password \
+     that starts with =, +, - or @ may be run as a formula.";
 
 pub struct SettingsView {
     state: Entity<AppState>,
@@ -952,9 +954,9 @@ mod tests {
             "The CSV file contains every password in plain text. Anyone who can read the \
              file can read your passwords. The file holds titles, usernames, passwords, \
              one-time-code secrets, URLs and notes only: other fields, tags, history, \
-             attachments and Recently Deleted are not exported. Do not open it in a \
-             spreadsheet app: a password that starts with =, +, - or @ may be run as a \
-             formula."
+             attachments and Recently Deleted are not exported. A username, URL or notes \
+             field that is masked is left out. Do not open it in a spreadsheet app: a \
+             password that starts with =, +, - or @ may be run as a formula."
         );
         // Scan 2026-12-05 finding 1: the formula sentence appears exactly once.
         assert_eq!(

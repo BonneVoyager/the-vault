@@ -919,9 +919,16 @@ fn moved_folder_strip_offers_open_vault_then_backups(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _, mut vcx) = open(true, dir.path(), cx);
     let pkg = package(&state, &mut vcx);
+    // The strip comes from the save's own folder-identity check, not the watcher: stopped
+    // first, so a late FSEvents toast cannot cover the link the test clicks.
+    state.update(&mut vcx, |s, _| s.vault.as_mut().unwrap().stop_watching());
     std::fs::rename(&pkg, dir.path().join("away.vault")).unwrap();
     std::fs::create_dir(&pkg).unwrap();
     state.update(&mut vcx, |s, cx| {
+        // The collapse animates in real time in tests: the strip's links would move
+        // between the frame that measures them and the click. Instant, as under reduce
+        // motion; the layout under test is the collapsed one either way.
+        s.set_reduce_motion(true, cx);
         s.toggle_sidebar(cx);
         s.toggle_favorite(cx);
         let result = s.vault.as_mut().unwrap().save();

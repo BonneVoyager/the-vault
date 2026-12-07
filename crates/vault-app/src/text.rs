@@ -143,22 +143,87 @@ fn sanitize(s: &str, max: usize, keep_joiners: bool) -> String {
         .chars()
         .map(|c| match c {
             '\u{200c}' | '\u{200d}' if keep_joiners => c,
-            '\u{0}'..='\u{1f}'
-            | '\u{7f}'
-            | '\u{80}'..='\u{9f}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{206a}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' => '\u{fffd}',
+            c if unsafe_in_line(c) => '\u{fffd}',
             c => c,
         })
         .collect();
     truncate(&clean, max)
+}
+
+/// Control, bidi and invisible format characters: the CLI's `sanitize_line` set.
+fn unsafe_in_line(c: char) -> bool {
+    matches!(c,
+        '\u{0}'..='\u{1f}'
+        | '\u{7f}'
+        | '\u{80}'..='\u{9f}'
+        | '\u{61c}'
+        | '\u{180e}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{2064}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{206a}'..='\u{206f}'
+        | '\u{feff}'
+        | '\u{fff9}'..='\u{fffb}')
+}
+
+/// The other format characters (Unicode general category Cf) [`unsafe_in_line`] leaves,
+/// and U+FFFD itself: none belongs in a file name.
+fn unsafe_in_file_name(c: char) -> bool {
+    unsafe_in_line(c)
+        || matches!(c,
+            '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{fffd}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}')
+}
+
+/// Longest file name macOS takes, in UTF-8 bytes.
+pub const FILE_NAME_MAX_BYTES: usize = 255;
+
+/// Used when nothing of a suggested file name is left.
+pub const FILE_NAME_FALLBACK: &str = "attachment";
+
+/// An untrusted name (an attachment's, a vault's) as the name a save panel suggests
+/// (04 §3b caller duties, finding 54): the part after the last `/`, without control, NUL,
+/// bidi and other format characters (stripped, never replaced), trimmed; `.` and `..` read
+/// as empty; at most [`FILE_NAME_MAX_BYTES`] bytes, cut on a character boundary and keeping
+/// a short extension when there is one; [`FILE_NAME_FALLBACK`] when empty.
+pub fn suggested_file_name(name: &str) -> String {
+    let leaf = name.rsplit('/').next().unwrap_or("");
+    let clean: String = leaf.chars().filter(|&c| !unsafe_in_file_name(c)).collect();
+    let clean = clean.trim();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        return FILE_NAME_FALLBACK.to_owned();
+    }
+    if clean.len() <= FILE_NAME_MAX_BYTES {
+        return clean.to_owned();
+    }
+    let cut = |s: &str, max: usize| -> String {
+        let mut end = max.min(s.len());
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        s[..end].to_owned()
+    };
+    match clean.rsplit_once('.') {
+        // An extension of up to 16 bytes after a non-empty stem is kept whole.
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() && ext.len() <= 16 => {
+            let stem = cut(stem, FILE_NAME_MAX_BYTES - ext.len() - 1);
+            format!("{}.{ext}", stem.trim_end())
+        }
+        _ => cut(clean, FILE_NAME_MAX_BYTES),
+    }
 }
 
 /// First 8 hex digits of a device id.
@@ -240,6 +305,41 @@ mod tests {
         assert_eq!(mask_card("12"), DOTS);
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    /// Finding 54: the save panel's suggested name.
+    #[test]
+    fn suggested_file_name_is_a_clean_leaf() {
+        assert_eq!(suggested_file_name("report.pdf"), "report.pdf");
+        assert_eq!(suggested_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(suggested_file_name("dir/"), FILE_NAME_FALLBACK);
+        assert_eq!(suggested_file_name(".."), FILE_NAME_FALLBACK);
+        assert_eq!(suggested_file_name("."), FILE_NAME_FALLBACK);
+        assert_eq!(suggested_file_name(""), FILE_NAME_FALLBACK);
+        assert_eq!(suggested_file_name(" \u{202e}\u{0} "), FILE_NAME_FALLBACK);
+        // A direction override that would disguise the extension: stripped, not replaced.
+        assert_eq!(
+            suggested_file_name("invoice\u{202e}fdp.exe"),
+            "invoicefdp.exe"
+        );
+        assert_eq!(
+            suggested_file_name("a\nb\tc\u{0}d\u{7f}\u{ad}\u{fffd}\u{feff}\u{e0041}.txt"),
+            "abcd.txt"
+        );
+        assert_eq!(
+            suggested_file_name("caf\u{e9} \u{1f600}.png"),
+            "caf\u{e9} \u{1f600}.png"
+        );
+        // 300 bytes: cut to 255 on a character boundary, the extension kept.
+        let long = format!("{}.docx", "\u{e9}".repeat(150));
+        assert_eq!(long.len(), 305);
+        let short = suggested_file_name(&long);
+        assert!(short.len() <= FILE_NAME_MAX_BYTES, "{}", short.len());
+        assert!(short.ends_with(".docx"), "{short}");
+        assert_eq!(short, format!("{}.docx", "\u{e9}".repeat(125)));
+        // No extension: cut on a boundary.
+        let plain = "\u{e9}".repeat(150);
+        assert_eq!(suggested_file_name(&plain), "\u{e9}".repeat(127));
     }
 
     #[test]

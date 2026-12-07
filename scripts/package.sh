@@ -48,6 +48,19 @@ if [[ ${#missing[@]} -gt 0 ]]; then
   exit 1
 fi
 
+# Keep the notarisation credentials out of every child process (review scan 2026-12-05 #50): cargo,
+# and through it every dependency's build script and proc macro, would otherwise inherit them.
+# Copy them into plain (non-exported) shell variables, then unset every VAULT_NOTARY_* name. Only
+# the notarytool calls below, which use these variables, ever see the values.
+NOTARY_PROFILE="${VAULT_NOTARY_KEYCHAIN_PROFILE:-}"
+NOTARY_APPLE_ID="${VAULT_NOTARY_APPLE_ID:-}"
+NOTARY_TEAM_ID="${VAULT_NOTARY_TEAM_ID:-}"
+NOTARY_PASSWORD="${VAULT_NOTARY_PASSWORD:-}"
+for var in $(compgen -e | grep '^VAULT_NOTARY_' || true); do
+  unset "$var"
+done
+unset var
+
 # Team-ID signed build (Touch ID needs the data-protection keychain; review I-01,
 # docs/signing.md). Only with VAULT_TEAM_ID set; without it nothing below changes the build.
 TEAM_ID="${VAULT_TEAM_ID:-}"
@@ -172,17 +185,17 @@ ensure_temp_profile() {
   local name="vault-package-$$-$(LC_ALL=C tr -dc 'a-z0-9' </dev/urandom | head -c 12)"
   TEMP_PROFILE="$name"
   xcrun notarytool store-credentials "$name" \
-    --apple-id "$VAULT_NOTARY_APPLE_ID" \
-    --team-id "$VAULT_NOTARY_TEAM_ID" \
-    --password "$VAULT_NOTARY_PASSWORD" --no-validate >/dev/null
+    --apple-id "$NOTARY_APPLE_ID" \
+    --team-id "$NOTARY_TEAM_ID" \
+    --password "$NOTARY_PASSWORD" --no-validate >/dev/null
 }
 
 # Submit a file (zip or dmg) to the notary service and wait. Secrets are never printed.
 notarize_submit() {
   local file="$1"
-  if [[ -n "${VAULT_NOTARY_KEYCHAIN_PROFILE:-}" ]]; then
+  if [[ -n "$NOTARY_PROFILE" ]]; then
     run_guarded xcrun notarytool submit "$file" \
-      --keychain-profile "$VAULT_NOTARY_KEYCHAIN_PROFILE" --wait
+      --keychain-profile "$NOTARY_PROFILE" --wait
   elif [[ $DRY_RUN -eq 1 ]]; then
     echo "warning: notary password would be passed on a command line (non-preferred); prefer VAULT_NOTARY_KEYCHAIN_PROFILE" >&2
     echo "[dry-run] xcrun notarytool store-credentials <temp-profile> --apple-id *** --team-id *** --password *** --no-validate (once)"

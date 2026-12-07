@@ -37,7 +37,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -91,7 +91,10 @@ pub struct IconImages {
     /// The file panel ("Drop or choose image…", "Scan QR from image…"); tests swap in a
     /// fake.
     pub(crate) chooser: FileChooser,
-    /// Closes the panel if one is up (called on lock); tests swap in a fake.
+    /// The save panel ("Save decrypted copy…", the CSV export), sharing the open panel's
+    /// slot and its cancel; tests swap in a fake.
+    pub(crate) save_chooser: SaveChooser,
+    /// Closes the panel (open or save) if one is up (called on lock); tests swap in a fake.
     pub(crate) cancel_chooser: std::rc::Rc<dyn Fn()>,
     /// The panel is up: a second click must not open another.
     pub(crate) choosing: bool,
@@ -103,6 +106,45 @@ pub struct IconImages {
 /// callback, when no panel was shown (one is already up, or off macOS). Never a modal loop:
 /// one entered from a gpui task holds every other task, the auto-lock tick included (M-04).
 pub type FileChooser = std::rc::Rc<dyn Fn(&[&str], &str, Box<dyn FnOnce(Option<PathBuf>)>) -> bool>;
+
+/// Shows the native save panel with a suggested leaf name (see
+/// [`crate::text::suggested_file_name`]), an optional start folder and confirm button
+/// `prompt`, and returns at once, like [`FileChooser`]: the callback gets the path (`None`
+/// on cancel), possibly synchronously inside [`IconImages::cancel_chooser`]; false, never
+/// calling it, when no panel was shown (one of ours is up, or off macOS).
+pub type SaveChooser =
+    std::rc::Rc<dyn Fn(&str, Option<&Path>, &str, Box<dyn FnOnce(Option<PathBuf>)>) -> bool>;
+
+fn native_save_chooser() -> SaveChooser {
+    // Refuses off macOS: vault_macos::choose_save_path_async returns false there.
+    std::rc::Rc::new(|name: &str, dir: Option<&Path>, prompt: &str, done| {
+        vault_macos::choose_save_path_async(name, dir, prompt, done)
+    })
+}
+
+/// [`open_chooser`] for the save panel: `then` runs in a later update of `this`.
+pub(crate) fn open_save_panel<T: 'static>(
+    chooser: &SaveChooser,
+    name: &str,
+    dir: &Path,
+    cx: &mut Context<T>,
+    then: impl FnOnce(&mut T, Option<PathBuf>, &mut Context<T>) + 'static,
+) -> bool {
+    let this = cx.weak_entity();
+    let async_cx = cx.to_async();
+    chooser(
+        &crate::text::suggested_file_name(name),
+        Some(dir),
+        "Save",
+        Box::new(move |path| {
+            async_cx
+                .spawn(async move |cx| {
+                    this.update(cx, |this, cx| then(this, path, cx)).ok();
+                })
+                .detach();
+        }),
+    )
+}
 
 /// Extensions "Drop or choose image…" accepts in its panel (the magic-byte check in
 /// `icon_image` still decides).
@@ -152,6 +194,7 @@ impl Default for IconImages {
             drops: Vec::new(),
             decodes: 0,
             chooser: native_chooser(),
+            save_chooser: native_save_chooser(),
             cancel_chooser: std::rc::Rc::new(vault_macos::cancel_open_panel),
             choosing: false,
         }

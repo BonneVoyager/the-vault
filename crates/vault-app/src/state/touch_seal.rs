@@ -17,6 +17,13 @@
 //! baseline `sealed_failed_attempts` (0 at every seal). Counting never breaks the MAC, and
 //! editing the running count down gains at most the reset 04 §2 states; the sealed
 //! timestamp cannot be moved without failing the check.
+//!
+//! Version 2 (security scan 2026-12-05 finding 78, owner decision 2026-12-07) also seals the
+//! enclave slot id this Mac enrolled, or null while that id is not proven: a header slot is
+//! removed ([`proven_slot`]) only when the MAC covers its id. The id is sealed when Touch ID
+//! is enabled, carried by every later seal while the stored MAC verifies, and adopted from
+//! the Keychain item at a Touch ID unlock ([`adopt_slot`]); an id the MAC does not cover is
+//! never sealed. A version 1 entry reads as unsealed (one password unlock, no text).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,7 +38,10 @@ use super::local::{self, LocalSession, LocalTag, PasswordChangedMark, Tagged};
 use super::touch_id::{TouchAuto, TouchIdPolicy};
 
 /// The message's fixed label (01 §3: names the kind of entry and its version).
-pub const LABEL: &str = "vault/touch-policy/v1";
+pub const LABEL: &str = "vault/touch-policy/v2";
+
+/// The seal version stored in the entry (`seal_version`); any other value reads as unsealed.
+pub const SEAL_VERSION: u8 = 2;
 
 /// 32 bytes stored as 64 hex digits (the salt hash, the MAC). Neither is a secret.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,12 +69,14 @@ pub struct PolicyMessage<'a> {
     pub password_changed: bool,
     pub password_slots: &'a [Uuid],
     pub salt_sha256: &'a [u8; 32],
+    /// The enclave slot this Mac enrolled, once proven; `None`: encoded as null.
+    pub slot_id: Option<Uuid>,
 }
 
 /// Canonical CBOR of `[LABEL, vault_id, key_epoch, last_password_unlock_at, failed_attempts,
-/// boot_time or null, password_changed, [password slot ids], sha256(salt)]`: definite
-/// lengths and shortest integer forms (ciborium's encoder emits both for a `Value` tree),
-/// ids as 16-byte strings in the order given.
+/// boot_time or null, password_changed, [password slot ids], sha256(salt), enclave slot id
+/// or null]`: definite lengths and shortest integer forms (ciborium's encoder emits both for
+/// a `Value` tree), ids as 16-byte strings in the order given.
 pub fn encode(m: &PolicyMessage) -> Vec<u8> {
     let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
     let value = Value::Array(vec![
@@ -82,6 +94,7 @@ pub fn encode(m: &PolicyMessage) -> Vec<u8> {
                 .collect(),
         ),
         bytes(m.salt_sha256),
+        m.slot_id.map_or(Value::Null, |id| bytes(id.as_bytes())),
     ]);
     let mut out = Vec::new();
     ciborium::into_writer(&value, &mut out).expect("CBOR encoding into a Vec cannot fail");
@@ -107,6 +120,67 @@ fn password_slots(v: &UnlockedVault) -> Vec<Uuid> {
     ids
 }
 
+/// The message of the stored entry `p` (vault `vault_id`, stored epoch `epoch`); `None`
+/// when a sealed field is missing.
+fn entry_message(vault_id: Uuid, epoch: u64, p: &TouchIdPolicy) -> Option<Vec<u8>> {
+    let (Some(slots), Some(salt)) = (&p.password_slots, p.salt_sha256) else {
+        return None;
+    };
+    Some(encode(&PolicyMessage {
+        vault_id,
+        key_epoch: epoch,
+        last_password_unlock_at: p.last_password_unlock_at,
+        failed_attempts: p.sealed_failed_attempts,
+        boot_time: p.boot_time,
+        password_changed: p.password_changed,
+        password_slots: slots,
+        salt_sha256: &salt.0,
+        slot_id: p.slot_sealed.then_some(p.slot_id),
+    }))
+}
+
+/// The stored entry carries a version 2 MAC that verifies under `v`'s key.
+fn authentic(entry: &Tagged<TouchIdPolicy>, v: &UnlockedVault) -> bool {
+    let p = &entry.value;
+    let (Some(epoch), Some(mac)) = (entry.epoch, p.mac) else {
+        return false;
+    };
+    p.seal_version == SEAL_VERSION
+        && entry_message(v.vault_id(), epoch, p)
+            .is_some_and(|msg| v.verify_local_state_mac(&msg, &mac.0))
+}
+
+/// The enclave slot id of `entry` when its MAC covers it under `v`'s key: one this Mac
+/// sealed. Only such a slot is ever removed from the vault header.
+pub(super) fn proven_slot(
+    entry: Option<&Tagged<TouchIdPolicy>>,
+    v: &UnlockedVault,
+) -> Option<Uuid> {
+    entry
+        .filter(|e| e.value.slot_sealed && authentic(e, v))
+        .map(|e| e.value.slot_id)
+}
+
+/// After a Touch ID unlock through `slot` (the Keychain item's id, which opened `v`): an
+/// authentic entry whose slot id is not yet sealed adopts and seals it. Nothing else of
+/// the entry changes (no clock restart). Returns whether `entry` was written.
+pub(super) fn adopt_slot(entry: &mut Tagged<TouchIdPolicy>, v: &UnlockedVault, slot: Uuid) -> bool {
+    if entry.value.slot_sealed || !authentic(entry, v) {
+        return false;
+    }
+    let Some(epoch) = entry.epoch else {
+        return false;
+    };
+    let p = &mut entry.value;
+    p.slot_id = slot;
+    p.slot_sealed = true;
+    match entry_message(v.vault_id(), epoch, p) {
+        Some(msg) => p.mac = Some(Hex32(v.local_state_mac(&msg))),
+        None => return false,
+    }
+    true
+}
+
 /// The sealed part of an entry, computed while the vault key is in memory.
 #[derive(Debug, Clone)]
 pub(super) struct Seal {
@@ -114,12 +188,14 @@ pub(super) struct Seal {
     boot: Option<u64>,
     slots: Vec<Uuid>,
     salt: [u8; 32],
+    slot: Option<Uuid>,
     mac: [u8; 32],
 }
 
 impl Seal {
-    /// The seal of a password proof at `at` (Unix seconds) by the unlocked `v`.
-    pub(super) fn of(v: &UnlockedVault, at: u64, boot: Option<u64>) -> Self {
+    /// The seal of a password proof at `at` (Unix seconds) by the unlocked `v`, with the
+    /// enclave slot id `slot` (only a proven one: [`proven_slot`], or a slot just enrolled).
+    pub(super) fn of(v: &UnlockedVault, at: u64, boot: Option<u64>, slot: Option<Uuid>) -> Self {
         let (slots, salt) = (password_slots(v), salt_sha256(&v.header().kdf.salt));
         let msg = encode(&PolicyMessage {
             vault_id: v.vault_id(),
@@ -130,6 +206,7 @@ impl Seal {
             password_changed: false,
             password_slots: &slots,
             salt_sha256: &salt,
+            slot_id: slot,
         });
         Self {
             at,
@@ -137,7 +214,18 @@ impl Seal {
             mac: v.local_state_mac(&msg),
             slots,
             salt,
+            slot,
         }
+    }
+
+    /// [`Self::of`] carrying the slot id the stored `entry` proves, if any.
+    pub(super) fn proof(
+        v: &UnlockedVault,
+        at: u64,
+        boot: Option<u64>,
+        entry: Option<&Tagged<TouchIdPolicy>>,
+    ) -> Self {
+        Self::of(v, at, boot, proven_slot(entry, v))
     }
 
     /// Writes the seal into `p`: the clock and both counters start again.
@@ -149,6 +237,11 @@ impl Seal {
         p.password_changed = false;
         p.password_slots = Some(self.slots);
         p.salt_sha256 = Some(Hex32(self.salt));
+        p.seal_version = SEAL_VERSION;
+        p.slot_sealed = self.slot.is_some();
+        if let Some(slot) = self.slot {
+            p.slot_id = slot;
+        }
         p.mac = Some(Hex32(self.mac));
     }
 }
@@ -170,22 +263,11 @@ pub(super) fn judge(
     };
     let owner = (entry.tag == Some(session.tag)).then_some(session);
     let p = &entry.value;
-    let (Some(epoch), Some(slots), Some(salt), Some(mac)) =
-        (entry.epoch, &p.password_slots, p.salt_sha256, p.mac)
+    let (Some(epoch), Some(slots), Some(salt)) = (entry.epoch, &p.password_slots, p.salt_sha256)
     else {
         return Err(owner);
     };
-    let msg = encode(&PolicyMessage {
-        vault_id: v.vault_id(),
-        key_epoch: epoch,
-        last_password_unlock_at: p.last_password_unlock_at,
-        failed_attempts: p.sealed_failed_attempts,
-        boot_time: p.boot_time,
-        password_changed: p.password_changed,
-        password_slots: slots,
-        salt_sha256: &salt.0,
-    });
-    let authentic = v.verify_local_state_mac(&msg, &mac.0);
+    let authentic = authentic(entry, v);
     let same_header = epoch == v.key_epoch()
         && *slots == password_slots(v)
         && salt.0 == salt_sha256(&v.header().kdf.salt);
@@ -210,7 +292,10 @@ impl AppState {
 
     /// A seal for a password proof at `at` by `vault`, if it is unlocked.
     pub(super) fn seal_of(&self, vault: &SyncedVault, at: u64) -> Option<Seal> {
-        vault.vault().map(|v| Seal::of(v, at, self.boot_secs()))
+        let entry = self.vault_id.and_then(|id| self.settings.touch_id.get(&id));
+        vault
+            .vault()
+            .map(|v| Seal::proof(v, at, self.boot_secs(), entry))
     }
 
     /// A password proof just now: this vault's own entry (never another file's) is written
@@ -296,7 +381,8 @@ pub(super) fn sealed_entry(
     boot: SystemTime,
 ) -> Tagged<TouchIdPolicy> {
     let boot = boot.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs());
-    Seal::of(v, at, boot).apply(&mut p);
+    let slot = Some(p.slot_id);
+    Seal::of(v, at, boot, slot).apply(&mut p);
     let owner = LocalSession {
         tag: LocalTag(v.local_state_tag()),
         epoch: v.key_epoch(),

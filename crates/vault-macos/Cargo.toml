@@ -124,6 +124,12 @@ harness = false
 name = "modal_queue"
 harness = false
 
+# choose_save_path_async + cancel_panel (finding 54): shows and cancels save panels itself
+# (~2 s). Skipped without a window server session or with VAULT_SKIP_GUI_TESTS.
+[[test]]
+name = "save_panel"
+harness = false
+
 # bring_key_or_main_window_to_front: off-main-thread / no-window guards always; shows
 # real windows (~2 s) only in a GUI session without VAULT_SKIP_GUI_TESTS.
 [[test]]

@@ -48,3 +48,14 @@ redraws every window (detail, item windows, backup viewer). In tests the backgro
 runs on the test thread at `run_until_parked`, so thread-local fakes (parse time) apply.
 The markdown parser treats only `\n`, `\r\n`, lone `\r` as line endings.
 
+
+History revisions (finding 43, round 2, 2026-12-07): an address-keyed cache (Vec ptr,
+len) was REJECTED as unsound — macOS malloc reuses a freed block of the same size, so a
+dead history's entry is served for the next one. Sound pattern: hash fresh at use
+(`find`); views read a revision stored beside the item, keyed by
+`AppState::history_gen()` = (counter bumped in vault_changed BEFORE the frozen return,
+in take_vault and clear_session; frozen flag). Item windows / backup windows store their
+own. Never key caches on addresses.
+Round 3: main-thread `SyncedVault::save()` / `backup_now()` / `poll()` can merge in memory
+before any `Merged` event is handled; `autosave_finished`, `backup_now` and `poll_sync`
+(drained > 0) bump `history_gen` too. Any new main-thread call that can merge needs one.

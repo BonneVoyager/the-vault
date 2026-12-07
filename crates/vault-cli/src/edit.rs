@@ -30,6 +30,9 @@ pub struct EditPlan {
     /// `Some(None)` is `--icon auto`.
     pub icon: Option<Option<ItemIcon>>,
     pub sets: Vec<(FieldRef, SecretString)>,
+    /// `--set-env` sets: like `sets`, but a name that does not exist yet (and is not declared by
+    /// an `--add`) is created as a masked password field, never as visible text.
+    pub secret_sets: Vec<(FieldRef, SecretString)>,
     pub adds: Vec<NewField>,
     pub rm_fields: Vec<Uuid>,
 }
@@ -42,6 +45,7 @@ impl EditPlan {
             && self.tags_rm.is_empty()
             && self.icon.is_none()
             && self.sets.is_empty()
+            && self.secret_sets.is_empty()
             && self.adds.is_empty()
             && self.rm_fields.is_empty()
     }
@@ -131,6 +135,13 @@ fn name_matches<'a>(item: &'a Item, name: &'a str) -> impl Iterator<Item = &'a F
         .filter(move |f| f.kind != FieldKind::Section && f.name.eq_ignore_ascii_case(name))
 }
 
+/// Adds that declare `name` (sections take no value and never match).
+fn added_matches<'a>(plan: &'a EditPlan, name: &'a str) -> impl Iterator<Item = &'a NewField> {
+    plan.adds
+        .iter()
+        .filter(move |a| a.kind != FieldKind::Section && a.name.eq_ignore_ascii_case(name))
+}
+
 fn ambiguous(name: &str, n: usize) -> anyhow::Error {
     anyhow!(
         "ambiguous: {n} fields named \"{}\"; use the field id instead (`vault get --ids`): --set <id>=<value>",
@@ -141,7 +152,7 @@ fn ambiguous(name: &str, n: usize) -> anyhow::Error {
 /// Check the whole plan against the item without changing anything.
 fn validate(item: &Item, plan: &EditPlan) -> Result<()> {
     let mut created: Vec<&str> = Vec::new();
-    for (target, _) in &plan.sets {
+    for (target, _) in plan.sets.iter().chain(&plan.secret_sets) {
         match target {
             FieldRef::Id(id) => {
                 let f = item
@@ -163,9 +174,33 @@ fn validate(item: &Item, plan: &EditPlan) -> Result<()> {
                     return Err(ambiguous(name, n));
                 }
                 if n == 0 {
+                    // Not on the item: it fills a same-command `--add`, which must be unique.
+                    let declared = added_matches(plan, name).count();
+                    if declared > 1 {
+                        return Err(ambiguous(name, declared));
+                    }
                     created.push(name);
                 }
             }
+        }
+    }
+    // One field given a value by both `--set` and `--set-env`: which one wins would depend on
+    // internal order, and a plain value could expose what the env value meant to hide.
+    let key = |t: &FieldRef| match t {
+        FieldRef::Id(id) => (Some(*id), String::new()),
+        FieldRef::Name(n) => match name_matches(item, n).next() {
+            Some(f) => (Some(f.id), String::new()),
+            None => (None, n.to_ascii_lowercase()),
+        },
+    };
+    for (t, _) in &plan.sets {
+        let k = key(t);
+        if plan.secret_sets.iter().any(|(u, _)| key(u) == k) {
+            let label = match t {
+                FieldRef::Id(id) => id.to_string(),
+                FieldRef::Name(n) => sanitize_line(n),
+            };
+            bail!("conflicting --set and --set-env for field \"{label}\"; give the value once");
         }
     }
     for id in &plan.rm_fields {
@@ -183,7 +218,22 @@ pub fn apply(v: &mut UnlockedVault, item_id: Uuid, plan: &EditPlan, now: u64) ->
         .filter(|i| !i.is_deleted())
         .ok_or_else(|| anyhow!("no such item"))?;
     validate(item, plan)?;
-    for (target, value) in &plan.sets {
+    // Values aimed at a name that a same-command `--add` declares fill that add.
+    let mut adds: Vec<(FieldKind, String, SecretString)> = plan
+        .adds
+        .iter()
+        .map(|a| (a.kind, a.name.clone(), a.value.clone()))
+        .collect();
+    let sets = plan
+        .sets
+        .iter()
+        .map(|(t, v)| (t, v, FieldKind::Text))
+        .chain(
+            plan.secret_sets
+                .iter()
+                .map(|(t, v)| (t, v, FieldKind::Password)),
+        );
+    for (target, value, new_kind) in sets {
         let value = value.clone();
         let item = v.get(item_id).ok_or_else(|| anyhow!("item vanished"))?;
         match target {
@@ -191,8 +241,13 @@ pub fn apply(v: &mut UnlockedVault, item_id: Uuid, plan: &EditPlan, now: u64) ->
             FieldRef::Name(name) => {
                 if name_matches(item, name).next().is_some() {
                     v.set_field_named(item_id, name, value, now)?;
+                } else if let Some(a) = adds
+                    .iter_mut()
+                    .find(|a| a.0 != FieldKind::Section && a.1.eq_ignore_ascii_case(name))
+                {
+                    a.2 = value;
                 } else {
-                    let f = Field::new(name.clone(), FieldKind::Text, value, now);
+                    let f = Field::new(name.clone(), new_kind, value, now);
                     v.update(item_id, now, |it| it.fields.push(f))?;
                 }
             }
@@ -223,10 +278,9 @@ pub fn apply(v: &mut UnlockedVault, item_id: Uuid, plan: &EditPlan, now: u64) ->
             if let Some(icon) = &plan.icon {
                 it.icon.clone_from(icon);
             }
-            for a in &plan.adds {
-                let value = a.value.clone();
+            for (kind, name, value) in &adds {
                 it.fields
-                    .push(Field::new(a.name.clone(), a.kind, value, now));
+                    .push(Field::new(name.clone(), *kind, value.clone(), now));
             }
         })?;
     }
@@ -315,6 +369,148 @@ mod tests {
         };
         apply(&mut v, id, &plan, 20).unwrap();
         assert_eq!(v.get(id).unwrap().fields[0].value.expose_secret(), "c");
+    }
+
+    fn sv(s: &str) -> SecretString {
+        SecretString::new(s.to_owned())
+    }
+
+    fn named<'a>(v: &'a UnlockedVault, id: Uuid, n: &str) -> Vec<&'a Field> {
+        v.get(id)
+            .unwrap()
+            .fields
+            .iter()
+            .filter(|f| f.name == n)
+            .collect()
+    }
+
+    #[test]
+    fn set_env_on_missing_name_creates_password_field() {
+        let (mut v, id) = vault_with(&[]);
+        let plan = EditPlan {
+            secret_sets: vec![(FieldRef::Name("tok".into()), sv("s3cret"))],
+            ..Default::default()
+        };
+        apply(&mut v, id, &plan, 10).unwrap();
+        let f = named(&v, id, "tok");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FieldKind::Password);
+        assert_eq!(f[0].value.expose_secret(), "s3cret");
+    }
+
+    #[test]
+    fn set_fills_a_same_command_add_with_one_field() {
+        let (mut v, id) = vault_with(&[]);
+        let plan = EditPlan {
+            adds: vec![
+                parse_add("password:pw").unwrap(),
+                parse_add("text:u").unwrap(),
+            ],
+            secret_sets: vec![(FieldRef::Name("PW".into()), sv("x"))],
+            sets: vec![(FieldRef::Name("u".into()), sv("y"))],
+            ..Default::default()
+        };
+        apply(&mut v, id, &plan, 10).unwrap();
+        let f = named(&v, id, "pw");
+        assert_eq!((f.len(), f[0].kind), (1, FieldKind::Password));
+        assert_eq!(f[0].value.expose_secret(), "x");
+        let f = named(&v, id, "u");
+        assert_eq!((f.len(), f[0].kind), (1, FieldKind::Text));
+        assert_eq!(f[0].value.expose_secret(), "y");
+        assert_eq!(v.get(id).unwrap().fields.len(), 2);
+    }
+
+    #[test]
+    fn set_env_on_existing_field_keeps_kind_and_plain_set_creates_text() {
+        let (mut v, id) = vault_with(&[("note", FieldKind::Text)]);
+        let plan = EditPlan {
+            secret_sets: vec![(FieldRef::Name("note".into()), sv("n"))],
+            sets: vec![(FieldRef::Name("new".into()), sv("m"))],
+            ..Default::default()
+        };
+        apply(&mut v, id, &plan, 10).unwrap();
+        assert_eq!(named(&v, id, "note")[0].kind, FieldKind::Text);
+        assert_eq!(named(&v, id, "note")[0].value.expose_secret(), "n");
+        assert_eq!(named(&v, id, "new")[0].kind, FieldKind::Text);
+    }
+
+    #[test]
+    fn set_and_set_env_on_one_field_are_refused() {
+        let (mut v, id) = vault_with(&[("have", FieldKind::Text)]);
+        let have_id = v.get(id).unwrap().fields[0].id;
+        let cases = [
+            (
+                "new",
+                vec![],
+                FieldRef::Name("new".into()),
+                FieldRef::Name("NEW".into()),
+            ),
+            (
+                "pw",
+                vec![parse_add("password:pw").unwrap()],
+                FieldRef::Name("pw".into()),
+                FieldRef::Name("pw".into()),
+            ),
+            (
+                "have",
+                vec![],
+                FieldRef::Name("have".into()),
+                FieldRef::Name("HAVE".into()),
+            ),
+            (
+                "have",
+                vec![],
+                FieldRef::Id(have_id),
+                FieldRef::Name("have".into()),
+            ),
+        ];
+        for (name, adds, plain, secret) in cases {
+            let plan = EditPlan {
+                title: Some("changed".into()),
+                sets: vec![(plain, sv("plainA"))],
+                secret_sets: vec![(secret, sv("TOPSECRET"))],
+                adds,
+                ..Default::default()
+            };
+            let e = format!("{:#}", apply(&mut v, id, &plan, 10).unwrap_err());
+            assert!(
+                e.contains("conflicting --set and --set-env for field")
+                    && e.contains("give the value once"),
+                "{name}: {e}"
+            );
+            assert!(!e.contains("TOPSECRET") && !e.contains("plainA"), "{e}");
+            let it = v.get(id).unwrap();
+            assert_eq!((it.title.as_str(), it.fields.len()), ("t", 1), "{name}");
+            assert_eq!(it.fields[0].value.expose_secret(), "old");
+        }
+        // Different fields, and repeats of one flag, are fine.
+        let plan = EditPlan {
+            sets: vec![(FieldRef::Name("a".into()), sv("1"))],
+            secret_sets: vec![
+                (FieldRef::Name("b".into()), sv("2")),
+                (FieldRef::Name("b".into()), sv("3")),
+            ],
+            ..Default::default()
+        };
+        apply(&mut v, id, &plan, 20).unwrap();
+        assert_eq!(named(&v, id, "b")[0].value.expose_secret(), "3");
+    }
+
+    #[test]
+    fn set_aimed_at_two_adds_is_ambiguous_and_changes_nothing() {
+        let (mut v, id) = vault_with(&[]);
+        let plan = EditPlan {
+            adds: vec![
+                parse_add("text:d").unwrap(),
+                parse_add("password:D").unwrap(),
+            ],
+            secret_sets: vec![(FieldRef::Name("d".into()), sv("TOPSECRET"))],
+            ..Default::default()
+        };
+        let e = format!("{:#}", apply(&mut v, id, &plan, 10).unwrap_err());
+        assert!(e.contains("ambiguous: 2 fields named \"d\""), "{e}");
+        assert!(!e.contains("TOPSECRET"));
+        assert!(v.get(id).unwrap().fields.is_empty());
     }
 
     #[test]

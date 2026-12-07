@@ -318,6 +318,7 @@ impl Render for BackupItem {
             standalone: true,
             rows_width: px(400.),
             source: ItemSource::Backup(&self.issues),
+            history_rev: crate::state::history_rev(&self.item.history),
             header_buttons: None,
             peek: false,
         }

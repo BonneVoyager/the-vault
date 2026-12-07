@@ -279,7 +279,7 @@ fn a_shifted_history_key_copies_nothing(cx: &mut TestAppContext) {
     let key = state.read_with(&vcx, |s, _| {
         let item = s.selected_item().unwrap();
         let all: Vec<&HistoryEntry> = item.history.iter().collect();
-        HistoryKey::of(&all, 2).unwrap()
+        HistoryKey::of(&all, 2, crate::state::history_rev(&item.history)).unwrap()
     });
     assert_eq!(
         state.read_with(&vcx, |s, _| s.selected_item().unwrap().history[2]
@@ -307,5 +307,179 @@ fn a_shifted_history_key_copies_nothing(cx: &mut TestAppContext) {
         board.contents().as_deref(),
         Some("before"),
         "nothing copied"
+    );
+}
+
+/// Replaces the item's history with `history` (its entries reordered) as a merge applied
+/// through the vault would, then the refresh every vault change runs.
+fn apply_history(
+    state: &Entity<AppState>,
+    id: Uuid,
+    history: Vec<HistoryEntry>,
+    vcx: &mut VisualTestContext,
+) {
+    state.update(vcx, |s, cx| {
+        let mut item = s.unlocked_vault().unwrap().get(id).unwrap().clone();
+        item.history = history;
+        item.modified_at += 1;
+        s.vault
+            .as_mut()
+            .unwrap()
+            .edit(|v| v.insert(item, 50))
+            .unwrap();
+        s.vault_changed();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+}
+
+/// Finding 43: a merge swaps two entries of one stamp and field and equal length (so
+/// rank and length still match): the reveal made for the old order goes, and a copy or a
+/// reveal toggle minted before the swap does nothing (no copy, no pill, no toast).
+#[gpui::test]
+fn a_reordered_history_clears_reveals_and_voids_old_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, board, mut vcx) = open_history(dir.path(), cx);
+    click("history-reveal 1", &mut vcx);
+    assert_eq!(masks(&mut vcx), [true, false, true, true]);
+    let old_key = state.read_with(&vcx, |s, _| *s.revealed_history.iter().next().unwrap());
+    // h1 and h2: same stamp (2000), no field id, two bytes each.
+    let mut swapped = imported();
+    swapped.swap(1, 2);
+    apply_history(&state, id, swapped, &mut vcx);
+    let order: Vec<String> = state.read_with(&vcx, |s, _| {
+        s.selected_item()
+            .unwrap()
+            .history
+            .iter()
+            .map(|h| h.value.expose_secret().to_owned())
+            .collect()
+    });
+    assert_eq!(order, ["h0", "h2", "h1", "h3"], "the swap landed");
+    assert!(state.read_with(&vcx, |s, _| s.revealed_history.is_empty()));
+    assert_eq!(masks(&mut vcx), ALL, "nothing revealed");
+
+    board.set("before");
+    state.update(&mut vcx, |s, cx| {
+        s.toast = None;
+        s.copy(CopyTarget::History(old_key), cx);
+        s.toggle_reveal_history(old_key, cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        board.contents().as_deref(),
+        Some("before"),
+        "nothing copied"
+    );
+    assert_eq!(toast(&state, &vcx), None, "no pill, no toast");
+    assert!(state.read_with(&vcx, |s, _| s.revealed_history.is_empty()));
+    // The entry under the eye now is h2: a fresh click reveals and copies that one.
+    click("history-reveal 1", &mut vcx);
+    copy_entry(1, &mut vcx);
+    assert_eq!(board.contents().as_deref(), Some("h2"));
+}
+
+/// A merge that leaves the item's history as it was keeps the reveal.
+#[gpui::test]
+fn an_unchanged_history_keeps_the_reveal(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, _, mut vcx) = open_history(dir.path(), cx);
+    click("history-reveal 1", &mut vcx);
+    state.update(&mut vcx, |s, cx| {
+        let mut item = s.unlocked_vault().unwrap().get(id).unwrap().clone();
+        item.title = "GitHub (renamed)".into();
+        item.modified_at += 1;
+        s.vault
+            .as_mut()
+            .unwrap()
+            .edit(|v| v.insert(item, 50))
+            .unwrap();
+        s.vault_changed();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    assert_eq!(masks(&mut vcx), [true, false, true, true], "still revealed");
+}
+
+/// Review of finding 43: the history revision is hashed once per vault change, never per
+/// frame; a vault change hashes it again.
+#[gpui::test]
+fn history_revision_is_not_hashed_per_frame(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, _, mut vcx) = open_history(dir.path(), cx);
+    click("history-reveal 1", &mut vcx);
+    let hashes = || crate::state::HISTORY_HASHES.with(|n| n.get());
+    let before = hashes();
+    for _ in 0..3 {
+        state.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        masks(&mut vcx),
+        [true, false, true, true],
+        "drawn, still revealed"
+    );
+    assert_eq!(hashes(), before, "frames reuse the cached revision");
+    let mut swapped = imported();
+    swapped.swap(1, 2);
+    apply_history(&state, id, swapped, &mut vcx);
+    assert!(hashes() > before, "a vault change hashes again");
+}
+
+/// Another Mac adds an entry of the shown item's stamp and length on disk; this Mac's
+/// next save merges it in memory before the `Merged` event is polled.
+fn peer_adds_same_stamp_entry(dir: &std::path::Path) {
+    let mut peer =
+        SyncedVault::open(&dir.join("t.vault"), Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    peer.unlock(&SecretString::new("pw".into())).unwrap();
+    let id = peer
+        .vault()
+        .unwrap()
+        .items()
+        .find(|i| i.title == "GitHub")
+        .unwrap()
+        .id;
+    let mut item = peer.vault().unwrap().get(id).unwrap().clone();
+    item.history.push(entry("h0", 2000)); // two bytes, stamp 2000, ranks before h1
+    item.modified_at += 10;
+    peer.edit(|v| v.insert(item, 60)).unwrap();
+    peer.save().unwrap();
+}
+
+/// Finding 43 round 3: the autosave's pre-write merge changes the shown history with no
+/// poll in between: the next render reveals nothing for that item.
+#[gpui::test]
+fn a_save_that_merges_history_clears_the_reveal_before_any_poll(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, id, _, mut vcx) = open_history(dir.path(), cx);
+    state.update(&mut vcx, |s, cx| {
+        s.vault.as_mut().unwrap().save().unwrap();
+        // Dirty, so the save below writes (and merges first).
+        s.toggle_favorite(cx);
+    });
+    vcx.run_until_parked();
+    click("history-reveal 1", &mut vcx);
+    assert_eq!(masks(&mut vcx), [true, false, true, true]);
+    peer_adds_same_stamp_entry(dir.path());
+    // What `save_now` does, with no `poll_sync` after it.
+    state.update(&mut vcx, |s, cx| {
+        let result = s.vault.as_mut().unwrap().save();
+        s.finish_autosave_for_test(result, cx);
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let n = state.read_with(&vcx, |s, _| {
+        s.unlocked_vault().unwrap().get(id).unwrap().history.len()
+    });
+    assert_eq!(n, 5, "merged in memory");
+    let shown: Vec<bool> = (0..5)
+        .map(|j| {
+            vcx.debug_bounds(leak(format!("history-plain {j}")))
+                .is_none()
+        })
+        .collect();
+    assert!(
+        shown.iter().all(|masked| *masked),
+        "nothing revealed: {shown:?}"
     );
 }

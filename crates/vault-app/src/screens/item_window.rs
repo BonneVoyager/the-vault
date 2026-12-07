@@ -107,6 +107,8 @@ struct ItemWindow {
     revealed: HashSet<Uuid>,
     /// History entries revealed by their own toggle (cleared when the disclosure closes).
     revealed_history: HashSet<HistoryKey>,
+    /// The pinned item's history revision under `AppState::history_gen` (finding 43).
+    history_rev_at: Option<((u64, bool), u64)>,
     history_open: bool,
     status_clear: Option<gpui::Task<()>>,
     status: Option<String>,
@@ -174,6 +176,7 @@ impl ItemWindow {
             id,
             revealed: HashSet::new(),
             revealed_history: HashSet::new(),
+            history_rev_at: None,
             history_open: false,
             status_clear: None,
             status: None,
@@ -215,6 +218,22 @@ impl ItemWindow {
         }
     }
 
+    /// [`crate::state::history_rev`] of this window's item as the vault has it now,
+    /// hashed again only when `AppState::history_gen` moved (finding 43).
+    fn history_rev(&mut self, cx: &App) -> Option<u64> {
+        let s = self.state.read(cx);
+        let generation = s.history_gen();
+        let item = s.shown(self.id)?;
+        if let Some((g, rev)) = self.history_rev_at
+            && g == generation
+        {
+            return Some(rev);
+        }
+        let rev = crate::state::history_rev(&item.history);
+        self.history_rev_at = Some((generation, rev));
+        Some(rev)
+    }
+
     fn act(&mut self, action: DetailAction, cx: &mut Context<Self>) {
         match action {
             DetailAction::Reveal(field) => {
@@ -224,6 +243,11 @@ impl ItemWindow {
                 cx.notify();
             }
             DetailAction::RevealHistory(key) => {
+                // A toggle made for another revision of the history does nothing
+                // (finding 43).
+                if self.history_rev(cx) != Some(key.rev) {
+                    return;
+                }
                 if !self.revealed_history.remove(&key) {
                     self.revealed_history.insert(key);
                 }
@@ -298,6 +322,10 @@ impl ItemWindow {
 
 impl Render for ItemWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Finding 43: the item's history changed (a merge, a restore) since entries were
+        // revealed here: those reveals go; an unchanged history keeps them.
+        let history_rev = self.history_rev(cx);
+        self.revealed_history.retain(|k| Some(k.rev) == history_rev);
         let rem = theme::rem_size(cx);
         if window.rem_size() != rem {
             window.set_rem_size(rem);
@@ -337,6 +365,7 @@ impl Render for ItemWindow {
                         window.viewport_size().width.as_f32() - 2.,
                     ),
                     peek,
+                    history_rev: history_rev.unwrap_or(0),
                     source: ItemSource::Live,
                     header_buttons: None,
                 }
@@ -963,6 +992,143 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.update(|cx| cx.windows().contains(&handle)), "closed");
         assert!(state.read_with(cx, |s, _| s.item_windows.is_empty()));
+    }
+
+    /// Finding 43: a merge that reorders the pinned item's same-stamp history entries
+    /// clears the window's history reveals and voids keys minted before it; an unchanged
+    /// history keeps them.
+    #[gpui::test]
+    fn reordered_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
+        use vault_core::HistoryEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, _) = setup(dir.path(), cx);
+        let entry = |v: &str| HistoryEntry {
+            value: SecretString::new(v.into()),
+            replaced_at: 2000,
+            field_id: None,
+        };
+        let set_history = |order: [&str; 2], title: &str, cx: &mut TestAppContext| {
+            state.update(cx, |s, cx| {
+                let mut item = s.unlocked_vault().unwrap().get(plain).unwrap().clone();
+                item.history = order.iter().map(|v| entry(v)).collect();
+                item.title = title.into();
+                item.modified_at += 1;
+                s.vault
+                    .as_mut()
+                    .unwrap()
+                    .edit(|v| v.insert(item, 50))
+                    .unwrap();
+                s.vault_changed();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        set_history(["aa", "bb"], "Plain", cx);
+        let handle = open(&state, plain, cx);
+        let view = item_view(handle, cx);
+        let key = |cx: &mut TestAppContext| {
+            state.read_with(cx, |s, _| {
+                let item = s.shown(plain).unwrap();
+                let all: Vec<&HistoryEntry> = item.history.iter().collect();
+                HistoryKey::of(&all, 1, crate::state::history_rev(&item.history)).unwrap()
+            })
+        };
+        let first = key(cx);
+        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |w, _| w.revealed_history.len()), 1);
+
+        // A merge that changes the title only: kept.
+        set_history(["aa", "bb"], "Plain 2", cx);
+        assert_eq!(
+            view.read_with(cx, |w, _| w.revealed_history.len()),
+            1,
+            "kept"
+        );
+
+        // The swap: cleared, and the old key toggles nothing.
+        set_history(["bb", "aa"], "Plain 2", cx);
+        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
+        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
+        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
+        let shown = state.read_with(cx, |s, _| s.shown(plain).unwrap().history.clone());
+        assert!(first.find(&shown).is_none(), "an old key names nothing");
+        assert!(key(cx).find(&shown).is_some());
+    }
+
+    /// Finding 43 round 3: the autosave's pre-write merge brings in another Mac's entry of
+    /// the pinned item's stamp and length, with no poll after it: the window's next render
+    /// keeps nothing revealed.
+    #[gpui::test]
+    fn a_save_that_merges_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
+        use vault_core::HistoryEntry;
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, totp) = setup(dir.path(), cx);
+        let entry = |v: &str| HistoryEntry {
+            value: SecretString::new(v.into()),
+            replaced_at: 2000,
+            field_id: None,
+        };
+        state.update(cx, |s, _| {
+            let vault = s.vault.as_mut().unwrap();
+            let mut item = vault.vault().unwrap().get(plain).unwrap().clone();
+            item.history = vec![entry("h1"), entry("h2")];
+            item.modified_at += 1;
+            vault.edit(|v| v.insert(item, 20)).unwrap();
+            vault.save().unwrap();
+            s.vault_changed();
+        });
+        let handle = open(&state, plain, cx);
+        let view = item_view(handle, cx);
+        let key = state.read_with(cx, |s, _| {
+            let item = s.shown(plain).unwrap();
+            let all: Vec<&HistoryEntry> = item.history.iter().collect();
+            HistoryKey::of(&all, 0, crate::state::history_rev(&item.history)).unwrap()
+        });
+        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(key), cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |w, _| w.revealed_history.len()), 1);
+
+        // Another Mac: an entry of the same stamp and length that ranks first.
+        let mut peer = SyncedVault::open(
+            &dir.path().join("t.vault"),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        peer.unlock(&SecretString::new("pw".into())).unwrap();
+        let mut item = peer.vault().unwrap().get(plain).unwrap().clone();
+        item.history.push(entry("h0"));
+        item.modified_at += 10;
+        peer.edit(|v| v.insert(item, 60)).unwrap();
+        peer.save().unwrap();
+
+        // This Mac: dirty elsewhere, then what `save_now` does, with no poll after it.
+        state.update(cx, |s, cx| {
+            let vault = s.vault.as_mut().unwrap();
+            vault
+                .edit(|v| v.update(totp, 70, |i| i.favorite = !i.favorite))
+                .unwrap()
+                .unwrap();
+            s.vault_changed();
+            cx.notify();
+        });
+        // Drawn after that change: the window holds the revision of this generation.
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |w, _| w.revealed_history.len()),
+            1,
+            "still revealed"
+        );
+        state.update(cx, |s, cx| {
+            let result = s.vault.as_mut().unwrap().save();
+            s.finish_autosave_for_test(result, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let n = state.read_with(cx, |s, _| s.shown(plain).unwrap().history.len());
+        assert_eq!(n, 3, "merged in memory");
+        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
     }
 
     fn item_view(handle: AnyWindowHandle, cx: &mut TestAppContext) -> Entity<ItemWindow> {

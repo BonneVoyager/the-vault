@@ -27,7 +27,8 @@ fn hex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-/// The pinned message layout: any change to it invalidates every stored entry.
+/// The pinned message layout (version 2: the enclave slot id last, finding 78): any change
+/// to it invalidates every stored entry.
 #[test]
 fn cbor_vector_is_pinned() {
     let slots = [Uuid::from_bytes([0x11; 16]), Uuid::from_bytes([0x22; 16])];
@@ -41,10 +42,11 @@ fn cbor_vector_is_pinned() {
         password_changed: false,
         password_slots: &slots,
         salt_sha256: &salt,
+        slot_id: Some(Uuid::from_bytes([0x33; 16])),
     };
     let expected = [
-        "89",                                            // array(9)
-        "75 7661756c742f746f7563682d706f6c6963792f7631", // "vault/touch-policy/v1"
+        "8a",                                            // array(10)
+        "75 7661756c742f746f7563682d706f6c6963792f7632", // "vault/touch-policy/v2"
         "50 000102030405060708090a0b0c0d0e0f",           // vault id, bytes(16)
         "01",                                            // key_epoch
         "1a 6553f100",                                   // last_password_unlock_at
@@ -53,6 +55,7 @@ fn cbor_vector_is_pinned() {
         "f4",                                            // password_changed
         "82 50 11111111111111111111111111111111 50 22222222222222222222222222222222",
         "58 20 abababababababababababababababababababababababababababababababab",
+        "50 33333333333333333333333333333333", // enclave slot id, bytes(16)
     ]
     .join(" ");
     assert_eq!(encode(&m), hex(&expected));
@@ -63,13 +66,15 @@ fn cbor_vector_is_pinned() {
         boot_time: None,
         password_changed: true,
         password_slots: &[],
+        slot_id: None,
         ..m
     };
     let expected = [
-        "89 75 7661756c742f746f7563682d706f6c6963792f7631",
+        "8a 75 7661756c742f746f7563682d706f6c6963792f7632",
         "50 000102030405060708090a0b0c0d0e0f",
         "17 1a 6553f100 18 18 f6 f5 80",
         "58 20 abababababababababababababababababababababababababababababababab",
+        "f6", // no proven enclave slot: null
     ]
     .join(" ");
     assert_eq!(encode(&m), hex(&expected));
@@ -279,6 +284,12 @@ fn tampered_entries_lock_with_the_notice(cx: &mut TestAppContext) {
         ),
         ("MAC of another vault", Box::new(move |e| e.mac = other_mac)),
         ("key epoch edited", Box::new(|e| e.epoch = Some(7))),
+        // Finding 78: the enclave slot id is sealed too, and so is whether it is.
+        (
+            "enclave slot id edited",
+            Box::new(|e| e.slot_id = Uuid::new_v4()),
+        ),
+        ("slot id unsealed", Box::new(|e| e.slot_sealed = false)),
     ];
     for (what, tamper) in tampers {
         let dir = tempfile::tempdir().unwrap();
@@ -843,4 +854,185 @@ fn held_prompt_waits_for_a_password_change_the_save_adopted(cx: &mut TestAppCont
         let id = s.vault_id.unwrap();
         assert!(s.settings.password_changed.contains_key(&id), "persisted");
     });
+}
+
+/// The ids of the enclave slots in the file at `path`.
+fn enclave_slots(path: &Path) -> Vec<Uuid> {
+    let other = other_device(path);
+    let v = other.vault().unwrap();
+    v.slots()
+        .filter(|(_, k)| *k == vault_core::SlotKind::Enclave)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Another Mac enrols Touch ID: an enclave slot of its own in the shared header.
+fn peer_enrols(path: &Path) -> Uuid {
+    let mut other = other_device(path);
+    let kek = vault_core::SecretVec::new(vec![7; 32]);
+    let slot = other
+        .edit(|v| v.try_add_enclave_slot(&kek, crate::text::now_millis()))
+        .unwrap()
+        .unwrap();
+    other.save().unwrap();
+    slot
+}
+
+/// Enabled here, a peer slot in the header, then the stored slot id edited to the peer's
+/// (settings.json only, no key). Returns (state, bio, path, ours, peer).
+fn tampered_to_peer(
+    dir: &Path,
+    cx: &mut TestAppContext,
+) -> (Entity<AppState>, Arc<FakeBiometrics>, PathBuf, Uuid, Uuid) {
+    let (state, bio, path) = setup(dir, cx);
+    let ours = entry(&state, cx).slot_id;
+    assert!(entry(&state, cx).slot_sealed, "enabling seals the slot id");
+    lock(&state, cx);
+    let peer = peer_enrols(&path);
+    edit_entry(&state, cx, |e| e.slot_id = peer);
+    (state, bio, path, ours, peer)
+}
+
+/// Finding 78 (1): a slot id pointed at another Mac's enclave slot survives the password
+/// unlock and Disable: this Mac's Keychain item and entry go, no header slot does.
+#[gpui::test]
+fn disable_with_an_edited_slot_id_leaves_the_peer_slot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path, ours, peer) = tampered_to_peer(dir.path(), cx);
+    password_unlock(&state, PW, cx);
+    let resealed = entry(&state, cx);
+    assert!(!resealed.slot_sealed, "an unproven slot id is never sealed");
+    assert_eq!(resealed.seal_version, SEAL_VERSION);
+    let id = id_of(&state, cx);
+    state.update(cx, |s, cx| s.disable_touch_id(secret(PW), cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(!s.settings.touch_id.contains_key(&id), "the entry goes");
+        assert!(!s.touch_enabled());
+    });
+    assert!(
+        !bio.with(|i| i.enrolled.contains_key(&id)),
+        "this Mac's Keychain item goes"
+    );
+    let left = enclave_slots(&path);
+    assert!(left.contains(&peer), "the peer's slot stays");
+    assert!(
+        left.contains(&ours),
+        "ours stays as an orphan: its id is not proven"
+    );
+}
+
+/// Finding 78 (2): the same through the stale clean-up at a password unlock.
+#[gpui::test]
+fn stale_cleanup_with_an_edited_slot_id_leaves_the_peer_slot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path, _, peer) = tampered_to_peer(dir.path(), cx);
+    edit_entry(&state, cx, |e| e.stale = true);
+    let id = id_of(&state, cx);
+    password_unlock(&state, PW, cx);
+    state.read_with(cx, |s, _| {
+        assert!(!s.locked);
+        assert!(!s.settings.touch_id.contains_key(&id), "cleaned up");
+    });
+    assert!(!bio.with(|i| i.enrolled.contains_key(&id)));
+    assert!(
+        enclave_slots(&path).contains(&peer),
+        "the peer's slot stays"
+    );
+}
+
+/// Finding 78 (3): an honest Disable removes this Mac's slot and only it.
+#[gpui::test]
+fn honest_disable_removes_only_our_slot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, path) = setup(dir.path(), cx);
+    let ours = entry(&state, cx).slot_id;
+    lock(&state, cx);
+    let peer = peer_enrols(&path);
+    password_unlock(&state, PW, cx);
+    assert!(entry(&state, cx).slot_sealed, "carried by the reseal");
+    state.update(cx, |s, cx| s.disable_touch_id(secret(PW), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        enclave_slots(&path),
+        vec![peer],
+        "ours gone ({ours}), the peer's kept"
+    );
+}
+
+/// The version 1 message (label v1, nine elements, no slot id) for the stored entry.
+fn v1_message(v: &UnlockedVault, e: &Tagged<TouchIdPolicy>) -> Vec<u8> {
+    let bytes = |b: &[u8]| Value::Bytes(b.to_vec());
+    let p = &e.value;
+    let value = Value::Array(vec![
+        Value::Text("vault/touch-policy/v1".into()),
+        bytes(v.vault_id().as_bytes()),
+        e.epoch.unwrap().into(),
+        p.last_password_unlock_at.into(),
+        u64::from(p.sealed_failed_attempts).into(),
+        p.boot_time.map_or(Value::Null, Value::from),
+        Value::Bool(p.password_changed),
+        Value::Array(
+            p.password_slots
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|id| bytes(id.as_bytes()))
+                .collect(),
+        ),
+        bytes(&p.salt_sha256.unwrap().0),
+    ]);
+    let mut out = Vec::new();
+    ciborium::into_writer(&value, &mut out).unwrap();
+    out
+}
+
+/// Finding 78 (4): an entry sealed under v1 (as the previous build wrote it) is not
+/// offered; the password unlock seals it as v2 without a slot id; the next Touch ID unlock
+/// adopts the Keychain item's slot id, after which Disable removes that slot. A v1 MAC
+/// never passes as v2.
+#[gpui::test]
+fn v1_entry_is_resealed_and_adopts_the_keychain_slot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path) = setup(dir.path(), cx);
+    let ours = entry(&state, cx).slot_id;
+    // As the previous build wrote it: a v1 MAC, no seal_version, no slot_sealed.
+    state.update(cx, |s, _| {
+        let id = s.vault_id.unwrap();
+        let v = s.vault.as_ref().unwrap().vault().unwrap();
+        let mut e = s.settings.touch_id[&id].clone();
+        e.value.mac = Some(Hex32(v.local_state_mac(&v1_message(v, &e))));
+        e.value.seal_version = 0;
+        e.value.slot_sealed = false;
+        // Even labelled v2, a v1 MAC proves nothing.
+        let mut forged = e.clone();
+        forged.value.seal_version = SEAL_VERSION;
+        forged.value.slot_sealed = true;
+        assert_eq!(proven_slot(Some(&forged), v), None);
+        assert!(judge(Some(&forged), v).is_err());
+        s.settings.touch_id.insert(id, e);
+    });
+    lock(&state, cx);
+    let before = bio.calls().len();
+    state.update(cx, |s, cx| {
+        assert_eq!(s.touch_policy(), Err(TouchDenied::NotEnrolled));
+        assert!(s.unlock_notice().is_none(), "no new text");
+        s.touch_unlock(cx);
+        assert!(s.busy.is_none());
+    });
+    assert_eq!(bio.calls().len(), before, "no Touch ID prompt");
+    password_unlock(&state, PW, cx);
+    let e = entry(&state, cx);
+    assert_eq!(e.seal_version, SEAL_VERSION);
+    assert!(!e.slot_sealed, "the v1 slot id is not taken on trust");
+    lock(&state, cx);
+    edit_entry(&state, cx, |e| e.slot_id = Uuid::new_v4()); // unsealed: not trusted anyway
+    touch_unlock(&state, cx);
+    state.read_with(cx, |s, _| assert!(!s.locked, "{:?}", s.error));
+    let e = entry(&state, cx);
+    assert!(e.slot_sealed, "adopted at the Touch ID unlock");
+    assert_eq!(e.slot_id, ours, "from the Keychain item, not settings.json");
+    state.update(cx, |s, cx| s.disable_touch_id(secret(PW), cx));
+    cx.run_until_parked();
+    assert!(enclave_slots(&path).is_empty(), "our slot removed");
 }

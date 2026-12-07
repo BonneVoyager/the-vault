@@ -1725,6 +1725,8 @@ impl Render for Editor {
                     entries: &history,
                     fields,
                     row: at,
+                    // Copy and reveal look entries up in the stored item (finding 43).
+                    rev: s.shown_history_rev().unwrap_or(0),
                 },
                 // Purged elsewhere: Save drops the history, so no remove controls.
                 (deleted != Some(DeletedElsewhere::Purged)).then_some(removed),

@@ -1443,3 +1443,132 @@ fn clamped_history_entries_get_distinct_stamps_and_delete_one_at_a_time() {
         .collect();
     assert_eq!(left, ["old0", "old1", "old3", "old4", "old5"]);
 }
+
+/// Security scan 2026-12-05 #70: a password-typed field designated `username` is a secret.
+#[test]
+fn password_typed_username_is_sensitive() {
+    let one = |login: &str| {
+        let item = format!(
+            r#"{{"state":"active","overview":{{"title":"t"}},"details":{{"loginFields":[{login}]}}}}"#
+        );
+        import_1pux(&raw_items(&item), Uuid::nil(), NOW)
+            .unwrap()
+            .remove(0)
+    };
+    let kind = |login: &str| {
+        let it = one(login);
+        let f = it.field("username").unwrap();
+        assert_eq!(f.value.expose_secret(), "hunter2-secret");
+        f.kind
+    };
+    let p = kind(r#"{"fieldType":"P","designation":"username","value":"hunter2-secret"}"#);
+    assert_eq!(p, FieldKind::Password);
+    assert!(p.is_sensitive());
+    for login in [
+        r#"{"fieldType":"T","designation":"username","value":"hunter2-secret"}"#,
+        r#"{"designation":"username","value":"hunter2-secret"}"#,
+        r#"{"fieldType":"E","designation":"username","value":"hunter2-secret"}"#,
+    ] {
+        assert_eq!(kind(login), FieldKind::Text, "{login}");
+    }
+    // A repeated fieldType takes the last value.
+    assert_eq!(
+        kind(
+            r#"{"fieldType":"T","designation":"username","value":"hunter2-secret","fieldType":"P"}"#
+        ),
+        FieldKind::Password
+    );
+    assert_eq!(
+        kind(
+            r#"{"fieldType":"P","designation":"username","value":"hunter2-secret","fieldType":"T"}"#
+        ),
+        FieldKind::Text
+    );
+    // Designation `password` is unchanged whatever the type.
+    let it = one(r#"{"fieldType":"T","designation":"password","value":"x"}"#);
+    assert_eq!(it.field("password").unwrap().kind, FieldKind::Password);
+}
+
+/// Security scan 2026-12-05 finding 32: a typed card number never ends up visible and
+/// outside the card rule.
+fn number_item(category: &str, fields: Value) -> Item {
+    import_1pux(
+        &archive(&export(vec![
+            json!({"state": "active", "categoryUuid": category,
+            "details": {"sections": [{"title": "", "fields": fields}]},
+            "overview": {"title": "c"}}),
+        ])),
+        Uuid::nil(),
+        NOW,
+    )
+    .unwrap()
+    .remove(0)
+}
+
+fn typed(n: &str) -> Value {
+    json!({"title": "cc", "id": "x", "value": {"creditCardNumber": n}})
+}
+
+#[test]
+fn a_second_typed_card_number_is_a_pin() {
+    let it = number_item(
+        "002",
+        json!([typed("4111111111111111"), typed("5500000000000004")]),
+    );
+    let a = it.field("number").unwrap();
+    assert_eq!(a.kind, FieldKind::Text);
+    assert!(it.is_card_number(a));
+    let b = it.field("number (2)").unwrap();
+    assert_eq!(b.kind, FieldKind::Pin);
+    assert!(b.kind.is_sensitive());
+    for f in &it.fields {
+        assert!(f.kind.is_sensitive() || it.is_card_number(f), "{}", f.name);
+    }
+    assert_eq!(
+        it.fields
+            .iter()
+            .filter(|f| f.kind == FieldKind::Text)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_string_field_titled_number_before_a_typed_number() {
+    let it = number_item(
+        "002",
+        json!([
+            {"title": "number", "id": "n", "value": {"string": "plain"}},
+            typed("4111111111111111")
+        ]),
+    );
+    let s = it.field("number").unwrap();
+    assert_eq!(
+        (s.kind, val(&it, "number").as_str()),
+        (FieldKind::Text, "plain")
+    );
+    assert!(it.is_card_number(s));
+    let t = it.field("number (2)").unwrap();
+    assert_eq!(t.kind, FieldKind::Pin);
+    assert_eq!(t.value.expose_secret(), "4111111111111111");
+}
+
+#[test]
+fn a_typed_card_number_on_a_login_is_a_pin() {
+    let it = number_item("001", json!([typed("4111111111111111")]));
+    assert_eq!(it.field("number").unwrap().kind, FieldKind::Pin);
+    // A string field titled "number" on a login is not the typed kind: unchanged.
+    let it = number_item(
+        "001",
+        json!([{"title": "number", "id": "n", "value": {"string": "plain"}}]),
+    );
+    assert_eq!(it.field("number").unwrap().kind, FieldKind::Text);
+}
+
+#[test]
+fn an_ordinary_single_number_card_is_unchanged() {
+    let it = number_item("002", json!([typed("4111111111111111")]));
+    let f = it.field("number").unwrap();
+    assert_eq!(f.kind, FieldKind::Text);
+    assert!(it.is_card_number(f));
+}

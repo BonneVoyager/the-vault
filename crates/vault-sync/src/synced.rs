@@ -26,7 +26,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crossbeam_channel::{Receiver, Sender};
 use vault_core::{
     KdfParams, LockedVault, MergeReport, SecretString, SecretVec, SlotKind, UnlockedVault, Uuid,
-    VaultError,
+    VaultError, merge,
 };
 
 use crate::atomic::{FileId, Mode, write_atomic_stat};
@@ -813,7 +813,8 @@ impl SyncedVault {
         let key = vault.export_vault_key();
         let vault_id = self.locked.vault_id();
         // Byte comparison cannot work (every `serialize` uses fresh nonces): a copy covers
-        // when it opens with our key, has our slots, and merging `vault` into it changes nothing.
+        // when it opens with our key, has our slots, holds every item of `vault` as it is
+        // ([`holds_items`]), and merging `vault` into it changes nothing.
         let covers = |bytes: &[u8]| {
             let locked = LockedVault::parse(bytes).ok()?;
             if locked.vault_id() != vault_id {
@@ -821,6 +822,7 @@ impl SyncedVault {
             }
             let mut copy = locked.unlock_with_key(&key, self.device_id).ok()?;
             let covered = copy.slots().eq(vault.slots())
+                && holds_items(&copy, vault)
                 && copy.merge_from(vault).is_ok_and(|r| !r.changed());
             Some((Freshness::of(&locked), covered))
         };
@@ -2345,6 +2347,20 @@ fn note_lock_bookkeeping(_: bool) {}
 #[doc(hidden)]
 pub fn lock_bookkeeping_for_tests() -> Vec<bool> {
     LOCK_BOOKKEEPING.with(|v| std::mem::take(&mut *v.borrow_mut()))
+}
+
+/// Whether `copy` holds every item of `live` (tombstones included) exactly as it is: same
+/// content by [`merge::item_eq`] (fields, attributes, history, attachment refs and the
+/// removal records) and the same `created_at` (security scan 2026-12-05 finding 61). The
+/// "merging changes nothing" test alone keeps a copy's NEWER but different value (a notes
+/// field, a title) and so would count a copy that lacks the live value as covering. Items
+/// only in `copy` do not matter. Only the Unsaved covering decision (`lock`, `restore_from`)
+/// uses this; retention's "holder displaces a snapshot" test stays merge-only (03 §4).
+fn holds_items(copy: &UnlockedVault, live: &UnlockedVault) -> bool {
+    live.items_including_deleted().all(|item| {
+        copy.get(item.id)
+            .is_some_and(|held| held.created_at == item.created_at && merge::item_eq(held, item))
+    })
 }
 
 #[cfg(test)]

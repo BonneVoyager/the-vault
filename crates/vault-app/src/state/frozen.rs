@@ -50,6 +50,9 @@ impl AppState {
     /// Moves the vault out for a background task, leaving a frozen view behind while the
     /// session is unlocked. Every task that takes the vault goes through here.
     pub(super) fn take_vault(&mut self) -> Option<SyncedVault> {
+        // The task may change histories and return without `vault_changed`: the views'
+        // stored history revisions recompute after the thaw (finding 43).
+        self.bump_history_gen();
         self.frozen = self.freeze();
         let vault = self.vault.take();
         if vault.is_none() {

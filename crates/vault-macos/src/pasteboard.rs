@@ -14,6 +14,24 @@ pub const CONCEALED_TYPE: &str = "org.nspasteboard.ConcealedType";
 /// The general pasteboard.
 pub struct Clipboard;
 
+/// While alive, every [`Clipboard`] call on the creating thread goes to a private
+/// pasteboard from `pasteboardWithUniqueName` instead of the general one; dropping it
+/// releases that pasteboard (`releaseGlobally`) and restores the general one. Only with
+/// the `test-support` feature, so tests never read or overwrite the developer's real
+/// clipboard (scan 2026-12-05, 80). Not `Send`: the override is thread-local.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub struct TestPrivatePasteboard {
+    _thread_bound: std::marker::PhantomData<*const ()>,
+}
+
+#[cfg(feature = "test-support")]
+impl Drop for TestPrivatePasteboard {
+    fn drop(&mut self) {
+        imp::end_private();
+    }
+}
+
 impl Clipboard {
     /// Writes `text` as `public.utf8-plain-text` and marks the entry with
     /// `org.nspasteboard.ConcealedType` (empty value) so clipboard managers
@@ -64,6 +82,25 @@ impl Clipboard {
     pub fn test_write_plain_as_other_app(text: &str) -> Option<ChangeCount> {
         imp::write_plain(text).map(ChangeCount)
     }
+
+    /// Redirects this thread's `Clipboard` calls to a fresh private pasteboard until the
+    /// returned guard drops. Panics if this thread already has one.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn test_use_private_pasteboard() -> TestPrivatePasteboard {
+        imp::begin_private();
+        TestPrivatePasteboard {
+            _thread_bound: std::marker::PhantomData,
+        }
+    }
+
+    /// The general pasteboard's change count, even while a private pasteboard is in use.
+    /// Reads only the counter, never the contents.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn test_general_change_count() -> ChangeCount {
+        ChangeCount(imp::general_change_count())
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -74,8 +111,52 @@ mod imp {
 
     use super::{CONCEALED_TYPE, PLAIN_TEXT_TYPE};
 
+    /// The pasteboard `Clipboard` works on: the general one, or (tests only) this
+    /// thread's private one.
+    #[cfg(not(feature = "test-support"))]
     fn general() -> Retained<NSPasteboard> {
         NSPasteboard::generalPasteboard()
+    }
+
+    #[cfg(feature = "test-support")]
+    thread_local! {
+        static PRIVATE: std::cell::RefCell<Option<Retained<NSPasteboard>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[cfg(feature = "test-support")]
+    fn general() -> Retained<NSPasteboard> {
+        PRIVATE
+            .with_borrow(|p| p.clone())
+            .unwrap_or_else(NSPasteboard::generalPasteboard)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn begin_private() {
+        PRIVATE.with_borrow_mut(|p| {
+            assert!(
+                p.is_none(),
+                "private pasteboard already in use on this thread"
+            );
+            *p = Some(NSPasteboard::pasteboardWithUniqueName());
+        });
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn end_private() {
+        if let Some(pb) = PRIVATE.with_borrow_mut(Option::take) {
+            // SAFETY: AppKit declares `releaseGlobally` as `oneway void` with no
+            // arguments; `oneway` does not change the in-process call ABI, so a `()`
+            // return is correct. The receiver is a live `&NSPasteboard` we own (a
+            // unique-name one, never the general pasteboard), not used after this call.
+            // objc2-app-kit skips `oneway` methods, hence the raw `msg_send!`.
+            let () = unsafe { objc2::msg_send![&*pb, releaseGlobally] };
+        }
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn general_change_count() -> i64 {
+        NSPasteboard::generalPasteboard().changeCount() as i64
     }
 
     fn pb_type(s: &str) -> Retained<NSPasteboardType> {
@@ -226,5 +307,17 @@ mod imp {
 
     pub fn has_type(t: &str) -> bool {
         with(|p| p.types.iter().any(|x| *x == t))
+    }
+
+    // No general pasteboard exists here: the fake is already private to the process.
+    #[cfg(feature = "test-support")]
+    pub fn begin_private() {}
+
+    #[cfg(feature = "test-support")]
+    pub fn end_private() {}
+
+    #[cfg(feature = "test-support")]
+    pub fn general_change_count() -> i64 {
+        0
     }
 }

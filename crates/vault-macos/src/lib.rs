@@ -58,7 +58,10 @@ mod appearance;
 pub use appearance::{Rgba, on_system_colors_changed, system_accent_color};
 
 mod panel;
-pub use panel::{cancel_open_panel, choose_file_async, normalize_extensions};
+pub use panel::{
+    cancel_open_panel, cancel_panel, choose_file_async, choose_save_path_async,
+    normalize_extensions,
+};
 
 mod dock;
 pub use dock::{dock_icon_visible, set_dock_icon_visible};

@@ -209,7 +209,8 @@ struct EditArgs {
     /// field; a name shared by several fields is refused, use the id (`vault get --ids`).
     #[arg(long = "set", value_name = "FIELD=VALUE")]
     sets: Vec<String>,
-    /// Like --set, but the value is read from the environment variable: <field>=<ENVVAR>.
+    /// Like --set, but the value is read from the environment variable: <field>=<ENVVAR>. A new
+    /// field is created as a password field.
     #[arg(long = "set-env", value_name = "FIELD=ENVVAR")]
     set_envs: Vec<String>,
     /// Add a field: <kind>:<name>[=<value>]; kinds text, password, url, notes, email, section.
@@ -296,8 +297,17 @@ fn is_export_temp_name(name: &str) -> bool {
         })
 }
 
-/// Remove abandoned export temps from `dir` (security review 2026-11-28 I-20): regular files
-/// (lstat, so a symlink is never followed or removed) named like [`is_export_temp_name`],
+/// True for exactly `.vault-attach-<16 lowercase hex>.tmp`, the temp of `attach get`.
+fn is_attach_temp_name(name: &str) -> bool {
+    name.strip_prefix(".vault-attach-")
+        .and_then(|rest| rest.strip_suffix(".tmp"))
+        .is_some_and(|hex| {
+            hex.len() == 16 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+/// Remove abandoned export and `attach get` temps from `dir` (security review 2026-11-28 I-20): regular files
+/// (lstat, so a symlink is never followed or removed) named like [`is_export_temp_name`] or [`is_attach_temp_name`],
 /// owned by `uid`, last modified at least [`STALE_TEMP_AGE`] ago. Does not recurse; every
 /// error is ignored, the sweep is best effort.
 fn sweep_stale_export_temps(dir: &Path, uid: u32) {
@@ -306,7 +316,10 @@ fn sweep_stale_export_temps(dir: &Path, uid: u32) {
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_str().is_some_and(is_export_temp_name) {
+        if !name
+            .to_str()
+            .is_some_and(|n| is_export_temp_name(n) || is_attach_temp_name(n))
+        {
             continue;
         }
         let path = entry.path();
@@ -894,7 +907,57 @@ fn attach_get(sv: &SyncedVault, item: Uuid, id: Uuid, out: &Path) -> Result<()> 
         bail!("attachment not found: {id}");
     }
     let mut reader = sv.open_attachment(item, id).map_err(sync_err)?;
-    write_new_private(out, &mut reader)
+    write_new_private_verified(out, &mut reader)
+}
+
+/// Copy `reader` (which authenticates as it is read) into a hidden 0600 temp beside `out`,
+/// fsync it, and only then publish it under `out` without replacing anything. The target name
+/// never holds partial or unauthenticated plaintext; on any error the temp is removed and
+/// `out` is untouched (security scan 2026-12-05 finding 59).
+fn write_new_private_verified(out: &Path, reader: &mut impl std::io::Read) -> Result<()> {
+    let dir = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let mut last = None;
+    let mut temp = None;
+    for _ in 0..8 {
+        let hex = vault_core::Uuid::new_v4().simple().to_string();
+        let tmp = dir.join(format!(".vault-attach-{}.tmp", &hex[..16]));
+        match create_private(&tmp) {
+            Ok(f) => {
+                temp = Some((tmp, f));
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let Some((tmp, mut f)) = temp else {
+        return Err(last.expect("at least one attempt"));
+    };
+    if let Ok(meta) = f.metadata() {
+        sweep_stale_export_temps(dir, meta.uid());
+    }
+    let result = std::io::copy(reader, &mut f)
+        .map(drop)
+        .and_then(|()| f.sync_all())
+        .with_context(|| format!("writing {}", out.display()))
+        .and_then(|()| match fs::hard_link(&tmp, out) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(anyhow::Error::new(e).context(format!("creating {}", out.display())))
+            }
+            // Volume without hard links: the data is already complete and authenticated, so
+            // copy it with the exclusive create.
+            Err(_) => {
+                let mut src =
+                    fs::File::open(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
+                write_new_private(out, &mut src)
+            }
+        });
+    drop(f);
+    let _ = fs::remove_file(&tmp);
+    result
 }
 
 /// Create `out` exclusively (0600), copy `reader` into it and fsync; on any failure after the
@@ -1214,7 +1277,7 @@ fn run(cli: Cli) -> Result<()> {
                 let (key, var) = s
                     .split_once('=')
                     .context("--set-env expects <field>=<ENVVAR>")?;
-                plan.sets
+                plan.secret_sets
                     .push((edit::parse_field_ref(key)?, env_secret(var)?));
             }
             for s in &a.adds {
@@ -1999,6 +2062,51 @@ mod tests {
     }
 
     #[test]
+    fn attach_temp_name_is_exact() {
+        assert!(is_attach_temp_name(".vault-attach-0123456789abcdef.tmp"));
+        for bad in [
+            ".vault-attach-0123456789abcde.tmp",
+            ".vault-attach-0123456789abcdeF.tmp",
+            ".vault-attach-0123456789abcdef0.tmp",
+            ".vault-attach-0123456789abcdef.tmp2",
+            "vault-attach-0123456789abcdef.tmp",
+            ".vault-attach-0123456789abcdeg.tmp",
+        ] {
+            assert!(!is_attach_temp_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sweep_removes_stale_attach_temps_only_when_safe() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let mk = |n: &str| {
+            let p = dir.path().join(n);
+            let f = fs::File::create(&p).unwrap();
+            (p, f)
+        };
+        let (stale, f) = mk(".vault-attach-0123456789abcdef.tmp");
+        f.set_modified(old).unwrap();
+        let (fresh, _f2) = mk(".vault-attach-fedcba9876543210.tmp");
+        let (other, f3) = mk(".vault-attach-short.tmp");
+        f3.set_modified(old).unwrap();
+        let link = dir.path().join(".vault-attach-aaaaaaaaaaaaaaaa.tmp");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        sweep_stale_export_temps(dir.path(), uid);
+        assert!(fs::symlink_metadata(&stale).is_err(), "stale temp kept");
+        assert!(fs::symlink_metadata(&fresh).is_ok(), "fresh temp removed");
+        assert!(fs::symlink_metadata(&other).is_ok());
+        assert!(fs::symlink_metadata(&link).is_ok(), "symlink removed");
+        // A different owner is never touched.
+        let (mine, f4) = mk(".vault-attach-1111111111111111.tmp");
+        f4.set_modified(old).unwrap();
+        sweep_stale_export_temps(dir.path(), uid.wrapping_add(1));
+        assert!(fs::symlink_metadata(&mine).is_ok());
+    }
+
+    #[test]
     fn symlink_entries_are_not_swept() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("t");
@@ -2040,6 +2148,47 @@ mod tests {
         assert_eq!(fs::read(&out).unwrap(), b"title\n");
         let mode = fs::metadata(&out).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn verified_write_never_exposes_partial_output() {
+        use std::os::unix::fs::PermissionsExt as _;
+        struct Failing(bool, PathBuf);
+        impl std::io::Read for Failing {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let gone = |p: &Path| {
+                    fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                };
+                assert!(gone(&self.1), "target visible while reading");
+                if std::mem::replace(&mut self.0, true) {
+                    assert!(gone(&self.1), "target visible before the error");
+                    return Err(std::io::Error::other("authentication failed"));
+                }
+                buf[..7].copy_from_slice(b"partial");
+                Ok(7)
+            }
+        }
+        let names = |d: &Path| fs::read_dir(d).unwrap().count();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("a.bin");
+        let e = write_new_private_verified(&out, &mut Failing(false, out.clone())).unwrap_err();
+        assert!(format!("{e:#}").contains("authentication failed"), "{e:#}");
+        assert_eq!(names(dir.path()), 0, "target or temp left behind");
+
+        fs::write(&out, b"old").unwrap();
+        let e = write_new_private_verified(&out, &mut &b"new"[..]).unwrap_err();
+        assert!(format!("{e:#}").contains("exists"), "{e:#}");
+        assert_eq!(fs::read(&out).unwrap(), b"old");
+        assert_eq!(names(dir.path()), 1, "temp left behind");
+
+        let ok = dir.path().join("b.bin");
+        write_new_private_verified(&ok, &mut &b"full content"[..]).unwrap();
+        assert_eq!(fs::read(&ok).unwrap(), b"full content");
+        assert_eq!(
+            fs::metadata(&ok).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(names(dir.path()), 2, "temp left behind");
     }
 
     #[test]
