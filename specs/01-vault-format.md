@@ -202,6 +202,8 @@ pub enum VaultError {
     Tampered(TamperKind),
     FieldNotFound,               // field operation: no such field id / name (not a file error)
     AmbiguousField,              // set_field_named: more than one field has the name
+    RestoreRefused(RestoreRefusal),   // restore_content_from refused the backup, nothing changed: OtherVault | OtherKey | StampExhausted (02 "merge", 03 §4; 2026-12-02; not a file error)
+    ResealRefused(ResealRefusal),     // replace_attachment_refs_and_rotate refused its swap set, nothing changed: Missing | Unknown | Duplicate, each naming the first (item, attachment) pair (§3, 02; security review 2026-12-04 I-35; not a file error)
 }
 pub enum TamperKind { Header, Item(Uuid), Manifest, ItemCount }   // Header and ItemCount are reserved: never produced
 ```

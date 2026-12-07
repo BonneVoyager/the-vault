@@ -6,7 +6,7 @@ A native macOS password manager in Rust: efficient, local-first, and one encrypt
 
 ## Status
 
-**Vault is an AI-assisted experimental project. It has not undergone a rigorous security audit or received compliance certification. Do not use it to store high-value secrets.**
+**Vault is an AI-assisted project. Its code and file format have been through repeated security reviews and bug hunts by frontier AI models, and the findings were fixed or documented. It has not had an independent human security audit or any compliance certification, so do not rely on it alone for your most important secrets.**
 
 Pre-release and not yet signed or notarized. It is built and reviewed by an agent pipeline and tested by the owner on macOS.
 
@@ -57,6 +57,8 @@ cargo run -p vault-app
 cargo run -p vault-cli -- --help
 ```
 
+The tests never read or write your clipboard, but the pasteboard tests check that it did not change while they ran, so copying something during `cargo test` can fail them falsely. The packaging and two-Mac scripts have their own checks: `bash scripts/tests/scan_1205_e7.sh`.
+
 The merge property tests run 24 cases per law by default; set `VAULT_PROPTEST_CASES=500` for a deeper pass (`cargo test -p vault-core --test merge_props`).
 
 The app asks macOS to leave its windows out of screen capture. This is best effort only: Apple documents the setting as legacy, and it must not be relied on to hide vault content. For screenshots in debug builds only, set `VAULT_ALLOW_SCREEN_CAPTURE=1`. Release builds ignore it.
@@ -72,7 +74,7 @@ cargo run -p vault-cli -- totp GitHub
 cargo run -p vault-cli -- attach add GitHub ./recovery-codes.txt
 ```
 
-Other subcommands: `list`, `rm`, `gen`, `export`, `import`, and `attach list|get|rm`. Use `--password-env <VAR>` to read the master password from the environment in scripts. `init` refuses a master password under 50 bits unless `--allow-weak` is given.
+Other subcommands: `list`, `rm`, `edit`, `gen`, `export`, `import`, `sync`, `upgrade`, and `attach list|get|rm`. Use `--password-env <VAR>` to read the master password from the environment in scripts. Values given on a command line are visible in process listings, so `edit` takes secrets from the environment with `--set-env <field>=<VAR>`; a field it creates is a password field. `init` refuses a master password under 50 bits unless `--allow-weak` is given.
 
 ## Packaging
 
@@ -94,7 +96,10 @@ Output goes to `target/package/` as `Vault.app`, a `.dmg`, and `Vault.app.dSYM` 
 
 - Attachments are not backed up. A restored backup may reference blobs that no longer exist, and the app shows them as missing.
 - Vault format 4 (since 2026-11-30: the manifest also binds the bytes of every record, and replacing the vault key raises a counter so that an older header cannot win a merge; on top of format 3's binding of every plaintext header key and every record's unknown keys, and format 2's fields identified by id with duplicate and empty field names allowed) is written for new vaults. A format 1, 2 or 3 vault keeps its version until it is upgraded, which the app does automatically on the next password unlock (Touch ID must then be enabled again) and the CLI does with `vault upgrade`. After the upgrade a device still running an older build cannot open the file until it is updated. Until the upgrade, an older build opening the same format 1 file still merges fields by name and can drop a second field with the same name.
-- HEIC images have no in-app preview.
+- HEIC images have no in-app preview. PNG previews ignore the image's own colour profile and EXIF orientation.
+- CSV export is unencrypted and holds titles, usernames, passwords, one-time-code secrets, URLs and notes only. A username, URL or notes field that is masked (a password or PIN field with that name) is left out of the file.
+- Password history is merged by timestamp. A history entry you deleted can come back when a device that had not yet synced merges an older copy of that field; a complete fix needs a file-format change and is planned.
+- After updating from a build before 2026-12-07, each Mac asks for the master password once before Touch ID is offered again.
 - A vault file is limited to 64 MiB and each field value to 1 MiB; the app refuses to save past the limit and shows a banner until large notes are removed (also from Recently Deleted). 1Password exports are read up to 1 GiB; CSV files up to 64 MiB.
 - No leaked-password checks, because the app never uses the network.
 - No YubiKey, hardware key, or key file support for unlocking a Vault file.
@@ -118,7 +123,7 @@ specs/                the specs
 - [specs/](specs/): start with `00-overview.md`, then the spec for the crate you touch (format, core API, sync, macOS, UI)
 - [docs/research/](docs/research/): research notes behind scoping decisions
 - [docs/two-device-sync-checklist.md](docs/two-device-sync-checklist.md): manual two-Mac sync test plan (iCloud Drive and Dropbox) for what `scripts/sync-lab.sh` cannot exercise
-- [docs/qa/](docs/qa/): bug-hunt reports
+- [docs/qa/](docs/qa/): bug-hunt and security-scan reports
 - [docs/spec-traceability.md](docs/spec-traceability.md): every guarantee in specs 02 and 03 mapped to its tests, with the uncovered rules listed
 - [CLAUDE.md](CLAUDE.md): working rules for contributors and agents
 

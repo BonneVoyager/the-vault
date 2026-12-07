@@ -18,7 +18,7 @@ use vault_core::{
     Header, KdfParams, LockedVault, MergeReport, Slot, SlotKind, UnlockedVault, Uuid, VaultError,
 };
 
-use super::attachments::{sealed_len, wanted_blobs};
+use super::attachments::{merged_wanted_blobs, sealed_len, wanted_blobs};
 use super::{
     DOWNLOAD_TIMEOUT, MAX_VAULT_FILE_SIZE, SyncedVault, fingerprint, read_error, read_handle_capped,
 };
@@ -668,9 +668,11 @@ impl SyncedVault {
         };
         // Blobs first, so a merged reference never reaches disk ahead of its blob. On failure
         // the package stays where it is and is retried on its next event or unlock. Only
-        // blobs that the opened (authenticated) copy or ours reference.
+        // blobs the merged items will reference (03 §6 step 4, hunt 2026-12-07 L1): the
+        // merge's result is predicted per item without touching ours, so a reference a
+        // removal marker drops never brings its blob back.
         let wanted = match &self.unlocked {
-            Some(ours) => wanted_blobs(&[ours, &opened]),
+            Some(ours) => merged_wanted_blobs(ours, &opened),
             None => wanted_blobs(&[&opened]),
         };
         match self.copy_missing_blobs(path, &wanted) {

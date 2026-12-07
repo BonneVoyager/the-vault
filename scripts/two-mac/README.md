@@ -29,7 +29,8 @@ Needs only bash 3.2 (macOS), ssh, shasum, xxd, perl, git (all shipped with macOS
 - `VAULT_BACKUPS_DIR` is a scratch directory on each Mac (`$TMPDIR/vault-two-mac-scratch.*`), so your real backups folder is never written.
 - Preflight: ssh works non-interactively, the CLI runs on both sides (probe vault in the scratch dir, outside Dropbox; its stderr is shown
   on failure) with the same format and commit, test folders exist and resolve to a folder really named `vault-two-mac-test` (no symlink,
-  no trailing slash), clock skew at most 5 s (printed), leftover `tmtest-*` packages reported (`--clean` removes
+  no trailing slash), clock skew at most 5 s (printed; the other Mac's reply must be a plain number of seconds, anything else stops the
+  run before it is used), leftover `tmtest-*` packages reported (`--clean` removes
   them), and a small marker file written on each Mac must appear in the other Mac's folder within 60 s (proves the folders sync to each
   other, so S1 does not time out for a setup mistake).
 - Config: `config.local` may only set the variables listed in `config.example`; anything else is refused, and the file cannot overwrite

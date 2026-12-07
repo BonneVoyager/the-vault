@@ -590,3 +590,34 @@ pub(super) fn wanted_blobs<'a>(vaults: &[&'a UnlockedVault]) -> HashMap<Uuid, &'
     }
     out
 }
+
+/// The attachment references `ours` holds once `ours.merge_from(theirs)` has run, computed
+/// without merging (03 §6 step 4: only blobs the MERGED items reference are copied; finding
+/// L1 of the 2026-12-07 hunt). `merge_from` keeps an item only one side has as it is and
+/// replaces an item both sides have with `merge_items(ours, theirs)`, which applies the
+/// removal markers of both sides; the same per-item rule is applied here. A reference with
+/// the same id on both sides resolves to ours, as in [`wanted_blobs`].
+pub(super) fn merged_wanted_blobs<'a>(
+    ours: &'a UnlockedVault,
+    theirs: &'a UnlockedVault,
+) -> HashMap<Uuid, &'a AttachmentRef> {
+    let mut kept = std::collections::HashSet::new();
+    for item in ours.items_including_deleted() {
+        match theirs.get(item.id) {
+            None => kept.extend(item.attachments.iter().map(|r| r.id)),
+            Some(t) if item.attachments.is_empty() && t.attachments.is_empty() => {}
+            Some(t) => {
+                let merged = vault_core::merge::merge_items(item, t);
+                kept.extend(merged.attachments.iter().map(|r| r.id));
+            }
+        }
+    }
+    for item in theirs.items_including_deleted() {
+        if ours.get(item.id).is_none() {
+            kept.extend(item.attachments.iter().map(|r| r.id));
+        }
+    }
+    let mut out = wanted_blobs(&[ours, theirs]);
+    out.retain(|id, _| kept.contains(id));
+    out
+}

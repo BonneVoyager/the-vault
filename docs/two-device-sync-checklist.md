@@ -54,6 +54,7 @@ What this checklist does not repeat: `scripts/sync-lab.sh` already proves, throu
 | 3.5 | A, B | Open the password history disclosure on both. | `from-A-1` is in the list (the losing value is kept for password fields, 03 §5 clock skew paragraph); lines read "Password · replaced <date> (<relative>)" (detail.rs). Both devices list the same entries (union, cap 10, 03 §5). | [ ] |
 | 3.6 | A | In the history list: click the eye on one entry, then hold `Option`. Click Copy on each entry in turn and paste into a text field. | The eye reveals only that entry; holding Option reveals all entries, releasing hides the ones not toggled. Each Copy pastes that entry's own value (also when two entries carry the same date). | [ ] |
 | 3.7 | A | Reverse the roles once: B edits first, A edits 10 s later. | Now A's value wins on both. | [ ] |
+| 3.8 | A, B | On A open the history list and reveal one entry with its eye. On B change that password again and wait for A to sync. | When the change arrives A's history gains an entry and the revealed entry is masked again; a sync that does not touch this item's history leaves a revealed entry revealed (05 §2.3, 2026-12-07). | [ ] |
 
 ### S4 Delete on A vs edit on B, both orders
 
@@ -91,7 +92,7 @@ The UI has no reorder control; "reorder" here means remove a tag chip and re-add
 | 7.2 | B | Select "Login1" as soon as the vault update toast shows, before the blob finishes downloading (Finder shows progress on the blob). | Row state reads "Not downloaded yet" (or "Missing" while the blob has not arrived at all); the item itself opens normally (03 §1.1, attachments.rs). | [ ] |
 | 7.3 | B | When Finder shows the blob complete, do nothing. | The state label disappears by itself within a few seconds (Present), without re-selecting the item (03 §3 `AttachmentsChanged`). | [ ] |
 | 7.3b | A, B | A: edit mode, header tile > choose an image as the icon, Save. B: watch the item. | B first shows the automatic letter tile, then the image by itself once the image file has arrived; no click needed. | [ ] |
-| 7.4 | B | Preview (image or text) or "Save decrypted copy...". | Content matches the original; save shows the confirm "This writes an unencrypted copy to disk." (05 §2.3). | [ ] |
+| 7.4 | B | Preview (image or text) or "Save decrypted copy...". | Content matches the original; save shows the confirm "This writes an unencrypted copy to disk." (05 §2.3). With the save panel open, and once with its "Replace?" sheet up, press ⌘L: the panel closes at once and nothing naming the file stays on the unlock screen (04 §3b, 2026-12-07). | [ ] |
 | 7.5 | A | Remove the attachment, Save. B waits. | B's row disappears (a removal tombstone survives merge, 03 §5). The blob is not deleted before 24 h (orphan grace, 03 §1.1): `attachments/` still holds it. | [ ] |
 
 ### S8 Eviction (iCloud pass only)
