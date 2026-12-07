@@ -317,13 +317,10 @@ pub fn subtitle(item: &Item) -> String {
 /// the backup viewer, ⌥ reveal, the list, the editor's copy) asks this one predicate. A
 /// password, PIN, TOTP or unknown-kind field named "Number" keeps its own kind's rule.
 ///
-/// The CLI holds an identical copy (`vault-cli` `is_card_number`, same truth-table test);
-/// the predicate belongs in vault-core so both call one function.
+/// The rule lives in vault-core ([`Item::is_card_number`]); this is the app's name for it, so
+/// the call sites read the same.
 pub fn is_card_number(item: &Item, field: &Field) -> bool {
-    !field.kind.is_sensitive()
-        && field.kind != FieldKind::Section
-        && field.name.eq_ignore_ascii_case("number")
-        && crate::templates::is_card(item)
+    item.is_card_number(field)
 }
 
 /// The field ⌘⇧U copies and the list subtitle shows: the first field named `username`
@@ -514,44 +511,42 @@ mod tests {
         assert_eq!(c.tags[1], ("work".to_owned(), 1));
     }
 
-    /// Finding 29: the card-number rule over (tag / legacy extra / neither) × (every
-    /// kind) × (name). The CLI's copy of the rule has the same table.
+    /// The app's `is_card_number` is vault-core's `Item::is_card_number` (the truth table
+    /// lives in vault-core's `tests/card_rule.rs`); a local re-implementation would show here.
     #[test]
-    fn card_number_rule_truth_table() {
-        // Every kind (`Other` is an unknown kind from a newer build).
-        let kinds = [
-            (FieldKind::Text, None),
-            (FieldKind::Password, None),
-            (FieldKind::Pin, None),
-            (FieldKind::Totp, None),
-            (FieldKind::Url, None),
-            (FieldKind::Notes, None),
-            (FieldKind::Email, None),
-            (FieldKind::Date, None),
-            (FieldKind::MonthYear, None),
-            (FieldKind::Section, None),
-            (FieldKind::Other, Some("x-future")),
+    fn card_number_rule_agrees_with_core() {
+        // (tag, legacy `kind: card` extra): card through the tag, a padded tag, any case, the
+        // legacy extra alone, and the non-cards.
+        let items = [
+            (Some("Card"), false),
+            (Some(" card "), false),
+            (Some("CARD"), false),
+            (None, true),
+            (Some("cards"), false),
+            (None, false),
         ];
-        for card in ["tag", "legacy", "neither"] {
-            let mut item = Item::new("V", Uuid::new_v4(), 1);
-            match card {
-                "tag" => item.tags.push("Card".into()),
-                "legacy" => item.extras.push(("kind".into(), "card".into())),
-                _ => {}
-            }
-            for (kind, raw) in kinds {
+        for (tag, legacy) in items {
+            for kind in [FieldKind::Text, FieldKind::Pin, FieldKind::Section] {
                 for name in ["number", "Number", "other"] {
-                    let mut f = Field::new(name, kind, SecretString::new("1234".into()), 1);
-                    f.kind_raw = raw.map(str::to_owned);
-                    let expected = card != "neither"
-                        && !kind.is_sensitive()
-                        && kind != FieldKind::Section
-                        && name.eq_ignore_ascii_case("number");
+                    let mut item = Item::new("V", Uuid::new_v4(), 1);
+                    item.tags.extend(tag.map(str::to_owned));
+                    if legacy {
+                        item.extras.push(("kind".into(), "card".into()));
+                    }
+                    let f = Field::new(name, kind, SecretString::new("1234".into()), 1);
                     assert_eq!(
                         is_card_number(&item, &f),
-                        expected,
-                        "{card} {kind:?} {name}"
+                        item.is_card_number(&f),
+                        "{tag:?} {legacy} {kind:?} {name}"
                     );
+                    if name == "number" && kind == FieldKind::Text {
+                        let card =
+                            (tag.is_some_and(|t| t.trim().eq_ignore_ascii_case("card"))) || legacy;
+                        assert_eq!(is_card_number(&item, &f), card, "{tag:?} {legacy}");
+                    }
+                    if kind == FieldKind::Pin {
+                        assert!(!is_card_number(&item, &f), "a PIN is never a card number");
+                    }
                 }
             }
         }

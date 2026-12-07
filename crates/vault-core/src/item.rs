@@ -475,6 +475,29 @@ impl Item {
         self.deleted_at.is_some()
     }
 
+    /// Whether the item is a card (05 §2.3): it carries the `card` tag (compared with
+    /// [`tag_matches`]) or still holds the pre-template `kind: "card"` extra (key `kind`, a text
+    /// value compared the same way). Removing the tag from a templated card makes it a
+    /// non-card. The one copy of the rule: the app and the CLI both call it.
+    pub fn is_card(&self) -> bool {
+        self.tags.iter().any(|t| tag_matches(t, "card"))
+            || self.extras.iter().any(|(k, v)| {
+                k.as_text() == Some("kind") && v.as_text().is_some_and(|v| tag_matches(v, "card"))
+            })
+    }
+
+    /// Whether `field` is this item's card number (05 §2.3, owner decision on security scan
+    /// 2026-12-05 finding 29, refined 2026-12-06): the item [`is_card`](Item::is_card) and the
+    /// field is named `number` (ASCII case-insensitive), is not [`FieldKind::is_sensitive`] and
+    /// is not a [`FieldKind::Section`]. A password, PIN, TOTP or unknown-kind field named
+    /// "Number" keeps its own kind's rule.
+    pub fn is_card_number(&self, field: &Field) -> bool {
+        !field.kind.is_sensitive()
+            && field.kind != FieldKind::Section
+            && field.name.eq_ignore_ascii_case("number")
+            && self.is_card()
+    }
+
     /// `true` when any of the seven lists a stripped tombstone empties (02 "Recently
     /// Deleted") is non-empty: `fields`, `history`, `attachments`, `removed_fields`,
     /// `removed_attachments`, `removed_history` or `extras`. Content is what a strip removes;
@@ -602,6 +625,24 @@ impl fmt::Debug for Item {
             )
             .finish()
     }
+}
+
+/// The one rule for comparing tags: surrounding whitespace ignored, Unicode
+/// case-insensitive. Used by [`Item::is_card`] and, in the app, by every tag lookup.
+pub fn tag_matches(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    // `str::to_lowercase` maps character by character except for one context rule: a
+    // word-final capital sigma becomes "ς", not "σ" (so "ΟΔΟΣ" matches "οδος"). Without
+    // a "Σ" on either side the lazy comparison below gives exactly the same answer.
+    if a.contains('\u{3a3}') || b.contains('\u{3a3}') {
+        return a.to_lowercase() == b.to_lowercase();
+    }
+    // Lazily, without allocating: a mismatch stops at its first differing character, so a
+    // multi-MiB tag compared against the template tags (sidebar, every frame) costs a few
+    // characters.
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .eq(b.chars().flat_map(char::to_lowercase))
 }
 
 #[cfg(test)]

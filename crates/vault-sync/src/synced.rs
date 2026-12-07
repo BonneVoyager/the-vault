@@ -8,12 +8,13 @@ mod rotate;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use attachments::set_own_blob_budget_for_tests;
+
 #[cfg(any(test, feature = "test-support"))]
 pub use restore::before_next_restore_lock_for_tests;
 pub use restore::{CLOCK_AHEAD_LIMIT, RestoreMode, RestoreOutcome};
 pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
@@ -143,10 +144,16 @@ pub struct SyncedVault {
     backups_root: Option<PathBuf>,
     /// `Some` between `start_watching` and `stop_watching`.
     watcher: Option<Watcher>,
-    /// Conflicted copies seen while locked (03 §6 step 2), absorbed at the next unlock.
-    /// Uncapped by design (unlike the watcher's candidate queue): deduplicated by path key,
-    /// so bounded by the distinct candidate paths on disk.
-    pending_conflicts: Vec<PathBuf>,
+    /// Conflicted copies seen while locked (03 §6 step 2), absorbed after the next unlock:
+    /// deduplicated by path key and capped like the watcher's candidate queue (security scan
+    /// 2026-12-05 findings 19, 21); a copy dropped at the cap is found again by a rescan.
+    pending_conflicts: PendingCopies,
+    /// A candidate could not be remembered as reported unreadable because
+    /// `unreadable_conflicts` was full: rescan once there is room again (finding 7).
+    unreadable_overflow: bool,
+    /// The last pass putting hidden leftovers back stopped at its bound with more to do
+    /// (finding 66): the next `poll` runs another.
+    leftovers_more: bool,
     /// The primary was found corrupt while locked: mark dirty at unlock so it is rewritten.
     rewrite_on_unlock: bool,
     /// `dirty` is (also) owed to a corrupt primary seen while unlocked; `lock` turns it into
@@ -282,7 +289,9 @@ impl SyncedVault {
             retention_multiplier: backup::RETENTION_MULTIPLIER_DEFAULT,
             backups_root: None,
             watcher: None,
-            pending_conflicts: Vec::new(),
+            pending_conflicts: PendingCopies::default(),
+            unreadable_overflow: false,
+            leftovers_more: false,
             rewrite_on_unlock: false,
             dirty_from_corrupt: false,
             key_mismatch: false,
@@ -403,7 +412,9 @@ impl SyncedVault {
             retention_multiplier: backup::RETENTION_MULTIPLIER_DEFAULT,
             backups_root: None,
             watcher: None,
-            pending_conflicts: Vec::new(),
+            pending_conflicts: PendingCopies::default(),
+            unreadable_overflow: false,
+            leftovers_more: false,
             rewrite_on_unlock: false,
             dirty_from_corrupt: false,
             key_mismatch: false,
@@ -720,6 +731,13 @@ impl SyncedVault {
     /// The part of `lock` after preserving: drop the unlocked vault (zeroizing it) and the
     /// session flags, carrying pending work over to the next unlock. Writes nothing.
     fn drop_session(&mut self) {
+        // The key and items go first (security scan 2026-12-05 finding 19): nothing below
+        // needs them, and the bookkeeping must not keep them in memory any longer.
+        self.unlocked = None;
+        self.dirty = false;
+        self.key_mismatch = false;
+        self.primary_missing = false;
+        self.first_snapshot_due = None;
         // A corrupt primary seen while unlocked was scheduled for rewrite only through `dirty`,
         // which locking discards; carry it over so the next unlock still rewrites the file.
         if std::mem::take(&mut self.dirty_from_corrupt) {
@@ -727,27 +745,22 @@ impl SyncedVault {
         }
         // Packages still waiting for blobs and unreadable candidates: re-check (and report
         // again) after the next unlock, even if no watcher event arrives for them meanwhile.
+        // Both maps and the pending list are capped, and the dedup is by key: linear.
         let recheck = std::mem::take(&mut self.waiting_for_blobs)
-            .into_iter()
+            .into_values()
             .chain(
                 std::mem::take(&mut self.unreadable_conflicts)
-                    .into_iter()
-                    .map(|(key, (path, _))| (key, path)),
+                    .into_values()
+                    .map(|(path, _)| path),
             );
-        for (key, path) in recheck {
-            if !self
-                .pending_conflicts
-                .iter()
-                .any(|p| package::path_key(p) == key)
-            {
-                self.pending_conflicts.push(path);
+        let mut first = true;
+        for path in recheck {
+            if std::mem::take(&mut first) {
+                // Tests: was the session gone when the lists were first used?
+                note_lock_bookkeeping(self.unlocked.is_none());
             }
+            self.pending_conflicts.push(path);
         }
-        self.unlocked = None;
-        self.dirty = false;
-        self.key_mismatch = false;
-        self.primary_missing = false;
-        self.first_snapshot_due = None;
         self.reset_truncation_note();
     }
 
@@ -2155,6 +2168,73 @@ pub(crate) fn fingerprint(meta: Option<&fs::Metadata>, bytes: &[u8]) -> LastWrit
         size: bytes.len() as u64,
         hash: *blake3::hash(bytes).as_bytes(),
     }
+}
+
+/// Conflicted copies waiting for an unlock (`pending_conflicts`): in arrival order,
+/// deduplicated by [`package::path_key`], at most [`crate::watch::MAX_PENDING_CANDIDATES`]
+/// (security scan 2026-12-05 findings 19, 21: a backlog of planted copies used to make every
+/// lock and unlock quadratic). A copy offered while full is dropped and `overflowed` is set:
+/// the watcher's next scan finds it again.
+#[derive(Debug, Default)]
+pub(crate) struct PendingCopies {
+    order: std::collections::VecDeque<PathBuf>,
+    keys: HashSet<PathBuf>,
+    overflowed: bool,
+}
+
+impl PendingCopies {
+    /// Queue `path` unless queued already; `false` if it was dropped at the cap.
+    pub(crate) fn push(&mut self, path: PathBuf) -> bool {
+        let key = package::path_key(&path);
+        if self.keys.contains(&key) {
+            return true;
+        }
+        if self.order.len() >= crate::watch::MAX_PENDING_CANDIDATES {
+            if !self.overflowed {
+                tracing::warn!(
+                    cap = crate::watch::MAX_PENDING_CANDIDATES,
+                    "too many conflicted copies waiting for the unlock; the rest are found again by a rescan"
+                );
+            }
+            self.overflowed = true;
+            return false;
+        }
+        self.keys.insert(key);
+        self.order.push_back(path);
+        true
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<PathBuf> {
+        let path = self.order.pop_front()?;
+        self.keys.remove(&package::path_key(&path));
+        Some(path)
+    }
+
+    /// Whether a copy was dropped at the cap since the last call.
+    pub(crate) fn take_overflow(&mut self) -> bool {
+        std::mem::take(&mut self.overflowed)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static LOCK_BOOKKEEPING: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn note_lock_bookkeeping(session_dropped: bool) {
+    LOCK_BOOKKEEPING.with(|v| v.borrow_mut().push(session_dropped));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn note_lock_bookkeeping(_: bool) {}
+
+/// Tests only: for each lock on this thread since the last call that had copies to carry
+/// over, whether the unlocked vault was already dropped when the first one was handled.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn lock_bookkeeping_for_tests() -> Vec<bool> {
+    LOCK_BOOKKEEPING.with(|v| std::mem::take(&mut *v.borrow_mut()))
 }
 
 #[cfg(test)]

@@ -601,30 +601,6 @@ fn format_hint(v: &UnlockedVault) -> Option<String> {
     })
 }
 
-/// The app's card-number rule (05 §2.3, owner decision on security scan 2026-12-05
-/// finding 29), kept identical to `vault-app` `listing::is_card_number` (the same
-/// truth-table test runs in both crates; the predicate belongs in vault-core): a field of
-/// any non-sensitive kind other than Section named `number` (any case) of an item tagged
-/// `card` or carrying the legacy `kind: card` extra. A password, PIN, TOTP or unknown-kind
-/// field named "Number" is masked by its own kind.
-fn is_card_number(item: &Item, field: &Field) -> bool {
-    !field.kind.is_sensitive()
-        && field.kind != FieldKind::Section
-        && field.name.eq_ignore_ascii_case("number")
-        && is_card(item)
-}
-
-/// The app's `templates::is_card`: the `card` tag, or the legacy `kind: card` extra, both
-/// compared as the app compares tags (trimmed, case-insensitive).
-fn is_card(item: &Item) -> bool {
-    let card = |s: &str| s.trim().to_lowercase() == "card";
-    item.tags.iter().any(|t| card(t))
-        || item
-            .extras
-            .iter()
-            .any(|(k, v)| k.as_text() == Some("kind") && v.as_text().is_some_and(card))
-}
-
 /// What `get` prints for a field: secrets are masked unless `reveal` is set.
 fn display_value(item: &Item, f: &Field, reveal: bool) -> String {
     let raw = f.value.expose_secret();
@@ -642,7 +618,7 @@ fn display_value(item: &Item, f: &Field, reveal: bool) -> String {
     if reveal {
         return shown(raw);
     }
-    if is_card_number(item, f) {
+    if item.is_card_number(f) {
         // The last four are shown only when they are all ASCII digits (an imported value can
         // carry anything); they still pass through the line sanitiser like every other output.
         let mut last4: Vec<char> = raw
@@ -1647,42 +1623,42 @@ mod tests {
 
     /// Finding 29: the card-number rule over (tag / legacy extra / neither) × (kind) ×
     /// (name), the same table as `vault-app` `listing::card_number_rule_truth_table`.
+    /// The CLI uses vault-core's card rule (truth table in `vault-core/tests/card_rule.rs`):
+    /// `display_value` masks exactly what `Item::is_card_number` says.
     #[test]
-    fn card_number_rule_truth_table() {
-        // Every kind (`Other` is an unknown kind from a newer build).
-        let kinds = [
-            (FieldKind::Text, None),
-            (FieldKind::Password, None),
-            (FieldKind::Pin, None),
-            (FieldKind::Totp, None),
-            (FieldKind::Url, None),
-            (FieldKind::Notes, None),
-            (FieldKind::Email, None),
-            (FieldKind::Date, None),
-            (FieldKind::MonthYear, None),
-            (FieldKind::Section, None),
-            (FieldKind::Other, Some("x-future")),
+    fn card_number_masking_follows_core() {
+        // (tag, legacy `kind: card` extra): the tag, a padded tag, any case, the legacy extra
+        // alone, and non-cards.
+        let items = [
+            (Some("Card"), false),
+            (Some(" card "), false),
+            (Some("CARD"), false),
+            (None, true),
+            (Some("cards"), false),
+            (None, false),
         ];
-        for card in ["tag", "legacy", "neither"] {
-            let mut item = Item::new("V", Uuid::nil(), 1);
-            match card {
-                "tag" => item.tags.push("Card".into()),
-                "legacy" => item.extras.push(("kind".into(), "card".into())),
-                _ => {}
-            }
-            for (kind, raw) in kinds {
-                for name in ["number", "Number", "other"] {
-                    let mut f = Field::new(name, kind, SecretString::new("1234".into()), 1);
-                    f.kind_raw = raw.map(str::to_owned);
-                    let expected = card != "neither"
-                        && !kind.is_sensitive()
-                        && kind != FieldKind::Section
-                        && name.eq_ignore_ascii_case("number");
-                    assert_eq!(
-                        is_card_number(&item, &f),
-                        expected,
-                        "{card} {kind:?} {name}"
-                    );
+        for (tag, legacy) in items {
+            for kind in [FieldKind::Text, FieldKind::Pin] {
+                let mut item = Item::new("V", Uuid::nil(), 1);
+                item.tags.extend(tag.map(str::to_owned));
+                if legacy {
+                    item.extras.push(("kind".into(), "card".into()));
+                }
+                let name = if kind == FieldKind::Text {
+                    "number"
+                } else {
+                    "Number"
+                };
+                let f = Field::new(name, kind, SecretString::new("4111111111111234".into()), 1);
+                let shown = display_value(&item, &f, false);
+                let masked_as_card = shown.ends_with(" 1234") && !shown.contains("4111");
+                assert_eq!(
+                    masked_as_card,
+                    item.is_card_number(&f),
+                    "{tag:?} {legacy} {kind:?}"
+                );
+                if kind == FieldKind::Pin {
+                    assert_eq!(shown, "********", "a PIN keeps its own mask");
                 }
             }
         }

@@ -165,6 +165,7 @@ pub struct MergeReport { pub added: usize, pub updated: usize, pub deleted: usiz
 - `UnlockedVault`: `create_with_created_at`, `set_device_id`, `export_vault_key` (feature `sync`), `header`, `header_extras_mut`, `try_insert`, `remove_history_entry`, `clear_history`, `add_enclave_slot_with_created_at`, `slots`
 - `VaultKeyHandle::duplicate` (feature `sync`); `MergeReport::changed`
 - `merge`: `merge_items`, `item_eq`
+- `item` (2026-12-06): `Item::is_card()` (the `card` tag, compared by `tag_matches`, or the legacy `kind: card` extra), `Item::is_card_number(&Field)` (in a card item, a field named `number`, ASCII case-insensitive, whose kind is not sensitive and not Section: the card rule of 05 §2.3, one copy for the app and the CLI), and `item::tag_matches(a, b)` (trimmed, case-insensitive tag comparison with whole-string lowercasing when a side contains "Σ"); pure string and type checks, no values read
 - `vault`: `HISTORY_CAP`, `ATTACHMENT_TOMBSTONE_CAP`, `FIELD_TOMBSTONE_CAP`
 - `kdf`: `MAX_T_COST`, `MAX_P_COST`, `MAX_M_COST_KIB`, `KdfParams::validate` (01 §2 range); `KdfParams::below_recommended()` is true below 64 MiB or 3 passes (the least `calibrate` produces); it is advisory and `validate` does not enforce it (security review 2026-11-26 L-20)
 - `generator`: `STRENGTH_SCORED_CHARS`, `PasswordSpec::min_length`

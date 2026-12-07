@@ -50,7 +50,7 @@ pub use backup::{
 pub use cloud::{CloudError, CloudHooks, NoopHooks, SyncLocation, classify_location};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
-pub use discard::after_next_conflict_vault_discard_for_tests;
+pub use discard::{after_next_conflict_vault_discard_for_tests, leftover_renames_for_tests};
 pub use error::{SaveBlocked, SyncError};
 pub use event::{Freshness, MergeEvent, SyncEvent};
 #[cfg(feature = "test-support")]
@@ -66,6 +66,9 @@ pub use synced::{
 #[doc(hidden)]
 pub use synced::{
     before_next_primary_write_for_tests, before_next_restore_lock_for_tests,
-    fail_next_dir_syncs_for_tests, set_own_blob_budget_for_tests,
+    fail_next_dir_syncs_for_tests, lock_bookkeeping_for_tests, set_own_blob_budget_for_tests,
 };
 pub use watch::DEBOUNCE;
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use watch::scan_listings_for_tests;

@@ -236,10 +236,41 @@ pub(crate) struct Recovered {
     pub(crate) restored: Vec<PathBuf>,
     /// Private files that could not be put back, with the error.
     pub(crate) failed: Vec<(PathBuf, io::Error)>,
+    /// The pass stopped at [`MAX_LEFTOVERS_PER_PASS`] after putting at least one back: the
+    /// caller runs another pass soon (the watcher's next poll).
+    pub(crate) more: bool,
 }
 
 /// Most numbered names tried for a leftover whose original name is taken.
 const MAX_NUMBERED: u32 = 1000;
+
+/// Leftovers one pass looks at (security scan 2026-12-05 finding 66): a pass runs on
+/// `start_watching` (the app's main thread) and after an unlock.
+pub(crate) const MAX_LEFTOVERS_PER_PASS: usize = 512;
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static RENAMES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: rename attempts made putting leftovers back, on this thread.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn leftover_renames_for_tests() -> usize {
+    RENAMES.with(std::cell::Cell::get)
+}
+
+/// [`rename_exclusive`] for putting a leftover back, counted for tests.
+fn put_back(
+    from_dir: BorrowedFd<'_>,
+    from: &OsStr,
+    to_dir: BorrowedFd<'_>,
+    to: &OsStr,
+) -> rustix::io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    RENAMES.with(|n| n.set(n.get() + 1));
+    rename_exclusive(from_dir, from, to_dir, to)
+}
 
 /// Put private leftovers of [`discard_at`] (a crash between its rename and its check, or a
 /// [`Discarded::Stranded`] copy) back where the normal candidate path picks them up as a
@@ -258,18 +289,31 @@ pub(crate) fn recover_leftovers(package: &Path) -> Recovered {
     let Ok(ours) = open_dir(CWD, package, false) else {
         return out;
     };
-    // Into our package as the first free `vault N.bin`.
+    // Into our package as the first free `vault N.bin`. The search goes on from where the
+    // last one stopped (finding 66: it restarted at 2 for every leftover): within one pass a
+    // taken name stays taken.
+    let next_n = std::cell::Cell::new(2u32);
     let numbered = |from_dir: BorrowedFd<'_>, name: &OsStr| -> rustix::io::Result<PathBuf> {
-        for n in 2..=MAX_NUMBERED {
+        for n in next_n.get()..=MAX_NUMBERED {
             let target = format!("vault {n}.bin");
-            match rename_exclusive(from_dir, name, ours.as_fd(), OsStr::new(&target)) {
-                Ok(()) => return Ok(package.join(target)),
+            match put_back(from_dir, name, ours.as_fd(), OsStr::new(&target)) {
+                Ok(()) => {
+                    next_n.set(n + 1);
+                    return Ok(package.join(target));
+                }
                 Err(e) if e == Errno::EXIST => continue,
-                Err(e) => return Err(e),
+                Err(e) => {
+                    next_n.set(n);
+                    return Err(e);
+                }
             }
         }
+        next_n.set(MAX_NUMBERED + 1);
         Err(Errno::EXIST)
     };
+    // Leftovers this pass looks at; the rest wait for the next pass.
+    let mut budget = MAX_LEFTOVERS_PER_PASS;
+    let mut capped = false;
     // Original names first, so a leftover gets its own name back when it is free.
     let mut name_taken = Vec::new();
     for name in list(ours.as_fd()) {
@@ -281,7 +325,12 @@ pub(crate) fn recover_leftovers(package: &Path) -> Recovered {
         {
             continue;
         }
-        match rename_exclusive(ours.as_fd(), &name, ours.as_fd(), OsStr::new(original)) {
+        if budget == 0 {
+            capped = true;
+            break;
+        }
+        budget -= 1;
+        match put_back(ours.as_fd(), &name, ours.as_fd(), OsStr::new(original)) {
             Ok(()) => out.restored.push(package.join(original)),
             Err(e) if e == Errno::EXIST => name_taken.push(name),
             Err(e) => out.failed.push((package.join(&name), e.into())),
@@ -293,15 +342,22 @@ pub(crate) fn recover_leftovers(package: &Path) -> Recovered {
             Err(e) => out.failed.push((package.join(&name), e.into())),
         }
     }
+    let done = |mut out: Recovered, capped: bool| {
+        out.more = capped && !out.restored.is_empty();
+        out
+    };
     let (Some(parent), Some(own)) = (package.parent(), package.file_name()) else {
-        return out;
+        return done(out, capped);
     };
     let own = own.to_string_lossy();
     let Ok(parent_fd) = open_dir(CWD, parent, false) else {
-        return out;
+        return done(out, capped);
     };
     let vault_bin = OsStr::new(package::VAULT_FILE_NAME);
     for sibling in list(parent_fd.as_fd()) {
+        if capped {
+            break;
+        }
         if !sibling
             .to_str()
             .is_some_and(|s| provider(classify(s, &own)))
@@ -317,7 +373,12 @@ pub(crate) fn recover_leftovers(package: &Path) -> Recovered {
             {
                 continue;
             }
-            let back = match rename_exclusive(sib.as_fd(), &name, sib.as_fd(), vault_bin) {
+            if budget == 0 {
+                capped = true;
+                break;
+            }
+            budget -= 1;
+            let back = match put_back(sib.as_fd(), &name, sib.as_fd(), vault_bin) {
                 Ok(()) => Ok(parent.join(&sibling)),
                 Err(e) if e == Errno::EXIST => numbered(sib.as_fd(), &name),
                 Err(e) => Err(e),
@@ -330,7 +391,7 @@ pub(crate) fn recover_leftovers(package: &Path) -> Recovered {
             }
         }
     }
-    out
+    done(out, capped)
 }
 
 /// At most [`MAX_DIR_ENTRIES`] names in `dir` (without `.` and `..`); empty on error.

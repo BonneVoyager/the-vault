@@ -126,23 +126,9 @@ pub fn add_tag(tags: &mut Vec<String>, tag: &str) {
     }
 }
 
-/// The one rule for comparing tags: surrounding whitespace ignored, Unicode
-/// case-insensitive. Used by `has_tag`, `tag_icon`, card masking and the editor's dedupe.
-pub fn tag_matches(a: &str, b: &str) -> bool {
-    let (a, b) = (a.trim(), b.trim());
-    // `str::to_lowercase` maps character by character except for one context rule: a
-    // word-final capital sigma becomes "ς", not "σ" (so "ΟΔΟΣ" matches "οδος"). Without
-    // a "Σ" on either side the lazy comparison below gives exactly the same answer.
-    if a.contains('\u{3a3}') || b.contains('\u{3a3}') {
-        return a.to_lowercase() == b.to_lowercase();
-    }
-    // Lazily, without allocating: a mismatch stops at its first differing character, so a
-    // multi-MiB tag compared against the template tags (sidebar, every frame) costs a few
-    // characters.
-    a.chars()
-        .flat_map(char::to_lowercase)
-        .eq(b.chars().flat_map(char::to_lowercase))
-}
+/// The one rule for comparing tags (surrounding whitespace ignored, Unicode
+/// case-insensitive); lives in vault-core beside the card rule that uses it.
+pub use vault_core::item::tag_matches;
 
 /// Whether `tags` holds `tag` (see `tag_matches`).
 pub fn has_tag(tags: &[String], tag: &str) -> bool {
@@ -158,22 +144,6 @@ pub fn tag_icon(tag: &str) -> IconName {
         .map_or(IconName::Tag, Template::icon)
 }
 
-/// Whether the item is a card, which masks its `number` field and gives it a last-4 list
-/// subtitle. True when it carries the `card` template tag, or when it predates templates
-/// and still holds the removed `kind: "card"` key in its extras (vault-core keeps that key
-/// verbatim). Masking follows the tag: removing the `card` tag from a templated card
-/// unmasks its number field.
-pub fn is_card(item: &Item) -> bool {
-    has_tag(&item.tags, Template::Card.tag()) || legacy_kind(item, Template::Card.tag())
-}
-
-/// Whether the item's extras hold the pre-template `kind` key with value `kind`.
-fn legacy_kind(item: &Item, kind: &str) -> bool {
-    item.extras.iter().any(|(k, v)| {
-        k.as_text() == Some("kind") && v.as_text().is_some_and(|v| tag_matches(v, kind))
-    })
-}
-
 /// A bare item tagged like `template` (no preset fields), for tests that build items
 /// by hand.
 #[cfg(test)]
@@ -187,55 +157,6 @@ pub fn tagged(template: Template, title: impl Into<String>, device_id: Uuid, now
 mod tests {
     use super::*;
     use vault_core::ExposeSecret as _;
-
-    /// The whole-string rule `tag_matches` must agree with.
-    fn old_tag_matches(a: &str, b: &str) -> bool {
-        a.trim().to_lowercase() == b.trim().to_lowercase()
-    }
-
-    /// The final-sigma rule (review of wave A follow-ups): "ΟΔΟΣ" lower-cases to "οδος".
-    #[test]
-    fn tags_match_with_a_final_sigma() {
-        assert!(tag_matches("ΟΔΟΣ", "οδος"));
-        assert!(tag_matches(" οδος ", "ΟΔΟΣ"));
-        assert!(!tag_matches("ΟΔΟΣ", "οδοσ"));
-        assert!(tag_matches("Card", "card") && !tag_matches("card", "cards"));
-    }
-
-    /// Agrees with the whole-string rule on a pseudo-random mix of ASCII, Greek (final
-    /// sigma included), Turkish dotted I, Kelvin sign, German sharp s and spaces.
-    #[test]
-    fn tag_matching_agrees_with_the_whole_string_rule() {
-        let pieces = [
-            "a", "A", "Σ", "σ", "ς", "Ο", "ο", "İ", "i", "\u{212a}", "k", "K", "ß", "SS", " ", "x",
-        ];
-        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            seed
-        };
-        let word = |next: &mut dyn FnMut() -> u64| -> String {
-            let n = next() % 5;
-            (0..n)
-                .map(|_| pieces[(next() % pieces.len() as u64) as usize])
-                .collect()
-        };
-        for _ in 0..20_000 {
-            let a = word(&mut next);
-            let b = if next() % 3 == 0 {
-                a.to_lowercase()
-            } else {
-                word(&mut next)
-            };
-            assert_eq!(
-                tag_matches(&a, &b),
-                old_tag_matches(&a, &b),
-                "{a:?} vs {b:?}"
-            );
-        }
-    }
 
     #[test]
     fn templates_add_their_fields_and_one_tag() {
@@ -255,7 +176,7 @@ mod tests {
             );
         }
         let card = Template::Card.new_item("Visa", Uuid::new_v4(), 1);
-        assert!(is_card(&card));
+        assert!(card.is_card());
         assert_eq!(card.fields[0].name, "Number");
         // The label table: natural English labels, each starting with a capital.
         let names = |t: Template| t.fields().iter().map(|(n, _)| *n).collect::<Vec<_>>();
@@ -294,12 +215,8 @@ mod tests {
         assert_eq!(Template::Server.tag(), "server");
         assert_eq!(Template::License.tag(), "license");
         // A server or license is not a card: nothing is masked beyond its field kinds.
-        assert!(!is_card(&Template::Server.new_item("s", Uuid::new_v4(), 1)));
-        assert!(!is_card(&Template::License.new_item(
-            "l",
-            Uuid::new_v4(),
-            1
-        )));
+        assert!(!Template::Server.new_item("s", Uuid::new_v4(), 1).is_card());
+        assert!(!Template::License.new_item("l", Uuid::new_v4(), 1).is_card());
         for t in Template::ALL {
             for (name, _) in t.fields() {
                 assert_eq!(*name, crate::text::capitalize_first(name), "{name}");
@@ -336,7 +253,7 @@ mod tests {
         assert_eq!(tag_icon(" Card "), IconName::CreditCard);
         let mut item = Item::new("x", Uuid::new_v4(), 1);
         item.tags = vec![" CARD ".into()];
-        assert!(is_card(&item), "masking uses the same rule as the icon");
+        assert!(item.is_card(), "masking uses the same rule as the icon");
     }
 
     /// An item from before templates keeps `kind: "card"` in its extras and is still a
@@ -345,16 +262,16 @@ mod tests {
     fn legacy_card_kind_counts_and_removing_the_tag_unmasks() {
         let mut old = Item::new("Old Visa", Uuid::new_v4(), 1);
         old.extras.push(("kind".into(), "card".into()));
-        assert!(is_card(&old));
+        assert!(old.is_card());
         let mut login = Item::new("Old login", Uuid::new_v4(), 1);
         login.extras.push(("kind".into(), "login".into()));
         login.extras.push(("note".into(), "card".into()));
-        assert!(!is_card(&login), "only the `kind` key counts");
+        assert!(!login.is_card(), "only the `kind` key counts");
 
         let mut card = Template::Card.new_item("Visa", Uuid::new_v4(), 1);
-        assert!(is_card(&card));
+        assert!(card.is_card());
         card.tags.clear();
-        assert!(!is_card(&card));
+        assert!(!card.is_card());
     }
 
     #[test]

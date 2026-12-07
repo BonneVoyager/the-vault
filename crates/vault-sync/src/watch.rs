@@ -129,6 +129,9 @@ pub(crate) struct Watcher {
     /// may have been lost); `poll` swaps it, so a burst of blobs coalesces into one event.
     pub(crate) attachments: Arc<AtomicBool>,
     pub(crate) queue: CandidateQueue,
+    /// The directory pass of the scan in progress (security scan 2026-12-05 finding 36: each
+    /// page used to list both directories from the start).
+    pass: Option<ScanPass>,
     package: PathBuf,
     parent: PathBuf,
     package_name: String,
@@ -176,6 +179,7 @@ impl Watcher {
             rescan,
             attachments,
             queue: CandidateQueue::default(),
+            pass: None,
             package: package.to_owned(),
             parent,
             package_name,
@@ -188,36 +192,95 @@ impl Watcher {
         Ok(watcher)
     }
 
-    /// Run the next page of a requested or unfinished scan if the queue is empty.
+    /// Run the next page of a requested or unfinished scan if the queue is empty: candidates
+    /// from the pass in progress (or a new one) until the queue is full or the pass ends.
     pub(crate) fn scan_if_due(&mut self) {
         if !self.queue.scan_due() {
             return;
         }
-        let (parent, package, name) = (&self.parent, &self.package, &self.package_name);
-        self.queue
-            .scan_page(|offer| scan_candidates(parent, package, name, offer));
+        if !self.queue.scanning() || self.pass.is_none() {
+            self.pass = Some(ScanPass::new(&self.parent, &self.package));
+        }
+        let name = &self.package_name;
+        let Some(pass) = self.pass.as_mut() else {
+            return;
+        };
+        let more = self.queue.scan_page(&mut || pass.next(name));
+        if !more {
+            self.pass = None;
+        }
     }
 }
 
-/// Every candidate sibling of the package (named `package_name`) currently in `dir`, and
-/// every per-file candidate inside `package`, handed to `offer` one at a time (never
-/// collected: the directory may hold any number of entries).
-fn scan_candidates(dir: &Path, package: &Path, package_name: &str, offer: &mut dyn FnMut(PathBuf)) {
-    let mut send_matching = |d: &Path, matches: &dyn Fn(&str) -> bool| {
-        let Ok(entries) = fs::read_dir(d) else {
-            return;
-        };
-        for entry in entries.flatten() {
+/// One directory pass of a scan: the parent directory's entries (candidate siblings of the
+/// package), then the package's (per-file candidates), each directory listed once and read
+/// on as pages are asked for, entries handed out one at a time (never collected). An entry
+/// created during the pass may or may not be seen by it (its own filesystem event queues it);
+/// one removed during the pass may still be offered (the candidate path then finds it gone).
+struct ScanPass {
+    dirs: std::vec::IntoIter<(PathBuf, bool)>,
+    /// The directory being read and whether it is the package (per-file candidates).
+    current: Option<(PathBuf, bool, fs::ReadDir)>,
+}
+
+impl ScanPass {
+    fn new(parent: &Path, package: &Path) -> Self {
+        Self {
+            dirs: vec![(parent.to_owned(), false), (package.to_owned(), true)].into_iter(),
+            current: None,
+        }
+    }
+
+    /// The next candidate of the pass (sibling packages for `package_name`, then per-file
+    /// candidates), or `None` when both directories are exhausted.
+    fn next(&mut self, package_name: &str) -> Option<PathBuf> {
+        loop {
+            let Some((dir, inner, entries)) = self.current.as_mut() else {
+                let (dir, inner) = self.dirs.next()?;
+                note_scan_listing();
+                if let Ok(entries) = fs::read_dir(&dir) {
+                    self.current = Some((dir, inner, entries));
+                }
+                continue;
+            };
+            let Some(entry) = entries.next() else {
+                self.current = None;
+                continue;
+            };
+            let Ok(entry) = entry else { continue };
             let name = entry.file_name();
-            if let Some(name) = name.to_str()
-                && matches(name)
-            {
-                offer(d.join(name));
+            if let Some(name) = name.to_str() {
+                let matches = if *inner {
+                    classify_inner(name).is_some()
+                } else {
+                    classify(name, package_name).is_some()
+                };
+                if matches {
+                    return Some(dir.join(name));
+                }
             }
         }
-    };
-    send_matching(dir, &|n| classify(n, package_name).is_some());
-    send_matching(package, &|n| classify_inner(n).is_some());
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static SCAN_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn note_scan_listing() {
+    SCAN_LISTINGS.with(|n| n.set(n.get() + 1));
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn note_scan_listing() {}
+
+/// Tests only: directory listings started by candidate scans on this thread.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn scan_listings_for_tests() -> usize {
+    SCAN_LISTINGS.with(std::cell::Cell::get)
 }
 
 /// The bounded, deduplicated set of conflict candidates waiting for `poll`, plus the state
@@ -225,19 +288,19 @@ fn scan_candidates(dir: &Path, package: &Path, package_name: &str, offer: &mut d
 /// same name in NFC and NFD queue it once; candidates are taken in key order.
 ///
 /// Bounds: at most [`MAX_PENDING_CANDIDATES`] entries. A candidate offered while full is
-/// dropped and a rescan is requested. A scan runs only once the queue is empty, and keeps
-/// only the smallest keys above its cursor that fit; if more matched, the cursor advances
-/// and the next page runs when the queue is empty again. So every candidate present on disk
-/// is eventually queued, with memory bounded by the cap however many entries the directory
-/// holds.
+/// dropped and a rescan is requested. A scan runs only once the queue is empty and fills it
+/// from one directory pass, read on page by page (each page stops when the queue is full);
+/// the next page runs when the queue is empty again. So every candidate present on disk for
+/// the whole pass is eventually queued, with memory bounded by the cap however many entries
+/// the directory holds, and each directory is listed once per scan (security scan 2026-12-05
+/// finding 36). A rescan requested during a pass runs once that pass ends.
 #[derive(Debug, Default)]
 pub(crate) struct CandidateQueue {
     pending: BTreeMap<PathBuf, PathBuf>,
     /// A full scan from the start was requested (dropped candidate, rescan signal, start).
     scan_requested: bool,
-    /// A scan is in progress: the next page starts after this key (`Some(None)` = from the
-    /// start).
-    cursor: Option<Option<PathBuf>>,
+    /// A scan pass is in progress (more pages to come).
+    scanning: bool,
     /// More candidates than fit were seen (dropped, or left for a later scan page) since
     /// the last [`CandidateQueue::take_overflow_report`].
     overflowed: bool,
@@ -288,44 +351,37 @@ impl CandidateQueue {
     }
 
     fn is_idle(&self) -> bool {
-        self.pending.is_empty() && !self.scan_requested && self.cursor.is_none()
+        self.pending.is_empty() && !self.scan_requested && !self.scanning
     }
 
     /// A scan page may run now: one is requested or unfinished, and the queue is empty.
     pub(crate) fn scan_due(&self) -> bool {
-        self.pending.is_empty() && (self.scan_requested || self.cursor.is_some())
+        self.pending.is_empty() && (self.scan_requested || self.scanning)
     }
 
-    /// Run one page: `visit` offers every matching path; the smallest keys above the cursor
-    /// (up to the cap) are queued. Returns whether more matched than fit.
-    pub(crate) fn scan_page(&mut self, visit: impl FnOnce(&mut dyn FnMut(PathBuf))) -> bool {
-        let after = match self.cursor.take() {
-            Some(after) => after,
-            None => {
-                self.scan_requested = false;
-                None
-            }
-        };
-        let room = MAX_PENDING_CANDIDATES.saturating_sub(self.pending.len());
-        let mut page: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
-        let mut capped = false;
-        visit(&mut |path| {
-            let key = package::path_key(&path);
-            if after.as_ref().is_some_and(|a| key <= *a) || self.pending.contains_key(&key) {
-                return;
-            }
-            page.insert(key, path);
-            if page.len() > room {
-                page.pop_last();
-                capped = true;
-            }
-        });
-        if capped {
-            self.cursor = Some(page.last_key_value().map(|(k, _)| k.clone()).or(after));
-            self.overflowed = true;
+    /// A pass is in progress (the next page continues it).
+    pub(crate) fn scanning(&self) -> bool {
+        self.scanning
+    }
+
+    /// Run one page of the pass: a new pass when none is in progress (taking the request),
+    /// then candidates from `next` until the queue is full or `next` is exhausted. Returns
+    /// whether the pass goes on (the queue filled before its end).
+    pub(crate) fn scan_page(&mut self, next: &mut dyn FnMut() -> Option<PathBuf>) -> bool {
+        if !self.scanning {
+            self.scan_requested = false;
+            self.scanning = true;
         }
-        self.pending.extend(page);
-        capped
+        while self.pending.len() < MAX_PENDING_CANDIDATES {
+            let Some(path) = next() else {
+                self.scanning = false;
+                return false;
+            };
+            self.pending.entry(package::path_key(&path)).or_insert(path);
+        }
+        // Full: the rest of the pass waits for the next page.
+        self.overflowed = true;
+        true
     }
 }
 
@@ -884,10 +940,12 @@ mod tests {
         q.request_scan();
         let mut seen = Vec::new();
         let mut pages = 0;
+        // One pass over the source, read on page by page.
+        let mut source = all.iter().cloned();
         while q.scan_due() {
             pages += 1;
             assert!(pages < 10, "scan does not terminate");
-            q.scan_page(|offer| all.iter().cloned().for_each(offer));
+            q.scan_page(&mut || source.next());
             assert!(q.len() <= MAX_PENDING_CANDIDATES);
             while let Some(p) = q.pop() {
                 seen.push(p);
@@ -896,6 +954,7 @@ mod tests {
         assert_eq!(pages, 2);
         let mut want = all.clone();
         want.sort();
+        seen.sort();
         assert_eq!(seen, want);
         assert!(q.take_overflow_report());
     }

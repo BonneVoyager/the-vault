@@ -116,11 +116,29 @@ impl SyncedVault {
     ///
     /// [`CANDIDATES_PER_POLL`]: crate::watch::CANDIDATES_PER_POLL
     /// [`SIGNAL_CAPACITY`]: crate::watch::SIGNAL_CAPACITY
-    /// [`MAX_PENDING_CANDIDATES`]: crate::watch::MAX_PENDING_CANDIDATES
+    /// [`MAX_PENDING_CANDIDATES`]: MAX_PENDING_CANDIDATES
     pub fn poll(&mut self) -> usize {
+        if self.watcher.is_none() {
+            return 0;
+        }
+        // Room again for unreadable candidates left unremembered at the cap: rescan for them.
+        let room = self.unreadable_room();
+        // Hidden leftovers a bounded pass did not reach (finding 66): the next pass now.
+        let leftovers = if std::mem::take(&mut self.leftovers_more) {
+            self.recover_leftovers()
+        } else {
+            Vec::new()
+        };
         let Some(watcher) = &mut self.watcher else {
             return 0;
         };
+        if room {
+            watcher.queue.request_scan();
+        }
+        let restored = leftovers.len();
+        for path in leftovers {
+            watcher.queue.push(path);
+        }
         let mut drained = 0;
         let mut primary = false;
         let mut errors = Vec::new();
@@ -186,7 +204,7 @@ impl SyncedVault {
                 watcher.queue.push(path);
             }
         }
-        drained + processed
+        drained + processed + restored
     }
 
     /// Tests only: candidates queued for `poll` (0 when not watching).
@@ -741,16 +759,10 @@ impl SyncedVault {
             self.report_sibling_once(path, hash, SiblingReport::Foreign, SyncEvent::ForeignVault);
             return None;
         }
-        // Step 2: no key while locked; defer. The list is uncapped by design: it is
-        // deduplicated by path key, so it is bounded by the distinct candidates on disk.
+        // Step 2: no key while locked; defer (deduplicated by path key and capped: a copy
+        // past the cap is found again by the rescan after the unlock).
         if self.unlocked.is_none() {
-            if !self
-                .pending_conflicts
-                .iter()
-                .any(|p| package::path_key(p) == key)
-            {
-                self.pending_conflicts.push(path.to_owned());
-            }
+            self.pending_conflicts.push(path.to_owned());
             tracing::info!(path = %path.display(), ?kind, "conflicted copy queued until unlock");
             return None;
         }
@@ -939,6 +951,21 @@ impl SyncedVault {
     /// reported again, even within one mtime tick; the same bytes re-delivered are not.
     fn report_unreadable(&mut self, path: &Path, hash: [u8; 32]) {
         let key = package::path_key(path);
+        // Capped like the candidate queue (security scan 2026-12-05 finding 7): past it a
+        // candidate is neither remembered nor reported now; once there is room the next poll
+        // rescans and finds it again.
+        if !self.unreadable_conflicts.contains_key(&key)
+            && self.unreadable_conflicts.len() >= MAX_PENDING_CANDIDATES
+        {
+            if !self.unreadable_overflow {
+                tracing::warn!(
+                    cap = MAX_PENDING_CANDIDATES,
+                    "too many unreadable conflict candidates; the rest are reported once there is room"
+                );
+            }
+            self.unreadable_overflow = true;
+            return;
+        }
         let prev = self
             .unreadable_conflicts
             .insert(key, (path.to_owned(), hash));
@@ -984,45 +1011,61 @@ impl SyncedVault {
         }
         // `lock` empties the unreadable-candidate memory, so every entry now was reported
         // while locked, when the app may not have shown it: re-check and report each once more.
-        for (key, (path, _)) in std::mem::take(&mut self.unreadable_conflicts) {
-            if !self
-                .pending_conflicts
-                .iter()
-                .any(|p| package::path_key(p) == key)
-            {
-                self.pending_conflicts.push(path);
-            }
+        for (path, _) in std::mem::take(&mut self.unreadable_conflicts).into_values() {
+            self.pending_conflicts.push(path);
         }
         for path in self.recover_leftovers() {
-            if !self
-                .pending_conflicts
-                .iter()
-                .any(|p| package::path_key(p) == package::path_key(&path))
-            {
-                self.pending_conflicts.push(path);
-            }
+            self.pending_conflicts.push(path);
         }
-        // The same own-blob budget as one `poll` (finding 3 follow-up): a package whose checks
-        // are put off goes to the watcher's queue, so the following polls finish it (nothing
-        // discarded or reported before); without a watcher it waits in `pending_conflicts`
-        // (a later `start_watching` scan or the next unlock finds it).
+        // At most one poll's worth of copies here (security scan 2026-12-05 finding 21): the
+        // rest go to the watcher's queue, so the following polls take them (each is reported
+        // when it is processed); without a watcher they stay pending for the next
+        // `start_watching` scan or unlock. The same own-blob budget as one `poll` (finding 3
+        // follow-up): a package whose checks are put off is queued the same way, nothing
+        // discarded or reported before.
         self.set_blob_budget(true);
         let mut again = Vec::new();
-        for path in std::mem::take(&mut self.pending_conflicts) {
+        for _ in 0..CANDIDATES_PER_POLL {
+            let Some(path) = self.pending_conflicts.pop() else {
+                break;
+            };
             self.on_candidate_conflict(&path);
             if self.take_blob_deferred() {
                 again.push(path);
             }
         }
         self.set_blob_budget(false);
+        // Copies dropped at a cap while locked, and the unreadable memory having overflowed:
+        // a rescan finds them again.
+        let rescan = self.pending_conflicts.take_overflow() || self.unreadable_room();
         match &mut self.watcher {
             Some(watcher) => {
+                while let Some(path) = self.pending_conflicts.pop() {
+                    watcher.queue.push(path);
+                }
                 for path in again {
                     watcher.queue.push(path);
                 }
+                if rescan {
+                    watcher.queue.request_scan();
+                }
             }
-            None => self.pending_conflicts.extend(again),
+            None => {
+                for path in again {
+                    self.pending_conflicts.push(path);
+                }
+            }
         }
+    }
+
+    /// Whether candidates were left unremembered at the unreadable-report cap and there is
+    /// room again (clears the mark): the caller then requests a rescan.
+    fn unreadable_room(&mut self) -> bool {
+        if self.unreadable_overflow && self.unreadable_conflicts.len() < MAX_PENDING_CANDIDATES {
+            self.unreadable_overflow = false;
+            return true;
+        }
+        false
     }
 
     /// Put back conflicted copies left under a private name by an interrupted or refused
@@ -1040,6 +1083,8 @@ impl SyncedVault {
         for path in &recovered.restored {
             tracing::info!(path = %path.display(), "put a conflicted copy back for merging");
         }
+        // A bounded pass that made progress and left more: the next poll goes on.
+        self.leftovers_more = recovered.more;
         recovered.restored
     }
 
