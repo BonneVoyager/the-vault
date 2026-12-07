@@ -209,6 +209,21 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   the CLI, local folder modes, the discard rule through `vault sync`, a fresh process over a slot
   flip, concurrent adds and syncs with every local backup opening, a 230-character package name, a
   symlinked local backups folder).
+- 2026-12-07 bug hunt (`docs/qa/bug-hunt-2026-12-07.md`): `hunt_core_1207` (01 §2 enclave and
+  recovery slots dropped by a password unlock of a never-stamped pre-3 file, kept by the other
+  paths; 1PUX `fieldType` "P" usernames, typed card numbers outside the card rule, clamped source
+  times and the restore they protect; CSV export's visible columns skipping masked fields;
+  `serialized_len` / `serialized_len_with` against `serialize` / `try_insert`; the card-rule truth
+  table; 03 §5 conflict losers and deleted history (46b, B1, B2, B3, a genuine loser, three
+  devices, two random-script properties, the all-operations merge laws, no spin near `u64::MAX`)),
+  `hunt_sync_1207` (`disk_format` incl. an evicted file never downloaded; `open_user_file` /
+  `read_user_file_capped`; package folder identity against an empty folder, a copy, a symlink back
+  and a file, for save, attachments, restore, rotation and repair, quiet while replaced, no
+  descriptor leak; the first snapshot at unlock and its arming rules; the finding-79 holder rule; the
+  Unsaved covering rule; `RestoreFromLaterKey`; `ReplaceUnopenable` over an openable file; blob
+  repair from a conflict package; the backlog bounds; history deletion against a conflict copy;
+  `hs7_23_finding_l1_…`, failing by design), `macos_1207` (`strip_acl`, the iCloud pin), and a
+  `run_all.sh` 2026-12-07 section (`c7-01`..`c7-15`).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

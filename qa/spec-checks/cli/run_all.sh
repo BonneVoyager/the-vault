@@ -1211,6 +1211,247 @@ v add --title "$p71b" --username b >/dev/null 2>&1
 v get "$p71b" >"$T/o" 2>&1; rc2=$?
 if [ $rc1 -ne 0 ] && grep -q "item $vid71b is deleted" "$T/o1" && [ $rc2 -ne 0 ] && grep -q "ambiguous" "$T/o" && grep -q "$vid71b (deleted)" "$T/o" && ! grep -q Victim71b "$T/o"; then ok "c5-09 deleted id prefix: 'is deleted' alone, ambiguous next to a live title match"; else bad "c5-09 deleted prefix" "rc=$rc1/$rc2 $(head -3 "$T/o1") | $(head -3 "$T/o")"; fi
 
+# =============================================================================================
+# Bug hunt 2026-12-07 (c7-*): written from 00 Phase 1 CLI line, 02, 03 §4 before reading the code.
+# =============================================================================================
+mkdir -p "$T/c7"; export VAULT_FILE="$T/c7/c7.vault"
+v init --kdf-test-params >/dev/null 2>&1
+
+# 00 Phase 1 (finding 71): "an item argument that parses as a full UUID is only ever an id (... an
+# unknown one the not-found error, never a title lookup)". A live item titled with an unknown UUID
+# (hyphenated, upper case, and the 32-hex simple form) must not be found through that string.
+u7=$(python3 -c 'import uuid; print(uuid.uuid4())')
+U7=$(echo "$u7" | tr a-f A-F); s7=$(echo "$u7" | tr -d -)
+res=""
+for form in "$u7" "$U7" "$s7"; do
+  v add --title "$form" --username victim7 >/dev/null 2>&1
+  v get "$form" >"$T/o" 2>&1; rc=$?
+  if [ $rc -eq 0 ] && grep -q victim7 "$T/o"; then res="$res $form:title-lookup"; fi
+  v rm "$form" >/dev/null 2>&1   # same rule: must not delete the titled item either
+done
+nl=$(v list 2>/dev/null | grep -c -e "$u7" -e "$U7" -e "$s7")
+if [ -z "$res" ] && [ "$nl" = 3 ]; then ok "c7-01 an unknown full UUID (3 spellings) is never a title lookup; rm leaves the titled items"; else bad "c7-01 full UUID fell through to a title" "lookups:$res; titled items left: $nl/3"; fi
+
+# 00 Phase 1 (finding 59): "`vault attach get` decrypts into a hidden private temp beside the target
+# (`.vault-attach-<16 hex>.tmp`) and gives the file its name, without replacing anything, only after
+# the whole attachment has authenticated, and a later CLI write into that folder removes such a temp
+# left by a killed run once it is 10 minutes old".
+v add --title att7 >/dev/null 2>&1
+head -c 3000000 /dev/urandom >"$T/c7/blob.in"
+aid7=$(v attach add att7 "$T/c7/blob.in" 2>/dev/null | tail -1)
+mkdir -p "$T/c7/out"
+echo keep >"$T/c7/out/exists.bin"
+v attach get att7 "$aid7" "$T/c7/out/exists.bin" >"$T/o" 2>&1; rc1=$?
+ln -s "$T/c7/elsewhere.bin" "$T/c7/out/dangling.bin"
+v attach get att7 "$aid7" "$T/c7/out/dangling.bin" >"$T/o2" 2>&1; rc2=$?
+v attach get att7 "$aid7" "$T/c7/out/new.bin" >"$T/o3" 2>&1; rc3=$?
+tmps=$(ls -a "$T/c7/out" | grep -c '^\.vault-attach-')
+if [ $rc1 -ne 0 ] && [ "$(cat "$T/c7/out/exists.bin")" = keep ] && [ $rc2 -ne 0 ] && [ ! -e "$T/c7/elsewhere.bin" ] \
+   && [ $rc3 -eq 0 ] && cmp -s "$T/c7/blob.in" "$T/c7/out/new.bin" && [ "$(mode "$T/c7/out/new.bin")" = 600 ] && [ "$tmps" = 0 ]; then
+  ok "c7-02 attach get: existing file and dangling symlink refused untouched; new file 0600, exact, no temp left"
+else bad "c7-02 attach get publication" "rc=$rc1/$rc2/$rc3 exists=$(cat "$T/c7/out/exists.bin") elsewhere=$([ -e "$T/c7/elsewhere.bin" ] && echo written || echo no) mode=$(mode "$T/c7/out/new.bin" 2>/dev/null) temps=$tmps $(head -1 "$T/o2")"; fi
+echo "INFO c7-02 refusal texts: $(grep -v "below the recommended" "$T/o" | head -1 | sed "s|$T|<tmp>|g" | cut -c1-160) | $(grep -v "below the recommended" "$T/o2" | head -1 | sed "s|$T|<tmp>|g" | cut -c1-160)"
+# stale temps: 11 minutes old removed by a later write into that folder, 5 minutes old and odd names kept
+mkdir -p "$T/c7/st"
+for n in .vault-attach-0123456789abcdef.tmp .vault-attach-fedcba9876543210.tmp .vault-attach-0123.tmp .vault-attach-0123456789abcdeg.tmp; do echo x >"$T/c7/st/$n"; done
+touch -t "$(date -v-11M +%Y%m%d%H%M.%S)" "$T/c7/st/.vault-attach-0123456789abcdef.tmp" "$T/c7/st/.vault-attach-0123.tmp" "$T/c7/st/.vault-attach-0123456789abcdeg.tmp"
+touch -t "$(date -v-5M +%Y%m%d%H%M.%S)" "$T/c7/st/.vault-attach-fedcba9876543210.tmp"
+v attach get att7 "$aid7" "$T/c7/st/out.bin" >"$T/o" 2>&1; rc=$?
+left=$(ls -a "$T/c7/st" | grep '^\.vault-attach-' | tr '\n' ' ')
+if [ $rc -eq 0 ] && [ ! -e "$T/c7/st/.vault-attach-0123456789abcdef.tmp" ] && [ -e "$T/c7/st/.vault-attach-fedcba9876543210.tmp" ] \
+   && [ -e "$T/c7/st/.vault-attach-0123.tmp" ] && [ -e "$T/c7/st/.vault-attach-0123456789abcdeg.tmp" ]; then
+  ok "c7-03 stale .vault-attach temp (11 min) removed by a later write; young and non-matching names kept"
+else bad "c7-03 stale attach temps" "rc=$rc left: $left"; fi
+# a tampered blob: no output file, no temp
+bf=$(ls "$VAULT_FILE/attachments/"*.bin | head -1)
+python3 -I - "$bf" <<'PY'
+import sys
+p = sys.argv[1]; b = bytearray(open(p, 'rb').read()); b[len(b) - 100] ^= 1; open(p, 'wb').write(b)
+PY
+v attach get att7 "$aid7" "$T/c7/out/tampered.bin" >"$T/o" 2>&1; rc=$?
+tmps=$(ls -a "$T/c7/out" | grep -c '^\.vault-attach-')
+if [ $rc -ne 0 ] && [ ! -e "$T/c7/out/tampered.bin" ] && [ "$tmps" = 0 ]; then ok "c7-04 tampered last chunk: no output file and no temp"; else bad "c7-04 tampered attachment" "rc=$rc out=$([ -e "$T/c7/out/tampered.bin" ] && echo present) temps=$tmps"; fi
+
+# 00 Phase 1 (finding 35, owner decision 2026-12-07): "`--set-env` for secrets: a new field it names is
+# created as a password field, a name a same-command `--add` declares is filled instead of doubled,
+# by `--set` too, and a `--set` and a `--set-env` naming one field in one command are refused before
+# any change".
+v add --title env7 --username u7 >/dev/null 2>&1
+export SEC7="env-secret-7Qz"
+v edit env7 --set-env apikey=SEC7 >"$T/o" 2>&1; rc1=$?
+v get env7 >"$T/g" 2>&1
+v get env7 --reveal >"$T/r" 2>&1
+masked=$( grep -q '^apikey: \*\{4,\}' "$T/g" && ! grep -q "$SEC7" "$T/g" && echo yes)
+v edit env7 --add password:pin7 --set-env pin7=SEC7 >"$T/o2" 2>&1; rc2=$?
+v edit env7 --add text:note7 --set note7=visible7 >"$T/o3" 2>&1; rc3=$?
+v get env7 --reveal >"$T/r2" 2>&1
+np=$(grep -c '^pin7:' "$T/r2"); nn=$(grep -c '^note7:' "$T/r2")
+if [ $rc1 -eq 0 ] && [ "$masked" = yes ] && grep -q "apikey: $SEC7" "$T/r" && [ $rc2 -eq 0 ] && [ $rc3 -eq 0 ] && [ "$np" = 1 ] && [ "$nn" = 1 ] \
+   && grep -q "pin7: $SEC7" "$T/r2" && grep -q "note7: visible7" "$T/r2" && ! grep -q "$SEC7" "$T/o" "$T/o2"; then
+  ok "c7-05 --set-env: new field masked (password); --add + --set-env / --set fill one field"
+else bad "c7-05 --set-env rules" "rc=$rc1/$rc2/$rc3 masked=$masked pin7=$np note7=$nn $(grep -e apikey -e pin7 -e note7 "$T/g" | tr '\n' '|')"; fi
+before=$(shasum "$VAULT_FILE/vault.bin")
+v edit env7 --set apikey=plain7 --set-env apikey=SEC7 >"$T/o" 2>&1; rc1=$?
+v edit env7 --set APIKEY=plain7 --set-env apikey=SEC7 >"$T/o2" 2>&1; rc2=$?
+v edit env7 --title renamed7 --set-env newf=SEC7 --set newf=plain7 >"$T/o3" 2>&1; rc3=$?
+v edit env7 --set-env apikey=UNSET_VAR_7 --title renamed7b >"$T/o4" 2>&1; rc4=$?
+after=$(shasum "$VAULT_FILE/vault.bin")
+if [ $rc1 -ne 0 ] && [ $rc2 -ne 0 ] && [ $rc3 -ne 0 ] && [ $rc4 -ne 0 ] && [ "$before" = "$after" ]; then
+  ok "c7-06 --set and --set-env on one field (also differing case, a new name) and an unset variable: refused, file unchanged"
+else bad "c7-06 refusal before any change" "rc=$rc1/$rc2/$rc3/$rc4 changed=$([ "$before" = "$after" ] && echo no || echo yes) | $(head -1 "$T/o2") | $(head -1 "$T/o3")"; fi
+
+# 00 Phase 1: "card numbers in default output follow the app's card rule (05 §2.3: non-sensitive kinds
+# only; card tag ...)". A card's text `number` (any case) is masked to its last four in default
+# output; a non-card item's `number` is not a card number; a password-kind `number` on a card is
+# masked by its kind.
+v add --template card --title card7 >/dev/null 2>&1
+v edit card7 --add text:NUMBER=4111111111117777 >/dev/null 2>&1
+v add --title notcard7 >/dev/null 2>&1
+v edit notcard7 --add text:number=4111111111118888 >/dev/null 2>&1
+v add --template card --title cardpw7 >/dev/null 2>&1
+v edit cardpw7 --add password:number=4111111111119999 >/dev/null 2>&1
+v edit card7 --tag " CARD " >/dev/null 2>&1
+v get card7 >"$T/a" 2>&1; v get notcard7 >"$T/b" 2>&1; v get cardpw7 >"$T/c" 2>&1
+if ! grep -q 4111111111117777 "$T/a" && grep -q 7777 "$T/a" && grep -q 4111111111118888 "$T/b" && ! grep -q 4111111111119999 "$T/c"; then
+  ok "c7-07 default output: card number masked (upper-case name), non-card number plain, password-kind number masked"
+else bad "c7-07 card rule in the CLI" "$(grep -i number "$T/a" "$T/b" "$T/c" | tr '\n' '|')"; fi
+
+# 02 export (finding 34): "The username, url and notes columns never take a field whose kind is
+# sensitive ...: a masked field that only a visible column would have carried is in no column".
+v add --title exp7 >/dev/null 2>&1
+v edit exp7 --add password:username=MASKEDUSER7 --add password:url=MASKEDURL7 --add password:notes=MASKEDNOTE7 >/dev/null 2>&1
+v export --out "$T/c7/e.csv" --yes >"$T/o" 2>&1; rc=$?
+if [ $rc -eq 0 ] && ! grep -q -e MASKEDUSER7 -e MASKEDURL7 -e MASKEDNOTE7 "$T/c7/e.csv"; then ok "c7-08 CSV export: masked fields named username/url/notes are in no column"; else bad "c7-08 export of masked username/url/notes" "rc=$rc $(grep exp7 "$T/c7/e.csv" | head -2)"; fi
+rm -f "$T/c7/e.csv"
+
+# 03 §4 "First snapshot at unlock": "The CLI shares the rule: the first command that unlocks a vault
+# without such a snapshot writes one." A read-only `list` on a vault this backups root never saw.
+VAULT_BACKUPS_DIR="$T/c7/freshroot" v list >/dev/null 2>&1
+n1=$(ls "$T/c7/freshroot"/*/ 2>/dev/null | grep -vc -e unsaved -e damaged)
+VAULT_BACKUPS_DIR="$T/c7/freshroot" v get env7 >/dev/null 2>&1
+VAULT_BACKUPS_DIR="$T/c7/freshroot" v list >/dev/null 2>&1
+n2=$(ls "$T/c7/freshroot"/*/ 2>/dev/null | grep -vc -e unsaved -e damaged)
+snap=$(ls -d "$T/c7/freshroot"/*/* 2>/dev/null | head -1)
+if [ "$n1" = 1 ] && [ "$n2" = 1 ] && cmp -s "$snap" "$VAULT_FILE/vault.bin"; then ok "c7-09 first read-only command on a fresh root writes one snapshot (exact bytes), later ones none"; else bad "c7-09 CLI first snapshot" "after first list: $n1, after more: $n2; $(ls "$T/c7/freshroot"/*/ 2>&1 | head -3)"; fi
+
+# 00 Phase 1 (finding 59), hostile leftovers: the stale-temp sweep removes "such a temp left by a killed
+# run"; an old entry with that name that is a symlink must not take its target with it, and an old
+# directory with that name must not be emptied.
+mkdir -p "$T/c7/sw" "$T/c7/victim"
+echo precious >"$T/c7/victim/file"
+ln -s "$T/c7/victim/file" "$T/c7/sw/.vault-attach-1111111111111111.tmp"
+mkdir "$T/c7/sw/.vault-attach-2222222222222222.tmp"; echo inner >"$T/c7/sw/.vault-attach-2222222222222222.tmp/inner"
+touch -h -t "$(date -v-30M +%Y%m%d%H%M.%S)" "$T/c7/sw/.vault-attach-1111111111111111.tmp"
+touch -t "$(date -v-30M +%Y%m%d%H%M.%S)" "$T/c7/sw/.vault-attach-2222222222222222.tmp"
+mv "$VAULT_FILE/attachments" "$T/c7/att.bak"; mkdir "$VAULT_FILE/attachments"; chmod 700 "$VAULT_FILE/attachments"
+v add --title att7b >/dev/null 2>&1
+printf 'small' >"$T/c7/small.in"; aid7b=$(v attach add att7b "$T/c7/small.in" 2>/dev/null | tail -1)
+v attach get att7b "$aid7b" "$T/c7/sw/out.bin" >"$T/o" 2>&1; rc=$?
+if [ $rc -eq 0 ] && [ "$(cat "$T/c7/victim/file" 2>/dev/null)" = precious ] && [ -e "$T/c7/sw/.vault-attach-2222222222222222.tmp/inner" ]; then
+  ok "c7-12 stale-temp sweep: an old symlink with the temp name leaves its target; an old directory is not emptied"
+else bad "c7-12 stale-temp sweep on hostile entries" "rc=$rc victim=$(cat "$T/c7/victim/file" 2>&1) dir=$(ls -a "$T/c7/sw/.vault-attach-2222222222222222.tmp" 2>&1 | tr '\n' ' ')"; fi
+echo "INFO c7-12 left in folder: $(ls -a "$T/c7/sw" | tr '\n' ' ')"
+# a killed run: the temp is hidden, private (0600) and the target never appears
+head -c 90000000 /dev/zero >"$T/c7/big.in"
+aid7c=$(v attach add att7b "$T/c7/big.in" 2>/dev/null | tail -1)
+rm -f "$T/c7/big.in"
+mkdir -p "$T/c7/kill"
+( v attach get att7b "$aid7c" "$T/c7/kill/big.out" >/dev/null 2>&1 & echo $! >"$T/c7/kill.pid"; wait ) &
+for k in $(seq 1 100); do ls -a "$T/c7/kill" | grep -q '^\.vault-attach-' && break; sleep 0.05; done
+kill -9 "$(cat "$T/c7/kill.pid")" 2>/dev/null; wait 2>/dev/null
+tmpf=$(ls -a "$T/c7/kill" | grep '^\.vault-attach-' | head -1)
+if [ -n "$tmpf" ]; then
+  if [ ! -e "$T/c7/kill/big.out" ] && [ "$(mode "$T/c7/kill/$tmpf")" = 600 ] && echo "$tmpf" | grep -Eq '^\.vault-attach-[0-9a-f]{16}\.tmp$'; then ok "c7-13 killed attach get: hidden 0600 temp with the specified name, no target"; else bad "c7-13 killed attach get" "temp=$tmpf mode=$(mode "$T/c7/kill/$tmpf") target=$([ -e "$T/c7/kill/big.out" ] && echo present)"; fi
+else echo "INFO c7-13 skipped: the run finished before it could be killed ($(ls -a "$T/c7/kill" | tr '\n' ' '))"; fi
+rm -rf "$VAULT_FILE/attachments"; mv "$T/c7/att.bak" "$VAULT_FILE/attachments"
+
+# 02 import (findings 70, 32) through the CLI: a 1PUX P-typed username and a card number the card rule
+# does not cover are masked in default `get` output; the covered number shows only its last four.
+python3 -I - "$T/c7/in.1pux" <<'PY'
+import json, sys, zipfile
+item = lambda t, cat, det: {"uuid": "u" + t, "createdAt": 1700000000, "updatedAt": 1700000000, "state": "active",
+                            "categoryUuid": cat, "details": det, "overview": {"title": t, "url": ""}}
+cc = lambda n: {"title": "Number", "value": {"creditCardNumber": n}}
+data = {"accounts": [{"vaults": [{"items": [
+  item("pux-login7", "001", {"loginFields": [{"value": "SECRETUSER7", "name": "username", "designation": "username", "fieldType": "P"},
+                                            {"value": "pw7", "name": "password", "designation": "password", "fieldType": "P"}],
+                            "notesPlain": "", "sections": [], "passwordHistory": []}),
+  item("pux-card7", "002", {"loginFields": [], "notesPlain": "", "passwordHistory": [],
+                            "sections": [{"title": "s", "fields": [cc("4000000000001111"), cc("4000000000002222")]}]}),
+]}]}]}
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    z.writestr("export.data", json.dumps(data))
+PY
+v import --format 1pux --in "$T/c7/in.1pux" >"$T/o" 2>&1; rc=$?
+v get pux-login7 >"$T/a" 2>&1; v get pux-card7 >"$T/b" 2>&1
+if grep -q 'unsupported format' "$T/o"; then echo "INFO c7-14 skipped: the CLI imports CSV only (00 Phase 1 lists \`import --format csv\`); 1PUX masking is checked in hunt_core_1207 hc7_04/hc7_05"
+elif [ $rc -eq 0 ] && ! grep -q SECRETUSER7 "$T/a" && grep -q '^username' "$T/a" && ! grep -q 4000000000001111 "$T/b" && grep -q 1111 "$T/b" && ! grep -q 2222 "$T/b"; then
+  ok "c7-14 1PUX via CLI: P-typed username masked; second card number masked (pin), first shows last four"
+else bad "c7-14 1PUX masking through the CLI" "rc=$rc $(head -2 "$T/o" | tr '\n' '|') $(grep -i -e user -e number "$T/a" "$T/b" | tr '\n' '|')"; fi
+
+# 04 §4b (findings 40/81): "a plaintext export or a decrypted attachment created in a folder whose ACL
+# has inheritable entries is not readable by other accounts despite mode 0600" (callers strip the
+# temp before writing). Through the CLI: `export` and `attach get` into such a folder.
+mkdir -p "$T/c7/acl"; chmod +a "group:everyone allow read,file_inherit" "$T/c7/acl"
+v export --out "$T/c7/acl/e.csv" --yes >/dev/null 2>&1; rc1=$?
+printf acl >"$T/c7/acl.in"; aid7d=$(v attach add att7b "$T/c7/acl.in" 2>/dev/null | tail -1)
+v attach get att7b "$aid7d" "$T/c7/acl/a.bin" >/dev/null 2>&1; rc2=$?
+ea=$(ls -le "$T/c7/acl/e.csv" 2>/dev/null | sed -n '2,$p' | wc -l | tr -d ' '); aa=$(ls -le "$T/c7/acl/a.bin" 2>/dev/null | sed -n '2,$p' | wc -l | tr -d ' ')
+if [ $rc1 -eq 0 ] && [ $rc2 -eq 0 ] && [ "$ea" = 0 ] && [ "$aa" = 0 ] && [ "$(mode "$T/c7/acl/e.csv")" = 600 ]; then ok "c7-15 export and attach get into an inheriting-ACL folder: no ACL entries, 0600"; else bad "c7-15 ACL on CLI plaintext files" "rc=$rc1/$rc2 entries export=$ea attach=$aa"; fi
+rm -rf "$T/c7/acl"
+
+# Three devices through the CLI with VAULT_DEVICE_ID (00 Phase 1; 03 §5, §6): each edits its own copy of
+# one package (a password change on two of them), the copies come back as provider conflict copies,
+# `vault sync` on each converges all three on the same content, with the losing password in history
+# (not checked here: the CLI prints no history) and both passwords nowhere lost from the winner.
+mkdir -p "$T/c7/three"; export VAULT_FILE="$T/c7/three/t.vault"
+v init --kdf-test-params >/dev/null 2>&1
+VAULT_ITEM_PASSWORD="base-pw-7" v add --title shared7 --username u --password-field >/dev/null 2>&1
+for dv in A B C; do rm -rf "$T/c7/three/$dv.vault"; cp -R "$VAULT_FILE" "$T/c7/three/$dv.vault"; done
+DA=$(python3 -c 'import uuid;print(uuid.uuid4())'); DB=$(python3 -c 'import uuid;print(uuid.uuid4())'); DC=$(python3 -c 'import uuid;print(uuid.uuid4())')
+VAULT_DEVICE_ID=$DA VAULT_FILE="$T/c7/three/A.vault" VAL=pw-from-A v edit shared7 --set-env password=VAL >/dev/null 2>&1
+sleep 0.05
+VAULT_DEVICE_ID=$DB VAULT_FILE="$T/c7/three/B.vault" VAL=pw-from-B v edit shared7 --set-env password=VAL >/dev/null 2>&1
+VAULT_DEVICE_ID=$DC VAULT_FILE="$T/c7/three/C.vault" v edit shared7 --title "shared7 by C" --tag fromC >/dev/null 2>&1
+VAULT_DEVICE_ID=$DC VAULT_FILE="$T/c7/three/C.vault" v add --title onlyC7 >/dev/null 2>&1
+rcs=""
+for dv in A B C; do
+  i=2; for src in A B C; do [ $src = $dv ] && continue; cp "$T/c7/three/$src.vault/vault.bin" "$T/c7/three/$dv.vault/vault $i.bin"; i=$((i+1)); done
+done
+for round in 1 2; do
+  for dv in A B C; do
+    VAULT_DEVICE_ID=$(eval echo \$D$dv) VAULT_FILE="$T/c7/three/$dv.vault" v sync >/dev/null 2>&1; rcs="$rcs$?"
+    i=2; for src in A B C; do [ $src = $dv ] && continue; cp "$T/c7/three/$src.vault/vault.bin" "$T/c7/three/$dv.vault/vault $i.bin"; i=$((i+1)); done
+  done
+done
+for dv in A B C; do VAULT_DEVICE_ID=$(eval echo \$D$dv) VAULT_FILE="$T/c7/three/$dv.vault" v sync >/dev/null 2>&1; done
+for dv in A B C; do VAULT_FILE="$T/c7/three/$dv.vault" v get "shared7 by C" --reveal 2>/dev/null | grep -v -e '^Device' -e '^Modified' -e '^Created' -e '^id:' >"$T/c7/three/$dv.out"; VAULT_FILE="$T/c7/three/$dv.vault" v list 2>/dev/null | sort >"$T/c7/three/$dv.list"; done
+if cmp -s "$T/c7/three/A.out" "$T/c7/three/B.out" && cmp -s "$T/c7/three/B.out" "$T/c7/three/C.out" && cmp -s "$T/c7/three/A.list" "$T/c7/three/C.list" \
+   && grep -q 'password: pw-from-B' "$T/c7/three/A.out" && grep -q fromC "$T/c7/three/A.out" && grep -q onlyC7 "$T/c7/three/A.list"; then
+  ok "c7-10 three CLI devices (VAULT_DEVICE_ID) exchanging provider copies converge: later password, C's title/tag/item kept"
+else bad "c7-10 three CLI devices" "sync rcs=$rcs; A: $(tr '\n' '|' <"$T/c7/three/A.out") B: $(tr '\n' '|' <"$T/c7/three/B.out") C: $(tr '\n' '|' <"$T/c7/three/C.out")"; fi
+left=$(ls "$T/c7/three/"*.vault/ | grep -c 'vault [0-9]')
+echo "INFO c7-10 provider copies left after the last sync: $left"
+
+# 04 §7 (finding 50): "The script takes the VAULT_NOTARY_* values into shell variables that are not
+# exported and removes them from its environment before the build, so cargo, the build scripts ...
+# never see them". A cargo shim records its environment and fails, so nothing is built or signed.
+mkdir -p "$T/c7/shim"
+cat >"$T/c7/shim/cargo" <<SH
+#!/bin/sh
+env > "$T/c7/shim/env.txt"
+exit 3
+SH
+chmod +x "$T/c7/shim/cargo"
+TO7=""; command -v timeout >/dev/null 2>&1 && TO7="timeout 60"
+PATH="$T/c7/shim:$PATH" VAULT_NOTARY_PASSWORD="notary-secret-7" VAULT_NOTARY_APPLE_ID="appleid-7@example.invalid" VAULT_NOTARY_TEAM_ID="TEAM7" \
+  VAULT_NOTARY_KEYCHAIN_PROFILE="profile-7" $TO7 "$ROOT/scripts/package.sh" --skip-sign --skip-notarize >"$T/o" 2>&1; rc=$?
+if [ -e "$T/c7/shim/env.txt" ]; then
+  if ! grep -q -e notary-secret-7 -e appleid-7 -e profile-7 -e '^VAULT_NOTARY' "$T/c7/shim/env.txt"; then ok "c7-11 package.sh: cargo sees no VAULT_NOTARY_* value"; else bad "c7-11 notary values reach cargo" "$(grep -e NOTARY -e notary "$T/c7/shim/env.txt" | sed 's/=.*/=<redacted>/' | head -4)"; fi
+else echo "INFO c7-11 skipped: package.sh did not reach cargo (rc=$rc): $(head -2 "$T/o" | cut -c1-160)"; fi
+rm -rf "$T/c7/shim"
+export VAULT_FILE="$T/main.vault"
+
 echo
 echo "CLI checks: $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]
