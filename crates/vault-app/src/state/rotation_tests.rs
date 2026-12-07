@@ -770,7 +770,7 @@ fn read_only_while_running_and_the_sheet_stays(cx: &mut TestAppContext) {
         assert_eq!(busy(s).as_deref(), Some(BUSY_TOAST), "edit");
         assert!(!s.is_editing());
         s.toast = None;
-        assert_eq!(s.import_csv_from(&csv, cx), 0);
+        s.import_csv_from(&csv, cx);
         assert_eq!(busy(s).as_deref(), Some(BUSY_TOAST), "import");
         s.toast = None;
         s.request_restore(dir.path().join("x.vault.bin"), cx);

@@ -516,7 +516,10 @@ impl AppState {
         };
         // The panel's PNG/JPEG filter is UI only (a folder named "x.png" is a package
         // and selectable; Go To accepts any typed path), and drops can be anything: only
-        // a regular file is read. `symlink_metadata` so a symlink is refused, not followed.
+        // a regular file is read. An `lstat` here refuses the obvious cases at once; the
+        // task then opens the file once, never waiting and never through a final symlink,
+        // and checks it again on that handle (findings 18 and 73), so a swap in between
+        // cannot hang the task holding the vault.
         if let Err(refusal) = check_regular_file(&path) {
             return self.show_toast(refusal.message(), cx);
         }
@@ -595,8 +598,8 @@ impl AppState {
     }
 }
 
-/// Background: the chosen file, checked and turned into the stored PNG.
-/// `path` is a regular file (not a directory, package or symlink) of at most 512 KB.
+/// Main thread: `path` is, by `lstat`, a regular file (not a directory, package or
+/// symlink) of at most 512 KB. Opens nothing.
 fn check_regular_file(path: &std::path::Path) -> Result<(), Refusal> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if !m.file_type().is_file() => Err(Refusal::Unreadable),
@@ -606,15 +609,22 @@ fn check_regular_file(path: &std::path::Path) -> Result<(), Refusal> {
     }
 }
 
+/// The chosen file, opened for reading: a regular file (not a directory, package, FIFO,
+/// device or symlink) of at most 512 KB by its handle's `fstat`. Never blocks
+/// (`vault_sync::open_user_file`); anything refused, or gone, is `Unreadable`.
+fn open_regular_file(path: &std::path::Path) -> Result<std::fs::File, Refusal> {
+    match vault_sync::open_user_file(path) {
+        Ok((_, len)) if len > icon_image::MAX_INPUT_BYTES => Err(Refusal::TooLarge),
+        Ok((file, _)) => Ok(file),
+        Err(_) => Err(Refusal::Unreadable),
+    }
+}
+
+/// Background: the chosen file opened once, read through that handle (capped in case it
+/// grew) and turned into the stored PNG.
 fn read_and_prepare(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let refuse = |r: Refusal| r.message().to_owned();
-    // Checked again here: the path may have been swapped since the main-thread check.
-    check_regular_file(path).map_err(refuse)?;
-    let file = std::fs::File::open(path).map_err(|_| refuse(Refusal::Unreadable))?;
-    // And the file actually opened is a regular file (fstat on the open descriptor).
-    if !file.metadata().is_ok_and(|m| m.is_file()) {
-        return Err(refuse(Refusal::Unreadable));
-    }
+    let file = open_regular_file(path).map_err(refuse)?;
     let mut bytes = Vec::new();
     // One byte past the limit is enough to know it is too large.
     file.take(icon_image::MAX_INPUT_BYTES + 1)

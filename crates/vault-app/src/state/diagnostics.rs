@@ -388,6 +388,8 @@ mod tests {
                 offers_trash: false,
                 offers_repair: false,
                 offers_backups: false,
+                offers_open_vault: false,
+                refused_by_sync: false,
             });
             diagnostics_text(s, now, &Host::default())
         });

@@ -49,6 +49,73 @@ fn too_large(cap: u64) -> io::Error {
     )
 }
 
+/// A FIFO for "a picked file that would block" tests (findings 18, 26, 65, 73).
+#[cfg(test)]
+pub mod test_fifo {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A FIFO at `dir/name` with a watchdog: if the test is still running after `limit`,
+    /// it opens the FIFO read-write (never blocks on macOS), which releases an open that
+    /// waits for a writer, so a regression fails the test instead of hanging it.
+    pub struct Fifo {
+        pub path: PathBuf,
+        started: Instant,
+        limit: Duration,
+        done: Arc<AtomicBool>,
+    }
+
+    impl Fifo {
+        pub fn new(dir: &Path, name: &str, limit: Duration) -> Self {
+            let path = dir.join(name);
+            let ok = std::process::Command::new("/usr/bin/mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "mkfifo");
+            let done = Arc::new(AtomicBool::new(false));
+            let (flag, fifo) = (done.clone(), path.clone());
+            std::thread::spawn(move || {
+                let until = Instant::now() + limit;
+                while Instant::now() < until {
+                    if flag.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                let _ = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo);
+            });
+            Self {
+                path,
+                started: Instant::now(),
+                limit,
+                done,
+            }
+        }
+
+        /// Asserts the work since `new` returned before the watchdog had to step in.
+        pub fn assert_prompt(&self) {
+            self.done.store(true, Ordering::SeqCst);
+            assert!(
+                self.started.elapsed() < self.limit,
+                "blocked on the FIFO until the watchdog released it"
+            );
+        }
+    }
+
+    impl Drop for Fifo {
+        fn drop(&mut self) {
+            self.done.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::File;

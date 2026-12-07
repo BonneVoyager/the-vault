@@ -200,6 +200,118 @@ fn add_over_cap_refused_with_toast(cx: &mut TestAppContext) {
     assert_eq!(refs(&state, ids[0], cx).len(), 1);
 }
 
+/// Findings 18/26: a FIFO and a symlink count as "not a file" (no task starts), a missing
+/// file too. A regular file swapped for a FIFO after the check is refused by the task's
+/// non-blocking open, promptly and with the same counting, while the other file is added.
+#[gpui::test]
+fn add_refuses_fifos_and_links_promptly(cx: &mut TestAppContext) {
+    use crate::bounded_read::test_fifo::Fifo;
+    let limit = std::time::Duration::from_secs(20);
+    let dir = tempfile::tempdir().unwrap();
+    let store = FakeStore::new();
+    let (state, ids) = setup(dir.path(), store.clone(), cx);
+    let fifo = Fifo::new(dir.path(), "pipe.txt", limit);
+    let real = file(dir.path(), "real.txt", b"linked");
+    let link = dir.path().join("link.txt");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    state.update(cx, |s, cx| {
+        s.add_attachment_files(vec![fifo.path.clone(), link.clone()], cx);
+        assert!(s.busy.is_none(), "nothing to seal: no task took the vault");
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.as_ref()),
+            Some("Only files can be attached (2 items are not files)")
+        );
+    });
+    fifo.assert_prompt();
+
+    let a = file(dir.path(), "a.txt", b"kept");
+    let b = file(dir.path(), "b.txt", b"swapped away");
+    state.update(cx, |s, cx| {
+        s.add_attachment_files(vec![a.clone(), b.clone(), dir.path().join("gone.txt")], cx);
+        assert_eq!(s.busy, Some(Busy::Attaching));
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.as_ref()),
+            Some("Only files can be attached")
+        );
+    });
+    std::fs::remove_file(&b).unwrap();
+    let swapped = Fifo::new(dir.path(), "b.txt", limit);
+    cx.run_until_parked();
+    swapped.assert_prompt();
+    state.read_with(cx, |s, _| {
+        assert!(s.busy.is_none());
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.as_ref()),
+            Some("Only files can be attached")
+        );
+    });
+    let names: Vec<_> = refs(&state, ids[0], cx)
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    assert_eq!(names, ["a.txt"]);
+}
+
+/// A1: the task opens one source at a time, just before sealing it: a drop of many
+/// files never holds a descriptor per file (the GUI soft limit is 256).
+#[gpui::test]
+fn add_holds_one_source_handle_at_a_time(cx: &mut TestAppContext) {
+    /// Records the process's open descriptors at each add.
+    struct Counting(Arc<FakeStore>, std::sync::Mutex<Vec<usize>>);
+    impl AttachmentStore for Counting {
+        fn add(
+            &self,
+            vault: &mut SyncedVault,
+            item: Uuid,
+            name: &str,
+            data: &mut dyn Read,
+            size: u64,
+            now: Millis,
+        ) -> Result<Uuid, SyncError> {
+            let open = std::fs::read_dir("/dev/fd").unwrap().count();
+            self.1.lock().unwrap().push(open);
+            self.0.add(vault, item, name, data, size, now)
+        }
+        fn open(
+            &self,
+            v: &SyncedVault,
+            item: Uuid,
+            id: Uuid,
+        ) -> Result<Box<dyn Read + Send>, SyncError> {
+            self.0.open(v, item, id)
+        }
+        fn state(&self, v: &SyncedVault, id: Uuid) -> AttachmentState {
+            self.0.state(v, id)
+        }
+        fn remove(
+            &self,
+            v: &mut SyncedVault,
+            item: Uuid,
+            id: Uuid,
+            now: Millis,
+        ) -> Result<(), SyncError> {
+            self.0.remove(v, item, id, now)
+        }
+    }
+    const FILES: usize = 400;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Counting(FakeStore::new(), Default::default()));
+    let (state, ids) = setup(dir.path(), store.clone(), cx);
+    let paths: Vec<_> = (0..FILES)
+        .map(|i| file(dir.path(), &format!("f{i:03}.txt"), b"x"))
+        .collect();
+    let before = std::fs::read_dir("/dev/fd").unwrap().count();
+    add(&state, paths, cx);
+    assert_eq!(refs(&state, ids[0], cx).len(), FILES);
+    let max = *store.1.lock().unwrap().iter().max().unwrap();
+    // A handle per file held for the whole task would add ~400; other tests' descriptors
+    // come and go meanwhile.
+    assert!(
+        max < before + FILES / 4,
+        "descriptors grew from {before} to {max}"
+    );
+}
+
 #[gpui::test]
 fn lock_mid_add_discards_the_result(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -336,6 +448,83 @@ fn save_copy_asks_first_and_writes_0600(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert_eq!(s.settings.plain_temp_dirs, [out.parent().unwrap()])
     });
+}
+
+/// Findings 40/81 and 53/63: the decrypted copy carries no inherited ACL entry; a strip
+/// failure writes nothing through the ordinary failure toast; a folder swapped between
+/// the panel and the confirm, or before the rename, gets nothing and says so.
+#[gpui::test]
+fn save_copy_strips_acls_and_refuses_a_swapped_folder(cx: &mut TestAppContext) {
+    use crate::state::transfer::tests::{acl_entries, inheriting_dir};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids) = setup(dir.path(), FakeStore::new(), cx);
+    add(&state, vec![file(dir.path(), "a.txt", b"secret notes")], cx);
+    let id = refs(&state, ids[0], cx)[0].0;
+    let toast = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+        state.read_with(cx, |s, _| s.toast.as_ref().unwrap().message.to_string())
+    };
+    let save = |state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext| {
+        state.update(cx, |s, cx| {
+            s.save_attachment_to(id, path.to_owned(), cx);
+            s.confirm_save_copy(cx);
+        });
+        cx.run_until_parked();
+    };
+    let names = |dir: &Path| -> Vec<_> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    };
+
+    let shared = inheriting_dir(dir.path());
+    let out = shared.join("copy.txt");
+    save(&state, &out, cx);
+    assert_eq!(std::fs::read(&out).unwrap(), b"secret notes");
+    assert_eq!(acl_entries(&out), 0);
+    {
+        let _fail = crate::plain_temps::test_hooks::fail_strip();
+        save(&state, &shared.join("failed.txt"), cx);
+    }
+    let message = toast(&state, cx);
+    assert!(
+        message == "Could not save the copy: permission denied",
+        "{message}"
+    );
+    assert!(!message.to_lowercase().contains("acl"), "{message}");
+    assert_eq!(names(&shared), ["copy.txt"], "no temp, no target");
+
+    // Swapped between the panel and the confirm.
+    let picked = dir.path().join("picked");
+    let moved = dir.path().join("moved");
+    std::fs::create_dir(&picked).unwrap();
+    state.update(cx, |s, cx| {
+        s.save_attachment_to(id, picked.join("c.txt"), cx)
+    });
+    std::fs::rename(&picked, &moved).unwrap();
+    std::fs::create_dir(&picked).unwrap();
+    state.update(cx, |s, cx| s.confirm_save_copy(cx));
+    cx.run_until_parked();
+    assert_eq!(toast(&state, cx), SAVE_FOLDER_CHANGED);
+    assert!(names(&picked).is_empty() && names(&moved).is_empty());
+
+    // Swapped after the write, before the rename: the temp left in the moved folder is
+    // empty.
+    std::fs::remove_dir(&picked).unwrap();
+    std::fs::rename(&moved, &picked).unwrap();
+    crate::plain_temps::test_hooks::before_publish({
+        let (picked, moved) = (picked.clone(), moved.clone());
+        move || {
+            std::fs::rename(&picked, &moved).unwrap();
+            std::fs::create_dir(&picked).unwrap();
+        }
+    });
+    save(&state, &picked.join("c.txt"), cx);
+    assert_eq!(toast(&state, cx), SAVE_FOLDER_CHANGED);
+    assert!(names(&picked).is_empty());
+    for e in std::fs::read_dir(&moved).unwrap() {
+        assert_eq!(e.unwrap().metadata().unwrap().len(), 0, "no plaintext left");
+    }
 }
 
 #[gpui::test]
@@ -557,6 +746,10 @@ impl Read for LockAtEof<'_> {
     }
 }
 
+fn chosen(path: &Path) -> crate::plain_temps::ChosenTarget {
+    crate::plain_temps::ChosenTarget::capture(path).unwrap()
+}
+
 #[test]
 fn lock_between_sync_and_rename_publishes_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -566,7 +759,7 @@ fn lock_between_sync_and_rename_publishes_nothing() {
         data: b"plaintext",
         cancel: &cancel,
     };
-    assert!(!write_plain(&mut reader, &path, &cancel).unwrap());
+    assert!(!write_plain(&mut reader, &chosen(&path), &cancel).unwrap());
     assert!(!path.exists());
     assert_eq!(
         std::fs::read_dir(dir.path()).unwrap().count(),
@@ -602,7 +795,12 @@ fn save_copy_temp_is_removed_on_cancel_and_rename_failure() {
     }
     let cancel = AtomicBool::new(false);
     let target = dir.path().join("copy.txt");
-    let done = write_plain(&mut CancelAfterFirst(&cancel, false), &target, &cancel).unwrap();
+    let done = write_plain(
+        &mut CancelAfterFirst(&cancel, false),
+        &chosen(&target),
+        &cancel,
+    )
+    .unwrap();
     assert!(!done, "cancelled");
     assert!(!target.exists());
     assert_eq!(own_temps(), 0, "no temp after a cancel");
@@ -611,7 +809,7 @@ fn save_copy_temp_is_removed_on_cancel_and_rename_failure() {
     std::fs::create_dir(&folder).unwrap();
     std::fs::write(folder.join("keep"), "x").unwrap();
     let cancel = AtomicBool::new(false);
-    assert!(write_plain(&mut &b"plain"[..], &folder, &cancel).is_err());
+    assert!(write_plain(&mut &b"plain"[..], &chosen(&folder), &cancel).is_err());
     assert!(folder.join("keep").exists());
     assert_eq!(own_temps(), 0, "no temp after a failed rename");
 }

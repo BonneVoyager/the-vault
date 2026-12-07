@@ -19,6 +19,7 @@ use std::fmt;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -208,6 +209,14 @@ pub struct SyncedVault {
     /// The primary was found missing while unlocked ([`SyncEvent::PrimaryMissing`] emitted,
     /// vault marked dirty). Cleared when the primary is read or written again, and on lock.
     primary_missing: bool,
+    /// `(dev, ino)` of the package directory as `create` / `open` found it (finding 23). Every
+    /// write into the package first checks the path still names this directory.
+    package_id: (u64, u64),
+    /// The package path no longer names the directory opened (renamed away and replaced by
+    /// another directory or a symlink, or gone): writes are refused as
+    /// [`SaveBlocked::ForeignVault`]. Cleared by the next check that finds `package_id` at the
+    /// path again. Atomic only so `&self` writers can set it; never shared across threads.
+    package_replaced: AtomicBool,
     /// `(dev, ino, size, mtime)` of the primary as the last pre-write read opened it (`None`
     /// when missing or not read yet). A dirty save replaces the primary only if it is still
     /// exactly this file right before the rename (finding [2] of the 2026-03-10 review).
@@ -274,6 +283,9 @@ impl SyncedVault {
         let bytes = vault.serialize();
         let locked = LockedVault::parse(&bytes)?;
         package::create_new_dir(path)?;
+        let package_id = package::dir_identity(path).ok_or_else(|| {
+            SyncError::io(path, std::io::Error::other("package directory vanished"))
+        })?;
         let mut this = Self {
             path: path.to_owned(),
             file: package::vault_file(path),
@@ -304,6 +316,8 @@ impl SyncedVault {
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
             primary_missing: false,
+            package_id,
+            package_replaced: AtomicBool::new(false),
             primary_seen: None,
             prune_clock_offset: Duration::ZERO,
             orphan_pass: None,
@@ -376,6 +390,9 @@ impl SyncedVault {
             }
             Err(e) => return Err(SyncError::io(path, e)),
         }
+        // Finding 23: every later write checks the path still names this directory.
+        let package_id =
+            package::dir_identity(path).ok_or_else(|| SyncError::NoVault(path.to_owned()))?;
         let file = package::vault_file(path);
         // L-33: a directory is never a vault file; Repair moves it aside.
         if fs::symlink_metadata(&file).is_ok_and(|m| m.is_dir()) {
@@ -427,6 +444,8 @@ impl SyncedVault {
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
             primary_missing: false,
+            package_id,
+            package_replaced: AtomicBool::new(false),
             primary_seen: None,
             prune_clock_offset: Duration::ZERO,
             orphan_pass: None,
@@ -626,6 +645,7 @@ impl SyncedVault {
         self.after_unlock();
         // Unlocked over a primary that is gone: what we just opened is the only copy.
         if !disk_read
+            && self.package_intact()
             && matches!(fs::symlink_metadata(&self.file), Err(e) if e.kind() == ErrorKind::NotFound)
         {
             self.note_primary_missing();
@@ -770,6 +790,10 @@ impl SyncedVault {
     /// Stats the primary first: without a watcher nothing may have noticed a deleted primary
     /// yet, and a stat is cheap.
     fn must_preserve(&mut self) -> bool {
+        // Finding 23: whatever the replacement holds is not our saved state.
+        if self.unlocked.is_some() && !self.package_intact() {
+            return true;
+        }
         if self.unlocked.is_some()
             && !self.primary_missing
             && matches!(fs::symlink_metadata(&self.file), Err(e) if e.kind() == ErrorKind::NotFound)
@@ -864,6 +888,8 @@ impl SyncedVault {
         if self.unlocked.is_none() {
             return Err(SyncError::Locked);
         }
+        // Finding 23: before anything (the lock file included) is created through the path.
+        self.check_package()?;
         // Download an evicted primary BEFORE taking the lock: `ensure_downloaded` may block for
         // up to 30 s, longer than another process waits for the lock. Inside, the re-check in
         // `reconcile_primary` is then a no-op unless the file was evicted again meanwhile.
@@ -1091,6 +1117,10 @@ impl SyncedVault {
     /// attachment tmp files): left by a crash between tmp creation and rename. Failures are
     /// logged only.
     fn prune_stale_tmp(&self, now: SystemTime) {
+        // Finding 23: never deletes anything in a folder that replaced the one opened.
+        if !self.package_intact() {
+            return;
+        }
         match prune_stale_vault_tmp(&self.path, now) {
             Ok(0) => {}
             Ok(n) => tracing::info!(count = n, "removed stale vault tmp files"),
@@ -1107,6 +1137,8 @@ impl SyncedVault {
     /// must keep a retry pending.
     fn write(&mut self, bytes: &[u8], mode: Mode) -> Result<Result<(), SyncError>, SyncError> {
         check_vault_size(bytes)?;
+        // Finding 23: on every attempt, right before the temp file is created.
+        self.check_package()?;
         let written = write_atomic_stat(&self.file, bytes, mode)?;
         self.last_written = Some(fingerprint_after_write(
             &self.file,
@@ -1116,6 +1148,45 @@ impl SyncedVault {
         self.primary_missing = false;
         tracing::debug!(path = %self.file.display(), size = bytes.len(), "saved vault");
         Ok(written.dir_sync)
+    }
+
+    /// Whether the package path still names the directory `create` / `open` found (same dev
+    /// and inode, a real directory, not a symlink; finding 23). No state change, no event.
+    pub(crate) fn package_intact(&self) -> bool {
+        package::dir_identity(&self.path) == Some(self.package_id)
+    }
+
+    /// Whether the package is the one opened, for `poll` (finding 23): a replacement is
+    /// reported once, as [`SyncEvent::SaveBlocked`] with [`SaveBlocked::ForeignVault`], when it
+    /// is first noticed; the original back clears it silently.
+    pub(super) fn note_package_state(&self) -> bool {
+        let intact = self.package_intact();
+        let was_replaced = self.package_replaced.swap(!intact, Ordering::Relaxed);
+        if !intact && !was_replaced {
+            tracing::warn!(path = %self.path.display(), "the vault package folder was replaced; not saving into it");
+            self.emit(SyncEvent::SaveBlocked(SaveBlocked::ForeignVault));
+        } else if intact && was_replaced {
+            tracing::info!(path = %self.path.display(), "the vault package folder is back; saving allowed again");
+        }
+        intact
+    }
+
+    /// Before a write into the package (finding 23; the window between this check and the
+    /// write is the accepted residual, nothing is anchored to a directory handle): refuses
+    /// with [`SaveBlocked::ForeignVault`], and reports it as [`SyncEvent::SaveBlocked`] every
+    /// time, when the path no longer names the directory opened. The original back lifts it.
+    pub(crate) fn check_package(&self) -> Result<(), SyncError> {
+        if self.package_intact() {
+            if self.package_replaced.swap(false, Ordering::Relaxed) {
+                tracing::info!(path = %self.path.display(), "the vault package folder is back; saving allowed again");
+            }
+            return Ok(());
+        }
+        if !self.package_replaced.swap(true, Ordering::Relaxed) {
+            tracing::warn!(path = %self.path.display(), "the vault package folder was replaced; not saving into it");
+        }
+        self.emit(SyncEvent::SaveBlocked(SaveBlocked::ForeignVault));
+        Err(SyncError::SaveBlocked(SaveBlocked::ForeignVault))
     }
 
     /// 03 §2 step 7 / §4 (owner decision 2026-12-01): snapshot `bytes` (just written) when
@@ -1339,7 +1410,9 @@ impl SyncedVault {
     /// [`SyncEvent::PrimaryMissing`] is emitted, so the next save recreates the file from memory.
     pub fn repair_package(&mut self) -> Result<Vec<PathBuf>, SyncError> {
         // This session opened the folder as a package: no name check (`open` accepts any name
-        // and resolves a symlinked path to its target).
+        // and resolves a symlinked path to its target). Finding 23: never in a folder that
+        // replaced the one opened.
+        self.check_package()?;
         let moved = repair_in(&self.path)?;
         let primary = format!("{}.quarantined-", package::VAULT_FILE_NAME);
         if moved
@@ -1735,10 +1808,43 @@ impl SyncedVault {
     /// an unlock that opened the last readable copy, when no new [`SyncEvent::SaveBlocked`] is
     /// emitted. Cleared when a valid file of this vault is read again (which a successful save
     /// or a clean merge implies) and by a restore. `None` otherwise.
+    ///
+    /// Also [`SaveBlocked::ForeignVault`] while the package folder is known to be replaced
+    /// (finding 23: the path names another directory or a symlink than the one opened, or
+    /// nothing); checked live (one lstat) while known, so it lifts as soon as the original
+    /// folder is back at the path, with or without a save, poll or event.
+    /// [`SyncedVault::package_replaced`] tells that case from the file-based one.
     pub fn save_blocked(&self) -> Option<SaveBlocked> {
-        self.save_blocked.or(self
-            .needs_password_unlock
-            .then_some(SaveBlocked::PasswordUnlockRequired))
+        let replaced = self.replaced_live();
+        self.save_blocked
+            .or(replaced.then_some(SaveBlocked::ForeignVault))
+            .or(self
+                .needs_password_unlock
+                .then_some(SaveBlocked::PasswordUnlockRequired))
+    }
+
+    /// Whether [`SyncedVault::save_blocked`] currently reports [`SaveBlocked::ForeignVault`]
+    /// BECAUSE the vault's package folder was moved or replaced since it was opened (finding
+    /// 23), and not because of the file on disk: `false` whenever a file-based block
+    /// (`NewerVersion`, or `ForeignVault` for another vault id in `vault.bin`) takes
+    /// precedence. Becomes `true` once a save, poll, unlock or other write noticed the
+    /// replacement; while `true`, every call re-checks the folder (one lstat), so it turns
+    /// `false` as soon as the original folder is back at the path, without a save or event.
+    /// Works locked and unlocked; no event, no other state change.
+    pub fn package_replaced(&self) -> bool {
+        self.save_blocked.is_none() && self.replaced_live()
+    }
+
+    /// The replaced-folder flag, re-checked live while set (one lstat) and cleared when the
+    /// original folder is back.
+    fn replaced_live(&self) -> bool {
+        self.package_replaced.load(Ordering::Relaxed) && {
+            let intact = self.package_intact();
+            if intact {
+                self.package_replaced.store(false, Ordering::Relaxed);
+            }
+            !intact
+        }
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -2208,6 +2314,10 @@ impl PendingCopies {
         let path = self.order.pop_front()?;
         self.keys.remove(&package::path_key(&path));
         Some(path)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     /// Whether a copy was dropped at the cap since the last call.

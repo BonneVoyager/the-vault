@@ -84,3 +84,53 @@ fn pin_touches_atime_only_and_stops_on_drop() {
     drop(hooks);
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+fn set_old_times(path: &Path) -> SystemTime {
+    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_times(FileTimes::new().set_accessed(old).set_modified(old))
+        .unwrap();
+    old
+}
+
+/// Finding 27: a pinned path replaced by a symlink must not touch the target.
+#[cfg(unix)]
+#[test]
+fn pin_does_not_follow_symlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("outside.txt");
+    std::fs::write(&target, b"x").unwrap();
+    let old = set_old_times(&target);
+    let link = dir.path().join("a.vault");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let hooks = ICloudHooks::new();
+    hooks.pin(&link);
+    // Dropping joins the thread, which touches once before it waits.
+    drop(hooks);
+    assert_eq!(std::fs::metadata(&target).unwrap().accessed().unwrap(), old);
+}
+
+/// A FIFO with no writer must not hang the pin thread (drop joins it).
+#[cfg(target_os = "macos")]
+#[test]
+fn pin_on_fifo_returns_promptly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.vault");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path that lives across the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let hooks = ICloudHooks::new();
+        hooks.pin(&path);
+        drop(hooks);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("pin on a FIFO blocked");
+}

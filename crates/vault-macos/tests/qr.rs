@@ -520,6 +520,22 @@ mod image_file {
         assert_read_error(result, "not a regular file");
     }
 
+    /// Finding 65: a symlink is refused at open, even one to a valid PNG.
+    #[test]
+    fn symlink_is_other_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (side, gray) = qr_canvas(URI);
+        let png = encode(side, side, gray, NSBitmapImageFileType::PNG);
+        let target = write(dir.path(), "real.png", &png);
+        assert_eq!(
+            exposed(&scan_qr_from_image_file(&target).unwrap()),
+            vec![URI]
+        );
+        let link = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_read_error(scan_qr_from_image_file(&link), "symbolic link refused");
+    }
+
     #[test]
     fn character_device_is_other_error() {
         assert_read_error(

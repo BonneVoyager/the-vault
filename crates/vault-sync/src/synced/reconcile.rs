@@ -129,11 +129,21 @@ impl SyncedVault {
         } else {
             Vec::new()
         };
+        // Copies held while the package folder was replaced (finding 23): back to the queue
+        // once it is back. While unlocked nothing else waits here (`after_unlock` hands every
+        // pending copy to the queue when watching).
+        let release =
+            self.unlocked.is_some() && !self.pending_conflicts.is_empty() && self.package_intact();
         let Some(watcher) = &mut self.watcher else {
             return 0;
         };
         if room {
             watcher.queue.request_scan();
+        }
+        if release {
+            while let Some(path) = self.pending_conflicts.pop() {
+                watcher.queue.push(path);
+            }
         }
         let restored = leftovers.len();
         for path in leftovers {
@@ -177,7 +187,9 @@ impl SyncedVault {
                 "too many conflict candidates; processing them in batches"
             );
         }
-        if primary && self.reconcile_primary_reporting() {
+        // Finding 23: a replaced package folder is reported once and not read; the original
+        // coming back is reconciled as usual.
+        if primary && self.note_package_state() && self.reconcile_primary_reporting() {
             self.dirty = true;
             if let Err(e) = self.save() {
                 self.emit_error(e);
@@ -193,8 +205,10 @@ impl SyncedVault {
         self.set_blob_budget(true);
         let mut again = Vec::new();
         for path in batch {
-            self.on_candidate_conflict(&path);
-            if self.take_blob_deferred() {
+            if self.on_candidate_conflict(&path) {
+                // Package folder replaced (finding 23): held until it is back.
+                self.pending_conflicts.push(path);
+            } else if self.take_blob_deferred() {
                 again.push(path);
             }
         }
@@ -477,7 +491,16 @@ impl SyncedVault {
 
     /// 03 §6 for a candidate: a sibling `*.vault` package, or a per-file copy of `vault.bin`
     /// inside our package.
-    fn on_candidate_conflict(&mut self, path: &Path) {
+    ///
+    /// Returns `true` when the copy was NOT looked at because our package folder is replaced
+    /// (finding 23: merging needs a write into it, and the folder moved away may itself be the
+    /// candidate); the caller keeps it in `pending_conflicts`, which `poll` hands back to the
+    /// queue once the folder is back (or the next unlock does).
+    fn on_candidate_conflict(&mut self, path: &Path) -> bool {
+        if !self.note_package_state() {
+            tracing::debug!(path = %path.display(), "package folder replaced; conflict copy deferred");
+            return true;
+        }
         if path
             .parent()
             .is_some_and(|p| package::path_key(p) == package::path_key(&self.path))
@@ -486,6 +509,7 @@ impl SyncedVault {
         } else {
             self.on_package_conflict(path);
         }
+        false
     }
 
     /// 03 §6 for `<pkg>/vault 2.bin`, `<pkg>/vault (… conflicted copy …).bin`, …
@@ -1025,16 +1049,23 @@ impl SyncedVault {
         // discarded or reported before.
         self.set_blob_budget(true);
         let mut again = Vec::new();
+        let mut held = Vec::new();
         for _ in 0..CANDIDATES_PER_POLL {
             let Some(path) = self.pending_conflicts.pop() else {
                 break;
             };
-            self.on_candidate_conflict(&path);
-            if self.take_blob_deferred() {
+            if self.on_candidate_conflict(&path) {
+                // Package folder replaced (finding 23): pushed back after the loop, so this
+                // pass never pops the same copy again.
+                held.push(path);
+            } else if self.take_blob_deferred() {
                 again.push(path);
             }
         }
         self.set_blob_budget(false);
+        for path in held {
+            self.pending_conflicts.push(path);
+        }
         // Copies dropped at a cap while locked, and the unreadable memory having overflowed:
         // a rescan finds them again.
         let rescan = self.pending_conflicts.take_overflow() || self.unreadable_room();
@@ -1072,6 +1103,13 @@ impl SyncedVault {
     /// deletion ([`discard::recover_leftovers`]) and return the candidates to merge; a copy
     /// that cannot be put back is reported as [`SyncEvent::Error`].
     fn recover_leftovers(&mut self) -> Vec<PathBuf> {
+        // Finding 23: nothing is renamed inside a folder that replaced the one opened; a
+        // later pass (next unlock, start_watching, or the poll after `leftovers_more`) runs
+        // once it is back.
+        if !self.package_intact() {
+            self.leftovers_more = true;
+            return Vec::new();
+        }
         let recovered = discard::recover_leftovers(&self.path);
         for (path, e) in recovered.failed {
             tracing::warn!(path = %path.display(), error = %e, "could not put a conflicted copy back for merging");
@@ -1093,6 +1131,11 @@ impl SyncedVault {
     /// primary could be read (failures are reported as events).
     pub(super) fn refresh_locked_from_disk(&mut self) -> bool {
         debug_assert!(self.unlocked.is_none());
+        // Finding 23: the replacement's vault.bin is never read or made the copy to open; the
+        // unlock opens the copy this handle already holds (reported once, as `poll` does).
+        if !self.note_package_state() {
+            return false;
+        }
         // On failure the unlock opens the copy we already hold; nothing is written.
         match self.reconcile_primary() {
             // Read, unless it was missing (or is no longer a regular file): then what is on

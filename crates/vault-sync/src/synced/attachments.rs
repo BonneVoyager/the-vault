@@ -130,6 +130,8 @@ impl SyncedVault {
         let r = attachment::new_ref(name, size, now)?;
         let vault_id = vault.vault_id();
 
+        // Finding 23: never into a package folder that replaced the one opened.
+        self.check_package()?;
         let dir = self.attachments_dir();
         package::ensure_dir(&dir)?;
         let id = r.id;
@@ -273,6 +275,10 @@ impl SyncedVault {
         let Some(vault) = &self.unlocked else {
             return;
         };
+        // Finding 23: never moves files in a package folder that replaced the one opened.
+        if !self.package_intact() {
+            return;
+        }
         let wanted = self.refs(vault, wanted_blobs(&[vault]));
         let now = SystemTime::now() + self.prune_clock_offset;
         match attachments::prune(&self.attachments_dir(), &wanted, now) {
@@ -303,6 +309,9 @@ impl SyncedVault {
         let Some(vault) = &self.unlocked else {
             return;
         };
+        if !self.package_intact() {
+            return;
+        }
         let wanted = self.refs(vault, wanted_blobs(&[vault]));
         match attachments::restore_quarantined(&self.attachments_dir(), &wanted) {
             Ok(0) => {}
@@ -330,6 +339,9 @@ impl SyncedVault {
         let Some(vault) = self.unlocked.as_ref() else {
             return false;
         };
+        if !self.package_intact() {
+            return false;
+        }
         let Some(r) = wanted_blobs(&[vault]).get(&id).copied() else {
             return false;
         };
@@ -419,6 +431,11 @@ impl SyncedVault {
         let src_dir = package::attachments_dir(from);
         if wanted.is_empty() || !package::check_dir(&src_dir)? {
             return Ok(0);
+        }
+        // Finding 23: nothing into a replaced package folder (the save that follows reports
+        // the block; the copy stays and is retried).
+        if !self.package_intact() {
+            return Err(SyncError::SaveBlocked(crate::SaveBlocked::ForeignVault));
         }
         // I-18: look up each wanted blob by its name instead of listing the folder, so the
         // cost follows the references, never the number of names planted beside them (no

@@ -525,6 +525,7 @@ fn edited_vault_id_ends_on_the_replaced_or_altered_strip(cx: &mut TestAppContext
         let notice = s.save_blocked().expect("strip state");
         assert_eq!(notice.message.as_ref(), REPLACED_OR_ALTERED);
         assert!(notice.offers_backups && !notice.offers_repair && !notice.offers_trash);
+        assert!(!notice.offers_open_vault, "the file case: one link");
         assert_eq!(
             s.sync_status,
             crate::state::SyncStatus::Error(REPLACED_OR_ALTERED.into()),
@@ -536,6 +537,7 @@ fn edited_vault_id_ends_on_the_replaced_or_altered_strip(cx: &mut TestAppContext
     assert!(vcx.debug_bounds(BANNER).is_some());
     let link = bounds("save-blocked-show-backups", &mut vcx);
     assert!(bounds(BANNER, &mut vcx).contains(&link.center()));
+    assert!(vcx.debug_bounds("save-blocked-open-vault").is_none());
 
     // An edit and a save attempt still write nothing.
     state.update(&mut vcx, |s, cx| {
@@ -906,5 +908,55 @@ fn foreign_strip_links_are_tab_stops(cx: &mut TestAppContext) {
             s.security.form,
             Some(crate::state::SecurityForm::UseThisVault)
         );
+    });
+}
+
+/// The package folder moved under the open vault (owner decision 2026-12-07 C): the
+/// folder text with "Open Vault…" then "Show backups", both inside the strip at every text
+/// size with the sidebar collapsed at the 600 px minimum; "Open Vault…" runs ⌘O's handler.
+#[gpui::test]
+fn moved_folder_strip_offers_open_vault_then_backups(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    std::fs::rename(&pkg, dir.path().join("away.vault")).unwrap();
+    std::fs::create_dir(&pkg).unwrap();
+    state.update(&mut vcx, |s, cx| {
+        s.toggle_sidebar(cx);
+        s.toggle_favorite(cx);
+        let result = s.vault.as_mut().unwrap().save();
+        s.finish_autosave_for_test(result, cx);
+        s.tick(0.0, cx);
+    });
+    vcx.simulate_resize(size(px(600.), px(520.)));
+    frame(&mut vcx);
+    state.read_with(&vcx, |s, _| {
+        let notice = s.save_blocked().expect("strip state");
+        assert_eq!(notice.message.as_ref(), crate::state::FOLDER_MOVED);
+        assert!(notice.offers_open_vault && notice.offers_backups);
+    });
+    for text_size in crate::state::TextSize::ALL {
+        state.update(&mut vcx, |s, cx| {
+            s.update_settings(cx, |st| st.text_size = text_size)
+        });
+        frame(&mut vcx);
+        let banner = bounds(BANNER, &mut vcx);
+        let open_vault = bounds("save-blocked-open-vault", &mut vcx);
+        let backups = bounds("save-blocked-show-backups", &mut vcx);
+        assert!(open_vault.right() <= backups.left(), "{text_size:?}: order");
+        for link in [open_vault, backups] {
+            assert!(banner.contains(&link.origin), "{text_size:?}: {link:?}");
+            assert!(link.right() <= px(600.), "{text_size:?}: clipped {link:?}");
+        }
+    }
+    // The refused save's toast sits over the strip's right end at this width until it fades.
+    state.update(&mut vcx, |s, _| s.toast = None);
+    frame(&mut vcx);
+    let link = bounds("save-blocked-open-vault", &mut vcx);
+    vcx.simulate_click(link.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    state.read_with(&vcx, |s, _| {
+        assert_eq!(s.choose_request, Some(crate::state::ChooseIntent::Home));
+        assert!(s.vault.is_none(), "the vault was closed, as by ⌘O");
     });
 }

@@ -90,9 +90,9 @@ pub use session::{
     COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, NotePrep, PreparedNote, cached_note,
     cached_totp, parse_totp,
 };
-#[cfg(test)]
-pub use sync::RESTORE_REPLACED;
 pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
+#[cfg(test)]
+pub use sync::{FOLDER_MOVED, RESTORE_REPLACED};
 #[cfg(test)]
 pub use sync::{NOTHING_TO_REPAIR, PASSWORD_CHANGED_ELSEWHERE, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
@@ -200,8 +200,10 @@ pub enum Busy {
     Attaching,
     /// Decrypting an attachment whose blob first has to download.
     ReadingAttachment,
-    /// Reading and parsing a 1PUX export.
+    /// Reading and parsing a CSV or 1PUX file to import.
     Importing,
+    /// Writing a CSV export (finding 31); the vault stays on the main thread.
+    Exporting,
     /// Moving a broken `.lock` or `vault.bin` aside before opening (L-33).
     RepairingPackage,
     /// The lock's save and `SyncedVault::lock`, off the main thread (security review
@@ -1674,7 +1676,9 @@ impl AppState {
                 } else {
                     Outcome::Fresh
                 };
-                if outcome != Outcome::Closed {
+                // Only the state this task set: a lock that started its save meanwhile set
+                // `Busy::Locking`, which must last until that save is done.
+                if outcome != Outcome::Closed && this.busy == Some(busy) {
                     this.busy = None;
                 }
                 // The frozen view goes before `finish` puts the vault back (or not).
@@ -1974,6 +1978,10 @@ impl AppState {
         // waits below can be long (a key replacement's final phase is unbounded) and the
         // clear timer needs this thread (security scan 2026-12-05, finding 56).
         self.clear_our_clipboard();
+        // A CSV export or "Save decrypted copy" still writing stops before its rename and
+        // removes its temp, even if the wait below gives up on it.
+        self.plaintext_cancel()
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         if let Some(probe) = self.on_quit_wait.as_mut() {
             probe();

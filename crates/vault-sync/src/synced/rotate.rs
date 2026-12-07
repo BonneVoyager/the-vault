@@ -210,7 +210,8 @@ impl SyncedVault {
             package::check_dir(&self.attachments_dir())?;
         }
 
-        // Phase 2.
+        // Phase 2. Finding 23: not even the lock file through a replaced package folder.
+        self.check_package()?;
         let _lock = PackageLock::exclusive(&self.path)?;
         let dir = self.attachments_dir();
         // `attachments/` (and `orphaned/`) must still be real directories under the lock.
@@ -237,6 +238,8 @@ impl SyncedVault {
             if progress(at) == ResealControl::Cancel {
                 return Ok(RotateOutcome::Cancelled);
             }
+            // Finding 23: each blob only into the folder this session opened.
+            self.check_package()?;
             swaps.push((*item, r.id, self.reseal(vault_id, r, now, &mut written)?));
             bytes_done += r.size;
         }
@@ -338,6 +341,10 @@ impl SyncedVault {
             .collect();
         let old_blobs_left = if gone.is_empty() {
             0
+        } else if !self.package_intact() {
+            // Finding 23: nothing deleted in a folder that replaced the one opened.
+            tracing::warn!("the vault package folder was replaced; old blobs not deleted");
+            gone.len()
         } else if let Err(e) = package::check_dir(&dir) {
             tracing::warn!(error = %e, "attachments folder is not a real directory; old blobs not deleted");
             gone.len()

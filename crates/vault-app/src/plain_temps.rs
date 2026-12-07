@@ -1,7 +1,7 @@
 //! Plaintext temp files and their sweep (security review 2026-11-28 I-20).
 //!
 //! The app writes plaintext in two places, both beside the target the user picked in a
-//! save panel: the CSV export (`state::write_private`, `<dir>/.vault-export-XXXXXXXX.tmp`)
+//! save panel: the CSV export (`state::transfer`, `<dir>/.vault-export-XXXXXXXX.tmp`)
 //! and "Save decrypted copy…" (`state::attachments`, `<dir>/.vault-save-XXXXXXXX.tmp`),
 //! `XXXXXXXX` being eight lowercase hex digits. Each temp is created exclusively, fsynced
 //! and renamed over the target; [`TempFile`] removes it on every other way out, a panic
@@ -17,8 +17,10 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// The CSV export's temp prefix.
@@ -156,6 +158,196 @@ impl Drop for TempFile {
         if !self.published {
             let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+/// A save panel's pick, bound to the identity of its folder (security scan 2026-12-05
+/// findings 53 and 63, owner decision: re-check the folder just before writing, not
+/// dirfd-anchored). Captured when the panel answers; [`create_temp`] and [`publish`]
+/// check that the folder path still names the same real directory, by `(dev, ino)`
+/// from a no-follow `lstat`, and refuse with [`is_folder_changed`] otherwise. Accepted
+/// residual: the instant between the last check and the rename.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenTarget {
+    path: PathBuf,
+    dir: PathBuf,
+    id: (u64, u64),
+}
+
+impl ChosenTarget {
+    /// Records the folder of `picked`. A folder that is itself a symlink (a symlinked
+    /// `~/Downloads`, say) is resolved once, now, and the target moves into the folder it
+    /// names; after that only that real folder is accepted.
+    pub fn capture(picked: &Path) -> io::Result<Self> {
+        let name = picked.file_name().ok_or_else(folder_changed)?;
+        let parent = picked
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let dir = match fs::symlink_metadata(parent) {
+            Ok(m) if m.file_type().is_symlink() => {
+                fs::canonicalize(parent).map_err(|_| folder_changed())?
+            }
+            _ => parent.to_owned(),
+        };
+        let id = dir_identity(&dir).ok_or_else(folder_changed)?;
+        Ok(Self {
+            path: dir.join(name),
+            dir,
+            id,
+        })
+    }
+
+    /// The file to write (in the recorded folder).
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// `Ok` while the folder path still names the recorded real directory.
+    pub fn verify(&self) -> io::Result<()> {
+        if dir_identity(&self.dir) == Some(self.id) {
+            Ok(())
+        } else {
+            Err(folder_changed())
+        }
+    }
+}
+
+/// `(dev, ino)` of `dir` by `lstat`, if it is a real directory (not a symlink).
+fn dir_identity(dir: &Path) -> Option<(u64, u64)> {
+    let m = fs::symlink_metadata(dir).ok()?;
+    m.file_type().is_dir().then(|| (m.dev(), m.ino()))
+}
+
+/// Marker inside the `io::Error` of a refused [`ChosenTarget::verify`].
+#[derive(Debug)]
+struct FolderChanged;
+
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the chosen folder changed")
+    }
+}
+
+impl std::error::Error for FolderChanged {}
+
+fn folder_changed() -> io::Error {
+    io::Error::other(FolderChanged)
+}
+
+/// Whether `e` is [`ChosenTarget::verify`]'s refusal.
+pub fn is_folder_changed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|inner| inner.is::<FolderChanged>())
+}
+
+/// A plaintext temp in a chosen folder, from [`create_temp`]. Unless [`Self::publish`]
+/// renamed it into place it is emptied through its handle when dropped, then removed by
+/// path: if the folder was moved meanwhile the path no longer reaches it, but no plaintext
+/// is left in it (an empty file may be).
+pub struct PlainTemp {
+    file: fs::File,
+    tmp: Option<TempFile>,
+}
+
+impl PlainTemp {
+    pub fn file(&mut self) -> &mut fs::File {
+        &mut self.file
+    }
+
+    /// Renames the written temp over `target`'s file if the folder is still the one
+    /// chosen; otherwise (or if the rename fails) the temp is emptied and removed. With
+    /// `cancel` set (a lock meanwhile) nothing is published: `Ok(false)`, temp removed.
+    pub fn publish(mut self, target: &ChosenTarget, cancel: &AtomicBool) -> io::Result<bool> {
+        #[cfg(test)]
+        if let Some(hook) = test_hooks::BEFORE_PUBLISH.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        target.verify()?;
+        let tmp = self.tmp.take().expect("published once");
+        if let Err(e) = fs::rename(tmp.path(), target.path()) {
+            self.tmp = Some(tmp);
+            return Err(e);
+        }
+        tmp.published();
+        Ok(true)
+    }
+}
+
+impl Drop for PlainTemp {
+    fn drop(&mut self) {
+        if self.tmp.is_some() {
+            let _ = self.file.set_len(0);
+        }
+    }
+}
+
+/// Creates a fresh 0600 temp with `prefix` in `target`'s folder, after checking the
+/// folder, and strips every inherited ACL entry from it before the caller writes a byte
+/// (findings 40 and 81, 04 §4b). A strip failure removes the temp and is a plain
+/// permission error (no new wording; the caller's ordinary failure path shows it).
+pub fn create_temp(target: &ChosenTarget, prefix: &str) -> io::Result<PlainTemp> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    target.verify()?;
+    let tmp_path = temp_path(target.dir(), prefix);
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+    // Ours from here: removed on every way out but the rename (I-20).
+    let temp = PlainTemp {
+        file,
+        tmp: Some(TempFile::new(tmp_path)),
+    };
+    if strip_acl(&temp.file).is_err() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(temp)
+}
+
+fn strip_acl(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::FAIL_STRIP.with(std::cell::Cell::get) {
+        return Err(io::Error::other("test: strip failed"));
+    }
+    vault_macos::strip_acl(file)
+}
+
+/// Thread-local test hooks (the gpui test executor runs background work on the test
+/// thread).
+#[cfg(test)]
+pub mod test_hooks {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        /// Runs once inside the next [`super::PlainTemp::publish`], before its folder
+        /// check.
+        pub static BEFORE_PUBLISH: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
+        /// Makes every ACL strip fail.
+        pub static FAIL_STRIP: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn before_publish(hook: impl FnOnce() + 'static) {
+        BEFORE_PUBLISH.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    /// Strip failures on until the guard drops.
+    pub fn fail_strip() -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_STRIP.with(|f| f.set(false));
+            }
+        }
+        FAIL_STRIP.with(|f| f.set(true));
+        Reset
     }
 }
 

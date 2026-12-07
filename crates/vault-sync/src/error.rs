@@ -161,6 +161,15 @@ pub enum SyncError {
     /// returns `Vault(WrongPassword)`.
     #[error("{} has changed since it was last opened here and does not open with this password", .0.display())]
     FileChangedSinceVerified(PathBuf),
+    /// [`crate::open_user_file`] / [`crate::read_user_file_capped`] (security scan 2026-12-05
+    /// findings 18, 26, 73, 74): the chosen path is a symlink, a folder, a FIFO, a device, a
+    /// socket or another entry that is not a regular file. Refused at once, nothing read.
+    #[error("{} is not a regular file", .0.display())]
+    NotARegularFile(PathBuf),
+    /// [`crate::read_user_file_capped`]: the file is `len` bytes by its handle's `fstat`, more
+    /// than `cap`. Refused before anything is read.
+    #[error("{} is too large ({len} bytes, limit {cap})", .path.display())]
+    FileTooLarge { path: PathBuf, len: u64, cap: u64 },
 }
 
 impl SyncError {
@@ -178,8 +187,11 @@ pub enum SaveBlocked {
     /// The primary was written by a newer format version; writing would downgrade it.
     #[error("the vault file was written by a newer version (format {0}); update this app")]
     NewerVersion(u16),
-    /// The primary now holds a different vault (another `vault_id`).
-    #[error("the vault file now holds a different vault; not overwriting it")]
+    /// The primary now holds a different vault (another `vault_id`), or the vault's package
+    /// folder was moved or replaced since it was opened (another directory or a symlink at its
+    /// path, or nothing; security scan 2026-12-05 finding 23). Nothing is written until a
+    /// valid file of this vault is seen again / the original folder is back at the path.
+    #[error("the vault file or its folder was replaced or moved; not overwriting it")]
     ForeignVault,
     /// The vault was opened with Touch ID (a key slot, no password) and its header has never
     /// been stamped (`slots_modified_at` absent, a v1.0-era file). Saving would stamp and so

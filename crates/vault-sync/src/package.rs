@@ -19,6 +19,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use unicode_normalization::{UnicodeNormalization, is_nfc};
+use zeroize::Zeroizing;
 
 use crate::error::SyncError;
 
@@ -171,6 +172,17 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), SyncError> {
     }
 }
 
+/// `(dev, ino)` of the real directory at `path` (security scan 2026-12-05 finding 23): `None`
+/// when nothing is there, a symlink (never followed), anything other than a directory, or
+/// the `lstat` fails.
+pub(crate) fn dir_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.file_type().is_dir())
+        .map(|m| (m.dev(), m.ino()))
+}
+
 /// `O_NOFOLLOW | O_NONBLOCK` for opening a package entry: a final symlink fails with ELOOP
 /// instead of being followed, and a FIFO planted under a vault file's name cannot block the
 /// open.
@@ -218,6 +230,84 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     let flags = fcntl_getfl(&file)?;
     fcntl_setfl(&file, flags.difference(OFlags::NONBLOCK))?;
     Ok(file)
+}
+
+/// [`open_regular`] that also returns the handle's `fstat`.
+fn open_regular_meta(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let file = open_regular(path)?;
+    let meta = file.metadata()?;
+    Ok((file, meta))
+}
+
+/// Open a file the user picked (an attachment to add, an icon or QR image) for reading, once
+/// (security scan 2026-12-05 findings 18, 26, 73, 74): `O_RDONLY | O_NOFOLLOW | O_NONBLOCK |
+/// O_CLOEXEC` (std always sets `O_CLOEXEC`), then `fstat` on the handle. Only a regular file
+/// is accepted; a symlink as the final component, a directory, FIFO, device or socket is
+/// [`SyncError::NotARegularFile`], returned at once (the non-blocking open never waits for a
+/// FIFO writer). Reads through the returned handle block normally. The length comes from the
+/// handle's `fstat`, so the caller size-checks and reads the same file, whatever happens to
+/// the path afterwards. A missing file or any other failure is [`SyncError::Io`]. Directory
+/// components of `path` are followed (the picker chose them).
+pub fn open_user_file(path: &Path) -> Result<(File, u64), SyncError> {
+    let (file, meta) = open_regular_meta(path).map_err(|e| user_file_error(path, e))?;
+    Ok((file, meta.len()))
+}
+
+/// [`open_user_file`] and read the whole file, for small inputs read at once (icon images, QR
+/// images). A file over `cap` bytes by its `fstat` is [`SyncError::FileTooLarge`] before
+/// anything is read; one that grows past that length while being read is refused as
+/// [`SyncError::Io`] (`InvalidData`, it changed while being read). The bytes are wiped on
+/// drop (a QR image carries a TOTP secret).
+pub fn read_user_file_capped(path: &Path, cap: u64) -> Result<Zeroizing<Vec<u8>>, SyncError> {
+    use std::io::Read;
+    let (mut file, len) = open_user_file(path)?;
+    if len > cap {
+        return Err(SyncError::FileTooLarge {
+            path: path.to_owned(),
+            len,
+            cap,
+        });
+    }
+    let size = usize::try_from(len).map_err(|_| SyncError::FileTooLarge {
+        path: path.to_owned(),
+        len,
+        cap,
+    })?;
+    // One allocation, never grown (a reallocation would leave an unwiped copy behind); the
+    // extra byte detects a file that grew since the fstat.
+    let mut buf = Zeroizing::new(vec![0u8; size.saturating_add(1)]);
+    let mut filled = 0;
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(SyncError::io(path, e)),
+        }
+    }
+    if filled > size {
+        return Err(SyncError::io(
+            path,
+            io::Error::new(ErrorKind::InvalidData, "the file changed while being read"),
+        ));
+    }
+    buf.truncate(filled);
+    Ok(buf)
+}
+
+/// An error opening a user-picked file: a symlink or anything not a regular file (including
+/// a socket, which `open` refuses with `EOPNOTSUPP`, and a device without a driver, `ENXIO`)
+/// is [`SyncError::NotARegularFile`].
+fn user_file_error(path: &Path, e: io::Error) -> SyncError {
+    use rustix::io::Errno;
+    let special = [Errno::NXIO, Errno::OPNOTSUPP, Errno::NOTSUP]
+        .iter()
+        .any(|errno| e.raw_os_error() == Some(errno.raw_os_error()));
+    if is_unsafe_entry(&e) || special {
+        SyncError::NotARegularFile(path.to_owned())
+    } else {
+        SyncError::io(path, e)
+    }
 }
 
 /// The plaintext format version of a package's `vault.bin` as it is on disk right now (see

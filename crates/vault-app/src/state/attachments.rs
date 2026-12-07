@@ -55,6 +55,10 @@ const PREVIEW_LINE_MAX: usize = 2_000;
 const COPY_CHUNK: usize = 64 * 1024;
 
 pub const TOO_LARGE: &str = "File is larger than 100 MB";
+/// Toast when "Save decrypted copy…"'s folder is not the one chosen any more (findings
+/// 53/63).
+pub const SAVE_FOLDER_CHANGED: &str =
+    "The chosen folder changed before the file was written. Nothing was saved.";
 const MISSING: &str = "This attachment is missing. It has not synced to this Mac yet, or the vault was restored from a backup.";
 /// The item holds no such attachment (removed meanwhile, here or by a merge).
 pub const NOT_FOUND: &str = "Attachment not found on this item.";
@@ -192,6 +196,8 @@ pub struct SaveRequest {
     pub path: PathBuf,
     lock_gen: u64,
     epoch: u64,
+    /// `path` bound to its folder's identity when the panel answered (findings 53/63).
+    target: Option<crate::plain_temps::ChosenTarget>,
 }
 
 /// Decrypted UTF-8 text and its line ranges. The buffer is wiped on drop.
@@ -290,7 +296,7 @@ impl AttachmentsUi {
 /// Where a decrypted stream goes.
 enum ReadPurpose {
     Preview(PreviewKind),
-    Save(PathBuf),
+    Save(crate::plain_temps::ChosenTarget),
 }
 
 /// Background result of a read, built off the main thread (hence `Send`).
@@ -365,6 +371,14 @@ impl AppState {
 
     /// Seals `paths` into the selected item (drop or open panel). Folders and files over
     /// 100 MB are skipped with a toast.
+    ///
+    /// Here, an `lstat` sorts out folders, links and oversized files and sizes the pending
+    /// rows; nothing is opened. The task opens each file just before sealing it, one handle
+    /// at a time (a drop of hundreds of files never holds hundreds of descriptors), with
+    /// `vault_sync::open_user_file` (security scan 2026-12-05 findings 18 and 26): it never
+    /// waits (a FIFO or device swapped in is refused at once, so the task holding the vault
+    /// cannot hang) and never follows a final symlink; the size check and the content both
+    /// come from that one handle.
     pub fn add_attachment_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if self.refuse_while_replacing(cx) {
             return;
@@ -382,9 +396,12 @@ impl AppState {
         let (mut too_large, mut not_files) = (0usize, 0usize);
         let mut files = Vec::new();
         for path in paths {
-            match std::fs::metadata(&path) {
+            match std::fs::symlink_metadata(&path) {
                 Ok(m) if m.is_file() && m.len() > MAX_ATTACHMENT_SIZE => too_large += 1,
-                Ok(m) if m.is_file() => files.push((path.clone(), text::file_name(&path), m.len())),
+                Ok(m) if m.is_file() => {
+                    let name = text::file_name(&path);
+                    files.push((path, name, m.len()));
+                }
                 _ => not_files += 1,
             }
         }
@@ -414,9 +431,26 @@ impl AppState {
             move || {
                 let mut added = Vec::new();
                 let mut failed = Vec::new();
-                for (path, name, size) in files {
-                    let mut file = match std::fs::File::open(&path) {
-                        Ok(f) => f,
+                // Files that turned into something else since the check above.
+                let mut skipped = (0usize, 0usize);
+                for (path, name, _) in files {
+                    // The only handle open at a time; closed at the end of the iteration.
+                    let (mut file, size) = match vault_sync::open_user_file(&path) {
+                        Ok((_, len)) if len > MAX_ATTACHMENT_SIZE => {
+                            skipped.0 += 1;
+                            continue;
+                        }
+                        Ok(opened) => opened,
+                        Err(SyncError::NotARegularFile(_)) => {
+                            skipped.1 += 1;
+                            continue;
+                        }
+                        Err(SyncError::Io { source, .. })
+                            if source.kind() == io::ErrorKind::NotFound =>
+                        {
+                            skipped.1 += 1;
+                            continue;
+                        }
                         Err(e) => {
                             failed.push((name, super::error_text(&e)));
                             continue;
@@ -427,9 +461,9 @@ impl AppState {
                         Err(e) => failed.push((name, add_error(&e))),
                     }
                 }
-                (vault, store, added, failed)
+                (vault, store, added, failed, skipped)
             },
-            move |this, (mut vault, store, added, failed), outcome, cx| {
+            move |this, (mut vault, store, added, failed, skipped), outcome, cx| {
                 this.attachments.pending.clear();
                 if outcome != Outcome::Fresh {
                     // Locked or switched before the user saw the result: take the new
@@ -452,14 +486,8 @@ impl AppState {
                 this.vault_changed();
                 let save_error = saved.and_then(|r| this.record_save(r));
                 this.resume_autosave(cx);
-                let message = match (failed.as_slice(), save_error) {
-                    ([], None) => None,
-                    ([(name, why)], None) => {
-                        Some(format!("Could not add \u{2018}{name}\u{2019}: {why}"))
-                    }
-                    ([], Some(e)) => Some(format!("Added, but not saved yet: {e}")),
-                    (many, _) => Some(format!("{} files could not be added", many.len())),
-                };
+                let message = add_failed_message(&failed, save_error)
+                    .or_else(|| skipped_message(skipped.0, skipped.1));
                 if let Some(message) = message {
                     this.set_toast(Toast::window(message));
                 }
@@ -652,6 +680,7 @@ impl AppState {
                     path,
                     lock_gen,
                     epoch,
+                    target: None,
                 };
                 this.save_path_chosen(request, cx);
             })
@@ -660,8 +689,9 @@ impl AppState {
         .detach();
     }
 
-    /// The save panel returned `request.path`: ask before writing plaintext.
-    fn save_path_chosen(&mut self, request: SaveRequest, cx: &mut Context<Self>) {
+    /// The save panel returned `request.path`: bind its folder, then ask before writing
+    /// plaintext.
+    fn save_path_chosen(&mut self, mut request: SaveRequest, cx: &mut Context<Self>) {
         if self.lock_gen != request.lock_gen
             || self.epoch != request.epoch
             || self.selection != Some(request.item)
@@ -669,7 +699,16 @@ impl AppState {
         {
             return;
         }
-        self.attachments.save_confirm = Some(request);
+        match crate::plain_temps::ChosenTarget::capture(&request.path) {
+            Ok(target) => {
+                request.path = target.path().to_owned();
+                request.target = Some(target);
+                self.attachments.save_confirm = Some(request);
+            }
+            Err(_) => {
+                self.set_toast(Toast::window(SAVE_FOLDER_CHANGED));
+            }
+        }
         cx.notify();
     }
 
@@ -686,6 +725,7 @@ impl AppState {
             path,
             lock_gen: self.lock_gen,
             epoch: self.epoch,
+            target: None,
         };
         self.save_path_chosen(request, cx);
     }
@@ -701,16 +741,17 @@ impl AppState {
         let Some(request) = self.attachments.save_confirm.take() else {
             return;
         };
-        if self.lock_gen != request.lock_gen
-            || self.epoch != request.epoch
-            || self.selection != Some(request.item)
-        {
+        let Some(target) = request.target.filter(|_| {
+            self.lock_gen == request.lock_gen
+                && self.epoch == request.epoch
+                && self.selection == Some(request.item)
+        }) else {
             cx.notify();
             return;
-        }
+        };
         // Before the temp exists, so a crash mid-write is swept at the next start (I-20).
-        self.remember_plain_dir(&request.path);
-        self.start_read(request.id, ReadPurpose::Save(request.path), cx);
+        self.remember_plain_dir(target.path());
+        self.start_read(request.id, ReadPurpose::Save(target), cx);
     }
 
     /// Name and size of attachment `id` on the shown item. An icon image is not an
@@ -932,9 +973,27 @@ impl AppState {
         self.evict_images(cx);
     }
 
+    /// Set by the next lock (so also by a vault close or switch, which lock first): a
+    /// running plaintext write (Save decrypted copy, CSV export) stops and publishes
+    /// nothing.
+    pub(super) fn plaintext_cancel(&self) -> Arc<AtomicBool> {
+        self.attachments.cancel.clone()
+    }
+
     #[cfg(test)]
     pub fn set_attachment_store(&mut self, store: Arc<dyn AttachmentStore>) {
         self.attach_store = store;
+    }
+}
+
+/// The toast after an add: one failed file named, several counted, or the save that
+/// failed after the adds. `None` when everything worked.
+fn add_failed_message(failed: &[(String, String)], save_error: Option<String>) -> Option<String> {
+    match (failed, save_error) {
+        ([], None) => None,
+        ([(name, why)], None) => Some(format!("Could not add \u{2018}{name}\u{2019}: {why}")),
+        ([], Some(e)) => Some(format!("Added, but not saved yet: {e}")),
+        (many, _) => Some(format!("{} files could not be added", many.len())),
     }
 }
 
@@ -987,10 +1046,17 @@ fn consume(
     cancel: &AtomicBool,
 ) -> ReadResult {
     match purpose {
-        ReadPurpose::Save(path) => match write_plain(&mut *reader, &path, cancel) {
-            Ok(true) => ReadResult::Saved(path),
+        ReadPurpose::Save(target) => match write_plain(&mut *reader, &target, cancel) {
+            Ok(true) => ReadResult::Saved(target.path().to_owned()),
             Ok(false) => ReadResult::Cancelled,
-            Err(e) => ReadResult::Failed(stream_error(&e)),
+            Err(CopyError::Read(e)) => ReadResult::Failed(stream_error(&e)),
+            Err(CopyError::Write(e)) if crate::plain_temps::is_folder_changed(&e) => {
+                ReadResult::Failed(SAVE_FOLDER_CHANGED.into())
+            }
+            Err(CopyError::Write(e)) => ReadResult::Failed(format!(
+                "Could not save the copy: {}",
+                super::error_text(&e)
+            )),
         },
         ReadPurpose::Preview(kind) => {
             let bytes = match read_all(&mut *reader, size, cancel) {
@@ -1165,50 +1231,45 @@ fn decode_text(mut bytes: Zeroizing<Vec<u8>>) -> ReadResult {
     }
 }
 
-/// Streams the plaintext into a 0600 temp file next to `path`, fsyncs and renames it over
-/// `path`. Returns `Ok(false)` if `cancel` was set (lock); the temp file is then deleted,
-/// as on any error, so no partial plaintext is left under either name.
-fn write_plain(reader: &mut dyn Read, path: &Path, cancel: &AtomicBool) -> io::Result<bool> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+/// Streams the plaintext into a 0600 temp file in `target`'s folder, fsyncs and renames it
+/// over the target. The folder is checked to be the one chosen before the temp is created
+/// and before the rename (findings 53/63), and the temp's inherited ACL entries are
+/// stripped before the first byte (findings 40/81). Returns `Ok(false)` if `cancel` was
+/// set (lock); the temp file is then deleted, as on any error (a panicking reader
+/// included, I-20), so no partial plaintext is left under either name.
+/// Which side of "Save decrypted copy" failed: decrypting the attachment, or writing the
+/// copy (temp, ACL strip, write, fsync, folder check, rename).
+#[derive(Debug)]
+enum CopyError {
+    Read(io::Error),
+    Write(io::Error),
+}
 
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let tmp_path = crate::plain_temps::temp_path(dir, crate::plain_temps::SAVE_PREFIX);
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp_path)?;
-    // Ours from here: removed on every way out but the rename, a panicking reader
-    // included (I-20).
-    let tmp = crate::plain_temps::TempFile::new(tmp_path);
-    let result = (|| -> io::Result<bool> {
-        let mut buf = Zeroizing::new(vec![0u8; COPY_CHUNK]);
-        loop {
-            if cancel.load(Ordering::SeqCst) {
-                return Ok(false);
-            }
-            let n = reader.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            file.write_all(&buf[..n])?;
+fn write_plain(
+    reader: &mut dyn Read,
+    target: &crate::plain_temps::ChosenTarget,
+    cancel: &AtomicBool,
+) -> Result<bool, CopyError> {
+    let w = CopyError::Write;
+    let mut temp =
+        crate::plain_temps::create_temp(target, crate::plain_temps::SAVE_PREFIX).map_err(w)?;
+    let file = temp.file();
+    let mut buf = Zeroizing::new(vec![0u8; COPY_CHUNK]);
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
         }
-        file.sync_all()?;
-        // A lock may land after the last read but before the rename that publishes the
-        // plaintext: check again so a locked vault never leaves a decrypted file behind.
-        Ok(!cancel.load(Ordering::SeqCst))
-    })();
-    drop(file);
-    if result? {
-        std::fs::rename(tmp.path(), path)?;
-        tmp.published();
-        Ok(true)
-    } else {
-        Ok(false)
+        let n = reader.read(&mut buf).map_err(CopyError::Read)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n]).map_err(w)?;
     }
+    file.sync_all().map_err(w)?;
+    // A lock may land after the last read but before the rename that publishes the
+    // plaintext: `publish` checks again so a locked vault never leaves a decrypted file
+    // behind.
+    temp.publish(target, cancel).map_err(w)
 }
 
 #[cfg(test)]

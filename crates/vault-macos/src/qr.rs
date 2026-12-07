@@ -295,14 +295,18 @@ mod imp {
         use std::os::unix::fs::OpenOptionsExt;
 
         // O_NONBLOCK keeps open() from blocking on a FIFO with no writer; it
-        // has no effect on reads from regular files. The type is checked on
-        // the open handle, not the path, so the path cannot be swapped between
-        // the check and the read.
+        // has no effect on reads from regular files. O_NOFOLLOW refuses a
+        // symlink in the last component (ELOOP; security scan 2026-12-05
+        // finding 65). The type is checked on the open handle, not the path,
+        // so the path cannot be swapped between the check and the read.
         let file = std::fs::OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
             .open(path)
-            .map_err(read_error)?;
+            .map_err(|e| match e.raw_os_error() {
+                Some(libc::ELOOP) => read_error("symbolic link refused"),
+                _ => read_error(e),
+            })?;
         let meta = file.metadata().map_err(read_error)?;
         if !meta.is_file() {
             return Err(read_error("not a regular file"));

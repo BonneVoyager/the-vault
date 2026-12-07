@@ -131,6 +131,8 @@ impl SyncedVault {
             }
 
             run_before_restore_lock();
+            // Finding 23: not even the lock file through a replaced package folder.
+            self.check_package()?;
             // Like `save`: no other writer between our read of the current primary and the
             // write. Held to the end (the restamp path saves under it).
             let write_lock = PackageLock::exclusive(&self.path)?;

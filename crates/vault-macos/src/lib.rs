@@ -4,6 +4,7 @@
 //! Packaging (spec 04 §7) is not implemented yet. Every public function here has a
 //! `cfg(not(target_os = "macos"))` stub so dependents build on other hosts.
 
+mod acl;
 mod activation;
 pub mod bookmark;
 mod device;
@@ -14,6 +15,7 @@ mod idle;
 mod pasteboard;
 mod window;
 
+pub use acl::strip_acl;
 pub use device::{BUNDLE_ID, DEVICE_ID_ENV, device_id, device_id_in, try_device_id};
 pub use error::MacError;
 pub use host::{model_identifier, os_version};

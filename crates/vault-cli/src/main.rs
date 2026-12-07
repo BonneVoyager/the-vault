@@ -264,14 +264,23 @@ fn backups_root() -> Option<PathBuf> {
     )
 }
 
-/// Create a new file readable only by the owner; fails if it already exists.
+/// Create a new file readable only by the owner, with every ACL entry (including inherited
+/// ones) removed before the caller writes anything; fails if it already exists. If the ACL
+/// cannot be stripped the just-created file is removed and nothing is written (security
+/// scan 2026-12-05 findings 40, 81).
 fn create_private(path: &Path) -> Result<fs::File> {
-    OpenOptions::new()
+    let f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .with_context(|| format!("creating {}", path.display()))
+        .with_context(|| format!("creating {}", path.display()))?;
+    if let Err(e) = vault_macos::strip_acl(&f) {
+        drop(f);
+        let _ = fs::remove_file(path);
+        bail!("could not secure the output file: {e}");
+    }
+    Ok(f)
 }
 
 /// Age after which a leftover export temp counts as abandoned.
@@ -909,11 +918,9 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
     let pw = master_password(cli, false)?;
     match cmd {
         AttachCmd::Add { item, path: src } => {
-            let meta = fs::metadata(src).with_context(|| format!("reading {}", src.display()))?;
-            if !meta.is_file() {
-                bail!("{} is not a regular file", src.display());
-            }
-            if meta.len() > MAX_ATTACHMENT_SIZE {
+            // One no-follow, non-blocking open; the size comes from this handle.
+            let (file, len) = vault_sync::open_user_file(src).map_err(sync_err)?;
+            if len > MAX_ATTACHMENT_SIZE {
                 bail!("file is larger than 100 MB");
             }
             let name = src
@@ -923,9 +930,8 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
                 .into_owned();
             let mut sv = open_synced(&path, &pw)?;
             let item = synced_item(&sv, item)?;
-            let file = fs::File::open(src).with_context(|| format!("opening {}", src.display()))?;
             let id = sv
-                .add_attachment(item, &name, file, meta.len(), now_millis())
+                .add_attachment(item, &name, file, len, now_millis())
                 .map_err(sync_err)?;
             save_and_warn(&mut sv)?;
             println!("{id}");

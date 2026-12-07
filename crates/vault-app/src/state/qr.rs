@@ -98,19 +98,20 @@ enum ImageCheck {
 }
 
 /// Checks the regular file at `path`: the first bytes with [`is_png_or_jpeg`], then the
-/// size from its header against the caps. A symlink is not followed and counts as
-/// non-regular, like the icon picker's regular-file check (`symlink_metadata`); the
-/// descriptor actually opened is checked again (fstat) and is the one whose header is
-/// read, so a path swapped to a directory or device meanwhile is not read.
+/// size from its header against the caps. The file is opened once with
+/// `vault_sync::open_user_file` (security scan 2026-12-05 finding 65): non-blocking, so a
+/// FIFO or device swapped in never holds the scan, and no final symlink followed; a
+/// symlink or any other non-regular file counts as not an image, like the icon picker's
+/// check. Both checks read that one handle.
 fn check_image(path: &Path) -> std::io::Result<ImageCheck> {
     use std::io::{Read as _, Seek as _};
-    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
-        return Ok(ImageCheck::NotImage);
-    }
-    let mut file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Ok(ImageCheck::NotImage);
-    }
+    let mut file = match vault_sync::open_user_file(path) {
+        Ok((file, _)) => file,
+        Err(vault_sync::SyncError::NotARegularFile(_)) => return Ok(ImageCheck::NotImage),
+        // Keeps the kind of an I/O error (a file gone since the pick is `NotFound`).
+        Err(vault_sync::SyncError::Io { source, .. }) => return Err(source),
+        Err(e) => return Err(std::io::Error::other(e)),
+    };
     let mut head = Vec::with_capacity(8);
     (&mut file).take(8).read_to_end(&mut head)?;
     if !is_png_or_jpeg(&head) {
@@ -533,6 +534,41 @@ mod tests {
             Some(real.as_path())
         );
         assert_eq!(field_value(&state, cx), VALID);
+    }
+
+    /// Finding 65: a FIFO is refused at once (non-blocking open), the scan slot is free
+    /// again, and the decoder never sees it.
+    #[gpui::test]
+    fn fifo_is_refused_promptly_and_frees_the_scan(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, key) = editing(dir.path(), cx);
+        let fifo = crate::bounded_read::test_fifo::Fifo::new(
+            dir.path(),
+            "pipe.png",
+            Duration::from_secs(20),
+        );
+        let fake = FakeScanner::returning(Ok(vec![s(VALID)]));
+        state.update(cx, |st, cx| {
+            st.set_qr_scanner(fake.clone());
+            st.scan_totp_qr_image(key, fifo.path.clone(), cx);
+        });
+        cx.run_until_parked();
+        fifo.assert_prompt();
+        assert!(fake.last_file.lock().unwrap().is_none(), "not decoded");
+        assert_eq!(toast(&state, cx), "No TOTP QR code found in the image");
+        state.read_with(cx, |st, _| {
+            assert!(!st.qr_scanning && !st.qr_decoding.load(Ordering::Acquire))
+        });
+        // A file gone since the pick reads as before: "Could not read the image".
+        let gone = dir.path().join("gone.png");
+        assert!(matches!(
+            check_image(&gone),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ));
+        state.update(cx, |st, cx| st.scan_totp_qr_image(key, gone, cx));
+        cx.run_until_parked();
+        assert_eq!(toast(&state, cx), "Could not read the image");
+        assert!(fake.last_file.lock().unwrap().is_none());
     }
 
     /// "Scan QR from image…" opens the icon picker's panel, limited to PNG and JPEG.

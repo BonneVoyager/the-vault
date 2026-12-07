@@ -1711,3 +1711,118 @@ fn hex_looking_title_without_deleted_match_still_found() {
         assert!(ok(&vault(&f, PW, &["get", t])).contains(&format!("title: {t}")));
     }
 }
+
+/// `ls -le` lines of `path` that are ACL entries (`" 0: user:..."`).
+fn acl_entries(path: &Path) -> Vec<String> {
+    let o = Command::new("ls").arg("-le").arg(path).output().unwrap();
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .filter(|l| l.trim_start().starts_with(|c: char| c.is_ascii_digit()) && l.contains(':'))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A directory whose ACL hands every new file an inheritable entry.
+fn inheriting_dir(parent: &Path) -> std::path::PathBuf {
+    let d = parent.join("inh");
+    std::fs::create_dir(&d).unwrap();
+    let st = Command::new("chmod")
+        .args(["+a", "everyone allow read,file_inherit"])
+        .arg(&d)
+        .status()
+        .unwrap();
+    assert!(st.success());
+    d
+}
+
+fn assert_private_no_acl(p: &Path) {
+    assert!(p.exists(), "{} missing", p.display());
+    assert_eq!(
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(acl_entries(p), Vec::<String>::new());
+}
+
+#[test]
+fn plaintext_outputs_carry_no_inherited_acl() {
+    let (dir, f) = attach_setup();
+    let inh = inheriting_dir(dir.path());
+    let csv = inh.join("out.csv");
+    ok(&vault(
+        &f,
+        PW,
+        &["export", "--out", csv.to_str().unwrap(), "--yes"],
+    ));
+    assert_private_no_acl(&csv);
+    // Forced replace goes through the temp path too.
+    ok(&vault(
+        &f,
+        PW,
+        &["export", "--out", csv.to_str().unwrap(), "--yes", "--force"],
+    ));
+    assert_private_no_acl(&csv);
+
+    let src = dir.path().join("s.bin");
+    std::fs::write(&src, b"attachment bytes").unwrap();
+    let id = ok(&vault(
+        &f,
+        PW,
+        &["attach", "add", "Docs", src.to_str().unwrap()],
+    ));
+    let out = inh.join("got.bin");
+    ok(&vault(
+        &f,
+        PW,
+        &["attach", "get", "Docs", id.trim(), out.to_str().unwrap()],
+    ));
+    assert_private_no_acl(&out);
+    assert_eq!(std::fs::read(&out).unwrap(), b"attachment bytes");
+}
+
+#[test]
+fn attach_add_refuses_fifo_promptly_and_symlink() {
+    let (dir, f) = attach_setup();
+    let fifo = dir.path().join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let f = f.clone();
+        let fifo = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(vault(
+                &f,
+                PW,
+                &["attach", "add", "Docs", fifo.to_str().unwrap()],
+            ));
+        });
+    }
+    let o = rx
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .expect("attach add hung on a FIFO");
+    assert_eq!(o.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("is not a regular file"), "{err}");
+
+    let target = dir.path().join("real.bin");
+    std::fs::write(&target, b"x").unwrap();
+    let link = dir.path().join("link.bin");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let o = vault(&f, PW, &["attach", "add", "Docs", link.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("is not a regular file"));
+    assert_eq!(ok(&vault(&f, PW, &["attach", "list", "Docs"])), "");
+
+    let id = ok(&vault(
+        &f,
+        PW,
+        &["attach", "add", "Docs", target.to_str().unwrap()],
+    ));
+    assert!(ok(&vault(&f, PW, &["attach", "list", "Docs"])).contains(id.trim()));
+}

@@ -798,6 +798,45 @@ fn only_regular_files_are_read(cx: &mut TestAppContext) {
         });
     }
     assert!(stored(&state, id, cx).attachments.is_empty());
+    // A FIFO is refused at once (finding 73), before any task takes the vault.
+    let fifo = crate::bounded_read::test_fifo::Fifo::new(
+        dir.path(),
+        "pipe.png",
+        std::time::Duration::from_secs(20),
+    );
+    state.update(cx, |s, cx| {
+        s.set_icon_image_file(fifo.path.clone(), cx);
+        assert!(s.busy.is_none());
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
+            Some(Refusal::Unreadable.message())
+        );
+    });
+    fifo.assert_prompt();
+    // A file swapped for a FIFO after the check is refused by the task's non-blocking
+    // open, promptly, with the same text; nothing is added.
+    let a = image_file(dir.path(), "a.png", [3, 3, 3, 255]);
+    state.update(cx, |s, cx| {
+        s.toast = None;
+        s.set_icon_image_file(a.clone(), cx);
+        assert_eq!(s.busy, Some(Busy::Attaching));
+    });
+    std::fs::remove_file(&a).unwrap();
+    let swapped = crate::bounded_read::test_fifo::Fifo::new(
+        dir.path(),
+        "a.png",
+        std::time::Duration::from_secs(20),
+    );
+    cx.run_until_parked();
+    swapped.assert_prompt();
+    state.read_with(cx, |s, _| {
+        assert!(s.busy.is_none());
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
+            Some(Refusal::Unreadable.message())
+        );
+    });
+    assert!(stored(&state, id, cx).attachments.is_empty());
     // The real file itself is fine.
     state.update(cx, |s, cx| s.set_icon_image_file(real, cx));
     cx.run_until_parked();

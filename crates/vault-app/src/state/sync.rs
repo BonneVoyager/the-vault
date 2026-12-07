@@ -146,6 +146,12 @@ pub struct SaveBlockedNotice {
     pub offers_repair: bool,
     /// Offer "Show backups": the file on disk was replaced or altered (another vault id).
     pub offers_backups: bool,
+    /// Offer "Open Vault…" before "Show backups": the package folder was moved, renamed or
+    /// replaced (03 §2 "Package folder identity", owner decision 2026-12-07 C).
+    pub offers_open_vault: bool,
+    /// Raised for a [`SaveBlocked`]: lifted when vault-sync's `save_blocked()` no longer
+    /// reports one (a replaced package folder put back, finding 23, emits no event).
+    pub refused_by_sync: bool,
 }
 
 /// The unlock card's status line after a lock for a password change on another Mac
@@ -212,7 +218,8 @@ impl AppState {
     /// Drops the save-blocked notice and, with it, the status line's copy of its text.
     /// Strip, status line and stopped autosave for a refused save (03 §3).
     fn raise_save_blocked(&mut self, blocked: SaveBlocked) {
-        let message = save_blocked_message(&blocked);
+        let folder = self.folder_moved(blocked);
+        let message = save_blocked_message(&blocked, folder);
         self.sync_status = SyncStatus::Error(message.into());
         self.sync.save_failing = true;
         self.sync.save_blocked = Some(SaveBlockedNotice {
@@ -220,7 +227,19 @@ impl AppState {
             offers_trash: false,
             offers_repair: false,
             offers_backups: blocked == SaveBlocked::ForeignVault,
+            offers_open_vault: folder,
+            refused_by_sync: true,
         });
+    }
+
+    /// `blocked` is the open vault's package folder moved or replaced, not its file (a live
+    /// check in vault-sync).
+    fn folder_moved(&self, blocked: SaveBlocked) -> bool {
+        blocked == SaveBlocked::ForeignVault
+            && self
+                .vault
+                .as_ref()
+                .is_some_and(SyncedVault::package_replaced)
     }
 
     /// Strip and status line for [`SyncError::UnsafePackageDir`] (L-05): saves and restores
@@ -244,6 +263,8 @@ impl AppState {
             offers_trash: false,
             offers_repair: true,
             offers_backups: false,
+            offers_open_vault: false,
+            refused_by_sync: false,
         });
         message
     }
@@ -254,6 +275,38 @@ impl AppState {
     pub(super) fn reraise_save_blocked(&mut self) {
         if let Some(blocked) = self.vault.as_ref().and_then(SyncedVault::save_blocked) {
             self.raise_save_blocked(blocked);
+        }
+    }
+
+    /// Each tick: a strip raised for a [`SaveBlocked`] goes, with the stopped autosave,
+    /// once vault-sync no longer refuses saves. A replaced package folder put back lifts
+    /// the refusal silently (finding 23), so nothing else would clear the strip of a clean
+    /// vault. The check is vault-sync's (one `lstat` while the folder is known replaced).
+    fn lift_save_blocked(&mut self, cx: &mut Context<Self>) {
+        let raised = self
+            .sync
+            .save_blocked
+            .as_ref()
+            .is_some_and(|n| n.refused_by_sync);
+        if !raised || self.locked {
+            return;
+        }
+        match self.vault.as_ref().and_then(SyncedVault::save_blocked) {
+            None => {
+                self.sync.save_failing = false;
+                self.clear_save_blocked();
+                cx.notify();
+            }
+            // Folder block became a file one or the reverse: the text follows.
+            Some(b @ SaveBlocked::ForeignVault)
+                if self.sync.save_blocked.as_ref().is_some_and(|n| {
+                    n.offers_backups && n.offers_open_vault != self.folder_moved(b)
+                }) =>
+            {
+                self.raise_save_blocked(b);
+                cx.notify();
+            }
+            Some(_) => {}
         }
     }
 
@@ -451,6 +504,8 @@ impl AppState {
                     offers_trash: true,
                     offers_repair: false,
                     offers_backups: false,
+                    offers_open_vault: false,
+                    refused_by_sync: false,
                 });
                 Some(message)
             }
@@ -574,6 +629,7 @@ impl AppState {
                 cx.notify();
             }
         }
+        self.lift_save_blocked(cx);
         // Dirty with nothing scheduled: a corrupt file to rewrite, or work deferred to
         // unlock. A save that keeps failing (key mismatch, blocked) is not retried here;
         // the next edit schedules one and shows its error.
@@ -717,7 +773,8 @@ impl AppState {
             // keeps the reason until a save succeeds, and autosave stops retrying.
             SyncEvent::SaveBlocked(blocked) => {
                 if !self.sync.save_failing {
-                    self.show_toast(save_blocked_message(&blocked), cx);
+                    let folder = self.folder_moved(blocked);
+                    self.show_toast(save_blocked_message(&blocked, folder), cx);
                 }
                 self.raise_save_blocked(blocked);
                 // Locked, a newer version's file would otherwise go unnoticed: the next
@@ -1513,9 +1570,16 @@ pub(super) fn restored_message(name: &str, trashed: usize) -> String {
     }
 }
 
-/// Status line and toast text for a refused save (03 §3).
-fn save_blocked_message(blocked: &SaveBlocked) -> &'static str {
+/// Status line and strip for a [`SaveBlocked::ForeignVault`] caused by the package folder
+/// (03 §2 "Package folder identity", owner decision 2026-12-07 C).
+pub const FOLDER_MOVED: &str = "Not saving: the vault's folder was moved, renamed or replaced. \
+                                Put it back to resume saving, or open it from its new place.";
+
+/// Status line and toast text for a refused save (03 §3); `folder`: a `ForeignVault` caused
+/// by the package folder ([`SyncedVault::package_replaced`]).
+fn save_blocked_message(blocked: &SaveBlocked, folder: bool) -> &'static str {
     match blocked {
+        SaveBlocked::ForeignVault if folder => FOLDER_MOVED,
         SaveBlocked::NewerVersion(_) => {
             "Not saving: a newer version of Vault wrote this vault. Update Vault to keep editing."
         }
@@ -2137,6 +2201,55 @@ mod tests {
     /// The save-blocked notice and the status line always agree: an unrelated sync error
     /// toasts but leaves both; a clean merge (vault-sync's own save worked) and closing
     /// the vault clear both.
+    #[gpui::test]
+    fn replaced_package_folder_raises_the_strip_until_it_is_back(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let package = dir.path().join("t.vault");
+        let away = dir.path().join("away.vault");
+        std::fs::rename(&package, &away).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        state.update(cx, |s, cx| {
+            s.toggle_favorite(cx);
+            s.save_now(cx);
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(toast.starts_with("Could not save: "), "{toast}");
+            s.poll_sync(cx);
+            let strip = s.save_blocked().expect("the strip");
+            // The folder case (owner decision 2026-12-07 C): its own text, "Open Vault…"
+            // before "Show backups", and the status line says the same.
+            assert_eq!(strip.message.as_ref(), FOLDER_MOVED);
+            assert!(strip.offers_open_vault && strip.offers_backups && !strip.offers_repair);
+            assert_eq!(s.sync_status, SyncStatus::Error(FOLDER_MOVED.into()));
+            // Repair says why it cannot run, not "Nothing to repair."
+            s.repair_vault_package(cx);
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(
+                toast.starts_with("Could not repair the vault package: "),
+                "{toast}"
+            );
+            // Still refused: the strip stays across ticks.
+            s.poll_sync(cx);
+            assert!(s.save_blocked().is_some());
+        });
+        // The original folder back: vault-sync lifts the refusal silently; the next tick
+        // drops the strip and the pending edit saves.
+        std::fs::remove_dir(&package).unwrap();
+        std::fs::rename(&away, &package).unwrap();
+        state.update(cx, |s, cx| {
+            s.poll_sync(cx);
+            assert!(s.save_blocked().is_none() && s.sync.save_blocked.is_none());
+            assert!(!s.sync.save_failing);
+            assert_eq!(s.sync_status, SyncStatus::Idle);
+        });
+        cx.executor()
+            .advance_clock(super::super::session::AUTOSAVE_DEBOUNCE * 2);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.vault.as_ref().unwrap().is_dirty(), "saved once allowed");
+        });
+    }
+
     #[gpui::test]
     fn save_blocked_strip_and_status_line_clear_together(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -3247,7 +3360,7 @@ mod tests {
         let good = fs::read(&file).unwrap();
         let mut newer = good.clone();
         newer[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
-        let message = save_blocked_message(&SaveBlocked::NewerVersion(0));
+        let message = save_blocked_message(&SaveBlocked::NewerVersion(0), false);
 
         for (bytes, blocked) in [(newer, true), (good, false)] {
             fs::write(&file, bytes).unwrap();
@@ -3356,12 +3469,26 @@ mod tests {
     fn save_blocked_shows_the_reason_once_and_stops_autosave(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _other, _) = two_devices(dir.path(), cx);
+        // vault-sync really refuses saves (a replaced package folder): the tick lifts a
+        // strip whose refusal vault-sync no longer reports.
+        let package = dir.path().join("t.vault");
+        std::fs::rename(&package, dir.path().join("away.vault")).unwrap();
+        std::fs::create_dir(&package).unwrap();
+        state.update(cx, |s, _| {
+            assert!(s.vault.as_mut().unwrap().save().is_err())
+        });
         for blocked in [SaveBlocked::NewerVersion(99), SaveBlocked::ForeignVault] {
             state.update(cx, |s, cx| {
                 s.sync.save_failing = false;
                 s.toast = None;
                 s.handle_sync_event(SyncEvent::SaveBlocked(blocked), cx);
-                let message = save_blocked_message(&blocked);
+                // The folder really is replaced: a ForeignVault gets the folder text.
+                let folder = blocked == SaveBlocked::ForeignVault;
+                assert_eq!(
+                    s.sync.save_blocked.as_ref().unwrap().offers_open_vault,
+                    folder
+                );
+                let message = save_blocked_message(&blocked, folder);
                 assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), message);
                 assert_eq!(s.sync_status, SyncStatus::Error(message.into()));
                 assert!(s.sync.save_failing);

@@ -416,10 +416,15 @@ fn sort_by(sort: Sort) -> impl Fn(&mut AppState, &mut Context<AppState>) {
     }
 }
 
+/// ⌘O / File ▸ Open Vault…, also the moved-folder strip's "Open Vault…" link.
+pub fn open_vault(s: &mut AppState, cx: &mut Context<AppState>) {
+    s.switch_vault(ChooseIntent::Home, cx);
+}
+
 /// Global action handlers. Each runs when no focused element handled the action.
 pub fn register(state: &Entity<AppState>, cx: &mut App) {
     on::<Lock>(state, cx, |s, cx| s.lock(cx));
-    on::<OpenVault>(state, cx, |s, cx| s.switch_vault(ChooseIntent::Home, cx));
+    on::<OpenVault>(state, cx, open_vault);
     on::<NewVault>(state, cx, |s, cx| s.switch_vault(ChooseIntent::Create, cx));
     on::<OpenSettings>(state, cx, |s, cx| s.open_settings(true, cx));
     on::<About>(state, cx, |s, cx| {

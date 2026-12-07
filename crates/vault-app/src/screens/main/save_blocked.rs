@@ -31,6 +31,8 @@ pub const REPAIR: &str = "Repair";
 /// The stale-file strip's links (security review 2026-11-28 L-37).
 pub const SHOW_BACKUPS: &str = "Show backups";
 pub const KEEP_VERSION: &str = "Keep this version";
+/// The moved-folder strip's first link (owner decision 2026-12-07 C): ⌘O's handler.
+pub const OPEN_VAULT: &str = "Open Vault\u{2026}";
 
 /// Text size of the strip, before the text-size preference scales it.
 const TEXT_SIZE: f32 = 13.;
@@ -65,6 +67,13 @@ fn strips(s: &AppState) -> Vec<Strip> {
             actions.push(("save-blocked-show-trash", SHOW_TRASH, |s, cx| {
                 s.set_filter(Filter::RecentlyDeleted, cx)
             }));
+        }
+        if notice.offers_open_vault {
+            actions.push((
+                "save-blocked-open-vault",
+                OPEN_VAULT,
+                crate::actions::open_vault,
+            ));
         }
         if notice.offers_backups {
             actions.push(("save-blocked-show-backups", SHOW_BACKUPS, |s, cx| {

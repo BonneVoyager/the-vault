@@ -5,6 +5,10 @@
 //! every row as a new login. 1PUX import inserts every item of a 1Password export. The
 //! plaintext bytes stay in zeroizing wrappers.
 //!
+//! File I/O never runs on the main thread (security scan 2026-12-05 finding 31): the CSV
+//! and 1PUX reads and parses, and the export's write, are background tasks; results that
+//! arrive after a lock or vault switch are dropped.
+//!
 //! The export save panel starts in `~/Downloads`; a folder that syncs to a cloud provider
 //! (`cloud::provider_label`, the create flow's hint) brings the red confirm back naming the
 //! provider before anything is written (security review 2026-11-26 L-12).
@@ -13,10 +17,13 @@ use std::fs::{OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::Context;
 use vault_core::import::import_1pux;
-use vault_core::{CsvMapping, ExposeSecret as _, SecretVec, export_csv, import_csv};
+use vault_core::{CsvMapping, export_csv, import_csv};
+#[cfg(test)]
+use vault_core::{ExposeSecret as _, SecretVec};
 
 use super::edit::edit_result;
 use super::sync::{TRANSFER_TAB, disk_name};
@@ -27,7 +34,8 @@ use crate::{cloud, plain_temps, text, ui};
 /// A save-panel pick in a cloud-synced folder, waiting for the second red confirm.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudExport {
-    pub path: PathBuf,
+    /// The pick, bound to its folder's identity when the panel answered (finding 53).
+    target: plain_temps::ChosenTarget,
     /// "iCloud Drive", "Dropbox", … as the create flow's hint names it.
     pub provider: String,
     /// [`AppState::panel_session`] when the panel opened.
@@ -47,6 +55,10 @@ pub fn export_start_dir() -> PathBuf {
 pub fn export_provider(path: &Path) -> Option<String> {
     cloud::provider_label(path.parent().unwrap_or(path))
 }
+
+/// Toast when the export's folder is not the one chosen any more (findings 53/63).
+pub const EXPORT_FOLDER_CHANGED: &str =
+    "The chosen folder changed before the file was written. Nothing was exported.";
 
 /// The extra line of the red export confirm for a cloud-synced target folder.
 pub fn export_cloud_hint(provider: &str) -> String {
@@ -94,6 +106,38 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// [`write_private`] for the CSV export, run on the background executor (finding 31):
+/// into the folder `target` was chosen in, checked before the temp is created and again
+/// before the rename (findings 53/63), and the temp's inherited ACL entries are stripped
+/// before any plaintext goes in (findings 40/81). `Ok(false)`: `cancel` was set (a lock)
+/// before the rename; nothing was published and the temp is gone.
+fn write_export(
+    target: &plain_temps::ChosenTarget,
+    bytes: &[u8],
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let path = target.path();
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(io::Error::other("refusing to overwrite a symlink"));
+    }
+    let mut temp = plain_temps::create_temp(target, plain_temps::EXPORT_PREFIX)?;
+    let file = temp.file();
+    file.set_permissions(Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    if !temp.publish(target, cancel)? {
+        return Ok(false);
+    }
+    // Best effort: make the rename itself durable.
+    if let Ok(d) = std::fs::File::open(target.dir()) {
+        let _ = d.sync_all();
+    }
+    Ok(true)
 }
 
 impl AppState {
@@ -147,21 +191,29 @@ impl AppState {
     /// The save panel answered `path`, in `provider`'s folder or a local one (`None`). A
     /// local target is written now; a cloud one brings the red confirm back with
     /// [`export_cloud_hint`] and waits for [`Self::confirm_cloud_export`]. Returns whether
-    /// it wrote the file.
+    /// the write started.
     pub fn export_picked(
         &mut self,
         path: PathBuf,
         provider: Option<String>,
         cx: &mut Context<Self>,
     ) -> bool {
+        // The folder's identity as the panel answered (finding 53).
+        let target = match plain_temps::ChosenTarget::capture(&path) {
+            Ok(target) => target,
+            Err(_) => {
+                self.show_toast(EXPORT_FOLDER_CHANGED, cx);
+                return false;
+            }
+        };
         let Some(provider) = provider else {
-            return self.export_csv_to(&path, cx);
+            return self.export_csv_to_target(target, cx);
         };
         if !self.main_active() {
             return false;
         }
         self.sync.export_cloud = Some(CloudExport {
-            path,
+            target,
             provider,
             session: self.panel_session(),
         });
@@ -171,14 +223,14 @@ impl AppState {
     }
 
     /// "Export anyway" in the cloud-folder confirm. Nothing happens if the session it was
-    /// picked in has ended (lock, vault switch). Returns whether it wrote the file.
+    /// picked in has ended (lock, vault switch). Returns whether the write started.
     pub fn confirm_cloud_export(&mut self, cx: &mut Context<Self>) -> bool {
         self.sync.export_confirm = false;
         let pending = self.sync.export_cloud.take();
         cx.notify();
         match pending {
             Some(p) if p.session == self.panel_session() && self.main_active() => {
-                self.export_csv_to(&p.path, cx)
+                self.export_csv_to_target(p.target, cx)
             }
             _ => false,
         }
@@ -219,26 +271,74 @@ impl AppState {
             .detach();
     }
 
-    /// Writes every live item as CSV to `path` (mode 0600). Returns whether it worked.
+    /// Writes every live item as CSV to `path` (mode 0600), its folder bound now. Returns
+    /// whether the write started. Tests: the app binds the folder when the panel answers
+    /// ([`Self::export_picked`]).
+    #[cfg(test)]
     pub fn export_csv_to(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
-        let Some(vault) = self.unlocked_vault() else {
+        match plain_temps::ChosenTarget::capture(path) {
+            Ok(target) => self.export_csv_to_target(target, cx),
+            Err(_) => {
+                self.show_toast(EXPORT_FOLDER_CHANGED, cx);
+                false
+            }
+        }
+    }
+
+    /// [`Self::export_csv_to`] into a pick whose folder was bound when the panel answered.
+    ///
+    /// The CSV bytes are built here, from the vault in memory (no I/O; the vault stays on
+    /// the main thread and the window stays live); writing and fsyncing them runs on the
+    /// background executor (`Busy::Exporting`, finding 31), so a slow or stalled volume
+    /// never delays the lock tick or the clipboard clear. The bytes are wiped when the task
+    /// drops them. A lock (or vault close) meanwhile locks at once and sets the plaintext
+    /// cancel flag: the write stops at its next check, before the rename at the latest,
+    /// and publishes nothing (the temp is emptied and removed); its result is dropped
+    /// without a toast.
+    fn export_csv_to_target(
+        &mut self,
+        target: plain_temps::ChosenTarget,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.main_active() && self.busy.is_some() {
+            self.show_toast(super::rotation::BUSY_TOAST, cx);
+            return false;
+        }
+        let Some(vault) = self.unlocked_vault().filter(|_| self.main_active()) else {
             self.show_toast("Unlock the vault to export it", cx);
             return false;
         };
         let count = vault.items().count();
         let bytes = export_csv(vault);
         // Before the temp exists, so a crash mid-write is swept at the next start (I-20).
-        self.remember_plain_dir(path);
-        match write_private(path, &bytes.0) {
-            Ok(()) => {
-                self.show_toast(format!("Exported {count} items to {}", disk_name(path)), cx);
-                true
-            }
-            Err(e) => {
-                self.show_toast(format!("Export failed: {}", super::error_text(&e)), cx);
-                false
-            }
-        }
+        self.remember_plain_dir(target.path());
+        let cancel = self.plaintext_cancel();
+        self.run_bg_cx(
+            Busy::Exporting,
+            cx,
+            move || {
+                let written = write_export(&target, &bytes.0, &cancel);
+                drop(bytes);
+                (target, written)
+            },
+            move |s, (target, written), outcome, cx| {
+                if outcome != Outcome::Fresh {
+                    return;
+                }
+                match written {
+                    Ok(true) => s.show_toast(
+                        format!("Exported {count} items to {}", disk_name(target.path())),
+                        cx,
+                    ),
+                    Ok(false) => {}
+                    Err(e) if plain_temps::is_folder_changed(&e) => {
+                        s.show_toast(EXPORT_FOLDER_CHANGED, cx)
+                    }
+                    Err(e) => s.show_toast(format!("Export failed: {}", super::error_text(&e)), cx),
+                }
+            },
+        );
+        true
     }
 
     /// File ▸ Import… and "Import CSV…": native open panel, then [`Self::import_csv_from`].
@@ -264,44 +364,50 @@ impl AppState {
         .detach();
     }
 
-    /// Inserts every row of the CSV at `path` as a new item. Returns how many. A file over
-    /// [`MAX_IMPORT_FILE_SIZE`] is refused before it is read.
-    pub fn import_csv_from(&mut self, path: &Path, cx: &mut Context<Self>) -> usize {
+    /// Inserts every row of the CSV at `path` as new items. A file over
+    /// [`MAX_IMPORT_FILE_SIZE`] is refused before it is read. Reading and parsing run on
+    /// the background executor (`Busy::Importing`, finding 31), like the 1PUX import; the
+    /// items are committed (size check, insert, toast) on the main thread only if the
+    /// session that started is still the one showing and unlocked.
+    pub fn import_csv_from(&mut self, path: &Path, cx: &mut Context<Self>) {
         if self.refuse_while_replacing(cx) {
-            return 0;
+            return;
         }
         if !self.main_active() {
-            self.show_toast("Unlock the vault to import into it", cx);
-            return 0;
+            return self.show_toast("Unlock the vault to import into it", cx);
         }
-        let bytes = match read_capped(path, MAX_IMPORT_FILE_SIZE) {
-            Ok(mut b) => SecretVec::new(std::mem::take(&mut *b)),
-            Err(e) => {
-                self.show_toast(
+        if self.busy.is_some() {
+            return self.show_toast(super::rotation::BUSY_TOAST, cx);
+        }
+        let path = path.to_owned();
+        let (device, now) = (self.device_id, text::now_millis());
+        self.run_bg_cx(
+            Busy::Importing,
+            cx,
+            move || {
+                // Wiped on drop, on every path out of here.
+                let bytes = read_capped(&path, MAX_IMPORT_FILE_SIZE).map_err(|e| {
                     format!(
                         "Could not read {}: {}",
-                        disk_name(path),
+                        disk_name(&path),
                         super::error_text(&e)
-                    ),
-                    cx,
-                );
-                return 0;
-            }
-        };
-        let now = text::now_millis();
-        let items = match import_csv(
-            bytes.expose_secret(),
-            &CsvMapping::default(),
-            self.device_id,
-            now,
-        ) {
-            Ok(items) => items,
-            Err(e) => {
-                self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);
-                return 0;
-            }
-        };
-        self.insert_imported(items, now, cx)
+                    )
+                })?;
+                import_csv(&bytes, &CsvMapping::default(), device, now)
+                    .map_err(|e| format!("Import failed: {}", super::error_text(&e)))
+            },
+            move |s, result, outcome, cx| {
+                if outcome != Outcome::Fresh || !s.main_active() {
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        s.insert_imported(items, now, cx);
+                    }
+                    Err(message) => s.show_toast(message, cx),
+                }
+            },
+        );
     }
 
     /// File ▸ Import 1Password (1PUX)… and the Import / Export row: open panel, then
@@ -493,7 +599,7 @@ pub fn import_too_large_message(cap: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
 
     use gpui::{AppContext as _, Entity, TestAppContext};
@@ -535,6 +641,31 @@ mod tests {
         state
     }
 
+    /// [`AppState::export_csv_to`] run to the end (the write is a background task).
+    /// Returns whether it toasted success.
+    fn export_now(state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext) -> bool {
+        state.update(cx, |s, cx| s.export_csv_to(path, cx));
+        cx.run_until_parked();
+        toast_of(state, cx).starts_with("Exported ")
+    }
+
+    /// [`AppState::import_csv_from`] run to the end. Returns how many items it added.
+    fn import_now(state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext) -> usize {
+        let before = state.read_with(cx, |s, _| s.item_count());
+        state.update(cx, |s, cx| s.import_csv_from(path, cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| s.item_count()) - before
+    }
+
+    fn toast_of(state: &Entity<AppState>, cx: &mut TestAppContext) -> String {
+        state.read_with(cx, |s, _| {
+            s.toast
+                .as_ref()
+                .map(|t| t.message.to_string())
+                .unwrap_or_default()
+        })
+    }
+
     #[gpui::test]
     fn export_is_private_and_import_reads_it_back(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -543,7 +674,7 @@ mod tests {
         // A pre-existing world-readable file is replaced by a fresh 0600 one.
         std::fs::write(&csv, "old").unwrap();
         std::fs::set_permissions(&csv, Permissions::from_mode(0o644)).unwrap();
-        assert!(source.update(cx, |s, cx| s.export_csv_to(&csv, cx)));
+        assert!(export_now(&source, &csv, cx));
         let mode = std::fs::metadata(&csv).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         let text = std::fs::read_to_string(&csv).unwrap();
@@ -556,8 +687,7 @@ mod tests {
         assert!(text.contains("Known Title-pw"));
 
         let target = unlocked_state(&dir.path().join("b.vault"), &["Existing"], cx);
-        let n = target.update(cx, |s, cx| s.import_csv_from(&csv, cx));
-        assert_eq!(n, 2);
+        assert_eq!(import_now(&target, &csv, cx), 2);
         target.read_with(cx, |s, _| {
             assert_eq!(s.item_count(), 3);
             assert_eq!(s.counts.all, 3);
@@ -577,7 +707,8 @@ mod tests {
         state.update(cx, |s, cx| {
             s.lock(cx);
             assert!(!s.export_csv_to(&csv, cx));
-            assert_eq!(s.import_csv_from(&csv, cx), 0);
+            s.import_csv_from(&csv, cx);
+            assert!(s.busy.is_none());
             s.request_export(cx);
             assert!(!s.settings_open);
         });
@@ -660,11 +791,11 @@ mod tests {
             std::fs::File::create(&path).unwrap().set_len(len).unwrap();
             state.update(cx, |s, cx| {
                 if name.ends_with(".csv") {
-                    assert_eq!(s.import_csv_from(&path, cx), 0);
+                    s.import_csv_from(&path, cx);
                 } else {
                     s.import_1pux_from(&path, cx);
-                    assert_eq!(s.busy, Some(Busy::Importing), "read in the background");
                 }
+                assert_eq!(s.busy, Some(Busy::Importing), "read in the background");
             });
             cx.run_until_parked();
             state.update(cx, |s, _| {
@@ -717,14 +848,12 @@ mod tests {
         std::fs::write(&real, "keep").unwrap();
         let link = dir.path().join("out.csv");
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        state.update(cx, |s, cx| {
-            assert!(!s.export_csv_to(&link, cx));
-            let message = s.toast.as_ref().unwrap().message.to_string();
-            assert!(
-                message.contains("refusing to overwrite a symlink"),
-                "{message}"
-            );
-        });
+        assert!(!export_now(&state, &link, cx));
+        let message = toast_of(&state, cx);
+        assert!(
+            message.contains("refusing to overwrite a symlink"),
+            "{message}"
+        );
         assert_eq!(std::fs::read_to_string(&real).unwrap(), "keep");
         assert!(
             std::fs::symlink_metadata(&link)
@@ -744,7 +873,7 @@ mod tests {
         let csv = dir.path().join("out.csv");
         std::fs::write(&csv, "old bytes").unwrap();
         let mut old = std::fs::File::open(&csv).unwrap();
-        assert!(state.update(cx, |s, cx| s.export_csv_to(&csv, cx)));
+        assert!(export_now(&state, &csv, cx));
         let mut seen = String::new();
         old.read_to_string(&mut seen).unwrap();
         assert_eq!(seen, "old bytes", "an open handle never sees the export");
@@ -827,7 +956,7 @@ mod tests {
         let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
         let out = dir.path().join("out");
         std::fs::create_dir(&out).unwrap();
-        assert!(state.update(cx, |s, cx| s.export_csv_to(&out.join("v.csv"), cx)));
+        assert!(export_now(&state, &out.join("v.csv"), cx));
         state.read_with(cx, |s, _| {
             assert_eq!(s.settings.plain_temp_dirs, std::slice::from_ref(&out))
         });
@@ -855,7 +984,7 @@ mod tests {
         let blocked = out.join("blocked.csv");
         std::fs::create_dir(&blocked).unwrap();
         std::fs::write(blocked.join("keep"), "x").unwrap();
-        assert!(!state.update(cx, |s, cx| s.export_csv_to(&blocked, cx)));
+        assert!(!export_now(&state, &blocked, cx));
         let temps: Vec<_> = std::fs::read_dir(&out)
             .unwrap()
             .map(|e| e.unwrap().file_name())
@@ -929,6 +1058,7 @@ mod tests {
             assert!(s.confirm_cloud_export(cx));
             assert!(!s.sync.export_confirm && s.sync.export_cloud.is_none());
         });
+        cx.run_until_parked();
         assert!(
             std::fs::read_to_string(&csv)
                 .unwrap()
@@ -939,7 +1069,349 @@ mod tests {
         state.update(cx, |s, cx| {
             assert!(s.export_picked(local.clone(), None, cx))
         });
+        cx.run_until_parked();
         assert!(local.exists());
+    }
+
+    /// Plaintext temps of ours in `dir`.
+    fn own_temps(dir: &Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| plain_temps::is_own_temp(&e.as_ref().unwrap().file_name()))
+            .count()
+    }
+
+    /// Finding 31: the CSV read/parse and the export write run as background tasks. While
+    /// one is paused the main thread has done no file I/O, a lock takes effect at once, a
+    /// second transfer is refused, and the paused result is dropped: nothing imported, no
+    /// file and no temp written, no toast.
+    #[gpui::test]
+    fn csv_transfers_run_off_the_main_thread_and_a_lock_drops_them(cx: &mut TestAppContext) {
+        let pause = std::time::Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
+        let source = dir.path().join("in.csv");
+        std::fs::write(&source, "title,username,password,url,notes,totp\nX,,,,,\n").unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let csv = out.join("v.csv");
+
+        // Import: deferred to the task; the busy guard refuses another transfer.
+        state.update(cx, |s, cx| {
+            s.fake_work_time = pause;
+            s.import_csv_from(&source, cx);
+            assert_eq!(s.busy, Some(Busy::Importing));
+            assert_eq!(
+                s.item_count(),
+                1,
+                "nothing read or parsed on the main thread"
+            );
+            assert!(!s.export_csv_to(&csv, cx));
+            assert_eq!(toast_of_state(s), crate::state::rotation::BUSY_TOAST);
+            s.toast = None;
+            s.import_csv_from(&source, cx);
+            assert_eq!(toast_of_state(s), crate::state::rotation::BUSY_TOAST);
+            s.toast = None;
+            s.lock(cx);
+            assert!(s.locked, "the lock does not wait for the import");
+        });
+        cx.executor().advance_clock(pause * 2);
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            assert!(s.busy.is_none() && s.toast.is_none(), "dropped silently");
+            s.fake_work_time = std::time::Duration::ZERO;
+            s.unlock(SecretString::new("pw".into()), cx);
+        });
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert_eq!(s.item_count(), 1));
+
+        // Export: same, and nothing is written in the folder.
+        state.update(cx, |s, cx| {
+            s.fake_work_time = pause;
+            assert!(s.export_csv_to(&csv, cx));
+            assert_eq!(s.busy, Some(Busy::Exporting));
+            s.import_csv_from(&source, cx);
+            assert_eq!(toast_of_state(s), crate::state::rotation::BUSY_TOAST);
+            s.toast = None;
+        });
+        assert!(
+            !csv.exists() && own_temps(&out) == 0,
+            "no write on the main thread"
+        );
+        state.update(cx, |s, cx| {
+            s.lock(cx);
+            assert!(s.locked);
+        });
+        cx.executor().advance_clock(pause * 2);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert!(s.busy.is_none() && s.toast.is_none()));
+        assert!(
+            std::fs::read_dir(&out).unwrap().next().is_none(),
+            "nothing written"
+        );
+
+        // Unpaused, both complete as before.
+        state.update(cx, |s, cx| {
+            s.fake_work_time = std::time::Duration::ZERO;
+            s.unlock(SecretString::new("pw".into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(import_now(&state, &source, cx), 1);
+        assert_eq!(toast_of(&state, cx), "1 item imported");
+        assert!(export_now(&state, &csv, cx));
+        assert_eq!(toast_of(&state, cx), "Exported 2 items to v.csv");
+    }
+
+    /// A transfer that finishes after a lock started its save task leaves `Busy::Locking`
+    /// alone: unlocking stays refused until the lock's save is done, then works.
+    #[gpui::test]
+    fn a_late_transfer_never_ends_the_locks_save(cx: &mut TestAppContext) {
+        let secs = std::time::Duration::from_secs;
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
+        let source = dir.path().join("in.csv");
+        std::fs::write(&source, "title,username,password,url,notes,totp\nX,,,,,\n").unwrap();
+        let csv = dir.path().join("out.csv");
+        for export in [true, false] {
+            state.update(cx, |s, cx| {
+                s.lock_inline_for_tests = false;
+                s.fake_work_time = secs(5);
+                if export {
+                    assert!(s.export_csv_to(&csv, cx));
+                } else {
+                    s.import_csv_from(&source, cx);
+                }
+                let vault = s.vault.as_mut().unwrap();
+                let device = vault.device_id();
+                vault
+                    .edit(|v| {
+                        v.insert(Item::new("Dirty", device, 20), 20);
+                    })
+                    .unwrap();
+                // The lock's save outlasts the transfer.
+                s.fake_work_time = secs(20);
+                s.lock(cx);
+                assert_eq!(s.busy, Some(Busy::Locking));
+            });
+            cx.executor().advance_clock(secs(6));
+            cx.run_until_parked();
+            state.update(cx, |s, cx| {
+                assert_eq!(s.busy, Some(Busy::Locking), "export: {export}");
+                s.fake_work_time = std::time::Duration::ZERO;
+                s.unlock(SecretString::new("pw".into()), cx);
+                assert!(s.locked && s.busy == Some(Busy::Locking), "unlock refused");
+            });
+            cx.executor().advance_clock(secs(30));
+            cx.run_until_parked();
+            state.update(cx, |s, cx| {
+                assert_eq!(s.busy, None);
+                s.unlock(SecretString::new("pw".into()), cx);
+            });
+            cx.run_until_parked();
+            state.read_with(cx, |s, _| assert!(s.main_active()));
+        }
+        assert!(!csv.exists(), "the export was cancelled by the lock");
+    }
+
+    /// Quit sets the plaintext cancel flag before it waits for background work, so an
+    /// export still writing publishes nothing and leaves no temp.
+    #[gpui::test]
+    fn quit_during_an_export_publishes_nothing(cx: &mut TestAppContext) {
+        let pause = std::time::Duration::from_secs(5);
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let csv = out.join("v.csv");
+        state.update(cx, |s, cx| {
+            s.fake_work_time = pause;
+            assert!(s.export_csv_to(&csv, cx));
+            let cancel = s.plaintext_cancel();
+            s.on_quit_wait = Some(Box::new(move || {
+                assert!(cancel.load(Ordering::SeqCst), "set before the wait");
+            }));
+            // The test executor cannot run the paused task inside the wait: skip it.
+            s.background_done = None;
+            s.quit(cx);
+        });
+        cx.executor().advance_clock(pause * 2);
+        cx.run_until_parked();
+        assert!(
+            std::fs::read_dir(&out).unwrap().next().is_none(),
+            "nothing written"
+        );
+    }
+
+    /// A lock that lands after the export wrote its temp but before the rename publishes
+    /// nothing: the temp is emptied and removed, no toast.
+    #[gpui::test]
+    fn lock_before_the_rename_publishes_no_export(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&dir.path().join("a.vault"), &["Known Title"], cx);
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let csv = out.join("v.csv");
+        // What `lock` sets (it cannot run inside the task's turn).
+        let cancel = state.read_with(cx, |s, _| s.plaintext_cancel());
+        plain_temps::test_hooks::before_publish({
+            let out = out.clone();
+            move || {
+                assert_eq!(own_temps(&out), 1, "the temp is written");
+                cancel.store(true, Ordering::SeqCst);
+            }
+        });
+        assert!(!export_now(&state, &csv, cx));
+        assert!(
+            std::fs::read_dir(&out).unwrap().next().is_none(),
+            "nothing left"
+        );
+        state.read_with(cx, |s, _| assert!(s.toast.is_none() && s.busy.is_none()));
+    }
+
+    fn toast_of_state(s: &AppState) -> String {
+        s.toast
+            .as_ref()
+            .map(|t| t.message.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Extended ACL entries on `path` (the numbered lines of `ls -led`).
+    pub(crate) fn acl_entries(path: &Path) -> usize {
+        let out = std::process::Command::new("/bin/ls")
+            .arg("-led")
+            .arg(path)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .filter(|l| {
+                l.trim_start()
+                    .split_once(": ")
+                    .is_some_and(|(n, _)| n.parse::<u32>().is_ok())
+            })
+            .count()
+    }
+
+    /// A folder whose ACL hands `everyone allow read` to every file created in it.
+    pub(crate) fn inheriting_dir(root: &Path) -> PathBuf {
+        let dir = root.join("shared");
+        std::fs::create_dir(&dir).unwrap();
+        let ok = std::process::Command::new("/bin/chmod")
+            .args(["+a", "everyone allow read,file_inherit"])
+            .arg(&dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "chmod +a");
+        dir
+    }
+
+    /// Findings 40/81: an export into a folder with an inheritable read grant carries no
+    /// ACL entry; a strip that fails writes nothing and says only "Export failed".
+    #[gpui::test]
+    fn export_strips_inherited_acl_entries(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&root.path().join("a.vault"), &["Known Title"], cx);
+        let shared = inheriting_dir(root.path());
+        let probe = shared.join("probe");
+        std::fs::write(&probe, "x").unwrap();
+        assert_eq!(acl_entries(&probe), 1, "the folder really hands one out");
+        std::fs::remove_file(&probe).unwrap();
+
+        let csv = shared.join("out.csv");
+        assert!(export_now(&state, &csv, cx));
+        assert_eq!(acl_entries(&csv), 0);
+        let mode = std::fs::metadata(&csv).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let failed = shared.join("failed.csv");
+        {
+            let _fail = plain_temps::test_hooks::fail_strip();
+            assert!(!export_now(&state, &failed, cx));
+            let message = toast_of(&state, cx);
+            assert!(message.starts_with("Export failed: "), "{message}");
+            assert!(!message.to_lowercase().contains("acl"), "{message}");
+        }
+        assert!(!failed.exists());
+        let names: Vec<_> = std::fs::read_dir(&shared)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["out.csv"], "no temp left");
+    }
+
+    /// Findings 53/63: the folder is bound when the panel answers. Swapped for another
+    /// folder or a symlink before "Export Anyway", or between the write and the rename,
+    /// nothing reaches either folder and no plaintext temp stays behind.
+    #[gpui::test]
+    fn export_refuses_a_swapped_folder(cx: &mut TestAppContext) {
+        let root = tempfile::tempdir().unwrap();
+        let state = unlocked_state(&root.path().join("a.vault"), &["Known Title"], cx);
+        let out = root.path().join("out");
+        let moved = root.path().join("moved");
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&out).unwrap();
+        std::fs::create_dir(&elsewhere).unwrap();
+        let csv = out.join("v.csv");
+        let pick = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+            state.update(cx, |s, cx| {
+                assert!(!s.export_picked(csv.clone(), Some("iCloud Drive".into()), cx))
+            })
+        };
+        let refused = |state: &Entity<AppState>, cx: &mut TestAppContext| {
+            state.update(cx, |s, cx| s.confirm_cloud_export(cx));
+            cx.run_until_parked();
+            assert_eq!(toast_of(state, cx), EXPORT_FOLDER_CHANGED);
+        };
+        let empty = |dir: &Path| std::fs::read_dir(dir).unwrap().count() == 0;
+
+        // Another folder at the path.
+        pick(&state, cx);
+        std::fs::rename(&out, &moved).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        refused(&state, cx);
+        assert!(empty(&out) && empty(&moved));
+
+        // A symlink at the path.
+        std::fs::remove_dir(&out).unwrap();
+        std::fs::rename(&moved, &out).unwrap();
+        pick(&state, cx);
+        std::fs::rename(&out, &moved).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &out).unwrap();
+        refused(&state, cx);
+        assert!(empty(&elsewhere) && empty(&moved));
+        std::fs::remove_file(&out).unwrap();
+        std::fs::rename(&moved, &out).unwrap();
+
+        // Swapped after the write, before the rename: the temp (now in the moved folder)
+        // is emptied through its handle; the path no longer reaches it.
+        plain_temps::test_hooks::before_publish({
+            let (out, moved) = (out.clone(), moved.clone());
+            move || {
+                std::fs::rename(&out, &moved).unwrap();
+                std::fs::create_dir(&out).unwrap();
+            }
+        });
+        state.update(cx, |s, cx| s.export_picked(csv.clone(), None, cx));
+        cx.run_until_parked();
+        assert_eq!(toast_of(&state, cx), EXPORT_FOLDER_CHANGED);
+        assert!(empty(&out));
+        for e in std::fs::read_dir(&moved).unwrap() {
+            let e = e.unwrap();
+            assert!(plain_temps::is_own_temp(&e.file_name()));
+            assert_eq!(e.metadata().unwrap().len(), 0, "no plaintext left");
+        }
+
+        // Control: an unchanged folder still exports, through the second confirm too.
+        let target = out.join("v.csv");
+        state.update(cx, |s, cx| {
+            assert!(!s.export_picked(target.clone(), Some("iCloud Drive".into()), cx));
+            assert!(s.confirm_cloud_export(cx));
+        });
+        cx.run_until_parked();
+        assert!(target.exists());
     }
 
     #[gpui::test]
@@ -947,7 +1419,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = unlocked_state(&dir.path().join("src.vault"), &["One", "Two"], cx);
         let csv = dir.path().join("in.csv");
-        assert!(source.update(cx, |s, cx| s.export_csv_to(&csv, cx)));
+        assert!(export_now(&source, &csv, cx));
         let pux = dir.path().join("in.1pux");
         std::fs::write(
             &pux,
@@ -1158,13 +1630,13 @@ mod tests {
         std::fs::write(&csv, csv_row(over)).unwrap();
         let before = snapshot(&state, cx);
         assert!(before.1, "an edit is pending");
-        let n = at_small_cap(|| state.update(cx, |s, cx| s.import_csv_from(&csv, cx)));
+        let n = at_small_cap(|| import_now(&state, &csv, cx));
         assert_eq!(n, 0);
         assert_refused(&state, &before, cx);
 
         let csv = dir.path().join("under.csv");
         std::fs::write(&csv, csv_row(under)).unwrap();
-        let n = at_small_cap(|| state.update(cx, |s, cx| s.import_csv_from(&csv, cx)));
+        let n = at_small_cap(|| import_now(&state, &csv, cx));
         assert_eq!(n, 1);
         state.update(cx, |s, _| {
             assert_eq!(
