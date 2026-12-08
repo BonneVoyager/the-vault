@@ -18,6 +18,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+use vault_sync::SyncError;
+
 use crate::state::{Settings, write_private};
 
 const WINDOW_FILE: &str = "window.json";
@@ -50,8 +52,17 @@ pub fn support_dir() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join(vault_macos::BUNDLE_ID))
 }
 
+/// Largest `window.json` / `recent.json` read: 64 KiB. The larger, `recent.json`, holds at
+/// most [`RECENT_MAX`] (8) paths of at most 1024 bytes (`PATH_MAX`), each byte at most 6
+/// once JSON-escaped (`\u00XX`): under 49 KiB with the pretty-printing, so a file this app
+/// wrote never reaches it.
+const MAX_SMALL_JSON_SIZE: u64 = 64 * 1024;
+
+/// `path` parsed as `T`, or `None` (defaults) on any failure, silently as before: missing,
+/// a symlink (never followed), a FIFO or other non-regular entry (refused without waiting
+/// for a writer), larger than [`MAX_SMALL_JSON_SIZE`] (not read), or not parsable.
 fn read_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = vault_sync::read_user_file_capped(path, MAX_SMALL_JSON_SIZE).ok()?;
     match serde_json::from_slice(&bytes) {
         Ok(v) => Some(v),
         Err(e) => {
@@ -153,9 +164,17 @@ const CORRUPT_PREFIX: &str = "settings.json.corrupt-";
 /// How many moved-aside files are kept, newest first.
 const CORRUPT_KEEP: usize = 3;
 
+/// Largest settings.json read: 1 MiB. A real one is a few KiB (about 0.5 KiB per vault per
+/// store, the folder list at most 16 paths), so this leaves room for hundreds of vaults
+/// while keeping the launch read and parse small (APP-1, after RUSTSEC-2026-0650).
+pub const MAX_SETTINGS_FILE_SIZE: u64 = 1024 * 1024;
+
 /// [`load_settings_from`], and whether a settings.json that exists could not be read as
-/// settings (scan 2026-12-04 C): not JSON, not an object, a key of the wrong type, or a
-/// read error. The defaults are returned. A regular file is moved aside as
+/// settings (scan 2026-12-04 C): not JSON, not an object, a key of the wrong type, too
+/// deeply nested, larger than [`MAX_SETTINGS_FILE_SIZE`], not a regular file, or a read
+/// error. It is read without following a symlink (`vault_sync::read_user_file_capped`), and
+/// an oversized file is judged by its `fstat`, never read. The defaults are returned. A
+/// regular file is moved aside as
 /// `settings.json.corrupt-<unix secs>`, 0600 (never overwritten by the defaults' next save;
 /// the 3 newest kept). A directory or symlink is left in place: the saves refuse to write
 /// over either (`write_private` refuses a symlink; a rename onto a directory fails), so
@@ -163,13 +182,18 @@ const CORRUPT_KEEP: usize = 3;
 /// A malformed per-vault entry is not this: the lenient maps drop it alone.
 pub fn load_settings_checked(dir: &Path) -> (Settings, bool) {
     let path = dir.join(SETTINGS_FILE);
-    let error = match fs::read(&path) {
+    let error = match vault_sync::read_user_file_capped(&path, MAX_SETTINGS_FILE_SIZE) {
         Ok(bytes) => match parse_settings(&bytes) {
             Ok(settings) => return (settings.sanitized(), false),
             Err(e) => LoadError::Parse(e),
         },
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Settings::default(), false),
-        Err(e) => LoadError::Read(e.kind()),
+        Err(SyncError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+            return (Settings::default(), false);
+        }
+        Err(SyncError::Io { source, .. }) => LoadError::Read(source.kind()),
+        Err(SyncError::FileTooLarge { len, .. }) => LoadError::TooLarge(len),
+        Err(SyncError::NotARegularFile(_)) => LoadError::NotRegular,
+        Err(_) => LoadError::Read(io::ErrorKind::Other),
     };
     eprintln!("{}", reset_log_line(&error));
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
@@ -183,6 +207,10 @@ pub fn load_settings_checked(dir: &Path) -> (Settings, bool) {
 /// Why settings.json was reset.
 enum LoadError {
     Read(io::ErrorKind),
+    /// Over [`MAX_SETTINGS_FILE_SIZE`] by its `fstat`; this many bytes.
+    TooLarge(u64),
+    /// A symlink, folder, FIFO or other non-regular entry.
+    NotRegular,
     Parse(serde_json::Error),
 }
 
@@ -194,6 +222,14 @@ fn reset_log_line(error: &LoadError) -> String {
         LoadError::Read(kind) => {
             format!("vault: settings.json read error ({kind:?}); defaults for this launch")
         }
+        LoadError::TooLarge(len) => format!(
+            "vault: settings.json is {len} bytes, over the {MAX_SETTINGS_FILE_SIZE}-byte \
+             limit; not read, defaults for this launch"
+        ),
+        LoadError::NotRegular => {
+            "vault: settings.json is not a regular file; not read, defaults for this launch"
+                .to_owned()
+        }
         LoadError::Parse(e) => format!(
             "vault: settings.json does not parse ({:?} error at line {}, column {}); \
              defaults for this launch",
@@ -204,13 +240,27 @@ fn reset_log_line(error: &LoadError) -> String {
     }
 }
 
+/// Parses settings.json straight into [`Settings`], with no generic `Value` pass over the
+/// document (APP-1): the top level must be a JSON object (a list, which serde's derive
+/// would also take positionally, is refused); unknown keys are skipped and so dropped by
+/// the next save, as before; the per-key leniency lives in `state.rs`'s `lenient*`
+/// deserializers. serde_json's nesting limit (128) bounds the depth everywhere, so a deeply
+/// nested file is a parse error, not a stack overflow.
 fn parse_settings(bytes: &[u8]) -> serde_json::Result<Settings> {
-    let value: serde_json::Value = serde_json::from_slice(bytes)?;
-    if !value.is_object() {
-        return Err(serde::de::Error::custom("not a JSON object"));
+    struct ObjectOnly;
+    impl<'de> serde::de::Visitor<'de> for ObjectOnly {
+        type Value = Settings;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Settings, A::Error> {
+            Settings::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
     }
-    // From the bytes again, so a type error carries its line and column.
-    serde_json::from_slice(bytes)
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let settings = serde::Deserializer::deserialize_map(&mut de, ObjectOnly)?;
+    de.end()?;
+    Ok(settings)
 }
 
 /// Renames `dir/settings.json` to a free `settings.json.corrupt-<secs>[-n]`, then removes
@@ -623,6 +673,209 @@ mod tests {
             files(dir.path()),
             [(SETTINGS_FILE.to_owned(), json.into_bytes())]
         );
+    }
+
+    /// APP-1 review: `window.json` / `recent.json` are read capped, never through a link and
+    /// never waiting on a FIFO; every such file reads as absent, and nothing is moved.
+    #[test]
+    fn small_json_files_are_read_capped_and_unfollowed() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let window = WindowState {
+            x: 1.,
+            y: 2.,
+            width: 3.,
+            height: 4.,
+            columns: Some([5., 6.]),
+        };
+        let real = dir.path().join("real.json");
+        write_json(&real, &window).unwrap();
+        assert_eq!(
+            read_json::<WindowState>(&real),
+            Some(window),
+            "a normal file loads"
+        );
+
+        let fifo = crate::bounded_read::test_fifo::Fifo::new(
+            dir.path(),
+            WINDOW_FILE,
+            Duration::from_secs(5),
+        );
+        assert_eq!(read_json::<WindowState>(&fifo.path), None);
+        fifo.assert_prompt();
+
+        let link = dir.path().join(RECENT_FILE);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            read_json::<WindowState>(&link).is_none(),
+            "link not followed"
+        );
+
+        let big = dir.path().join("big.json");
+        let mut json = serde_json::to_vec(&window).unwrap();
+        json.resize(MAX_SMALL_JSON_SIZE as usize + 1, b' ');
+        fs::write(&big, &json).unwrap();
+        assert!(
+            read_json::<WindowState>(&big).is_none(),
+            "oversized ignored"
+        );
+        json.truncate(MAX_SMALL_JSON_SIZE as usize);
+        fs::write(&big, &json).unwrap();
+        assert_eq!(read_json::<WindowState>(&big), Some(window), "at the cap");
+
+        // The longest legitimate recent.json stays under the cap.
+        let worst = PathBuf::from(format!("/{}", "\u{1}".repeat(1023)));
+        let recent = RecentFile {
+            vaults: vec![worst; RECENT_MAX],
+        };
+        let longest = dir.path().join("longest.json");
+        write_json(&longest, &recent).unwrap();
+        assert!(fs::metadata(&longest).unwrap().len() < MAX_SMALL_JSON_SIZE);
+        assert!(read_json::<RecentFile>(&longest).is_some());
+
+        assert!(
+            files_named(dir.path())
+                .iter()
+                .all(|n| !n.contains("corrupt"))
+        );
+    }
+
+    /// APP-1: a settings.json over the 1 MiB cap is a reset, moved aside unread (a sparse
+    /// file: nothing is allocated either way); one of exactly the cap still loads.
+    #[test]
+    fn oversized_settings_are_set_aside_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(2 * MAX_SETTINGS_FILE_SIZE)
+            .unwrap();
+        assert_eq!(
+            load_settings_checked(dir.path()),
+            (Settings::default(), true),
+            "defaults, and the reset toast is pending"
+        );
+        let names = files_named(dir.path());
+        assert_eq!(names.len(), 1, "{names:?}");
+        assert!(names[0].starts_with(CORRUPT_PREFIX), "{names:?}");
+        let moved = fs::symlink_metadata(dir.path().join(&names[0])).unwrap();
+        assert_eq!(moved.len(), 2 * MAX_SETTINGS_FILE_SIZE);
+        assert_eq!(mode(&dir.path().join(&names[0])), 0o600);
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut json = br#"{"lock_on_sleep": false}"#.to_vec();
+        json.resize(MAX_SETTINGS_FILE_SIZE as usize, b' ');
+        fs::write(dir.path().join(SETTINGS_FILE), &json).unwrap();
+        let (s, reset) = load_settings_checked(dir.path());
+        assert!(!reset && !s.lock_on_sleep);
+    }
+
+    /// APP-1: a symlinked settings.json is never followed, even to a valid file: defaults
+    /// and the reset toast, the link left in place, its target untouched.
+    #[test]
+    fn symlinked_settings_are_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere.json");
+        fs::write(&target, r#"{"lock_on_sleep": false}"#).unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(
+            load_settings_checked(dir.path()),
+            (Settings::default(), true)
+        );
+        assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(&target).unwrap(),
+            r#"{"lock_on_sleep": false}"#
+        );
+        assert_eq!(files_named(dir.path()), ["elsewhere.json", SETTINGS_FILE]);
+    }
+
+    /// APP-1 (RUSTSEC-2026-0650 made a nested file a stack overflow at every launch): 10 000
+    /// unclosed `[` anywhere in a file under the cap is a parse error, so the file is moved
+    /// aside and defaults apply, on a test thread's smaller stack.
+    #[test]
+    fn deeply_nested_settings_are_set_aside_without_a_crash() {
+        let deep = "[".repeat(10_000);
+        let id = vault_core::Uuid::new_v4();
+        for json in [
+            deep.clone(),
+            format!(r#"{{"future_key": {deep}"#),
+            format!(r#"{{"lock_on_sleep": false, "touch_id": {deep}"#),
+            format!(r#"{{"kdf_seen": {{"{id}": {deep}"#),
+            format!(r#"{{"stale_vaults": {deep}"#),
+            format!(r#"{{"plain_temp_dirs": ["/a", {deep}"#),
+            format!(r#"{{"appearance": {deep}"#),
+            format!(r#"{{"show_in_dock": {{"x": {deep}"#),
+            format!("{deep}{}", "]".repeat(10_000)),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(SETTINGS_FILE), &json).unwrap();
+            let shown = &json[..json.len().min(40)];
+            assert_eq!(
+                load_settings_checked(dir.path()),
+                (Settings::default(), true),
+                "{shown}"
+            );
+            let after = files(dir.path());
+            assert_eq!(after.len(), 1, "{shown}");
+            assert!(after[0].0.starts_with(CORRUPT_PREFIX), "{shown}");
+            assert_eq!(after[0].1, json.as_bytes(), "{shown}");
+        }
+    }
+
+    /// APP-1: load, save, load keeps every known field; unknown top-level keys are read
+    /// past (nested ones included) and, as before, not written back by the save.
+    #[test]
+    fn settings_round_trip_drops_unknown_keys_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SETTINGS_FILE);
+        let (a, b) = (vault_core::Uuid::new_v4(), vault_core::Uuid::new_v4());
+        let slot = vault_core::Uuid::new_v4();
+        let owner = format!(r#""tag": "{}", "epoch": 2"#, "5a".repeat(32));
+        let json = format!(
+            r#"{{"auto_lock_minutes": 15, "lock_on_sleep": false, "clipboard_clear_secs": 90,
+                "backup_enabled": false, "retention_multiplier": 4.0,
+                "touch_id": {{"{a}": {{{owner}, "slot_id": "{slot}", "enrolled_at": 1,
+                    "last_password_unlock_at": 2, "failed_touch_attempts": 1, "stale": true}},
+                    "{b}": "malformed"}},
+                "appearance": "dark", "text_size": "larger", "onboarding_dismissed": true,
+                "sidebar_hidden": true, "show_in_dock": false,
+                "kdf_seen": {{"{a}": {{{owner}, "m_cost_kib": 65536, "t_cost": 3, "p_cost": 4}}}},
+                "freshness_seen": {{"{a}": {{"max_item_modified_at": 5,
+                    "slots_modified_at": 7, "item_count": 2, "future_inner": [1]}}}},
+                "stale_vaults": {{"{a}": {{{owner}}}}},
+                "password_changed": {{"{b}": {{}}}},
+                "plain_temp_dirs": ["/Users/a/Downloads"],
+                "future_key": {{"nested": [[[{{"x": null}}]]], "n": 1.5}},
+                "future_flag": true}}"#
+        );
+        fs::write(&path, &json).unwrap();
+        let (first, reset) = load_settings_checked(dir.path());
+        assert!(!reset);
+        assert_eq!(first.auto_lock_minutes, Some(15));
+        assert_eq!(first.clipboard_clear_secs, 90);
+        assert_eq!(first.retention_multiplier, 4.0);
+        assert_eq!(first.appearance, crate::state::Appearance::Dark);
+        assert_eq!(first.text_size, crate::state::TextSize::Larger);
+        assert!(first.onboarding_dismissed && first.sidebar_hidden && !first.show_in_dock);
+        assert!(!first.lock_on_sleep && !first.backup_enabled);
+        assert_eq!(
+            first.touch_id.keys().collect::<Vec<_>>(),
+            [&a],
+            "malformed b dropped"
+        );
+        assert_eq!(first.touch_id[&a].slot_id, slot);
+        assert_eq!(first.touch_id[&a].epoch, Some(2));
+        assert_eq!(first.kdf_seen[&a].t_cost, 3);
+        assert_eq!(first.freshness_seen[&a].item_count, 2);
+        assert_eq!(first.stale_vaults[&a].tag, Some(tag(0x5a)));
+        assert_eq!(first.password_changed.keys().collect::<Vec<_>>(), [&b]);
+        assert_eq!(first.plain_temp_dirs, [PathBuf::from("/Users/a/Downloads")]);
+        save_settings_to(dir.path(), &first);
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("future"), "{saved}");
+        assert_eq!(load_settings_checked(dir.path()), (first, false));
     }
 
     /// The moved-aside files: a name already taken gets `-n`; only the 3 newest are kept;

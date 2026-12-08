@@ -28,7 +28,7 @@ gpui-kit-assets = "=0.8.1"
 
 # window.json and recent.json in Application Support.
 serde = { version = "^1.0.229", features = ["derive"] }
-serde_json = "^1.0.154"
+serde_json = "1.0.157"
 # Locates ~/Library/Application Support without hardcoding $HOME (same as vault-macos).
 dirs = "^6.0.0"
 # Names the receiver type of `SyncedVault::subscribe`.

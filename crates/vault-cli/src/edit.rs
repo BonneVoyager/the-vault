@@ -211,6 +211,42 @@ fn validate(item: &Item, plan: &EditPlan) -> Result<()> {
     Ok(())
 }
 
+/// One line per field that `--set-env` fills although its kind is not sensitive (an existing
+/// text field, or a same-command `--add` of such a kind): `get` will show the value. Fields
+/// created by `--set-env` are passwords and never warn. Computed before the edit.
+pub fn visible_secret_warnings(item: &Item, plan: &EditPlan) -> Vec<String> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (target, _) in &plan.secret_sets {
+        let (name, kind) = match target {
+            FieldRef::Id(id) => match item.fields.iter().find(|f| f.id == *id) {
+                Some(f) => (f.name.as_str(), f.kind),
+                None => continue,
+            },
+            FieldRef::Name(n) => match name_matches(item, n).next() {
+                Some(f) => (f.name.as_str(), f.kind),
+                None => match added_matches(plan, n).next() {
+                    Some(a) => (a.name.as_str(), a.kind),
+                    None => continue,
+                },
+            },
+        };
+        if kind.is_sensitive() || kind == FieldKind::Section {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(format!(
+            "warning: field \"{}\" is not a password field; its value will be shown",
+            sanitize_line(name)
+        ));
+    }
+    out
+}
+
 /// Apply `plan` to `item` inside one edit: validated first so a failure changes nothing.
 pub fn apply(v: &mut UnlockedVault, item_id: Uuid, plan: &EditPlan, now: u64) -> Result<()> {
     let item = v
@@ -494,6 +530,38 @@ mod tests {
         };
         apply(&mut v, id, &plan, 20).unwrap();
         assert_eq!(named(&v, id, "b")[0].value.expose_secret(), "3");
+    }
+
+    #[test]
+    fn visible_secret_warnings_cover_only_non_sensitive_targets() {
+        let (v, id) = vault_with(&[("plain", FieldKind::Text), ("pw", FieldKind::Password)]);
+        let item = v.get(id).unwrap();
+        let w = |adds: &[&str], sets: &[&str], envs: &[&str]| {
+            let plan = EditPlan {
+                adds: adds.iter().map(|a| parse_add(a).unwrap()).collect(),
+                sets: sets
+                    .iter()
+                    .map(|n| (FieldRef::Name((*n).into()), sv("x")))
+                    .collect(),
+                secret_sets: envs
+                    .iter()
+                    .map(|n| (FieldRef::Name((*n).into()), sv("x")))
+                    .collect(),
+                ..Default::default()
+            };
+            visible_secret_warnings(item, &plan)
+        };
+        let line = |n: &str| {
+            format!("warning: field \"{n}\" is not a password field; its value will be shown")
+        };
+        assert_eq!(w(&["text:u"], &[], &["u", "U"]), [line("u")]);
+        assert_eq!(w(&[], &[], &["PLAIN"]), [line("plain")]);
+        assert!(w(&["password:p"], &[], &["p"]).is_empty());
+        assert!(w(&[], &[], &["pw"]).is_empty());
+        assert!(w(&[], &[], &["brand-new"]).is_empty());
+        assert!(w(&["text:u"], &["u"], &[]).is_empty());
+        assert!(w(&[], &["plain"], &[]).is_empty());
+        assert_eq!(w(&["text:a\nb"], &[], &["a\nb"]), [line("a\\nb")]);
     }
 
     #[test]

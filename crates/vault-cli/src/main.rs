@@ -671,7 +671,10 @@ fn read_secret(prompt: &str) -> Result<SecretString> {
 fn env_secret(var: &str) -> Result<SecretString> {
     match std::env::var(var) {
         Ok(v) => Ok(SecretString::new(v)),
-        Err(_) => bail!("environment variable {var} is not set"),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("environment variable {var} is not valid UTF-8")
+        }
+        Err(std::env::VarError::NotPresent) => bail!("environment variable {var} is not set"),
     }
 }
 
@@ -1290,9 +1293,17 @@ fn run(cli: Cli) -> Result<()> {
             let pw = master_password(&cli, false)?;
             let mut sv = open_synced(&path, &pw)?;
             let item = synced_item(&sv, &a.id_or_title)?;
+            let warnings = sv
+                .vault()
+                .and_then(|v| v.get(item))
+                .map(|it| edit::visible_secret_warnings(it, &plan))
+                .unwrap_or_default();
             sv.edit(|v| edit::apply(v, item, &plan, now_millis()))
                 .map_err(sync_err)??;
             save_and_warn(&mut sv)?;
+            for w in warnings {
+                eprintln!("{w}");
+            }
             println!("updated {item}");
         }
         Cmd::Sync => {

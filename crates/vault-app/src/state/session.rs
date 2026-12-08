@@ -631,6 +631,10 @@ impl AppState {
         (self.history_gen, self.frozen.is_some())
     }
 
+    /// Invariant: any in-memory merge or save that can change an item's history (autosave
+    /// completion, `backup_now`, a draining `poll`, `take_vault`, `vault_changed`,
+    /// `clear_session`) must bump this before the next render, or a revealed history entry
+    /// can show another entry's value (security scan 2026-12-05 finding 43).
     pub(super) fn bump_history_gen(&mut self) {
         self.history_gen = self.history_gen.wrapping_add(1);
     }

@@ -1905,3 +1905,121 @@ fn edit_set_env_creates_password_fields_and_fills_adds() {
         assert!(fields("dupe").is_empty());
     }
 }
+
+#[test]
+fn env_var_errors_tell_unset_from_invalid_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("env.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(&f, PW, &["add", "--title", "It"]));
+    let run = |pw_var: &str, extra: Option<(&str, &[u8])>| {
+        let mut c = bin();
+        c.env("VAULT_BACKUPS_DIR", backups_root(&f))
+            .args(["--vault", f.to_str().unwrap(), "--password-env", pw_var])
+            .args(["list"])
+            .env("VAULT_DEV_KDF", "1")
+            .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111");
+        if let Some((k, v)) = extra {
+            c.env(k, std::ffi::OsStr::from_bytes(v));
+        }
+        c.output().unwrap()
+    };
+    let o = run("BAD_PW_VAR", Some(("BAD_PW_VAR", b"pw\xff\xfesecretbytes")));
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("environment variable BAD_PW_VAR is not valid UTF-8"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("secretbytes") && !err.contains("is not set"),
+        "{err}"
+    );
+    let o = run("UNSET_PW_VAR_X", None);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("environment variable UNSET_PW_VAR_X is not set"),
+        "{err}"
+    );
+    // --set-env: same split.
+    let edit = |var: Option<&[u8]>| {
+        let mut c = bin();
+        c.env("VAULT_BACKUPS_DIR", backups_root(&f))
+            .args([
+                "--vault",
+                f.to_str().unwrap(),
+                "--password-env",
+                "VAULT_TEST_PW",
+            ])
+            .args(["edit", "It", "--set-env", "tok=SE_VAR"])
+            .env("VAULT_TEST_PW", PW)
+            .env("VAULT_DEV_KDF", "1")
+            .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111");
+        if let Some(b) = var {
+            c.env("SE_VAR", std::ffi::OsStr::from_bytes(b));
+        }
+        c.output().unwrap()
+    };
+    let err = String::from_utf8_lossy(&edit(Some(b"v\xffsecretbytes")).stderr).into_owned();
+    assert!(
+        err.contains("environment variable SE_VAR is not valid UTF-8"),
+        "{err}"
+    );
+    assert!(!err.contains("secretbytes"), "{err}");
+    let err = String::from_utf8_lossy(&edit(None).stderr).into_owned();
+    assert!(
+        err.contains("environment variable SE_VAR is not set"),
+        "{err}"
+    );
+}
+
+#[test]
+fn edit_set_env_warns_when_the_field_will_be_visible() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("warn.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--title", "It", "--username", "u0"],
+    ));
+    let edit = |args: &[&str]| {
+        let o = bin()
+            .env("VAULT_BACKUPS_DIR", backups_root(&f))
+            .args([
+                "--vault",
+                f.to_str().unwrap(),
+                "--password-env",
+                "VAULT_TEST_PW",
+            ])
+            .args(["edit", "It"])
+            .args(args)
+            .env("VAULT_TEST_PW", PW)
+            .env("SE_SECRET", "env-value")
+            .env("VAULT_DEV_KDF", "1")
+            .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111")
+            .output()
+            .unwrap();
+        ok(&o);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(!err.contains("env-value"), "{err}");
+        err.matches("warning: field \"vis\" is not a password field; its value will be shown")
+            .count()
+            + err.matches("is not a password field").count() * 10
+    };
+    // Same-command text add filled by --set-env, and an existing text field: one line each.
+    assert_eq!(
+        edit(&["--add", "text:vis", "--set-env", "vis=SE_SECRET"]),
+        11
+    );
+    assert_eq!(edit(&["--set-env", "vis=SE_SECRET"]), 11);
+    // Not warned: password add, new field, plain --set.
+    assert_eq!(
+        edit(&["--add", "password:p2", "--set-env", "p2=SE_SECRET"]),
+        0
+    );
+    assert_eq!(edit(&["--set-env", "brandnew=SE_SECRET"]), 0);
+    assert_eq!(edit(&["--add", "text:t2", "--set", "t2=x"]), 0);
+    assert_eq!(edit(&["--set", "vis=y"]), 0);
+}

@@ -13,7 +13,9 @@
 //! folder it deletes regular files of the current user whose name matches exactly the
 //! pattern above and that are at least [`STALE_AFTER`] old. It never follows a link,
 //! never recurses and never touches any other name. (`settings.json` itself is written
-//! through `write_private` too, so its own temps carry the export prefix.)
+//! through `write_private` too, so its own temps carry the export prefix.) The same sweep
+//! also removes the CLI's `attach get` leftovers, `.vault-attach-<16 lowercase hex>.tmp`
+//! (05 §2.5), in the same folders under the same conditions.
 
 use std::ffi::OsStr;
 use std::fs;
@@ -43,16 +45,28 @@ pub fn temp_path(dir: &Path, prefix: &str) -> PathBuf {
     ))
 }
 
-/// True only for a name [`temp_path`] makes: a prefix, eight lowercase hex digits, `.tmp`.
+/// The CLI's `attach get` temp prefix (vault-cli writes the attachment beside its target;
+/// 05 §2.5): swept here too, in the same folders and under the same conditions.
+pub const CLI_ATTACH_PREFIX: &str = ".vault-attach-";
+
+/// True only for a name [`temp_path`] makes (a prefix, eight lowercase hex digits, `.tmp`)
+/// or a CLI `attach get` leftover ([`CLI_ATTACH_PREFIX`], sixteen lowercase hex digits,
+/// `.tmp`).
 pub fn is_own_temp(name: &OsStr) -> bool {
     let Some(name) = name.to_str() else {
         return false;
     };
-    [EXPORT_PREFIX, SAVE_PREFIX].iter().any(|prefix| {
+    [
+        (EXPORT_PREFIX, 8),
+        (SAVE_PREFIX, 8),
+        (CLI_ATTACH_PREFIX, 16),
+    ]
+    .iter()
+    .any(|&(prefix, digits)| {
         name.strip_prefix(prefix)
             .and_then(|rest| rest.strip_suffix(SUFFIX))
             .is_some_and(|hex| {
-                hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                hex.len() == digits && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
             })
     })
 }
@@ -373,6 +387,7 @@ mod tests {
             ".vault-export-0123abcd.tmp",
             ".vault-save-ffffffff.tmp",
             ".vault-save-00000000.tmp",
+            ".vault-attach-0123456789abcdef.tmp",
         ] {
             assert!(is_own_temp(OsStr::new(ok)), "{ok}");
         }
@@ -387,6 +402,13 @@ mod tests {
             ".vault-other-0123abcd.tmp",
             "Vault.csv",
             ".vault-save-.tmp",
+            ".vault-attach-0123abcd.tmp",
+            ".vault-attach-0123456789ABCDEF.tmp",
+            ".vault-attach-0123456789abcde.tmp",
+            ".vault-attach-0123456789abcdef0.tmp",
+            ".vault-attach-0123456789abcdeg.tmp",
+            ".vault-attach-0123456789abcdef.TMP",
+            ".vault-save-0123456789abcdef.tmp",
         ] {
             assert!(!is_own_temp(OsStr::new(no)), "{no}");
         }
@@ -429,7 +451,17 @@ mod tests {
         let fresh = dir.join(".vault-save-99999999.tmp");
         let other = dir.join(".vault-other-0000abcd.tmp");
         let user = dir.join("Vault.csv");
-        for p in [&old_export, &old_save, &fresh, &other, &user] {
+        let old_attach = dir.join(".vault-attach-0123456789abcdef.tmp");
+        let fresh_attach = dir.join(".vault-attach-fedcba9876543210.tmp");
+        for p in [
+            &old_export,
+            &old_save,
+            &fresh,
+            &other,
+            &user,
+            &old_attach,
+            &fresh_attach,
+        ] {
             fs::write(p, "plain").unwrap();
         }
         // A link with our name, pointing at an old file outside the folder.
@@ -443,10 +475,19 @@ mod tests {
         let inner = sub.join(".vault-save-33333333.tmp");
         fs::write(&inner, "plain").unwrap();
         let old = STALE_AFTER + Duration::from_secs(5);
-        for p in [&old_export, &old_save, &other, &user, &target, &inner] {
+        for p in [
+            &old_export,
+            &old_save,
+            &other,
+            &user,
+            &target,
+            &inner,
+            &old_attach,
+        ] {
             age(p, old);
         }
         age(&fresh, STALE_AFTER - Duration::from_secs(60));
+        age(&fresh_attach, STALE_AFTER - Duration::from_secs(60));
 
         let uid = current_uid().unwrap();
         // Another owner: nothing goes.
@@ -458,9 +499,9 @@ mod tests {
         assert_eq!(sweep_dir(&dir_link, SystemTime::now(), uid), 0);
         assert!(old_export.exists());
 
-        assert_eq!(sweep(std::slice::from_ref(&dir), SystemTime::now()), 2);
-        assert!(!old_export.exists() && !old_save.exists());
-        for p in [&fresh, &other, &user, &target, &inner] {
+        assert_eq!(sweep(std::slice::from_ref(&dir), SystemTime::now()), 3);
+        assert!(!old_export.exists() && !old_save.exists() && !old_attach.exists());
+        for p in [&fresh, &other, &user, &target, &inner, &fresh_attach] {
             assert!(p.exists(), "{p:?}");
         }
         assert!(

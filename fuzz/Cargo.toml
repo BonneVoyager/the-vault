@@ -97,4 +97,4 @@ default-features = false
 features = ["deflate"]
 
 [dependencies.serde_json]
-version = "^1.0.128"
+version = "1.0.157"

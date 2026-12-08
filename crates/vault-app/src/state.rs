@@ -359,16 +359,16 @@ pub struct Settings {
     #[serde(deserialize_with = "lenient_map")]
     pub touch_id: BTreeMap<Uuid, Tagged<TouchIdPolicy>>,
     /// Light / dark override (05 §5). An unknown value falls back to the default alone.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient_scalar")]
     pub appearance: Appearance,
     /// Text size step (05 §6). An unknown value falls back to the default alone.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient_scalar")]
     pub text_size: TextSize,
     /// The first-run tips card was dismissed.
     pub onboarding_dismissed: bool,
     /// The main window's sidebar is collapsed (⌃⌘S). Per app, not per vault; the
     /// default (missing key) is expanded. An unknown value falls back to the default alone.
-    #[serde(deserialize_with = "lenient")]
+    #[serde(deserialize_with = "lenient_scalar")]
     pub sidebar_hidden: bool,
     /// Settings ▸ General ▸ "Show Vault in Dock" (05 §2.5, 04 §5b). Missing or
     /// unparsable = shown.
@@ -495,23 +495,33 @@ where
     D: serde::Deserializer<'de>,
     T: serde::de::DeserializeOwned,
 {
-    let serde_json::Value::Object(map) = serde_json::Value::deserialize(d)? else {
-        return Ok(BTreeMap::new());
-    };
-    Ok(map
-        .into_iter()
+    Ok(match Loose::deserialize(d)? {
+        Loose::Map(map) => entries_of(map),
+        _ => BTreeMap::new(),
+    })
+}
+
+/// The entries of a per-vault map whose key is a UUID and whose value parses as `T`.
+fn entries_of<T: serde::de::DeserializeOwned>(
+    map: serde_json::Map<String, serde_json::Value>,
+) -> BTreeMap<Uuid, T> {
+    map.into_iter()
         .filter_map(|(k, v)| Some((k.parse().ok()?, serde_json::from_value(v).ok()?)))
-        .collect())
+        .collect()
 }
 
 /// [`lenient_map`] for the list of folders to sweep: absolute paths only, de-duplicated,
 /// at most `plain_temps::MAX_DIRS`.
 fn lenient_dirs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PathBuf>, D::Error> {
-    let serde_json::Value::Array(dirs) = serde_json::Value::deserialize(d)? else {
+    let Loose::List(dirs) = Loose::deserialize(d)? else {
         return Ok(Vec::new());
     };
     let mut out: Vec<PathBuf> = Vec::new();
-    for dir in dirs.iter().filter_map(|v| v.as_str()).map(PathBuf::from) {
+    for dir in dirs
+        .into_iter()
+        .filter_map(Loose::into_str)
+        .map(PathBuf::from)
+    {
         if dir.is_absolute() && !out.contains(&dir) && out.len() < crate::plain_temps::MAX_DIRS {
             out.push(dir);
         }
@@ -523,13 +533,18 @@ fn shown() -> bool {
     true
 }
 
-/// [`lenient`] for a bool whose default is `true`.
+/// [`lenient_scalar`] for a bool whose default is `true`.
 fn lenient_shown<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
-    Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(true))
+    Ok(match Loose::deserialize(d)? {
+        Loose::Bool(b) => b,
+        _ => true,
+    })
 }
 
 /// Deserializes `T`, or its default if the value does not parse: one bad key in a
-/// hand-edited settings.json must not reset every other setting.
+/// hand-edited settings.json must not reset every other setting. For fields inside a
+/// per-vault entry, which is already a `serde_json::Value` ([`Loose::Map`]); top-level
+/// settings use [`lenient_scalar`].
 fn lenient<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -537,6 +552,129 @@ where
 {
     let value = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// [`lenient`] for a top-level setting that is a bool or a unit enum spelled as a string,
+/// without buffering the value: anything else is skipped and reads as the default.
+fn lenient_scalar<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned + Default,
+{
+    use serde::de::IntoDeserializer;
+    type E = serde::de::value::Error;
+    let parsed = match Loose::deserialize(d)? {
+        Loose::Bool(b) => T::deserialize(IntoDeserializer::<'_, E>::into_deserializer(b)),
+        Loose::Str(s) => T::deserialize(IntoDeserializer::<'_, E>::into_deserializer(s.as_str())),
+        _ => return Ok(T::default()),
+    };
+    Ok(parsed.unwrap_or_default())
+}
+
+/// One settings value read without buffering anything it does not need (APP-1, after
+/// RUSTSEC-2026-0650): a bool or a string as such; a map of per-vault entries with each
+/// entry's value kept alone as a `serde_json::Value`, so that one malformed entry drops
+/// alone (the only `Value`s built from settings.json, each bounded by the file cap and
+/// serde_json's nesting limit); a list one element at a time, each read like this but
+/// never as a map (the lists hold strings); anything else skipped through `IgnoredAny`.
+enum Loose {
+    Bool(bool),
+    Str(String),
+    Map(serde_json::Map<String, serde_json::Value>),
+    List(Vec<Loose>),
+    Other,
+}
+
+impl Loose {
+    fn into_str(self) -> Option<String> {
+        match self {
+            Self::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Loose {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(LooseVisitor {
+            list_element: false,
+        })
+    }
+}
+
+/// [`Loose`]'s visitor; `list_element` skips a map (nothing stored in a list is one).
+struct LooseVisitor {
+    list_element: bool,
+}
+
+/// A list element: [`Loose`] with any map or nested list skipped.
+struct LooseElement(Loose);
+
+impl<'de> Deserialize<'de> for LooseElement {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(LooseVisitor { list_element: true })
+            .map(LooseElement)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for LooseVisitor {
+    type Value = Loose;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Loose, E> {
+        Ok(Loose::Bool(b))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Loose, E> {
+        Ok(Loose::Str(s.to_owned()))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<Loose, E> {
+        Ok(Loose::Other)
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<Loose, E> {
+        Ok(Loose::Other)
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<Loose, E> {
+        Ok(Loose::Other)
+    }
+
+    fn visit_unit<E>(self) -> Result<Loose, E> {
+        Ok(Loose::Other)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Loose, A::Error> {
+        use serde::de::IgnoredAny;
+        if self.list_element {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            return Ok(Loose::Other);
+        }
+        let mut out = Vec::new();
+        while let Some(LooseElement(v)) = seq.next_element()? {
+            out.push(v);
+        }
+        Ok(Loose::List(out))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Loose, A::Error> {
+        use serde::de::IgnoredAny;
+        if self.list_element {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            return Ok(Loose::Other);
+        }
+        // Inserted in order, a repeated key replacing the earlier value in place: the same
+        // map a `serde_json::Value::Object` holds.
+        let mut out = serde_json::Map::new();
+        while let Some((k, v)) = map.next_entry::<String, serde_json::Value>()? {
+            out.insert(k, v);
+        }
+        Ok(Loose::Map(out))
+    }
 }
 
 /// Settings ▸ General ▸ Appearance.
