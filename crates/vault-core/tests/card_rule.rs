@@ -109,3 +109,21 @@ fn tag_matching_agrees_with_the_whole_string_rule() {
         );
     }
 }
+
+/// A multi-MiB tag against a short one is refused by the length gate, whatever it holds.
+#[test]
+fn a_huge_sigma_tag_does_not_match_card_and_costs_nothing() {
+    let huge = "Σ".repeat(4 * 1024 * 1024); // 8 MiB
+    assert!(!tag_matches(&huge, "card") && !tag_matches("card", &huge));
+    assert!(!tag_matches(&huge, "οδος") && !tag_matches("ΟΔΟΣ", &huge));
+    // Equal long sigma tags still match, in either case.
+    let n = 64 * 1024;
+    // The last capital sigma is word-final: "ΣΣΣ" lowercases to "σσς".
+    assert!(tag_matches(
+        &"Σ".repeat(n),
+        &format!("{}ς", "σ".repeat(n - 1))
+    ));
+    assert!(!tag_matches(&"Σ".repeat(n), &"σ".repeat(n)));
+    assert!(tag_matches(&"Σ".repeat(n), &"Σ".repeat(n)));
+    assert!(!tag_matches(&"Σ".repeat(n), &"Σ".repeat(n + 1)));
+}

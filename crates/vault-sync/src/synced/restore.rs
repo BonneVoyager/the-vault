@@ -82,6 +82,12 @@ enum RestorePath {
     Verbatim,
 }
 
+/// What a restamping restore has kept of the primary so far (review 2026-12-11 L-60).
+pub(super) struct PreRestore {
+    /// The blake3 of the bytes last kept as a pre-restore copy (`None`: none was kept).
+    kept: Option<[u8; 32]>,
+}
+
 /// The backup as read and unlocked by `restore_from`.
 pub(super) struct Backup {
     pub(super) bytes: Vec<u8>,
@@ -101,6 +107,7 @@ impl SyncedVault {
         let was_locked = self.unlocked.is_none();
         let replace = mode == RestoreMode::ReplaceUnopenable;
         let result = self.restore_attempts(backup, password, replace);
+        self.pre_restore = None;
         if result.is_err() && was_locked && self.unlocked.is_some() {
             self.relock_after_refusal();
         }
@@ -114,6 +121,7 @@ impl SyncedVault {
         replace: bool,
     ) -> Result<RestoreOutcome, SyncError> {
         for _ in 0..RESTORE_ATTEMPTS {
+            self.pre_restore = None;
             let path = self.restore_path(password, replace)?;
             if path == RestorePath::Restamp
                 && let Some(current) = &self.unlocked
@@ -256,7 +264,17 @@ impl SyncedVault {
                 }
             }
             // Merge the file on disk first (so the restore stamp is past it too, whatever the
-            // clocks say).
+            // clocks say). L-60: the file may have changed since the pre-restore copy (a
+            // provider ignores the lock, and the copy's retention pass can take seconds); from
+            // here to the end of the restore's save, every read of a different version that
+            // opens with our key is kept as another pre-restore snapshot before it is merged
+            // (a failure refuses the restore here, or fails its save, with that file unmerged).
+            self.pre_restore = Some(PreRestore {
+                kept: current
+                    .as_ref()
+                    .map(|read| *blake3::hash(&read.bytes).as_bytes()),
+            });
+            run_before_restore_merge();
             if self.reconcile_primary()? {
                 self.dirty = true;
             }
@@ -336,6 +354,32 @@ impl SyncedVault {
         }
         // Key mismatch and save blocks are judged from the file read under the lock.
         Ok(RestorePath::Restamp)
+    }
+
+    /// L-60, from `reconcile_primary` while a restamping restore runs: keep `bytes` (the
+    /// primary just read) as another pre-restore Snapshot when they differ from the copy kept
+    /// last and open with our key, exactly as the first copy was judged. Anything else is left
+    /// to the reconcile (a key mismatch refuses the restore; damage is kept by the save as a
+    /// damaged copy; another vault's file blocks the save). Outside a restore: nothing.
+    pub(super) fn keep_landed_primary(&mut self, bytes: &[u8]) -> Result<(), SyncError> {
+        let Some(pre) = &self.pre_restore else {
+            return Ok(());
+        };
+        let hash = *blake3::hash(bytes).as_bytes();
+        if pre.kept == Some(hash) {
+            return Ok(());
+        }
+        let opens = LockedVault::parse(bytes)
+            .ok()
+            .filter(|v| v.vault_id() == self.locked.vault_id())
+            .is_some_and(|v| self.open_with_current_key(&v).is_ok());
+        if !opens {
+            return Ok(());
+        }
+        tracing::warn!(path = %self.file.display(), "vault file changed during the restore; keeping that version too");
+        self.snapshot(bytes, SystemTime::now(), BackupKind::Snapshot, true)?;
+        self.pre_restore = Some(PreRestore { kept: Some(hash) });
+        Ok(())
     }
 
     /// The restamp path after the pre-restore copy and the merge of the file on disk (no key
@@ -542,6 +586,31 @@ thread_local! {
 pub fn before_next_restore_lock_for_tests(f: impl FnOnce() + 'static) {
     BEFORE_RESTORE_LOCK.with(|h| *h.borrow_mut() = Some(Box::new(f)));
 }
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static BEFORE_RESTORE_MERGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Tests only: run `f` once on this thread inside the next restamping `restore_from`, after
+/// the pre-restore copy was taken under the package lock and right before the primary is read
+/// again and merged (a file a provider delivers in that window, review 2026-12-11 L-60).
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn before_next_restore_merge_for_tests(f: impl FnOnce() + 'static) {
+    BEFORE_RESTORE_MERGE.with(|h| *h.borrow_mut() = Some(Box::new(f)));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn run_before_restore_merge() {
+    if let Some(f) = BEFORE_RESTORE_MERGE.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn run_before_restore_merge() {}
 
 #[cfg(any(test, feature = "test-support"))]
 fn run_before_restore_lock() {

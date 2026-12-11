@@ -204,6 +204,8 @@ pub struct TouchUi {
     /// A password change on this Mac whose save was deferred (Unix seconds of the proof):
     /// the entry is sealed for the new header once a save has written it (04 §2).
     pub seal_pending: Option<u64>,
+    /// The header that deferred change made (L-57): the pending seal is written only for it.
+    pub(super) pending_header: Option<super::touch_seal::HeaderPrint>,
     /// An automatic prompt came due while the lock's save ran (L-55): it runs when the
     /// save is done, if the policy allows then.
     pub auto_after_lock: bool,
@@ -531,7 +533,7 @@ impl AppState {
 
     /// A master-password unlock (or create) succeeded. `session`: this session is now
     /// password-unlocked (false when a lock won the race).
-    pub(super) fn password_unlocked(&mut self, session: bool) {
+    pub(super) fn password_unlocked(&mut self, session: bool, proven: bool) {
         if session {
             self.unlocked_with_password_at = Some(Instant::now());
         }
@@ -544,7 +546,11 @@ impl AppState {
         self.touch.suspect = false;
         self.touch.biometry_changed = false;
         // Sealed under the key still in memory (04 §2): callers run this before any lock.
-        self.password_proven();
+        // Not when the unlock adopted another Mac's header (L-57): the entry keeps the seal
+        // it had, which that header fails.
+        if proven {
+            self.password_proven();
+        }
     }
 
     /// The stale enrollment was removed on the unlock thread.
@@ -841,10 +847,15 @@ impl AppState {
             Busy::EnablingTouchId,
             cx,
             move || {
+                // L-57: enroll's save may merge another Mac's password change.
+                let watch = touch_seal::ProofWatch::before_unchanged(&vault);
                 let result = enroll(&mut vault, &*bio, vault_id);
-                (vault, result)
+                // The header this session's password proved, kept when the save adopted
+                // another Mac's: the seal is made for it, so it fails the adopted one.
+                let adopted = (!watch.holds(&vault)).then(|| watch.print().cloned());
+                (vault, result, adopted)
             },
-            move |this, (mut vault, result), outcome| {
+            move |this, (mut vault, result, adopted), outcome| {
                 // The slot is on disk and the Keychain item exists whatever happened
                 // meanwhile, so the policy entry is written even if the vault was closed:
                 // keyed by the captured id and tagged with the captured tag, it is found
@@ -858,11 +869,21 @@ impl AppState {
                         ..TouchIdPolicy::default()
                     };
                     // Sealed as of this session's password unlock (04 §2), with the slot
-                    // just enrolled: proven by this step (finding 78).
+                    // just enrolled: proven by this step (finding 78). When the save adopted
+                    // another Mac's header (L-57), for the header proven before it (none
+                    // known: unsealed), so the next Touch ID unlock asks for the password.
                     let boot = this.boot_secs();
                     if let Some(v) = vault.vault() {
                         let at = unix(password_at);
-                        touch_seal::Seal::of(v, at, boot, Some(*slot_id)).apply(&mut policy);
+                        let seal = match adopted {
+                            None => Some(touch_seal::Seal::of(v, at, boot, Some(*slot_id))),
+                            Some(print) => print.map(|print| {
+                                touch_seal::Seal::of_header(v, print, at, boot, Some(*slot_id))
+                            }),
+                        };
+                        if let Some(seal) = seal {
+                            seal.apply(&mut policy);
+                        }
                     }
                     if local::put(&mut this.settings.touch_id, vault_id, owner, policy) {
                         this.save_policy();

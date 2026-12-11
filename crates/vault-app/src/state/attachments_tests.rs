@@ -1110,3 +1110,59 @@ fn a_foreign_task_save_records_no_password_change(cx: &mut TestAppContext) {
         assert!(!s.settings.password_changed.contains_key(&id));
     });
 }
+
+/// L-61 (security review 2026-12-11, owner decision): a saved decrypted copy is marked
+/// quarantined once, on its temp file before the rename (the mark then travels with the
+/// inode; the real call is vault-macos's, never made by tests). A failing mark, unsupported or not, still saves.
+#[gpui::test]
+fn saved_copy_is_quarantined_before_the_rename(cx: &mut TestAppContext) {
+    use crate::plain_temps::test_hooks::{fail_mark, take_marked};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids) = setup(dir.path(), FakeStore::new(), cx);
+    add(&state, vec![file(dir.path(), "a.txt", b"secret notes")], cx);
+    let id = refs(&state, ids[0], cx)[0].0;
+    let save = |state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext| {
+        state.update(cx, |s, cx| {
+            s.save_attachment_to(id, path.to_owned(), cx);
+            s.confirm_save_copy(cx);
+        });
+        cx.run_until_parked();
+    };
+    let out = dir.path().join("copy.txt");
+    take_marked();
+    // At the mark: the temp is there and the final name is not yet (before the rename).
+    let checked = std::rc::Rc::new(std::cell::Cell::new(0));
+    crate::plain_temps::test_hooks::ON_MARK.with({
+        let (out, checked) = (out.clone(), checked.clone());
+        move |h| {
+            *h.borrow_mut() = Some(Box::new(move |temp: &Path| {
+                assert!(temp.exists(), "the temp exists at the mark");
+                assert!(!out.exists(), "not yet renamed into place");
+                checked.set(checked.get() + 1);
+            }))
+        }
+    });
+    save(&state, &out, cx);
+    crate::plain_temps::test_hooks::ON_MARK.with(|h| h.borrow_mut().take());
+    assert_eq!(checked.get(), 1);
+    assert_eq!(std::fs::read(&out).unwrap(), b"secret notes");
+    let marked = take_marked();
+    assert_eq!(marked.len(), 1, "once per saved copy");
+    assert_ne!(marked[0], out, "the temp, not the published name");
+    assert_eq!(marked[0].parent(), out.parent());
+    // Recorded on the temp while it existed, before the rename took it away.
+    assert!(!marked[0].exists(), "renamed away");
+
+    for kind in [
+        std::io::ErrorKind::Unsupported,
+        std::io::ErrorKind::PermissionDenied,
+    ] {
+        let _fail = fail_mark(kind);
+        let out = dir.path().join(format!("{kind:?}.txt"));
+        save(&state, &out, cx);
+        assert_eq!(std::fs::read(&out).unwrap(), b"secret notes", "{kind:?}");
+        assert_eq!(take_marked().len(), 1);
+        let toast = state.read_with(cx, |s, _| s.toast.as_ref().unwrap().message.to_string());
+        assert!(!toast.to_lowercase().contains("fail"), "{toast}");
+    }
+}

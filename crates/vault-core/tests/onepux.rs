@@ -1572,3 +1572,64 @@ fn an_ordinary_single_number_card_is_unchanged() {
     assert_eq!(f.kind, FieldKind::Text);
     assert!(it.is_card_number(f));
 }
+
+/// A tag over `MAX_IMPORTED_TAG_LEN` raw bytes (padding included) is dropped, whatever its
+/// trimmed length; the item keeps its other tags and its template tag.
+#[test]
+fn over_long_tags_are_dropped() {
+    use vault_core::import::MAX_IMPORTED_TAG_LEN as MAX;
+    assert_eq!(MAX, 256);
+    let ok = "a".repeat(MAX);
+    let long = "b".repeat(MAX + 1);
+    // 128 two-byte characters fit exactly, 129 do not.
+    let two_ok = "é".repeat(128);
+    let two_long = "é".repeat(129);
+    // Padding counts: 256 raw bytes kept as given, 257 dropped though they trim to "x".
+    let padded_ok = format!("{}x{}", " ".repeat(100), " ".repeat(MAX - 101));
+    let padded_long = format!("{}x{}", " ".repeat(100), " ".repeat(MAX - 100));
+    assert_eq!((padded_ok.len(), padded_long.len()), (MAX, MAX + 1));
+    let blank_ok = " ".repeat(MAX);
+    let blank_long = " ".repeat(MAX + 1);
+    let huge = "Σ".repeat(4 * 1024 * 1024); // 8 MiB
+    let huge_blank = " ".repeat(4 * 1024 * 1024);
+    let item = json!({"state": "active", "categoryUuid": "001", "details": {},
+        "overview": {"title": "T", "tags": ["first", long, ok, two_long, two_ok, padded_ok,
+            padded_long, blank_ok, blank_long, huge, huge_blank, "last"]}});
+    let items = import_1pux(&archive(&export(vec![item])), Uuid::nil(), NOW).unwrap();
+    assert_eq!(
+        items[0].tags,
+        [
+            "login",
+            "first",
+            ok.as_str(),
+            two_ok.as_str(),
+            padded_ok.as_str(),
+            blank_ok.as_str(),
+            "last"
+        ]
+    );
+    assert!(items[0].tags.iter().all(|t| t.len() <= MAX));
+}
+
+/// A dropped tag is not charged to the budget: after an item that leaves about 6 MiB of room,
+/// an item with an 8 MiB over-long tag still imports (charged, it would pass the 64 MiB budget).
+#[test]
+fn a_dropped_tag_is_not_charged_to_the_budget() {
+    let big = section_item(&"S".repeat(30_000), 2_000);
+    let tagged = json!({"state": "active", "categoryUuid": "001", "details": {},
+        "overview": {"title": "T", "tags": ["z".repeat(8 << 20)]}});
+    let items = import_1pux(&archive(&export(vec![big, tagged])), Uuid::nil(), NOW).unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[1].tags, ["login"]);
+}
+
+/// A dropped tag still counts as an element toward the per-item tag cap.
+#[test]
+fn dropped_tags_count_toward_the_tag_cap() {
+    let long = "x".repeat(257);
+    let tags: Vec<&str> = (0..1_000).map(|_| long.as_str()).collect();
+    let item = json!({"state": "active", "categoryUuid": "001", "details": {},
+        "overview": {"title": "T", "tags": tags}});
+    let err = import_1pux(&archive(&export(vec![item])), Uuid::nil(), NOW).unwrap_err();
+    assert!(matches!(&err, ImportError::TooLarge(m) if m == "an item holds more than 1000 tags"));
+}

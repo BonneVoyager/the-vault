@@ -285,6 +285,16 @@ fn older_than(path: &Path, grace: Duration, now: SystemTime) -> bool {
     }
 }
 
+/// Like [`older_than`] for any entry but a directory (lstat: a symlink is aged as the link).
+fn entry_older_than(path: &Path, grace: Duration, now: SystemTime) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.is_dir() => newest_stamp(&m)
+            .and_then(|t| now.duration_since(t).ok())
+            .is_some_and(|age| age > grace),
+        _ => false,
+    }
+}
+
 /// `.vault.bin.tmp-<8 hex>`, the tmp name `write_atomic` uses for the primary.
 pub(crate) fn is_vault_tmp(name: &str) -> bool {
     name.strip_prefix(&format!(".{}.tmp-", package::VAULT_FILE_NAME))
@@ -451,7 +461,10 @@ fn expire_quarantine(
             continue;
         };
         let path = entry.path();
-        if !older_than(&path, QUARANTINE_GRACE, now) {
+        // Any entry but a directory: a symlink, FIFO or socket moved aside from a blob path
+        // (review 2026-12-11 L-59) expires too; `remove_file` unlinks the entry itself, never
+        // a link's target, and a directory is never removed or recursed into.
+        if !entry_older_than(&path, QUARANTINE_GRACE, now) {
             continue;
         }
         let right_sized = wanted
@@ -1001,6 +1014,80 @@ mod tests {
     /// Collisions take the lowest free suffix; restore takes the lowest copy number of the
     /// right size that authenticates (L-31); expiry deletes only after the second grace period
     /// and never while the referenced blob in place is missing or does not authenticate.
+    /// Counts `verifies` calls; nothing verifies.
+    struct Counting(HashMap<Uuid, u64>, std::cell::Cell<usize>);
+
+    impl Wanted for Counting {
+        fn sealed_len(&self, id: Uuid) -> Option<u64> {
+            self.0.get(&id).copied()
+        }
+        fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        fn verifies(&self, _id: Uuid, _path: &Path) -> bool {
+            self.1.set(self.1.get() + 1);
+            false
+        }
+    }
+
+    /// Review 2026-12-11 L-59: a symlink, FIFO or socket moved aside from a blob path is safe
+    /// end to end. The no-replace move takes the entry itself (a link's target untouched,
+    /// nothing opened), the restore step never considers it (not even checked), and expiry
+    /// unlinks the entry itself; a directory in quarantine is never removed or recursed into.
+    #[test]
+    fn special_entries_are_moved_never_restored_and_expire_as_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let att = dir.path().join("attachments");
+        fs::create_dir(&att).unwrap();
+        let qdir = quarantine_dir(&att);
+        let id = Uuid::from_u128(0x5917);
+        let blob = att.join(attachment::blob_file_name(id));
+        let target = dir.path().join("target");
+        fs::write(&target, b"ok the link's target").unwrap();
+
+        // 1. The move: a symlink (to a file that would "verify"), a FIFO, a socket.
+        std::os::unix::fs::symlink(&target, &blob).unwrap();
+        assert!(quarantine_blob(&qdir, &blob, id));
+        let fifo = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(&blob)
+            .status()
+            .is_ok_and(|s| s.success());
+        if fifo {
+            assert!(quarantine_blob(&qdir, &blob, id));
+        }
+        // Bound at a short path (sun_path limit), then put in place.
+        let short = dir.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&short).unwrap();
+        fs::rename(&short, &blob).unwrap();
+        assert!(quarantine_blob(&qdir, &blob, id));
+        assert!(fs::symlink_metadata(&blob).is_err());
+        let link = qdir.join(quarantined_name(id, 0));
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        assert_eq!(fs::read(&target).unwrap(), b"ok the link's target");
+        let moved = 2 + usize::from(fifo);
+        // A directory with a file inside under a quarantined name.
+        let sub = qdir.join(quarantined_name(id, 9));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("inside"), b"kept").unwrap();
+
+        // 2. Restore: right-sized as far as lstat goes (the link's own length), never checked.
+        let link_len = fs::symlink_metadata(&link).unwrap().len();
+        let wanted = Counting(HashMap::from([(id, link_len)]), std::cell::Cell::new(0));
+        assert_eq!(restore_quarantined(&att, &wanted).unwrap(), 0);
+        assert_eq!(wanted.1.get(), 0, "a special entry was considered");
+        assert!(fs::symlink_metadata(&blob).is_err());
+
+        // 3. Expiry after the grace period: the entries themselves go.
+        let later = SystemTime::now() + QUARANTINE_GRACE + Duration::from_secs(86_400);
+        let report = prune(&att, &Fake::default(), later).unwrap();
+        assert_eq!(report.expired, moved);
+        assert!(fs::symlink_metadata(&link).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"ok the link's target");
+        assert_eq!(fs::read(sub.join("inside")).unwrap(), b"kept");
+        let left: Vec<_> = fs::read_dir(&qdir).unwrap().collect();
+        assert_eq!(left.len(), 1, "only the directory is left");
+    }
+
     #[test]
     fn quarantine_collisions_restore_and_expiry() {
         let dir = tempfile::tempdir().unwrap();

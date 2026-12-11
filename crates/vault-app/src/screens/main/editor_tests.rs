@@ -578,6 +578,9 @@ pub(super) fn insert_and_select(
             .edit(|v| v.insert(item, 10))
             .unwrap();
         s.vault_changed();
+        // As the app's autosave schedule does: the saved values are scored in the
+        // background (the editor takes saved values' strength from that cache only).
+        s.kick_audit(cx);
         s.select(id, cx);
         id
     });
@@ -2266,7 +2269,9 @@ fn cached_issues(
 ) -> (bool, Option<usize>) {
     main.read_with(vcx, |m, cx| {
         let scored = &m.editor.read(cx).scores.rows[&key];
-        let weak = scored.bits < crate::audit::WEAK_BELOW_BITS;
+        let weak = scored
+            .bits
+            .is_some_and(|b| b < crate::audit::WEAK_BELOW_BITS);
         let reused = scored.issues.iter().find_map(|i| match i {
             crate::audit::Issue::Reused { count } => Some(*count),
             crate::audit::Issue::Weak { .. } => None,
@@ -2909,4 +2914,428 @@ fn trashing_one_of_three_same_stamp_entries_counts_all_three(cx: &mut TestAppCon
     state.read_with(&vcx, |s, _| {
         assert!(s.selected_item().unwrap().history.is_empty());
     });
+}
+
+/// The notice refresh before the M-09 follow-up (security review 2026-12-11): a row-by-row
+/// scan for stale rows, a scan of the saved item and a vault-wide reuse scan per row. The
+/// oracle of [`refresh_rows`]. Returns per row key (bits, issues).
+fn quadratic_refresh(
+    rows: &mut HashMap<u64, (String, f64, Vec<Issue>)>,
+    keys: &[u64],
+    fields: &[vault_core::Field],
+    item: Uuid,
+    vault: &vault_core::UnlockedVault,
+    score: impl Fn(&str, bool) -> f64,
+) {
+    let passwords = || {
+        keys.iter()
+            .zip(fields)
+            .filter(|(_, f)| f.kind == FieldKind::Password)
+    };
+    rows.retain(|key, _| passwords().any(|(k, _)| k == key));
+    let saved = vault.get(item);
+    for (key, field) in passwords() {
+        let value: &str = field.value.expose_secret();
+        if rows.get(key).is_some_and(|c| c.0 == value) {
+            continue;
+        }
+        let unchanged = saved.is_some_and(|item| {
+            item.fields
+                .iter()
+                .any(|f| f.id == field.id && f.value.expose_secret() == value)
+        });
+        let bits = score(value, unchanged);
+        let issues = audit::scored_value_issues(vault, value, bits, item);
+        rows.insert(*key, (value.to_owned(), bits, issues));
+    }
+}
+
+fn notice_field(name: &str, kind: FieldKind, value: &str) -> vault_core::Field {
+    vault_core::Field::new(name, kind, SecretString::new(value.into()), 10)
+}
+
+/// Deterministic stand-in for the strength (weak under 36: short values are weak).
+fn fake_score(value: &str) -> f64 {
+    value.len() as f64
+}
+
+/// Settled rows: (value, bits, issues); a row still waiting has NaN bits.
+fn flat_rows(rows: &HashMap<u64, ScoredValue>) -> HashMap<u64, (String, f64, Vec<Issue>)> {
+    rows.iter()
+        .map(|(k, r)| {
+            let value: &str = r.value.expose_secret();
+            (
+                *k,
+                (
+                    value.to_owned(),
+                    r.bits.unwrap_or(f64::NAN),
+                    r.issues.clone(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// [`refresh_rows`] once every value is scored (the state after a background run): every
+/// lookup knows its score.
+fn settled_refresh(
+    rows: &mut HashMap<u64, ScoredValue>,
+    keys: &[u64],
+    fields: &[vault_core::Field],
+    item: Uuid,
+    vault: &vault_core::UnlockedVault,
+    scores: &crate::audit::Scores,
+) {
+    let (plan, _) = crate::audit::plan(vault, scores, &HashSet::new());
+    let overflow = refresh_rows(
+        rows,
+        keys,
+        fields,
+        item,
+        Some(vault),
+        |v| {
+            let key = scores.key_of(v);
+            (key, Some(fake_score(v)), plan.users(&key), false)
+        },
+        |_| unreachable!("nothing waits"),
+        |_| unreachable!("nothing is scored inline"),
+    );
+    assert!(overflow.is_empty());
+}
+
+/// M-09 follow-up: the linear refresh gives the old refresh's notices, row by row, across
+/// a vault change and a typed edit: duplicates within the item, values shared with other
+/// items (one of them deleted), PINs, sections, empty values, a row that stops being a
+/// password and a removed row.
+#[test]
+fn notice_refresh_matches_the_pre_m09_refresh() {
+    let mut v = vault_core::UnlockedVault::create(
+        &SecretString::new("pw".into()),
+        KdfParams::for_tests(),
+        Uuid::new_v4(),
+    );
+    let device = v.device_id();
+    let mut other = vault_core::Item::new("Other", device, 10);
+    other.fields = vec![
+        notice_field("p", FieldKind::Password, "shared"),
+        notice_field("p", FieldKind::Password, "shared"),
+        notice_field("pin", FieldKind::Pin, "pin-only"),
+    ];
+    v.insert(other, 10);
+    let mut third = vault_core::Item::new("Third", device, 10);
+    third.fields = vec![
+        notice_field("p", FieldKind::Password, "shared"),
+        notice_field("p", FieldKind::Password, "123"),
+    ];
+    v.insert(third, 10);
+    let mut gone = vault_core::Item::new("Gone", device, 10);
+    gone.fields = vec![notice_field("p", FieldKind::Password, "123")];
+    let gone = v.insert(gone, 10);
+    v.delete(gone, 11).unwrap();
+    let mut edited = vault_core::Item::new("Edited", device, 10);
+    let mut sectioned = notice_field("p", FieldKind::Password, "shared");
+    sectioned.section = Some("Work".into());
+    edited.fields = vec![
+        notice_field("p", FieldKind::Password, "own"),
+        notice_field("p", FieldKind::Password, "own"),
+        sectioned,
+        notice_field("pin", FieldKind::Pin, "pin-only"),
+        notice_field("p", FieldKind::Password, ""),
+        notice_field("p", FieldKind::Password, "123"),
+        notice_field("p", FieldKind::Password, "pin-only"),
+    ];
+    let id = v.insert(edited, 10);
+    let saved = v.get(id).unwrap().clone();
+
+    let scores = crate::audit::Scores::default();
+    let mut new_rows = HashMap::new();
+    let mut old_rows = HashMap::new();
+    let mut step = |keys: &[u64], fields: &[vault_core::Field]| {
+        settled_refresh(&mut new_rows, keys, fields, id, &v, &scores);
+        quadratic_refresh(&mut old_rows, keys, fields, id, &v, |v, _| fake_score(v));
+        assert_eq!(flat_rows(&new_rows), old_rows);
+    };
+    // As saved.
+    let mut fields = saved.fields.clone();
+    let mut keys: Vec<u64> = (0..fields.len() as u64).collect();
+    step(&keys, &fields);
+    // Typed: one row to another item's value, one to its twin's, one stops being a
+    // password, one removed, one added.
+    fields[0].value = SecretString::new("shared".into());
+    fields[1].value = SecretString::new("own-typed".into());
+    fields[2].kind = FieldKind::Text;
+    fields.remove(5);
+    keys.remove(5);
+    fields.push(notice_field("p", FieldKind::Password, "123"));
+    keys.push(99);
+    step(&keys, &fields);
+    // A typed value back to the saved one (cached score again).
+    fields[1].value = SecretString::new("own".into());
+    step(&keys, &fields);
+    assert!(!new_rows.is_empty());
+}
+
+/// M-09 follow-up: the refresh is O(rows + vault fields), not rows² or rows x vault fields:
+/// one item of 10,000 password fields (each value twice, half shared with another item),
+/// after a vault change (every row rescored) and after one typed row.
+#[test]
+fn notice_refresh_is_linear() {
+    let k = 10_000;
+    let mut v = vault_core::UnlockedVault::create(
+        &SecretString::new("pw".into()),
+        KdfParams::for_tests(),
+        Uuid::new_v4(),
+    );
+    let device = v.device_id();
+    let mut other = vault_core::Item::new("Other", device, 10);
+    other.fields = (0..k / 4)
+        .map(|i| notice_field("p", FieldKind::Password, &format!("v{i}")))
+        .collect();
+    v.insert(other, 10);
+    let mut wide = vault_core::Item::new("Wide", device, 10);
+    wide.fields = (0..k)
+        .map(|i| notice_field("p", FieldKind::Password, &format!("v{}", i % (k / 2))))
+        .collect();
+    let id = v.insert(wide, 10);
+    let mut fields = v.get(id).unwrap().fields.clone();
+    let keys: Vec<u64> = (0..k as u64).collect();
+    let vault_fields = k + k / 4;
+    let steps = || NOTICE_STEPS.with(Cell::get);
+    let compared = crate::audit::key_comparisons_for_tests;
+
+    let scores = crate::audit::Scores::default();
+    let (plan, _) = crate::audit::plan(&v, &scores, &HashSet::new());
+    // Real ValueKey comparisons of the refresh's lookups (the plan is made once, outside).
+    let lookups = Cell::new(0);
+    let mut rows = HashMap::new();
+    let before = (steps(), compared());
+    let overflow = refresh_rows(
+        &mut rows,
+        &keys,
+        &fields,
+        id,
+        Some(&v),
+        |value| {
+            lookups.set(lookups.get() + 1);
+            let key = scores.key_of(value);
+            (key, Some(fake_score(value)), plan.users(&key), false)
+        },
+        |_| None,
+        |_| unreachable!(),
+    );
+    assert!(overflow.is_empty());
+    let first = steps() - before.0;
+    let comparisons = compared() - before.1;
+    assert_eq!(rows.len(), k);
+    assert_eq!(lookups.get(), k, "one lookup per row");
+    assert!(comparisons <= 2 * k, "{comparisons} key comparisons");
+    assert!(first <= 4 * (k + vault_fields), "{first} steps");
+    assert_eq!(
+        rows[&0].issues,
+        [Issue::Weak { bits: 2. }, Issue::Reused { count: 2 }],
+        "v0 is in Other too"
+    );
+    assert_eq!(
+        rows[&(k as u64 / 4)].issues,
+        [Issue::Weak { bits: 5. }],
+        "only in this item"
+    );
+
+    fields[7].value = SecretString::new("typed".into());
+    let before = steps();
+    settled_refresh(&mut rows, &keys, &fields, id, &v, &scores);
+    let typed = steps() - before;
+    assert!(typed <= 4 * (k + vault_fields), "{typed} steps");
+    assert_eq!(rows[&7].bits, Some(5.));
+}
+
+/// M-09 follow-up F1c, apart from gpui: 10,000 saved password rows whose scores have not
+/// arrived are never scored inline; they wait (no meter, no Weak), Reused is decided at once,
+/// and the arriving scores fill them in with one lookup each. A typed value is scored inline
+/// once; past the per-refresh budget typed values go to the background instead.
+#[test]
+fn saved_rows_wait_for_the_background_scores() {
+    use std::cell::RefCell;
+    let k = 10_000;
+    let mut v = vault_core::UnlockedVault::create(
+        &SecretString::new("pw".into()),
+        KdfParams::for_tests(),
+        Uuid::new_v4(),
+    );
+    let device = v.device_id();
+    let mut other = vault_core::Item::new("Other", device, 10);
+    other.fields = vec![notice_field("p", FieldKind::Password, "v0")];
+    v.insert(other, 10);
+    let mut wide = vault_core::Item::new("Wide", device, 10);
+    wide.fields = (0..k)
+        .map(|i| notice_field("p", FieldKind::Password, &format!("v{i}")))
+        .collect();
+    let id = v.insert(wide, 10);
+    let mut fields = v.get(id).unwrap().fields.clone();
+    let keys: Vec<u64> = (0..k as u64).collect();
+    let scores = crate::audit::Scores::default();
+    let saved: HashSet<String> = (0..k).map(|i| format!("v{i}")).collect();
+    let (plan, _) = crate::audit::plan(&v, &scores, &HashSet::new());
+    // The session cache: empty until the "run" delivers.
+    let cache: RefCell<HashMap<ValueKey, f64>> = RefCell::default();
+    let inline_calls = || INLINE_SCORED.with(Cell::get);
+    let refresh = |rows: &mut HashMap<u64, ScoredValue>, fields: &[vault_core::Field]| {
+        refresh_rows(
+            rows,
+            &keys,
+            fields,
+            id,
+            Some(&v),
+            |value| {
+                let key = scores.key_of(value);
+                assert_eq!(plan.users(&key) > 0, saved.contains(value));
+                (
+                    key,
+                    cache.borrow().get(&key).copied(),
+                    plan.users(&key),
+                    false,
+                )
+            },
+            |key| cache.borrow().get(key).copied(),
+            fake_score,
+        )
+    };
+
+    let mut rows = HashMap::new();
+    let before = inline_calls();
+    let overflow = refresh(&mut rows, &fields);
+    assert_eq!(inline_calls(), before, "no saved value scored inline");
+    assert!(overflow.is_empty());
+    assert!(rows.values().all(|r| r.bits.is_none()));
+    assert_eq!(rows[&0].issues, [Issue::Reused { count: 2 }]);
+    assert!(rows[&1].issues.is_empty());
+
+    // The run delivers: the waiting rows pick the scores up, no scoring.
+    cache
+        .borrow_mut()
+        .extend(saved.iter().map(|s| (scores.key_of(s), fake_score(s))));
+    let overflow = refresh(&mut rows, &fields);
+    assert_eq!(inline_calls(), before);
+    assert!(overflow.is_empty());
+    assert_eq!(
+        rows[&0].issues,
+        [Issue::Weak { bits: 2. }, Issue::Reused { count: 2 }]
+    );
+    assert_eq!(rows[&1].bits, Some(2.));
+
+    // Typing in one row: exactly one inline score.
+    fields[3].value = SecretString::new("typed".into());
+    refresh(&mut rows, &fields);
+    assert_eq!(inline_calls(), before + 1);
+    assert_eq!(rows[&3].bits, Some(5.));
+
+    // Many typed rows at once (a vault change cleared the rows): the budget, then queued.
+    for (i, f) in fields.iter_mut().enumerate().take(10) {
+        f.value = SecretString::new(format!("typed-{i}"));
+    }
+    rows.clear();
+    let before = inline_calls();
+    let overflow = refresh(&mut rows, &fields);
+    assert_eq!(inline_calls() - before, INLINE_SCORES_PER_REFRESH);
+    assert_eq!(overflow.len(), 10 - INLINE_SCORES_PER_REFRESH);
+    assert_eq!(
+        rows.values().filter(|r| r.bits.is_none()).count(),
+        10 - INLINE_SCORES_PER_REFRESH
+    );
+}
+
+/// M-09 follow-up F1c, in the app: an item of 1,000 saved password rows that no audit run
+/// has scored opens in the editor with zero inline scorer calls (no meter, no Weak notice
+/// yet, Reused at once); when the background run ends the meters and the weak notices
+/// appear; typing in one row scores it inline exactly once.
+#[gpui::test]
+fn editor_never_scores_saved_values_inline(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, main, mut vcx) = open(dir.path(), cx);
+    let device = state.read_with(&vcx, |s, _| s.device_id());
+    let mut other = vault_core::Item::new("Other", device, 10);
+    other.fields = vec![notice_field("p", FieldKind::Password, "1")];
+    let mut wide = vault_core::Item::new("Wide", device, 10);
+    wide.fields = (0..1_000)
+        .map(|i| notice_field("p", FieldKind::Password, &i.to_string()))
+        .collect();
+    let field = wide.fields[1].id;
+    let id = state.update(&mut vcx, |s, cx| {
+        let v = s.vault.as_mut().unwrap();
+        v.edit(|v| v.insert(other, 10)).unwrap();
+        let id = v.edit(|v| v.insert(wide, 10)).unwrap();
+        // No kick: nothing is scored yet.
+        s.vault_changed();
+        s.select(id, cx);
+        id
+    });
+    vcx.run_until_parked();
+    let inline_calls = || INLINE_SCORED.with(Cell::get);
+    let before = inline_calls();
+    state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+    vcx.run_until_parked();
+    assert_eq!(inline_calls(), before, "no saved value scored inline");
+    let key = state.read_with(&vcx, |s, _| s.edit_buffer().unwrap().keys[1]);
+    let weak = leak(format!("issue-strip {field} Weak Password"));
+    let reused = leak(format!("issue-strip {field} Reused Password"));
+    let meter = leak(format!("strength-meter {key}"));
+    assert!(vcx.debug_bounds(reused).is_some(), "reuse at once");
+    assert!(vcx.debug_bounds(weak).is_none() && vcx.debug_bounds(meter).is_none());
+
+    // The background run (the app's tick or autosave starts it) ends.
+    state.update(&mut vcx, |s, cx| s.kick_audit(cx));
+    vcx.run_until_parked();
+    assert_eq!(inline_calls(), before);
+    assert!(vcx.debug_bounds(weak).is_some() && vcx.debug_bounds(meter).is_some());
+    assert_eq!(cached_issues(&main, key, &mut vcx), (true, Some(2)));
+
+    let input = value_input(&main, key, &mut vcx);
+    retype(&input, "Z", &mut vcx);
+    assert_eq!(
+        inline_calls(),
+        before + 1,
+        "one typed value, one inline score"
+    );
+    assert!(state.read_with(&vcx, |s, _| s.unlocked_vault().unwrap().get(id).is_some()));
+}
+
+/// F1 review: dropping the editor's notice cache (however the editor goes) cancels its
+/// background task for typed values, so the task scores nothing more and its result is
+/// never applied; the queued prefixes go with the cache.
+#[test]
+fn dropping_the_issue_cache_cancels_its_task() {
+    let v = vault_core::UnlockedVault::create(
+        &SecretString::new("pw".into()),
+        KdfParams::for_tests(),
+        Uuid::new_v4(),
+    );
+    let scores = crate::audit::Scores::default();
+    let fields: Vec<_> = (0..10)
+        .map(|i| notice_field("p", FieldKind::Password, &format!("typed-{i}")))
+        .collect();
+    let keys: Vec<u64> = (0..10).collect();
+    let mut cache = IssueCache::default();
+    let overflow = refresh_rows(
+        &mut cache.rows,
+        &keys,
+        &fields,
+        Uuid::new_v4(),
+        Some(&v),
+        |value| (scores.key_of(value), None, 0, false),
+        |_| None,
+        fake_score,
+    );
+    assert_eq!(overflow.len(), 10 - INLINE_SCORES_PER_REFRESH);
+    cache.overflow.extend(overflow);
+    let (values, cancel) = cache.take_overflow().expect("queued for the task");
+    assert!(!cancel.load(Ordering::Acquire));
+    drop(cache);
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "the task observes the cancel"
+    );
+    assert!(
+        crate::audit::score(values, &cancel).is_empty(),
+        "nothing scored after it"
+    );
 }

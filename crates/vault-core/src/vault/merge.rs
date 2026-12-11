@@ -1114,8 +1114,16 @@ impl ConflictLoser<'_> {
     ///   stamp (01 §4); or the field was created with a stamp below the item's insert
     ///   stamp and written before the clock passed it.
     ///
-    /// Without such a marker a loser is lost only when no stamp is free at or after `d`
-    /// (`u64::MAX`).
+    /// Without such a marker a loser is still lost in two cases. No stamp is free at or
+    /// after `d` (`u64::MAX`). Or the history cap: the record is ranked by the stamp it is
+    /// recorded under, which is when the losing copy was written and not when it was
+    /// superseded, so when the merged history already holds [`HISTORY_CAP`] entries
+    /// stamped after it (ten later password or PIN changes on the item, on either device)
+    /// `normalize_history` cuts it in the same merge and the value is kept on no device
+    /// (security review 2026-12-11 L-58, open; pinned by
+    /// `open_l58_a_loser_written_before_ten_later_entries_is_cut_by_the_cap` in
+    /// `tests/history_ancestor.rs`). This sentence used to say "only when no stamp is
+    /// free".
     ///
     /// Only markers of the kept side that survive the merged cap count, and the merged
     /// item's attribute stamps are never below either input's, so a second merge of the

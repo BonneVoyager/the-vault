@@ -28,10 +28,11 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ciborium::Value;
+use crossbeam_channel::Receiver;
 use serde::{Deserialize, Serialize};
 use vault_core::format::{RECORD_HASH_VERSION, record_hash};
 use vault_core::{SlotKind, UnlockedVault, Uuid};
-use vault_sync::SyncedVault;
+use vault_sync::{SyncEvent, SyncedVault};
 
 use super::AppState;
 use super::local::{self, LocalSession, LocalTag, PasswordChangedMark, Tagged};
@@ -181,6 +182,98 @@ pub(super) fn adopt_slot(entry: &mut Tagged<TouchIdPolicy>, v: &UnlockedVault, s
     true
 }
 
+/// The password slot ids (sorted) and the salt hash of a header: what a seal covers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct HeaderPrint {
+    slots: Vec<Uuid>,
+    salt: [u8; 32],
+}
+
+impl HeaderPrint {
+    pub(super) fn of(v: &UnlockedVault) -> Self {
+        Self {
+            slots: password_slots(v),
+            salt: salt_sha256(&v.header().kdf.salt),
+        }
+    }
+}
+
+/// Security review 2026-12-11 L-57: an operation that proves the password and then seals
+/// must seal only the header the proof was made against, never one a merge inside the same
+/// operation adopted from another Mac. Made before the operation (it subscribes to the
+/// vault's events first, as the lock's save does); [`Self::holds`] after it.
+pub(crate) struct ProofWatch {
+    events: Receiver<SyncEvent>,
+    /// The proven password slot ids, when known before the operation.
+    slots: Option<Vec<Uuid>>,
+    /// The proven header, when it was in memory before the operation.
+    print: Option<HeaderPrint>,
+}
+
+impl ProofWatch {
+    /// Before a password unlock: the password opens the file as the unlock reads it, whose
+    /// password slot ids `locked_summary` gives (the salt is not exposed while locked; a
+    /// salt-only change is caught by the event, which vault-sync raises for a header with
+    /// other password slots or KDF parameters).
+    pub(super) fn before_unlock(vault: &SyncedVault) -> Self {
+        let mut slots: Vec<Uuid> = vault
+            .locked_summary()
+            .slots
+            .into_iter()
+            .filter(|(_, kind)| *kind == SlotKind::Password)
+            .map(|(id, _)| id)
+            .collect();
+        slots.sort_unstable();
+        Self {
+            events: vault.subscribe(),
+            slots: Some(slots),
+            print: None,
+        }
+    }
+
+    /// Before an operation on the unlocked vault that changes neither the password slots
+    /// nor the salt itself (enabling Touch ID): the header in memory is the proven one.
+    pub(super) fn before_unchanged(vault: &SyncedVault) -> Self {
+        Self {
+            events: vault.subscribe(),
+            slots: None,
+            print: vault.vault().map(HeaderPrint::of),
+        }
+    }
+
+    /// Before an operation whose own edit may change the slots or the salt (Change
+    /// Password, Re-calibrate) or that checks the password against the file (Use this vault
+    /// on this Mac): only the event of an adopted change is watched.
+    pub(super) fn before_events(vault: &SyncedVault) -> Self {
+        Self {
+            events: vault.subscribe(),
+            slots: None,
+            print: None,
+        }
+    }
+
+    /// The proven header, when it was in memory before the operation.
+    pub(super) fn print(&self) -> Option<&HeaderPrint> {
+        self.print.as_ref()
+    }
+
+    /// After the operation: whether `vault`'s header is still the proven one (no adopted
+    /// password change among the operation's events, same slot ids and salt as known).
+    /// `false` withholds the seal: the stored entry stays as it was.
+    pub(super) fn holds(&self, vault: &SyncedVault) -> bool {
+        let adopted = self
+            .events
+            .try_iter()
+            .any(|e| e == SyncEvent::PasswordChangedElsewhere);
+        let Some(now) = vault.vault().map(HeaderPrint::of) else {
+            return false;
+        };
+        !adopted
+            && self.slots.as_ref().is_none_or(|s| *s == now.slots)
+            && self.print.as_ref().is_none_or(|p| *p == now)
+    }
+}
+
 /// The sealed part of an entry, computed while the vault key is in memory.
 #[derive(Debug, Clone)]
 pub(super) struct Seal {
@@ -196,7 +289,20 @@ impl Seal {
     /// The seal of a password proof at `at` (Unix seconds) by the unlocked `v`, with the
     /// enclave slot id `slot` (only a proven one: [`proven_slot`], or a slot just enrolled).
     pub(super) fn of(v: &UnlockedVault, at: u64, boot: Option<u64>, slot: Option<Uuid>) -> Self {
-        let (slots, salt) = (password_slots(v), salt_sha256(&v.header().kdf.salt));
+        Self::of_header(v, HeaderPrint::of(v), at, boot, slot)
+    }
+
+    /// [`Self::of`] for the header `print` the proof was made against, which may no longer
+    /// be `v`'s (L-57: an operation's merge adopted another Mac's; the seal then fails that
+    /// header at the next Touch ID unlock).
+    pub(super) fn of_header(
+        v: &UnlockedVault,
+        print: HeaderPrint,
+        at: u64,
+        boot: Option<u64>,
+        slot: Option<Uuid>,
+    ) -> Self {
+        let HeaderPrint { slots, salt } = print;
         let msg = encode(&PolicyMessage {
             vault_id: v.vault_id(),
             key_epoch: v.key_epoch(),
@@ -335,16 +441,19 @@ impl AppState {
         let Some(at) = self.touch.seal_pending else {
             return;
         };
-        let Some(seal) = self
-            .vault
-            .as_ref()
-            .filter(|v| !v.is_dirty())
-            .and_then(|v| self.seal_of(v, at))
-        else {
+        let Some(vault) = self.vault.as_ref().filter(|v| !v.is_dirty()) else {
             return;
         };
+        // L-57: the save may have merged another Mac's password change; the proof was for
+        // the header this Mac's change made, so a different one is not sealed (the entry
+        // keeps the old seal, which no longer matches: Touch ID waits for the password).
+        let proven = self.touch.pending_header.take();
+        let same = proven.is_some_and(|p| vault.vault().map(HeaderPrint::of) == Some(p));
+        let seal = same.then(|| self.seal_of(vault, at)).flatten();
         self.touch.seal_pending = None;
-        self.apply_seal(Some(seal));
+        if seal.is_some() {
+            self.apply_seal(seal);
+        }
     }
 
     /// A Touch ID unlock of vault `id` failed the post-unlock check: the requirement of

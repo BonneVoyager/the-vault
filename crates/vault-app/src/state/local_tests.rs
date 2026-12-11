@@ -196,7 +196,7 @@ fn poke_every_route(state: &Entity<AppState>, cx: &mut TestAppContext) {
             cx,
         );
         assert!(!s.recheck_touch_slot());
-        s.password_unlocked(true);
+        s.password_unlocked(true, true);
     });
     // A save of the impostor (raises nothing of the real vault's).
     state.update(cx, |s, cx| {

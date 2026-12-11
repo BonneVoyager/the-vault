@@ -48,6 +48,36 @@ pub(crate) enum SiblingReport {
     Unmergeable,
 }
 
+/// A conflicted package kept until a blob is in place (`SyncedVault::waiting_for_blobs`).
+#[derive(Debug, Clone)]
+pub(crate) struct WaitingCopy {
+    /// The package as received.
+    pub(crate) path: PathBuf,
+    /// The blob it waits on at its latest check (absent, damaged or a directory at our path).
+    /// A change at that blob path of ours makes `poll` look at the package again.
+    on: Uuid,
+    /// How many of its re-checks merged something new (`poll` counts a re-check as work only
+    /// when this moves or the package stops waiting).
+    merges: u32,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static CONFLICT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests only: conflicted copies' vault files read on this thread so far.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn conflict_reads_for_tests() -> usize {
+    CONFLICT_READS.with(std::cell::Cell::get)
+}
+
+fn note_conflict_read() {
+    #[cfg(any(test, feature = "test-support"))]
+    CONFLICT_READS.with(|c| c.set(c.get() + 1));
+}
+
 /// Whether a merged conflicted package may be discarded ([`SyncedVault::blob_missing_both_sides`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlobGate {
@@ -163,10 +193,25 @@ impl SyncedVault {
                 WatchSignal::Error(msg) => errors.push(msg),
             }
         }
+        // Review 2026-12-11 L-59 follow-up: a package waiting for blobs is looked at again
+        // when the blob it waits on changes in our `attachments/` (a directory removed, a
+        // download finished), and every one of them once when events may have been lost (by
+        // the rescan below).
+        // Nothing else re-reads it: a blob change no waiting package cares about reads none.
+        let changed = watcher.take_blob_changes();
+        let mut rechecks = Vec::new();
         if watcher.rescan.swap(false, Ordering::AcqRel) {
             drained += 1;
             primary = true;
+            // The rescan queues every candidate again, waiting packages included (once).
             watcher.queue.request_scan();
+        } else if self.unlocked.is_some() {
+            rechecks.extend(
+                self.waiting_for_blobs
+                    .values()
+                    .filter(|w| changed.overflow || changed.ids.contains(&w.on))
+                    .map(|w| w.path.clone()),
+            );
         }
         // Never a merge or a save: blobs are immutable and not part of `vault.bin`. Not
         // counted in the return value either: callers treat work done as "the vault file was
@@ -176,6 +221,17 @@ impl SyncedVault {
         let batch: Vec<PathBuf> = std::iter::from_fn(|| watcher.queue.pop())
             .take(CANDIDATES_PER_POLL)
             .collect();
+        // A re-check already in this batch runs once, as a candidate; past the per-poll bound
+        // the rest wait in the queue (and count there, like any candidate).
+        rechecks.retain(|p| {
+            let key = package::path_key(p);
+            !batch.iter().any(|b| package::path_key(b) == key)
+        });
+        if rechecks.len() > CANDIDATES_PER_POLL {
+            for path in rechecks.split_off(CANDIDATES_PER_POLL) {
+                watcher.queue.push(path);
+            }
+        }
         let report_overflow = watcher.queue.take_overflow_report();
         for msg in errors {
             tracing::warn!(error = %msg, "watcher error");
@@ -212,13 +268,28 @@ impl SyncedVault {
                 again.push(path);
             }
         }
+        // Re-checks count as work only when they changed something: merged something new or
+        // the package stopped waiting (absorbed, gone, or unusable now).
+        let mut progressed = 0;
+        for path in rechecks {
+            let key = package::path_key(&path);
+            let before = self.waiting_for_blobs.get(&key).map(|w| w.merges);
+            if self.on_candidate_conflict(&path) {
+                self.pending_conflicts.push(path);
+            } else if self.take_blob_deferred() {
+                again.push(path);
+            }
+            if self.waiting_for_blobs.get(&key).map(|w| w.merges) != before {
+                progressed += 1;
+            }
+        }
         self.set_blob_budget(false);
         if let Some(watcher) = &mut self.watcher {
             for path in again {
                 watcher.queue.push(path);
             }
         }
-        drained + processed + restored
+        drained + processed + restored + progressed
     }
 
     /// Tests only: candidates queued for `poll` (0 when not watching).
@@ -230,6 +301,16 @@ impl SyncedVault {
 
     /// Tests only: what the watcher thread does for an event on one of our blobs (sets the
     /// flag the next `poll` turns into one [`SyncEvent::AttachmentsChanged`]).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn simulate_blob_change_for_tests(&mut self, id: Uuid) {
+        if let Some(w) = &self.watcher {
+            w.note_blob_change(id);
+        }
+    }
+
+    /// Tests only: the flag alone, as before blob ids were recorded (no waiting package is
+    /// re-checked by it).
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn simulate_blob_event_for_tests(&mut self) {
@@ -258,6 +339,7 @@ impl SyncedVault {
     /// is emitted for the former. `save` propagates it rather than overwriting a version it
     /// has not merged.
     pub(super) fn reconcile_primary(&mut self) -> Result<bool, SyncError> {
+        let seen_before = (self.last_written, self.primary_seen, self.primary_missing);
         let bytes = match self.read_primary_if_changed() {
             Ok(Some(bytes)) => bytes,
             Ok(None) => return Ok(false),
@@ -270,6 +352,13 @@ impl SyncedVault {
             }
             Err(e) => return Err(e),
         };
+        // L-60: during a restore, a version that landed since the pre-restore copy is kept
+        // first. If that fails, this read never happened: the file is read and merged again
+        // by the next reconcile instead of being taken as already seen.
+        if let Err(e) = self.keep_landed_primary(&bytes) {
+            (self.last_written, self.primary_seen, self.primary_missing) = seen_before;
+            return Err(e);
+        }
         let Some(theirs) = self.vet_primary(&bytes) else {
             return Ok(false);
         };
@@ -709,10 +798,21 @@ impl SyncedVault {
             let key = package::path_key(path);
             let first = match self.waiting_for_blobs.entry(key) {
                 Entry::Vacant(slot) => {
-                    slot.insert(path.to_owned());
+                    slot.insert(WaitingCopy {
+                        path: path.to_owned(),
+                        on: id,
+                        merges: 0,
+                    });
                     true
                 }
-                Entry::Occupied(_) => false,
+                Entry::Occupied(mut slot) => {
+                    let w = slot.get_mut();
+                    w.on = id;
+                    if report.changed() {
+                        w.merges = w.merges.wrapping_add(1);
+                    }
+                    false
+                }
             };
             if first || report.changed() {
                 self.emit(SyncEvent::WaitingForBlobs {
@@ -736,6 +836,7 @@ impl SyncedVault {
         inner: &Path,
         kind: ConflictKind,
     ) -> Option<(UnlockedVault, [u8; 32])> {
+        note_conflict_read();
         let read = match self.read_parsed(inner) {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -913,7 +1014,9 @@ impl SyncedVault {
     /// ours is absent (and not evicted) after `copy_missing_blobs`, as before; or, security
     /// scan 2026-12-05 finding 3, ours is present but does not authenticate against the
     /// reference while the package's copy authenticates (it could not be published) or is a
-    /// right-sized copy that cannot be checked because it is evicted. An evicted blob of ours is
+    /// right-sized copy that cannot be checked because it is evicted; or, review 2026-12-11
+    /// L-59, a non-file (directory, symlink, FIFO, socket) sits at our path while the package's
+    /// copy is such a copy (nothing is published over it). An evicted blob of ours is
     /// taken as present (never downloaded to be checked); when the package's copy is bad too,
     /// nothing is waited for. Checks are memoised per file stamp ([`Refs`]) and, inside
     /// `poll`, budgeted: a check put off makes the answer [`BlobGate::Deferred`] unless some
@@ -928,15 +1031,16 @@ impl SyncedVault {
         let mut deferred = false;
         for id in theirs.attachment_ids().filter(|id| refs.contains_key(id)) {
             let local = attachments::blob_path(&self.path, id);
-            if self.hooks.is_evicted(&local) {
-                continue;
-            }
-            match fs::symlink_metadata(&local) {
+            // Review 2026-12-11 L-59: anything but a regular file at our path (a directory, a
+            // symlink, a FIFO, a socket) is never opened, followed or moved, and holds no blob:
+            // like a blob of ours that fails to authenticate, the package waits while its copy
+            // is good. An evicted regular file of ours is taken as present (as before).
+            let ours_is_file = match fs::symlink_metadata(&local) {
+                Ok(m) if !m.is_file() => false,
+                _ if self.hooks.is_evicted(&local) => continue,
                 Err(_) => return BlobGate::Missing(id),
-                // A directory is never moved aside; nothing to compare (as before).
-                Ok(m) if m.is_dir() => continue,
-                Ok(_) => {}
-            }
+                Ok(_) => true,
+            };
             // Only when the package holds a right-sized copy is ours checked at all (cost
             // follows what could be recovered, I-18).
             let src = src_dir.join(vault_core::attachment::blob_file_name(id));
@@ -946,15 +1050,17 @@ impl SyncedVault {
             if !right_sized {
                 continue;
             }
-            match self.verify_budgeted(&checks, id, &local) {
-                Some(true) => continue,
-                None => {
-                    deferred = true;
-                    continue;
+            if ours_is_file {
+                match self.verify_budgeted(&checks, id, &local) {
+                    Some(true) => continue,
+                    None => {
+                        deferred = true;
+                        continue;
+                    }
+                    Some(false) => {}
                 }
-                Some(false) => {}
             }
-            // Ours is damaged: wait for a package copy that is good, or that cannot be
+            // Ours is damaged or not a file: wait for a package copy that is good, or that cannot be
             // checked only because it is evicted.
             if self.hooks.is_evicted(&src) {
                 return BlobGate::Missing(id);

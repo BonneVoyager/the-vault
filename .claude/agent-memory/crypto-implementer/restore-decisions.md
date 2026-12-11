@@ -41,6 +41,10 @@ MAX -> left untouched (`continue`; rewriting it would put other bytes, e.g. anot
 id, under the same `(id, modified_at)` pair). Below the ceiling a trashed item is still
 re-deleted at t. Staged in a map, committed with `items.extend`.
 
+**Superseded 2026-12-11 (L-63, see [[l58-l63-decisions]]):** history `replaced_at` and
+`removed_history` are no longer part of `newest`; new history entries walk to free stamps
+from `t`; `RestoreReport.stamp` counts written stamps only, not an older history entry.
+
 `RestoreReport.stamp` = max(now, every stamp written, every stamp carried over): includes
 new history stamps past t and the stamps of a backup-only shell copied verbatim.
 

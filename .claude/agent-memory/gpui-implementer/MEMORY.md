@@ -7,3 +7,5 @@
 - [mutation restore](feedback-mutation-restore.md) — mutate by targeted replace, never cp a snapshot over shared files; no polling loops
 - [gpui perf and test timing](gpui_perf_and_test_timing.md) — conflict copy merged at unlock only after watcher tick, timing frames in tests, drag forces full refresh, edit-row widget costs, hover-gated buttons (+on_hover on scroll, audit needs test switch), stale deps .o makes FSEvents/launch slow, test fixed costs, opt deps 3x, audit cost = gpui InputRateTracker retain + draw per element, fake_work_time delays lock save too + chained bg tasks
 - [render cost caches](render-cost-caches.md) — TOTP/notes per-field-version + history-rev epoch thread-local caches in session.rs (screens::main private), test counters, plain 12 ms/MiB, 256 KiB window, SelectableText, formatted caps 24 KiB/400 units
+- [touch seal testing](touch-seal-testing.md) — L-57 ProofWatch rule; arrange adopted password change via future-stamped other-Mac change
+- [no real OS side effects in tests](feedback-no-real-os-side-effects-in-tests.md) — cfg(test) record-and-return hook for quarantine/Keychain-like vault-macos calls

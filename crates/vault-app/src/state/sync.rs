@@ -23,6 +23,7 @@ use vault_sync::{
 };
 
 use super::local::{self, LocalSession};
+use super::touch_seal::ProofWatch;
 use super::{
     AppState, Busy, FreshnessSeen, Mode, Navigation, Outcome, SyncStatus, TOAST_TTL, Toast,
     ToastPlace,
@@ -892,7 +893,13 @@ impl AppState {
             Busy::Reverifying,
             cx,
             move || {
+                // L-57: no password change adopted from another Mac by this task's merges
+                // (the unlock's, or the save's pre-write merge below).
+                let watch = ProofWatch::before_events(&vault);
                 let result = vault.unlock(&password);
+                // The header the password just proved (the one the unlock adopted): the
+                // save below must not replace it.
+                let proved = result.is_ok().then(|| ProofWatch::before_unchanged(&vault));
                 // L-01: the file's costs, to name a changed KDF on a wrong password.
                 let on_disk = match result {
                     Err(SyncError::Vault(vault_core::VaultError::WrongPassword)) => {
@@ -907,9 +914,12 @@ impl AppState {
                     Ok(()) if vault.is_dirty() => Some(vault.save()),
                     _ => None,
                 };
-                (vault, result, saved, on_disk)
+                let proven = proved.is_some_and(|p| p.holds(&vault)) && watch.holds(&vault);
+                (vault, result, saved, on_disk, proven)
             },
-            move |this, (mut vault, result, saved, on_disk), outcome| match (outcome, result) {
+            move |this, (mut vault, result, saved, on_disk, proven), outcome| match (
+                outcome, result,
+            ) {
                 (Outcome::Closed, _) => {
                     let save_error = saved.and_then(Result::err).map(error_text);
                     if let Some(e) = &save_error {
@@ -933,8 +943,11 @@ impl AppState {
                         Ok(()) => {
                             let session = this.vault.as_ref().and_then(super::local_of);
                             this.claim_local(session, true);
-                            // A password proof under the key now held: resealed (04 §2).
-                            this.password_proven();
+                            // A password proof under the key now held: resealed (04 §2),
+                            // unless another Mac's header was adopted meanwhile (L-57).
+                            if proven {
+                                this.password_proven();
+                            }
                         }
                         Err(_) => this.apply_backups_root(),
                     }
@@ -950,7 +963,9 @@ impl AppState {
                     // A key rotated on another device: this session held the old tag, so
                     // its entries follow the new one (L-39, `local.rs`).
                     this.claim_local(session, true);
-                    this.password_proven();
+                    if proven {
+                        this.password_proven();
+                    }
                     this.sync.key_mismatch = false;
                     if let Some(e) = saved.and_then(|r| this.record_save(r)) {
                         this.set_toast(Toast::window(format!("Could not save: {e}")));

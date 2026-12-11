@@ -5,8 +5,10 @@
 //! adding, removing or reordering fields keeps the other inputs (and their cursors).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -26,7 +28,7 @@ use super::detail::{FIELD_LINE_MIN_H, FIELD_ROW_GAP, FIELD_ROW_PAD_Y, history_di
 use super::generator::GeneratorView;
 use super::prompts;
 use crate::actions::{CancelEdit, SaveItem};
-use crate::audit::{self, FieldIssue, Issue, strength_bits};
+use crate::audit::{self, FieldIssue, Issue, Unscored, ValueKey, strength_bits};
 use crate::state::{
     ADDABLE_KINDS, AppState, DeletedElsewhere, EditBuffer, GeneratorTarget, Mode, kind_name,
 };
@@ -403,13 +405,30 @@ fn drop_index(from: usize, slot: usize) -> Option<usize> {
 struct ScoredValue {
     /// The value they were computed for.
     value: SecretString,
-    bits: f64,
+    /// Its key under the session's score cache.
+    key: ValueKey,
+    /// `None` while its score is pending (a saved value the background run has not scored
+    /// yet, or a typed value past the inline budget): no meter and no Weak notice yet.
+    bits: Option<f64>,
+    /// Live items other than the edited one holding the value (Reused is decided at once).
+    others: usize,
     issues: Vec<Issue>,
 }
 
+impl ScoredValue {
+    fn issues_for(value: &str, bits: Option<f64>, others: usize) -> Vec<Issue> {
+        // A pending score yields no Weak notice: infinity is never under the cut-off.
+        audit::issues_with_reuse(value, bits.unwrap_or(f64::INFINITY), others)
+    }
+}
+
+/// Typed values scored inline per refresh at most; more (only after a vault change cleared
+/// the rows while several rows held typed values) go to a background task.
+const INLINE_SCORES_PER_REFRESH: usize = 4;
+
 /// Per-row [`ScoredValue`]s, kept until the row's value or the saved vault changes, so a
-/// frame (a scroll, a drag move, typing in another row) scores nothing again: one
-/// `strength_bits` and one reuse scan per value change.
+/// frame (a scroll, a drag move, typing in another row) scores nothing again: at most one
+/// `strength_bits` per typed value change, and none for a value the vault holds.
 #[derive(Default)]
 struct IssueCache {
     /// The edited item: reuse is counted among the saved items other than it.
@@ -419,11 +438,20 @@ struct IssueCache {
     /// audit run replaces (finding 11).
     version: Option<u64>,
     rows: HashMap<u64, ScoredValue>,
+    /// Scores of typed values that went to this editor's own background task.
+    typed: HashMap<ValueKey, f64>,
+    /// Typed values waiting to be handed to that task (taken by [`Self::take_overflow`]).
+    overflow: Vec<Unscored>,
+    /// Typed values handed to it and not answered yet (not queued twice).
+    in_flight: HashSet<ValueKey>,
+    /// Set to stop that task (the edit ended).
+    cancel: Arc<AtomicBool>,
 }
 
 impl IssueCache {
-    /// Rescores the password rows whose value changed (all of them after a vault change)
-    /// and drops the entries of rows that are gone or no longer passwords.
+    /// Rescores the password rows whose value changed (all of them after a vault change),
+    /// fills in pending scores that have arrived, and drops the entries of rows that are gone
+    /// or no longer passwords.
     fn update(&mut self, buffer: &EditBuffer, s: &AppState) {
         let item = Some(buffer.item.id);
         let version = Some(s.content_version());
@@ -432,57 +460,162 @@ impl IssueCache {
             self.version = version;
             self.rows.clear();
         }
-        // A row still holding its saved value takes the session's cached score (a lookup);
-        // only a typed value, or a saved one no run has scored yet, is scored here.
-        let saved = s.unlocked_vault().and_then(|v| v.get(buffer.item.id));
-        let passwords = || {
-            buffer
-                .keys
-                .iter()
-                .zip(&buffer.item.fields)
-                .filter(|(_, f)| f.kind == FieldKind::Password)
-        };
-        self.rows
-            .retain(|key, _| passwords().any(|(k, _)| k == key));
-        let vault = s.unlocked_vault();
-        for (key, field) in passwords() {
-            let value = field.value.expose_secret();
-            if self
-                .rows
-                .get(key)
-                .is_some_and(|c| c.value.expose_secret() == value)
-            {
-                continue;
-            }
-            let unchanged = saved.is_some_and(|item| {
-                item.fields
-                    .iter()
-                    .any(|f| f.id == field.id && f.value.expose_secret() == value)
-            });
-            let bits = unchanged
-                .then(|| s.cached_strength(value))
-                .flatten()
-                .unwrap_or_else(|| strength_bits(value));
-            let issues = vault
-                .map(|v| audit::scored_value_issues(v, value, bits, buffer.item.id))
-                .unwrap_or_default();
-            #[cfg(test)]
-            ISSUE_ROWS_SCORED.with(|n| n.set(n.get() + 1));
-            let value = field.value.clone();
-            self.rows.insert(
-                *key,
-                ScoredValue {
-                    value,
-                    bits,
-                    issues,
-                },
-            );
+        let typed = &self.typed;
+        let in_flight = &self.in_flight;
+        let overflow = refresh_rows(
+            &mut self.rows,
+            &buffer.keys,
+            &buffer.item.fields,
+            buffer.item.id,
+            s.unlocked_vault(),
+            |value| {
+                let (key, bits, users) = s.audit_lookup(value);
+                let bits = bits.or_else(|| typed.get(&key).copied());
+                (key, bits, users, in_flight.contains(&key))
+            },
+            |key| s.audit_score(key).or_else(|| typed.get(key).copied()),
+            strength_bits,
+        );
+        self.in_flight.extend(overflow.iter().map(|(key, _)| *key));
+        self.overflow.extend(overflow);
+    }
+
+    /// Typed values to score on the background executor (see [`INLINE_SCORES_PER_REFRESH`]).
+    fn take_overflow(&mut self) -> Option<(Vec<Unscored>, Arc<AtomicBool>)> {
+        (!self.overflow.is_empty())
+            .then(|| (std::mem::take(&mut self.overflow), self.cancel.clone()))
+    }
+
+    /// The background task's scores: waiting rows pick them up at the next refresh.
+    fn typed_scored(&mut self, scored: Vec<(ValueKey, f64)>) {
+        for (key, bits) in scored {
+            self.in_flight.remove(&key);
+            self.typed.insert(key, bits);
         }
     }
 
     fn clear(&mut self) {
+        // The replaced value's `Drop` stops its task.
         *self = Self::default();
     }
+}
+
+/// However the editor goes (edit ended, window closed, screen rebuilt), its background task
+/// stops before its next value and its result is dropped; the queued prefixes are wiped now.
+impl Drop for IssueCache {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.overflow.clear();
+    }
+}
+
+/// [`IssueCache::update`]'s work, apart from the app state: drops the entries of `rows` whose
+/// row (`keys`, parallel to `fields`) is gone or no longer a password, fills in the scores of
+/// waiting rows that `rescore(key)` now knows, and recomputes the password rows whose value
+/// changed. `lookup(value)` gives the value's key, its known score, the live items holding it
+/// (the audit plan's count) and whether it is already queued; a value the vault holds or one
+/// already queued waits, it is never scored here. Any other (typed) value is scored with
+/// `inline`, at most [`INLINE_SCORES_PER_REFRESH`] per call; the rest wait and are returned
+/// for a background task. Reuse is the plan's count less the edited item's own saved use.
+/// Linear in the rows (security review 2026-12-11 M-09 follow-ups): one id set per call,
+/// one set of the saved item's values when a row is recomputed, one lookup per row.
+#[allow(clippy::too_many_arguments)]
+fn refresh_rows(
+    rows: &mut HashMap<u64, ScoredValue>,
+    keys: &[u64],
+    fields: &[vault_core::Field],
+    item: Uuid,
+    vault: Option<&vault_core::UnlockedVault>,
+    lookup: impl Fn(&str) -> (ValueKey, Option<f64>, usize, bool),
+    rescore: impl Fn(&ValueKey) -> Option<f64>,
+    inline: impl Fn(&str) -> f64,
+) -> Vec<Unscored> {
+    let passwords = || {
+        keys.iter()
+            .zip(fields)
+            .filter(|(_, f)| f.kind == FieldKind::Password)
+    };
+    if !rows.is_empty() {
+        let live: HashSet<u64> = passwords().map(|(k, _)| *k).collect();
+        #[cfg(test)]
+        NOTICE_STEPS.with(|n| n.set(n.get() + keys.len() + rows.len()));
+        rows.retain(|key, _| live.contains(key));
+    }
+    // Built on first need: the saved item's own Password values, if it is live (the plan
+    // counts it among the users). Borrowed from the vault; no value is copied.
+    let saved = vault.and_then(|v| v.get(item)).filter(|i| !i.is_deleted());
+    let mut own: Option<HashSet<&str>> = None;
+    let mut inline_left = INLINE_SCORES_PER_REFRESH;
+    let mut overflow: Vec<Unscored> = Vec::new();
+    let mut queued: HashSet<ValueKey> = HashSet::new();
+    for (key, field) in passwords() {
+        #[cfg(test)]
+        NOTICE_STEPS.with(|n| n.set(n.get() + 1));
+        let value: &str = field.value.expose_secret();
+        if let Some(row) = rows.get_mut(key)
+            && row.value.expose_secret() == value
+        {
+            // A waiting row takes its score once it has arrived: one lookup, no scoring.
+            if row.bits.is_none()
+                && let Some(bits) = rescore(&row.key)
+            {
+                row.bits = Some(bits);
+                row.issues = ScoredValue::issues_for(value, row.bits, row.others);
+            }
+            continue;
+        }
+        let (value_key, known, users, queued_elsewhere) = lookup(value);
+        let elsewhere = users > 0 || queued_elsewhere;
+        let bits = match known {
+            Some(bits) => Some(bits),
+            // What `strength_bits` gives an empty value, without calling it.
+            None if value.is_empty() => Some(0.0),
+            None if elsewhere => None,
+            None if inline_left > 0 => {
+                inline_left -= 1;
+                #[cfg(test)]
+                INLINE_SCORED.with(|n| n.set(n.get() + 1));
+                Some(inline(value))
+            }
+            None => {
+                if queued.insert(value_key) {
+                    overflow.push((value_key, audit::scored_prefix(value)));
+                }
+                None
+            }
+        };
+        let mine = saved.is_some_and(|saved| {
+            own.get_or_insert_with(|| {
+                #[cfg(test)]
+                NOTICE_STEPS.with(|n| n.set(n.get() + saved.fields.len()));
+                saved
+                    .fields
+                    .iter()
+                    .filter(|f| f.kind == FieldKind::Password)
+                    .map(|f| f.value.expose_secret().as_str())
+                    .collect()
+            })
+            .contains(value)
+        });
+        let others = if value.is_empty() {
+            0
+        } else {
+            users.saturating_sub(usize::from(mine))
+        };
+        #[cfg(test)]
+        ISSUE_ROWS_SCORED.with(|n| n.set(n.get() + 1));
+        rows.insert(
+            *key,
+            ScoredValue {
+                value: field.value.clone(),
+                key: value_key,
+                bits,
+                others,
+                issues: ScoredValue::issues_for(value, bits, others),
+            },
+        );
+    }
+    overflow
 }
 
 #[cfg(test)]
@@ -490,6 +623,11 @@ thread_local! {
     static ALL_ARROWS: Cell<bool> = const { Cell::new(false) };
     /// Password rows the editor scored (strength and reuse scan) on this thread.
     pub(super) static ISSUE_ROWS_SCORED: Cell<usize> = const { Cell::new(0) };
+    /// Field visits and set/map operations of [`refresh_rows`] on this thread (M-09
+    /// follow-up: the refresh is O(rows + vault fields)).
+    pub(super) static NOTICE_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// Typed values the notice refresh scored inline (zxcvbn on the main thread).
+    pub(super) static INLINE_SCORED: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Tests only: while alive, ↑/↓ are drawn on every row, as the cursor audit's scan moves
@@ -1268,10 +1406,13 @@ impl Editor {
         let meter_line = generate.map(|generate| {
             ui::h_flex()
                 .gap(px(8.))
-                .child(div().flex_1().min_w_0().when_some(scored, |d, scored| {
-                    d.debug_selector(move || format!("strength-meter {key}"))
-                        .child(ui::strength_meter(scored.bits, cx))
-                }))
+                .child(div().flex_1().min_w_0().when_some(
+                    scored.and_then(|scored| scored.bits),
+                    |d, bits| {
+                        d.debug_selector(move || format!("strength-meter {key}"))
+                            .child(ui::strength_meter(bits, cx))
+                    },
+                ))
                 .child(generate)
         });
         let totp_line = scan_file.map(|scan| {
@@ -1609,11 +1750,30 @@ impl Render for Editor {
                 cx,
             )
         };
+        if let Some(buffer) = self.state.read(cx).edit_buffer() {
+            self.scores.update(buffer, self.state.read(cx));
+        }
+        if let Some((values, cancel)) = self.scores.take_overflow() {
+            cx.spawn(async move |this, cx| {
+                let worker = cancel.clone();
+                let scored = cx
+                    .background_executor()
+                    .spawn(async move { audit::score(values, &worker) })
+                    .await;
+                if !cancel.load(Ordering::Acquire) {
+                    this.update(cx, |e, cx| {
+                        e.scores.typed_scored(scored);
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+        }
         let s = self.state.read(cx);
         let Some(buffer) = s.edit_buffer() else {
             return div().into_any_element();
         };
-        self.scores.update(buffer, s);
         let new_kind = match s.mode {
             Mode::New(kind, _) => Some(kind),
             _ => None,

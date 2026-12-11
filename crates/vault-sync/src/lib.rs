@@ -66,7 +66,8 @@ pub use synced::{
 #[doc(hidden)]
 pub use synced::{
     before_next_primary_write_for_tests, before_next_restore_lock_for_tests,
-    fail_next_dir_syncs_for_tests, lock_bookkeeping_for_tests, set_own_blob_budget_for_tests,
+    before_next_restore_merge_for_tests, conflict_reads_for_tests, fail_next_dir_syncs_for_tests,
+    lock_bookkeeping_for_tests, set_own_blob_budget_for_tests,
 };
 pub use watch::DEBOUNCE;
 #[cfg(feature = "test-support")]

@@ -16,7 +16,7 @@
 //! cancel it: values it is scoring are not queued again, results for values the vault no longer
 //! holds are dropped, and what is new is queued for the next run.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +46,10 @@ pub struct AuditRun {
     /// Weak scores arrived that the shown issues lack (shown at the run's end or the next
     /// tick, once the view is not frozen).
     rebuild: bool,
+    /// Scores arrived that the open editor's waiting rows may want: a redraw (no rebuild)
+    /// at the run's end or the next tick; the editor's refresh then costs one lookup per
+    /// waiting row (05 §2.3, M-09 follow-up).
+    editor_due: bool,
 }
 
 impl AppState {
@@ -78,20 +82,25 @@ impl AppState {
     pub fn kick_audit(&mut self, cx: &mut Context<Self>) {
         if self.audit.rebuild && !self.is_frozen() {
             self.audit.rebuild = false;
+            self.audit.editor_due = false;
             self.show_audit(cx);
+        }
+        if self.audit.editor_due && !self.is_frozen() {
+            self.audit.editor_due = false;
+            cx.notify();
         }
         if self.locked || self.audit.pending.is_empty() {
             return;
         }
-        let mut values = std::mem::take(&mut self.audit.pending);
+        // A deque (from the Vec without copying), so each chunk leaves the front alone.
+        let mut values: VecDeque<Unscored> = std::mem::take(&mut self.audit.pending).into();
         self.audit
             .in_flight
             .extend(values.iter().map(|(key, _)| *key));
         let (session, cancel) = (self.audit.session, self.audit.cancel.clone());
         cx.spawn(async move |this, cx| {
             while !values.is_empty() && !cancel.load(Ordering::Acquire) {
-                let rest = values.split_off(values.len().min(CHUNK));
-                let chunk = std::mem::replace(&mut values, rest);
+                let chunk = next_chunk(&mut values);
                 let flag = cancel.clone();
                 let scored = cx
                     .background_executor()
@@ -134,6 +143,7 @@ impl AppState {
         if session != self.audit.session || self.locked {
             return;
         }
+        let editing = self.edit_buffer().is_some();
         let run = &mut self.audit;
         let mut weak = false;
         for (key, bits) in scored {
@@ -141,13 +151,20 @@ impl AppState {
             if run.plan.holds(&key) {
                 run.scores.insert(key, bits);
                 weak |= bits < WEAK_BELOW_BITS;
+                // The editor shows a strong score too (its meter).
+                run.editor_due |= editing;
             }
         }
-        // A strong score changes nothing that is shown.
+        // A strong score changes nothing the list shows.
         self.audit.rebuild |= weak;
-        if last && self.audit.rebuild && !self.is_frozen() {
-            self.audit.rebuild = false;
-            self.show_audit(cx);
+        if last && !self.is_frozen() {
+            if self.audit.rebuild {
+                self.audit.rebuild = false;
+                self.show_audit(cx);
+            } else if self.audit.editor_due {
+                cx.notify();
+            }
+            self.audit.editor_due = false;
         }
     }
 
@@ -158,10 +175,30 @@ impl AppState {
     }
 
     /// The session's cached strength of `value` (a saved password's score from a finished
-    /// background run), if any. A keyed hash and a lookup: never zxcvbn.
+    /// background run), if any. A keyed hash and a lookup: never zxcvbn. Tests only (the
+    /// editor uses [`Self::audit_lookup`]).
+    #[cfg(test)]
     pub fn cached_strength(&self, value: &str) -> Option<f64> {
         let scores = &self.audit.scores;
         scores.get(&scores.key_of(value))
+    }
+
+    /// The editor's view of a password value (05 §2.3: saved values' strength comes from the
+    /// cache): its key under the session cache, its cached score, and how many live items
+    /// hold it (0: not a saved value; one the vault holds is scored by the background run,
+    /// never inline), for the reuse count. A keyed hash and two lookups.
+    pub fn audit_lookup(&self, value: &str) -> (ValueKey, Option<f64>, usize) {
+        let key = self.audit.scores.key_of(value);
+        (
+            key,
+            self.audit.scores.get(&key),
+            self.audit.plan.users(&key),
+        )
+    }
+
+    /// The session cache's score of `key`, if a run has delivered it.
+    pub fn audit_score(&self, key: &ValueKey) -> Option<f64> {
+        self.audit.scores.get(key)
     }
 
     /// Tests: the score cache's size and keys.
@@ -169,6 +206,16 @@ impl AppState {
     pub(crate) fn audit_scores(&self) -> &Scores {
         &self.audit.scores
     }
+}
+
+/// The next [`CHUNK`] values from the front of `queue`, in order. Moves only the chunk's own
+/// elements (security review 2026-12-11 M-09 follow-up: `Vec::split_off` copied the whole
+/// remaining queue per chunk, quadratic on the main thread). A move carries each prefix's
+/// `Zeroizing<String>` handle (pointer, length, capacity); its heap bytes are not copied, so
+/// no unwiped copy of a value is left behind.
+fn next_chunk(queue: &mut VecDeque<Unscored>) -> Vec<Unscored> {
+    let n = queue.len().min(CHUNK);
+    queue.drain(..n).collect()
 }
 
 #[cfg(test)]
@@ -181,6 +228,44 @@ mod tests {
 
     use super::*;
     use crate::audit::{Issue, audit_within, scored_for_tests};
+
+    /// M-09 follow-up (security review 2026-12-11): taking a chunk moves only the chunk. The
+    /// values still queued stay where they are (the last one's address never changes, so
+    /// nothing behind the chunk is shifted or copied: O(n) moves for n values), the chunks
+    /// come out in queue order, and each prefix keeps its heap buffer (moved, not copied).
+    #[test]
+    fn chunks_move_only_themselves() {
+        let scores = Scores::default();
+        let n = 10_000;
+        let pending: Vec<Unscored> = (0..n)
+            .map(|i| {
+                let value = format!("value-{i}");
+                (scores.key_of(&value), zeroize::Zeroizing::new(value))
+            })
+            .collect();
+        let buffers: Vec<*const u8> = pending.iter().map(|(_, p)| p.as_ptr()).collect();
+        let mut queue: VecDeque<Unscored> = pending.into();
+        let last: *const Unscored = queue.back().unwrap();
+        let mut taken = 0;
+        while !queue.is_empty() {
+            let chunk = next_chunk(&mut queue);
+            assert_eq!(chunk.len(), CHUNK.min(n - taken));
+            for (i, (key, prefix)) in chunk.iter().enumerate() {
+                let value = format!("value-{}", taken + i);
+                assert_eq!(prefix.as_str(), value);
+                assert_eq!(*key, scores.key_of(&value));
+                assert_eq!(prefix.as_ptr(), buffers[taken + i], "moved, not copied");
+            }
+            taken += chunk.len();
+            if let Some(back) = queue.back() {
+                assert!(
+                    std::ptr::eq(back, last),
+                    "the rest of the queue did not move"
+                );
+            }
+        }
+        assert_eq!(taken, n);
+    }
 
     const STRONG: &str = "correct-Horse-battery-staple-42";
 

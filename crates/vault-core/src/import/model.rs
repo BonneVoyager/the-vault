@@ -55,7 +55,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use zeroize::Zeroizing;
 
-use super::{MAX_FIELDS_PER_ITEM, MAX_HISTORY, MAX_TAGS_PER_ITEM};
+use super::{MAX_FIELDS_PER_ITEM, MAX_HISTORY, MAX_IMPORTED_TAG_LEN, MAX_TAGS_PER_ITEM};
 
 /// Marks a serde error that is really an import limit; the rest of the message is the text.
 pub(super) const LIMIT_PREFIX: &str = "vault-import-limit:";
@@ -476,6 +476,53 @@ impl<'de, T: Deserialize<'de>, const KIND: u8> Deserialize<'de> for List<T, KIND
     }
 }
 
+/// One element of a tag list: a string of at most [`MAX_IMPORTED_TAG_LEN`] raw bytes (padding included),
+/// charged before it is copied. A longer string reads as absent: it is dropped without being
+/// charged or copied (it still counts as an element toward the item's tag cap, like any
+/// non-string element). Anything but a string reads as absent.
+struct TagStr(Option<String>);
+
+impl<'de> Deserialize<'de> for TagStr {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = TagStr;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<TagStr, E> {
+                if v.len() > MAX_IMPORTED_TAG_LEN {
+                    return Ok(TagStr(None));
+                }
+                charge_text(v.len())?;
+                Ok(TagStr(Some(v.to_owned())))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<TagStr, E> {
+                Ok(TagStr(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<TagStr, E> {
+                Ok(TagStr(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<TagStr, E> {
+                Ok(TagStr(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<TagStr, E> {
+                Ok(TagStr(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<TagStr, E> {
+                Ok(TagStr(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<TagStr, A::Error> {
+                drain_seq(a).map(|()| TagStr(None))
+            }
+            fn visit_map<A: MapAccess<'de>>(self, a: A) -> Result<TagStr, A::Error> {
+                drain_map(a).map(|()| TagStr(None))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// An item's `tags`: the non-empty strings of a JSON array. Every element counts toward the
 /// item's tag cap; anything but an array reads as no tags.
 #[derive(Default)]
@@ -499,7 +546,7 @@ impl<'de> Deserialize<'de> for Tags {
             absent_scalars!();
             fn visit_seq<A: SeqAccess<'de>>(self, mut a: A) -> Result<Tags, A::Error> {
                 let mut out = Vec::new();
-                while let Some(OStr(tag)) = a.next_element::<OStr>()? {
+                while let Some(TagStr(tag)) = a.next_element::<TagStr>()? {
                     count(TAGS)?;
                     out.extend(tag.filter(|t| !t.is_empty()));
                 }

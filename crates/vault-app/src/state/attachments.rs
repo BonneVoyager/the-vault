@@ -1315,6 +1315,23 @@ fn write_plain(
         file.write_all(&buf[..n]).map_err(w)?;
     }
     file.sync_all().map_err(w)?;
+    // L-61 (owner decision 2026-12-11): the copy is quarantined like a download, before
+    // the rename. Hardening only: a volume without extended attributes saves as before,
+    // silently; any other failure saves too, with one warning in the log.
+    match temp.mark_quarantined() {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(e) => {
+            let name = target
+                .path()
+                .file_name()
+                .map(|n| crate::text::sanitize_line(&n.to_string_lossy(), 80))
+                .unwrap_or_default();
+            // The error's kind only: its message could carry the path.
+            let kind = e.kind();
+            eprintln!("vault: could not mark the saved copy {name} as downloaded: {kind:?}");
+        }
+    }
     // A lock may land after the last read but before the rename that publishes the
     // plaintext: `publish` checks again so a locked vault never leaves a decrypted file
     // behind.

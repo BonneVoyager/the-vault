@@ -1036,3 +1036,229 @@ fn v1_entry_is_resealed_and_adopts_the_keychain_slot(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(enclave_slots(&path).is_empty(), "our slot removed");
 }
+
+// ---------------------------------------------------------------------------------------------
+// Security review 2026-12-11 L-57: a seal is written only for the header the password proof
+// was made against, never for one a merge inside the same operation adopted from another Mac.
+
+/// Another Mac changes the master password to `new`, stamped `stamp` (a later stamp wins
+/// the header merge against a change this Mac makes meanwhile).
+fn other_mac_changes_password_to(path: &Path, new: &str, stamp: u64) {
+    let mut other = other_device(path);
+    other
+        .edit(|v| {
+            let kdf = KdfParams {
+                salt: KdfParams::recommended().salt,
+                ..v.header().kdf.clone()
+            };
+            v.change_password(&secret(PW), &secret(new), kdf, stamp)
+        })
+        .unwrap()
+        .unwrap();
+    other.save().unwrap();
+}
+
+/// After the operation adopted another Mac's password change: the event locks; the
+/// `password_changed` mark is then deleted from the stored settings (settings.json only),
+/// the app relaunched over them, and a Touch ID unlock is refused by the header comparison.
+fn mark_deleted_then_touch_refused(
+    state: &Entity<AppState>,
+    bio: &Arc<FakeBiometrics>,
+    path: &Path,
+    cx: &mut TestAppContext,
+) {
+    assert!(wait_for(state, cx, |s| s.locked), "locked by the event");
+    let id = id_of(state, cx);
+    let mut settings = state.read_with(cx, |s, _| s.settings.clone());
+    assert!(settings.password_changed.remove(&id).is_some(), "marked");
+    state.update(cx, |s, cx| s.close_vault(cx));
+    let edited = launch(settings, bio, path, cx);
+    let before = vault_bin(path);
+    touch_unlock(&edited, cx);
+    assert_refused(&edited, path, &before, cx);
+}
+
+/// Path 1: the password unlock merges a conflicted copy carrying the other Mac's change
+/// (appendix A.2). The old password proved the primary's header, not the adopted one.
+#[gpui::test]
+fn l57_unlock_adopting_a_change_does_not_seal_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path, _) = with_conflicted_copy(dir.path(), other_mac_changes_password, cx);
+    let sealed = entry(&state, cx);
+    password_unlock(&state, PW, cx);
+    let now = entry(&state, cx);
+    assert_eq!(now.salt_sha256, sealed.salt_sha256, "not sealed for theirs");
+    assert_eq!(now.mac, sealed.mac, "the stored entry as it was");
+    mark_deleted_then_touch_refused(&state, &bio, &path, cx);
+}
+
+/// Path 2: a deferred password change of this Mac, completed by a save that adopts a later
+/// change made on another Mac: the pending seal is dropped.
+#[gpui::test]
+fn l57_save_completing_a_deferred_change_does_not_seal_an_adopted_header(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path) = setup(dir.path(), cx);
+    let sealed = entry(&state, cx).salt_sha256;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    state.update(cx, |s, cx| {
+        s.change_master_password(secret(PW), secret(PW2), secret(PW2), cx)
+    });
+    cx.run_until_parked();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(state.read_with(cx, |s, _| s.touch.seal_pending.is_some()));
+    other_mac_changes_password_to(&path, "third", crate::text::now_millis() + 3_600_000);
+    state.update(cx, |s, cx| s.save_now(cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.touch.seal_pending.is_none()));
+    assert_eq!(
+        entry(&state, cx).salt_sha256,
+        sealed,
+        "not sealed for theirs"
+    );
+    mark_deleted_then_touch_refused(&state, &bio, &path, cx);
+}
+
+/// Path 3: Change Password whose save adopts another Mac's later change.
+#[gpui::test]
+fn l57_change_password_adopting_a_change_does_not_seal_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path) = setup(dir.path(), cx);
+    let sealed = entry(&state, cx).salt_sha256;
+    other_mac_changes_password_to(&path, "third", crate::text::now_millis() + 3_600_000);
+    state.update(cx, |s, cx| {
+        s.change_master_password(secret(PW), secret(PW2), secret(PW2), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        entry(&state, cx).salt_sha256,
+        sealed,
+        "not sealed for theirs"
+    );
+    mark_deleted_then_touch_refused(&state, &bio, &path, cx);
+}
+
+/// Path 4: enabling Touch ID whose save adopts another Mac's later change. The entry is
+/// sealed for the header the session's password proved, not the adopted one. (The same
+/// merge drops the enclave slot just enrolled, as the other Mac's slot set wins, so no Touch
+/// ID unlock can follow here; the seal itself is what is checked.)
+#[gpui::test]
+fn l57_enabling_touch_id_adopting_a_change_seals_the_proven_header(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_vault(dir.path());
+    let bio = FakeBiometrics::new();
+    let state = launch(Settings::default(), &bio, &path, cx);
+    password_unlock(&state, PW, cx);
+    let proven = state.read_with(cx, |s, _| {
+        let v = s.unlocked_vault().unwrap();
+        salt_sha256(&v.header().kdf.salt)
+    });
+    other_mac_changes_password_to(&path, "third", crate::text::now_millis() + 3_600_000);
+    state.update(cx, |s, cx| s.enable_touch_id(cx));
+    cx.run_until_parked();
+    let theirs = state.read_with(cx, |s, _| {
+        let v = s.unlocked_vault().unwrap();
+        salt_sha256(&v.header().kdf.salt)
+    });
+    assert_ne!(theirs, proven, "the save adopted their header");
+    let e = entry(&state, cx);
+    assert_eq!(
+        e.salt_sha256,
+        Some(Hex32(proven)),
+        "sealed for the proven header"
+    );
+    assert!(wait_for(&state, cx, |s| s.locked), "locked by the event");
+    state.read_with(cx, |s, _| assert!(s.touch_policy().is_err()));
+}
+
+/// Another Mac replaces the vault key (the open session then hits the key mismatch).
+fn other_mac_rotates_key(path: &Path) {
+    let mut other = other_device(path);
+    other
+        .edit(|v| v.rotate_vault_key(&secret(PW), crate::text::now_millis()))
+        .unwrap()
+        .unwrap();
+    other.save().unwrap();
+}
+
+/// The open session, unlocked, edits and saves after another Mac replaced the key: the
+/// key-mismatch prompt is up.
+fn in_key_mismatch(state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext) {
+    password_unlock(state, PW, cx);
+    other_mac_rotates_key(path);
+    state.update(cx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Edit", device, 5), 5))
+            .unwrap();
+        s.vault_changed();
+        s.save_now(cx);
+    });
+    cx.run_until_parked();
+    state.update(cx, |s, cx| s.poll_sync(cx));
+    cx.run_until_parked();
+    assert!(state.read_with(cx, |s, _| s.sync.key_mismatch));
+}
+
+/// The re-entered password after a key replacement elsewhere (04 §2 lists it as a proof):
+/// still sealed under the key now held with the L-57 watch around its task (the adopted
+/// case: `l57_reentered_password_adopting_a_change_does_not_seal_it`).
+#[gpui::test]
+fn l57_reentered_password_after_a_rekey_still_seals(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, path) = setup(dir.path(), cx);
+    let before = entry(&state, cx);
+    in_key_mismatch(&state, &path, cx);
+    state.update(cx, |s, cx| s.resolve_key_mismatch(secret(PW), cx));
+    cx.run_until_parked();
+    let after = entry(&state, cx);
+    state.read_with(cx, |s, _| assert!(!s.sync.key_mismatch && !s.locked));
+    assert_ne!(after.epoch, before.epoch, "sealed under the new key");
+    assert_ne!(after.mac, before.mac);
+}
+
+/// The re-key re-entry's adopted case (review of F4): after the key mismatch, another handle
+/// changes the password on the new key and that file lands without a poll here. The re-entry
+/// opens the copy it cached with the old password; its dirty save's pre-write read then opens
+/// the newer file with the new key and adopts the other Mac's header. The entry stays as it
+/// was, and the event locks.
+#[gpui::test]
+fn l57_reentered_password_adopting_a_change_does_not_seal_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path) = setup(dir.path(), cx);
+    let before = entry(&state, cx);
+    in_key_mismatch(&state, &path, cx);
+    // Still dirty, so the re-entry's save runs.
+    state.update(cx, |s, _| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Second", device, 6), 6))
+            .unwrap();
+    });
+    other_mac_changes_password_to(&path, "third", crate::text::now_millis());
+    state.update(cx, |s, cx| s.resolve_key_mismatch(secret(PW), cx));
+    cx.run_until_parked();
+    let after = entry(&state, cx);
+    assert_eq!(after.mac, before.mac, "not resealed for their header");
+    assert_eq!(after.salt_sha256, before.salt_sha256);
+    // (The entry's tag follows the new key, L-39; its MAC, made under the old epoch, then
+    // fails the check, so it stays fail-closed.)
+    assert!(wait_for(&state, cx, |s| s.locked), "locked by the event");
+    let id = id_of(&state, cx);
+    let mut settings = state.read_with(cx, |s, _| s.settings.clone());
+    assert!(settings.password_changed.remove(&id).is_some(), "marked");
+    state.update(cx, |s, cx| s.close_vault(cx));
+    let edited = launch(settings, &bio, &path, cx);
+    edited.update(cx, |s, cx| {
+        if s.touch_policy().is_ok() {
+            s.touch_unlock(cx);
+        }
+    });
+    cx.run_until_parked();
+    edited.read_with(cx, |s, _| {
+        assert!(s.locked, "no Touch ID unlock: {:?}", s.error);
+        assert!(s.unlocked_vault().is_none());
+    });
+}

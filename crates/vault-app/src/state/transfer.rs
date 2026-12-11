@@ -1369,8 +1369,11 @@ pub(crate) mod tests {
         std::fs::remove_file(&probe).unwrap();
 
         let csv = shared.join("out.csv");
+        plain_temps::test_hooks::take_marked();
         assert!(export_now(&state, &csv, cx));
         assert_eq!(acl_entries(&csv), 0);
+        // L-61: the user's own export is not quarantined (only saved attachment copies).
+        assert!(plain_temps::test_hooks::take_marked().is_empty());
         let mode = std::fs::metadata(&csv).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 

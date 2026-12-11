@@ -10,8 +10,10 @@ mod rotate;
 pub use attachments::set_own_blob_budget_for_tests;
 
 #[cfg(any(test, feature = "test-support"))]
-pub use restore::before_next_restore_lock_for_tests;
+pub use reconcile::conflict_reads_for_tests;
 pub use restore::{CLOCK_AHEAD_LIMIT, RestoreMode, RestoreOutcome};
+#[cfg(any(test, feature = "test-support"))]
+pub use restore::{before_next_restore_lock_for_tests, before_next_restore_merge_for_tests};
 pub use rotate::{ResealControl, ResealProgress, RotateOutcome};
 
 use std::collections::{HashMap, HashSet};
@@ -178,11 +180,12 @@ pub struct SyncedVault {
     /// Keyed by [`package::path_key`].
     sibling_reports: HashMap<PathBuf, ([u8; 32], reconcile::SiblingReport)>,
     /// Conflicted packages whose move is deferred until their blobs arrive and for which
-    /// [`SyncEvent::WaitingForBlobs`] was emitted: [`package::path_key`] -> path as received.
+    /// [`SyncEvent::WaitingForBlobs`] was emitted: [`package::path_key`] -> the package as
+    /// received and the blob it waits on (re-checked when that blob of ours changes).
     /// An entry goes when the package is absorbed or disappears; the whole map is cleared by
     /// `start_watching`, `stop_watching` and `lock` (whose entries are re-checked at the next
     /// unlock), so a package still waiting after any of those is reported once more.
-    waiting_for_blobs: HashMap<PathBuf, PathBuf>,
+    waiting_for_blobs: HashMap<PathBuf, reconcile::WaitingCopy>,
     /// What merging a conflicted copy changed in ours that no event has reported yet (the save
     /// or the delete failed, or the copy changed after its merge, so it stays and is retried):
     /// [`package::path_key`] -> accumulated report, only ever holding changed reports. Folded
@@ -245,6 +248,10 @@ pub struct SyncedVault {
     /// (it waits for automatic backups to be on and a backups root to be set). Cleared by the
     /// check, by `lock` and by every other install.
     first_snapshot_due: Option<[u8; 32]>,
+    /// Set while a restamping restore holds the package lock (review 2026-12-11 L-60): every
+    /// read of the primary that differs from the bytes kept as the pre-restore copy is kept
+    /// as another pre-restore snapshot before it is merged.
+    pre_restore: Option<restore::PreRestore>,
 }
 
 impl fmt::Debug for SyncedVault {
@@ -327,6 +334,7 @@ impl SyncedVault {
             before_write: None,
             first_damaged: None,
             first_snapshot_due: None,
+            pre_restore: None,
         };
         let written = match this.write(&bytes, Mode::NoReplace) {
             Ok(durable) => durable.map_err(|e| (e, true)),
@@ -455,6 +463,7 @@ impl SyncedVault {
             before_write: None,
             first_damaged: None,
             first_snapshot_due: None,
+            pre_restore: None,
         })
     }
 
@@ -768,6 +777,7 @@ impl SyncedVault {
         // Both maps and the pending list are capped, and the dedup is by key: linear.
         let recheck = std::mem::take(&mut self.waiting_for_blobs)
             .into_values()
+            .map(|w| w.path)
             .chain(
                 std::mem::take(&mut self.unreadable_conflicts)
                     .into_values()

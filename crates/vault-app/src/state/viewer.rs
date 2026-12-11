@@ -99,8 +99,23 @@ impl AppState {
         backup: &UnlockedVault,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
-        let live_tag = self.vault.as_ref()?.vault()?.local_state_tag();
-        let same_key = backup.local_state_tag() == live_tag;
+        let live = self.vault.as_ref()?.vault()?;
+        let same_key = backup.local_state_tag() == live.local_state_tag();
+        // Security review 2026-12-11 L-62: restore's key-direction rule (finding 77). A
+        // backup under a later key than the open file's would bring its newer items under
+        // the retired key: refused, nothing inserted. Equal epochs stay allowed.
+        let (backup_epoch, vault_epoch) = (backup.key_epoch(), live.key_epoch());
+        if !same_key && backup_epoch > vault_epoch {
+            let refused = vault_sync::SyncError::RestoreFromLaterKey {
+                backup_epoch,
+                vault_epoch,
+            };
+            self.show_toast(
+                format!("Could not copy the item: {}", super::error_text(&refused)),
+                cx,
+            );
+            return None;
+        }
         self.copy_item(item, same_key, cx)
     }
 
@@ -307,6 +322,62 @@ mod tests {
                 "Copied to the current vault. Attachments were not copied: this backup is from \
                  before the vault key was replaced."
             );
+        });
+    }
+
+    /// L-62 (security review 2026-12-11): a backup under a LATER key than the open file's
+    /// (the file was replaced by one from before a key replacement) is refused, as restore
+    /// refuses it (finding 77): nothing is inserted.
+    #[gpui::test]
+    fn copy_from_a_later_key_backup_is_refused(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vault");
+        let mut vault = SyncedVault::create(
+            &path,
+            &secret(PW),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        crate::state::test_backups_root(&mut vault);
+        let now = text::now_millis();
+        let id = vault
+            .edit(|v| v.insert(Item::new("Docs", Uuid::nil(), now), now))
+            .unwrap();
+        vault.save().unwrap();
+        let old_file = std::fs::read(path.join("vault.bin")).unwrap();
+        vault
+            .rotate_key(&secret(PW), None, None, text::now_millis(), &mut |_| {
+                ResealControl::Continue
+            })
+            .unwrap();
+        let backup_path = vault.backup_now().unwrap();
+        drop(vault);
+        // The file from before the replacement put back, then opened.
+        std::fs::write(path.join("vault.bin"), &old_file).unwrap();
+        let mut live = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        live.unlock(&secret(PW)).unwrap();
+        let backup = LockedVault::parse(&std::fs::read(backup_path).unwrap())
+            .unwrap()
+            .unlock(&secret(PW))
+            .unwrap();
+        let live_epoch = live.vault().unwrap().key_epoch();
+        assert!(
+            backup.key_epoch() > live_epoch,
+            "the backup is under the later key"
+        );
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, _| s.install_unlocked_for_tests(live));
+        let item = backup.get(id).unwrap().clone();
+        let copied = state.update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx));
+        assert!(copied.is_none());
+        state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap().vault().unwrap();
+            assert_eq!(v.items().count(), 1, "nothing inserted");
+            assert!(!s.vault.as_ref().unwrap().is_dirty());
+            let toast = s.toast.as_ref().unwrap().message.to_string();
+            assert!(toast.starts_with("Could not copy the item: "), "{toast}");
         });
     }
 

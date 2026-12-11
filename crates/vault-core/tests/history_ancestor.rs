@@ -1320,3 +1320,54 @@ fn pre_existing_same_stamp_tie_lets_a_second_merge_of_the_same_peer_change_the_f
     );
     assert!(!x.merge_from(&y).unwrap().changed());
 }
+
+/// Security review 2026-12-11 L-58, OPEN (pinned as it behaves today; invert the two
+/// `assert!(!..)` when it is fixed). A conflict loser is recorded under the first free
+/// stamp from its own field stamp, i.e. ranked by when it was written, and the history
+/// cap then keeps the ten newest entries: when the device that keeps its field made ten
+/// later history entries on the item, the losing password is cut in the merge that
+/// records it and is kept on no device. Appendix A.3 of the review, both schedules: A
+/// changes the PIN ten times and then (1) changes the password, (2) only renames the
+/// password field, so the field shows the old password again.
+///
+/// A fix has to hold in every merge order, not only in the exchange below: when the losing
+/// device merges first and the other device then merges that result, the other device
+/// still holds the entry the loser displaced and sees the loser's record as ordinary
+/// history; and a second merge of the same peer must change nothing.
+#[test]
+fn open_l58_a_loser_written_before_ten_later_entries_is_cut_by_the_cap() {
+    for rename in [false, true] {
+        let (v, id, password, pin) = base();
+        let [mut a, mut b] = devices(&v);
+        b.set_field(id, password, secret("B-NEW"), 2_000).unwrap();
+        for i in 0..10u64 {
+            a.set_field(id, pin, secret(format!("{:04}", i + 1)), 3_000 + i)
+                .unwrap();
+        }
+        if rename {
+            a.update(id, 4_000, |item| {
+                let field = item.fields.iter_mut().find(|f| f.id == password).unwrap();
+                field.name = "Password (bank)".into();
+            })
+            .unwrap();
+        } else {
+            a.set_field(id, password, secret("A-NEW"), 4_000).unwrap();
+        }
+        assert_eq!(history(&a, id).len(), HISTORY_CAP);
+
+        let [a0, b0] = [devices::<1>(&a), devices::<1>(&b)].map(|[copy]| copy);
+        a.merge_from(&b0).unwrap();
+        b.merge_from(&a0).unwrap();
+        assert_settled(&mut a, &mut b, id);
+        let kept = if rename { V0 } else { "A-NEW" };
+        for device in [&a, &b] {
+            assert_eq!(value_of(device, id, password), kept, "rename: {rename}");
+            assert!(
+                !history(device, id)
+                    .iter()
+                    .any(|(value, _)| value == "B-NEW"),
+                "L-58 as it stands: the losing password is in no history (rename: {rename})"
+            );
+        }
+    }
+}

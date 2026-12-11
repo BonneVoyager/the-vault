@@ -112,6 +112,9 @@ pub(crate) const MAX_TAGS_PER_ITEM: usize = 1_000;
 const ITEM_OVERHEAD: usize = std::mem::size_of::<Item>() + 64;
 /// Per field: the `Field` struct, two string allocations and the de-duplication set entry.
 const FIELD_OVERHEAD: usize = std::mem::size_of::<Field>() + 64;
+/// Longest imported tag in raw UTF-8 bytes, padding included (stored as given); a longer one is dropped (not cut, not
+/// an error). A real tag is a few words; the app compares tags on every redraw.
+pub const MAX_IMPORTED_TAG_LEN: usize = 256;
 /// Per tag: the `String` and its allocation.
 const TAG_OVERHEAD: usize = std::mem::size_of::<String>() + 16;
 /// Per history entry.

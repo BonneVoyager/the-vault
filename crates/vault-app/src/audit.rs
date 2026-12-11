@@ -3,7 +3,7 @@
 //! Pure functions over an `UnlockedVault`. `AppState::vault_changed` audits once per
 //! content change and stores the result on the listing, where the list badges and the
 //! per-field strips (05 §2.3 "Password notices") read it. The editor checks the typed
-//! value live with [`strength_bits`] and [`reuse_count`].
+//! value live with [`strength_bits`] and the audit plan's [`Plan::users`].
 //! Compromised-password (data leak) checks are out of scope: the app makes no network
 //! requests (00-overview).
 
@@ -87,7 +87,9 @@ pub fn value_issues(vault: &UnlockedVault, value: &str, item: Uuid) -> Vec<Issue
 }
 
 /// [`value_issues`] for a value whose [`strength_bits`] the caller already has (the
-/// editor scores each typed value once, for the meter and the notices).
+/// editor scores each typed value once, for the meter and the notices). Tests only: the
+/// editor takes its reuse counts from the audit plan ([`Plan::users`]).
+#[cfg(test)]
 pub fn scored_value_issues(
     vault: &UnlockedVault,
     value: &str,
@@ -97,11 +99,20 @@ pub fn scored_value_issues(
     if value.is_empty() {
         return Vec::new();
     }
+    issues_with_reuse(value, bits, reuse_count(vault, value, item))
+}
+
+/// The issues of a password `value` scoring `bits` and used by `others` live items other
+/// than its own (the audit plan's [`Plan::users`] less the item's own saved use): weak first, then reused. Empty for an empty
+/// value.
+pub fn issues_with_reuse(value: &str, bits: f64, others: usize) -> Vec<Issue> {
+    if value.is_empty() {
+        return Vec::new();
+    }
     let mut issues = Vec::new();
     if bits < WEAK_BELOW_BITS {
         issues.push(Issue::Weak { bits });
     }
-    let others = reuse_count(vault, value, item);
     if others > 0 {
         issues.push(Issue::Reused { count: others + 1 });
     }
@@ -109,7 +120,8 @@ pub fn scored_value_issues(
 }
 
 /// How many live items other than `exclude` have a Password field equal to `value`
-/// (each item counted once). Zero for an empty value.
+/// (each item counted once). Zero for an empty value. Tests only (the editor's oracle).
+#[cfg(test)]
 pub fn reuse_count(vault: &UnlockedVault, value: &str, exclude: Uuid) -> usize {
     if value.is_empty() {
         return 0;
@@ -214,8 +226,22 @@ pub fn audit_within(vault: &UnlockedVault, budget: Option<Duration>) -> Issues {
 
 /// A password value as the score cache knows it: the BLAKE3 keyed hash of the value under a
 /// per-session random key. Never the value; Debug prints nothing of it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Eq)]
 pub struct ValueKey([u8; 32]);
+
+impl PartialEq for ValueKey {
+    fn eq(&self, other: &Self) -> bool {
+        #[cfg(test)]
+        KEY_COMPARISONS.with(|n| n.set(n.get() + 1));
+        self.0 == other.0
+    }
+}
+
+impl std::hash::Hash for ValueKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 impl std::fmt::Debug for ValueKey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -286,7 +312,17 @@ impl Scores {
 #[derive(Debug, Default)]
 pub struct Plan {
     fields: Vec<(Uuid, Vec<(Uuid, ValueKey)>)>,
-    users: HashMap<ValueKey, usize>,
+    users: HashMap<ValueKey, Users>,
+}
+
+/// The live items using one value: how many, and the ordinal (in `plan`'s pass) of the last
+/// item counted, so a value repeated within one item is counted once with a single map
+/// lookup per field (security review 2026-12-11 M-09: a per-item list scan was quadratic in
+/// the fields of an item).
+#[derive(Debug, Clone, Copy)]
+struct Users {
+    count: usize,
+    last_item: usize,
 }
 
 impl Plan {
@@ -294,11 +330,26 @@ impl Plan {
     pub fn holds(&self, key: &ValueKey) -> bool {
         self.users.contains_key(key)
     }
+
+    /// How many live items hold `key` as a Password value (each item once; 0: none).
+    pub fn users(&self, key: &ValueKey) -> usize {
+        self.users.get(key).map_or(0, |u| u.count)
+    }
 }
 
 /// A value to score on the background thread: its key and its first
 /// [`STRENGTH_SCORED_CHARS`] characters (all [`strength_bits`] reads), wiped on drop.
 pub type Unscored = (ValueKey, Zeroizing<String>);
+
+/// The first [`STRENGTH_SCORED_CHARS`] characters of `value`, for [`score`]. Pre-sized (never
+/// reallocated), so no unwiped partial copy is left behind.
+pub fn scored_prefix(value: &str) -> Zeroizing<String> {
+    let mut prefix = Zeroizing::new(String::with_capacity(
+        value.len().min(4 * STRENGTH_SCORED_CHARS),
+    ));
+    prefix.extend(value.chars().take(STRENGTH_SCORED_CHARS));
+    prefix
+}
 
 /// One pass over `vault`: the [`Plan`], and the distinct values `scores` lacks and `skip`
 /// (already being scored) does not hold. No scoring.
@@ -310,23 +361,22 @@ pub fn plan(
     let mut plan = Plan::default();
     let mut unscored = Vec::new();
     let mut queued: HashSet<ValueKey> = HashSet::new();
-    for item in vault.items() {
+    for (ordinal, item) in vault.items().enumerate() {
         let mut fields = Vec::new();
-        let mut seen_here: Vec<ValueKey> = Vec::new();
         for (field, value) in passwords(item) {
             let key = scores.key_of(value);
             fields.push((field, key));
-            if !seen_here.contains(&key) {
-                seen_here.push(key);
-                *plan.users.entry(key).or_default() += 1;
+            // Reuse is per item: count the value once for this item, whatever its repeats.
+            let users = plan.users.entry(key).or_insert(Users {
+                count: 0,
+                last_item: usize::MAX,
+            });
+            if users.last_item != ordinal {
+                users.last_item = ordinal;
+                users.count += 1;
             }
             if scores.get(&key).is_none() && !skip.contains(&key) && queued.insert(key) {
-                // Pre-sized (never reallocated), so no unwiped partial copy is left behind.
-                let mut prefix = Zeroizing::new(String::with_capacity(
-                    value.len().min(4 * STRENGTH_SCORED_CHARS),
-                ));
-                prefix.extend(value.chars().take(STRENGTH_SCORED_CHARS));
-                unscored.push((key, prefix));
+                unscored.push((key, scored_prefix(value)));
             }
         }
         if !fields.is_empty() {
@@ -350,7 +400,7 @@ pub fn issues(plan: &Plan, scores: &Scores) -> Issues {
                     issue: Issue::Weak { bits },
                 });
             }
-            let count = plan.users.get(key).copied().unwrap_or(0);
+            let count = plan.users.get(key).map_or(0, |u| u.count);
             if count >= 2 {
                 found.push(FieldIssue {
                     field: *field,
@@ -389,6 +439,8 @@ pub fn score(values: Vec<Unscored>, cancel: &AtomicBool) -> Vec<(ValueKey, f64)>
 
 #[cfg(test)]
 thread_local! {
+    /// [`ValueKey`] equality comparisons on this thread (the M-09 regression test).
+    static KEY_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SCORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Tests: runs after each value [`score`] scored (a lock landing mid-chunk).
     pub static AFTER_SCORE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -397,6 +449,12 @@ thread_local! {
 
 /// Tests only: values [`score`] scored on this thread (gpui's test executor runs background
 /// tasks on the test thread, but only when the test parks).
+/// Tests only: [`ValueKey`] equality comparisons made on this thread.
+#[cfg(test)]
+pub fn key_comparisons_for_tests() -> usize {
+    KEY_COMPARISONS.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 pub fn scored_for_tests() -> usize {
     SCORED.with(std::cell::Cell::get)
@@ -730,6 +788,145 @@ mod tests {
             let per_run = start.elapsed() / runs;
             eprintln!("audit: 500 items, {distinct} distinct values: {per_run:?} per run");
         }
+    }
+
+    /// `plan` before the M-09 fix (a per-item list scan), kept as the equality oracle: the
+    /// fields per item, the per-value item counts and the queued values.
+    #[allow(clippy::type_complexity)]
+    fn quadratic_plan(
+        vault: &UnlockedVault,
+        scores: &Scores,
+        skip: &HashSet<ValueKey>,
+    ) -> (
+        Vec<(Uuid, Vec<(Uuid, ValueKey)>)>,
+        HashMap<ValueKey, usize>,
+        Vec<Unscored>,
+    ) {
+        let (mut all, mut users, mut unscored) = (Vec::new(), HashMap::new(), Vec::new());
+        let mut queued: HashSet<ValueKey> = HashSet::new();
+        for item in vault.items() {
+            let mut fields = Vec::new();
+            let mut seen_here: Vec<ValueKey> = Vec::new();
+            for (field, value) in passwords(item) {
+                let key = scores.key_of(value);
+                fields.push((field, key));
+                if !seen_here.contains(&key) {
+                    seen_here.push(key);
+                    *users.entry(key).or_default() += 1;
+                }
+                if scores.get(&key).is_none() && !skip.contains(&key) && queued.insert(key) {
+                    let prefix: String = value.chars().take(STRENGTH_SCORED_CHARS).collect();
+                    unscored.push((key, Zeroizing::new(prefix)));
+                }
+            }
+            if !fields.is_empty() {
+                all.push((item.id, fields));
+            }
+        }
+        (all, users, unscored)
+    }
+
+    fn key_comparisons() -> usize {
+        KEY_COMPARISONS.with(std::cell::Cell::get)
+    }
+
+    /// M-09 (security review 2026-12-11): the plan agrees with the pre-fix list-scan version
+    /// on a mixed vault: repeats within an item, values shared across items, empty values,
+    /// PINs, a deleted item, a value already scored and one already being scored.
+    #[test]
+    fn plan_matches_the_pre_m09_plan() {
+        let long = "x".repeat(STRENGTH_SCORED_CHARS + 40);
+        let mut v = vault();
+        login(&mut v, "A", &[STRONG, "123", STRONG, "", "123", STRONG_2]);
+        login(&mut v, "B", &[STRONG, STRONG, ""]);
+        login(&mut v, "C", &["", ""]);
+        login(&mut v, "D", &[&long, "123", "scored", "skipped"]);
+        let gone = login(&mut v, "Gone", &[STRONG_2, "123"]);
+        v.delete(gone, 2).unwrap();
+        login(&mut v, "E", &[STRONG_2, "skipped", "skipped"]);
+        let mut pin = Item::new("Pin", v.device_id(), 1);
+        pin.fields.push(Field::new(
+            "pin",
+            FieldKind::Pin,
+            SecretString::new(STRONG.into()),
+            1,
+        ));
+        v.insert(pin, 1);
+
+        let mut scores = Scores::default();
+        scores.insert(scores.key_of("scored"), 10.);
+        let skip = HashSet::from([scores.key_of("skipped")]);
+        let (plan, unscored) = plan(&v, &scores, &skip);
+        let (fields, users, old_unscored) = quadratic_plan(&v, &scores, &skip);
+
+        assert_eq!(plan.fields, fields);
+        let counts: HashMap<ValueKey, usize> =
+            plan.users.iter().map(|(k, u)| (*k, u.count)).collect();
+        assert_eq!(counts, users);
+        assert_eq!(counts[&scores.key_of(STRONG)], 2, "A and B, the PIN not");
+        assert_eq!(
+            counts[&scores.key_of("123")],
+            2,
+            "A and D, the deleted item not"
+        );
+        assert_eq!(counts[&scores.key_of(STRONG_2)], 2);
+        assert_eq!(counts[&scores.key_of("skipped")], 2);
+        let flat = |u: &[Unscored]| -> Vec<(ValueKey, String)> {
+            u.iter().map(|(k, p)| (*k, p.as_str().to_owned())).collect()
+        };
+        assert_eq!(flat(&unscored), flat(&old_unscored));
+        assert_eq!(
+            unscored.len(),
+            4,
+            "STRONG, 123, STRONG_2, long: not scored, not skipped"
+        );
+
+        // And the issues built from it equal the synchronous oracle once all is scored.
+        for (key, prefix) in &unscored {
+            scores.insert(*key, strength_bits(prefix));
+        }
+        scores.insert(scores.key_of("skipped"), strength_bits("skipped"));
+        scores.insert(scores.key_of("scored"), strength_bits("scored"));
+        assert_eq!(issues(&plan, &scores), audit_within(&v, None));
+    }
+
+    /// One item of `n` password fields, each value twice (n / 2 distinct values), and a
+    /// second item holding every one of those values once.
+    fn wide_vault(n: usize) -> UnlockedVault {
+        let values: Vec<String> = (0..n / 2).map(|i| format!("value-{i}")).collect();
+        let wide: Vec<&str> = (0..n).map(|i| values[i % (n / 2)].as_str()).collect();
+        let half: Vec<&str> = values.iter().map(String::as_str).collect();
+        let mut v = vault();
+        login(&mut v, "Wide", &wide);
+        login(&mut v, "Twin", &half);
+        v
+    }
+
+    /// M-09 (security review 2026-12-11): `plan` is linear in the password fields of one
+    /// item. Counted, not timed: [`ValueKey`] comparisons stay within a small constant per
+    /// field at 1,000 and 10,000 fields (the list scan made about n²/8 here).
+    #[test]
+    fn plan_is_linear_in_fields_per_item() {
+        for n in [1_000, 10_000] {
+            let v = wide_vault(n);
+            let scores = Scores::default();
+            let before = key_comparisons();
+            let (plan, unscored) = plan(&v, &scores, &HashSet::new());
+            let comparisons = key_comparisons() - before;
+            let fields = n + n / 2;
+            assert!(
+                comparisons <= 4 * fields,
+                "{comparisons} key comparisons for {fields} fields"
+            );
+            assert_eq!(unscored.len(), n / 2);
+            assert!(plan.users.values().all(|u| u.count == 2));
+        }
+        // The counter does see the old cost: the list scan at 1,000 fields is far over.
+        let v = wide_vault(1_000);
+        let scores = Scores::default();
+        let before = key_comparisons();
+        let _ = quadratic_plan(&v, &scores, &HashSet::new());
+        assert!(key_comparisons() - before > 40 * 1_500);
     }
 
     #[test]

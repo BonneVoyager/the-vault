@@ -188,6 +188,36 @@ fn unsafe_in_file_name(c: char) -> bool {
             | '\u{e0020}'..='\u{e007f}')
 }
 
+/// Code points that render blank or not at all (security review 2026-12-11 L-61): a run of
+/// them can push a name's real extension out of view in the save panel. Every
+/// `Default_Ignorable_Code_Point` range of Unicode 15.1 (`DerivedCoreProperties.txt`:
+/// 00AD, 034F, 061C, 115F..1160, 17B4..17B5, 180B..180F, 200B..200F, 202A..202E,
+/// 2060..206F, 3164, FE00..FE0F, FEFF, FFA0, FFF0..FFF8, 1BCA0..1BCA3, 1D173..1D17A,
+/// E0000..E0FFF, which covers the tag characters E0000..E007F and the variation selectors
+/// E0100..E01EF), plus U+2800 BRAILLE PATTERN BLANK, which is not default-ignorable but
+/// draws as an empty cell. Whitespace is collapsed separately.
+fn blank_in_file_name(c: char) -> bool {
+    matches!(c,
+        '\u{ad}'
+        | '\u{34f}'
+        | '\u{61c}'
+        | '\u{115f}'..='\u{1160}'
+        | '\u{17b4}'..='\u{17b5}'
+        | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}'
+        | '\u{2800}'
+        | '\u{3164}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}'
+        | '\u{ffa0}'
+        | '\u{fff0}'..='\u{fff8}'
+        | '\u{1bca0}'..='\u{1bca3}'
+        | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// Longest file name macOS takes, in UTF-8 bytes.
 pub const FILE_NAME_MAX_BYTES: usize = 255;
 
@@ -196,15 +226,39 @@ pub const FILE_NAME_FALLBACK: &str = "attachment";
 
 /// An untrusted name (an attachment's, a vault's) as the name a save panel suggests
 /// (04 §3b caller duties, finding 54): the part after the last `/`, without control, NUL,
-/// bidi and other format characters (stripped, never replaced), trimmed; `.` and `..` read
+/// bidi and other format characters, and without the code points that render blank
+/// ([`blank_in_file_name`]; stripped, never replaced; the zero-width joiners go too, as
+/// before: a file name needs no shaping hint and an emoji sequence stays visible as its
+/// parts); every run of whitespace of any Unicode kind becomes one ASCII space, and the
+/// ends are trimmed, so no padding can push the extension out of view; `.` and `..` read
 /// as empty; at most [`FILE_NAME_MAX_BYTES`] bytes, cut on a character boundary and keeping
 /// a short extension when there is one; [`FILE_NAME_FALLBACK`] when empty.
 pub fn suggested_file_name(name: &str) -> String {
     let leaf = name.rsplit('/').next().unwrap_or("");
-    let clean: String = leaf.chars().filter(|&c| !unsafe_in_file_name(c)).collect();
+    let mut clean = String::with_capacity(leaf.len());
+    for c in leaf
+        .chars()
+        .filter(|&c| !unsafe_in_file_name(c) && !blank_in_file_name(c))
+    {
+        if c.is_whitespace() {
+            if !clean.ends_with(' ') {
+                clean.push(' ');
+            }
+        } else {
+            clean.push(c);
+        }
+    }
     let clean = clean.trim();
     if clean.is_empty() || clean == "." || clean == ".." {
         return FILE_NAME_FALLBACK.to_owned();
+    }
+    // Only an extension left (".terminal"): not a hidden dot-file, the fallback stem with
+    // the extension kept.
+    if let Some(ext) = clean.strip_prefix('.')
+        && !ext.is_empty()
+        && !ext.contains('.')
+    {
+        return suggested_file_name(&format!("{FILE_NAME_FALLBACK}.{ext}"));
     }
     if clean.len() <= FILE_NAME_MAX_BYTES {
         return clean.to_owned();
@@ -340,6 +394,78 @@ mod tests {
         // No extension: cut on a boundary.
         let plain = "\u{e9}".repeat(150);
         assert_eq!(suggested_file_name(&plain), "\u{e9}".repeat(127));
+    }
+
+    /// L-61 (security review 2026-12-11): letters that render blank and padding of any
+    /// whitespace kind cannot push the real extension out of view.
+    #[test]
+    fn suggested_file_name_strips_blank_characters() {
+        let hidden = format!("invoice.pdf{}.terminal", "\u{3164}".repeat(8));
+        assert_eq!(suggested_file_name(&hidden), "invoice.pdf.terminal");
+        let listed = [
+            '\u{3164}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{ffa0}',
+            '\u{2800}',
+            '\u{34f}',
+            '\u{17b4}',
+            '\u{17b5}',
+            '\u{180b}',
+            '\u{180c}',
+            '\u{180d}',
+            '\u{180e}',
+            '\u{180f}',
+            '\u{fe00}',
+            '\u{fe0f}',
+            '\u{e0100}',
+            '\u{e01ef}',
+            '\u{e0000}',
+            '\u{e0001}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{ad}',
+            '\u{61c}',
+            '\u{200b}',
+            '\u{200d}',
+            '\u{2065}',
+            '\u{fff0}',
+            '\u{fff8}',
+            '\u{1bca0}',
+            '\u{1d173}',
+            '\u{e0080}',
+            '\u{e0fff}',
+        ];
+        for c in listed {
+            assert_eq!(
+                suggested_file_name(&format!("a{c}b.txt")),
+                "ab.txt",
+                "{c:?}"
+            );
+        }
+        // Whitespace of every kind: one ASCII space per run, the ends trimmed.
+        assert_eq!(
+            suggested_file_name("\u{3000}a\u{a0}\u{2000}\u{200a} \u{3164} b\u{2003}.pdf\u{3000}"),
+            "a b .pdf"
+        );
+        let padded = format!("invoice.pdf{}.app", "\u{2003}".repeat(40));
+        assert_eq!(suggested_file_name(&padded), "invoice.pdf .app");
+        // An emoji with a presentation selector: the selector goes, the emoji stays.
+        assert_eq!(
+            suggested_file_name("\u{2764}\u{fe0f} notes.txt"),
+            "\u{2764} notes.txt"
+        );
+        // Only an extension survives: the fallback stem keeps it, never a hidden dot-file.
+        assert_eq!(
+            suggested_file_name("\u{3164}\u{3164}.terminal"),
+            "attachment.terminal"
+        );
+        assert_eq!(suggested_file_name(".command"), "attachment.command");
+        // Only blank-rendering characters: the fallback.
+        assert_eq!(
+            suggested_file_name("\u{3164}\u{115f}\u{2800}\u{3000}\u{fe0f}"),
+            FILE_NAME_FALLBACK
+        );
     }
 
     #[test]

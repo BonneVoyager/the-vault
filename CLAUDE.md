@@ -38,7 +38,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo deny check                    # only when Cargo.toml or Cargo.lock changed (~5 s, offline)
 cargo audit                         # weekly or before a release build, in the root and in qa/spec-checks (fetches the advisory DB)
-cd fuzz && ./seed.sh && cargo +nightly fuzz run <target> -- -max_total_time=120   # only after a change to the vault format, the item decoder or an importer; targets: vault_parse vault_unlock_key inner_payload import_1pux import_1pux_json import_csv totp_uri attachment_blob export_csv_roundtrip
+cd fuzz && ./seed.sh && cargo +nightly fuzz run <target> -- -max_total_time=120   # only after a change to the vault format, the item decoder or an importer; targets: vault_parse vault_unlock_key vault_unlock_password inner_payload import_1pux import_1pux_json import_csv totp_uri attachment_blob export_csv_roundtrip; merge_pair after a change to the merge
 bash scripts/tests/scan_1205_e7.sh  # only after a change to scripts/package.sh or scripts/two-mac/run.sh (seconds, no network)
 cargo run -p vault-cli -- --help
 cargo run -p vault-app              # dev build: 5–10× slower frames, fine for logic, not for feel

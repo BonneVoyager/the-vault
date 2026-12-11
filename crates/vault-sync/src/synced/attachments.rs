@@ -415,7 +415,10 @@ impl SyncedVault {
     /// (never deleted here); if that move fails, nothing is published and ours stays. Ours is
     /// checked only while unlocked, only for an id whose source is in the package (a
     /// right-sized file, or evicted), never when ours is evicted (nothing is downloaded to be
-    /// checked), and the result is memoised per file stamp ([`Refs`], L-31).
+    /// checked), and the result is memoised per file stamp ([`Refs`], L-31). A symlink, FIFO
+    /// or socket at the destination is replaced the same way without being checked or opened
+    /// (moved aside itself, never its target); a directory there is left exactly as it is and
+    /// nothing is published for it (review 2026-12-11 L-59).
     ///
     /// Only the blobs `wanted` names are looked at, each by its file name (no listing of the
     /// package's `attachments/`, I-18); anything else in that folder travels with the package.
@@ -451,19 +454,30 @@ impl SyncedVault {
             // Finding 3: an existing blob of ours that does not authenticate is replaced below
             // (kept aside first), but only when the package holds a candidate for it.
             let mut replace_ours = false;
-            if self.hooks.is_evicted(&dst) {
+            let dst_meta = fs::symlink_metadata(&dst);
+            // Review 2026-12-11 L-59: a directory at our path is never moved or published
+            // over (never recursed into); the conflict gate keeps the package while its copy
+            // is good. A symlink, FIFO or socket holds no blob: it is moved aside like a blob
+            // that fails to authenticate (the no-replace rename moves the entry itself, never
+            // its target, and it is never opened), without being checked.
+            if dst_meta.as_ref().is_ok_and(fs::Metadata::is_dir) {
                 continue;
             }
-            match fs::symlink_metadata(&dst) {
+            let special = dst_meta.as_ref().is_ok_and(|m| !m.is_file());
+            if !special && self.hooks.is_evicted(&dst) {
+                continue;
+            }
+            match dst_meta {
                 Err(_) => {}
-                // A directory is never moved aside here (left as it is, as before).
-                Ok(m) if m.is_dir() || self.unlocked.is_none() => continue,
+                Ok(_) if self.unlocked.is_none() => continue,
                 Ok(_) => {
                     let candidate = self.hooks.is_evicted(&src)
                         || fs::symlink_metadata(&src)
                             .is_ok_and(|m| m.is_file() && m.len() == expected);
                     // Past this poll's budget: put off (the next poll continues).
-                    if !candidate || self.verify_budgeted(&checks, id, &dst) != Some(false) {
+                    if !candidate
+                        || (!special && self.verify_budgeted(&checks, id, &dst) != Some(false))
+                    {
                         continue;
                     }
                     replace_ours = true;

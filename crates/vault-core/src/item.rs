@@ -627,19 +627,43 @@ impl fmt::Debug for Item {
     }
 }
 
+/// Most times longer (in UTF-8 bytes) the lowercase form of a string can be than the string.
+/// Lowercasing is per character (plus the final-sigma context rule, which only picks between
+/// two 2-byte letters): ASCII stays 1 byte, the longest growth is 2 -> 3 bytes ("İ" becomes
+/// "i" + U+0307, "Ⱥ" becomes "ⱥ"), i.e. 1.5x, and no character grows 3x. 3 is therefore a
+/// safe over-estimate.
+const LOWERCASE_GROWTH: usize = 3;
+/// Lowercasing never shrinks below a third either (the Kelvin sign, 3 bytes, becomes "k", 1).
+const LOWERCASE_SHRINK: usize = 3;
+
+/// Whether two trimmed tags of these byte lengths could be equal after lowercasing: equal
+/// lowercase forms mean `a_len <= GROWTH * lower_len` and `lower_len <= SHRINK * b_len`, and
+/// the same from the other side, so the lengths differ by at most a factor of
+/// `GROWTH * SHRINK` (9). A pure comparison of two numbers: it is the gate that keeps a huge
+/// tag from costing work when the other one is short.
+fn lengths_can_match(a_len: usize, b_len: usize) -> bool {
+    let k = LOWERCASE_GROWTH.saturating_mul(LOWERCASE_SHRINK);
+    a_len <= b_len.saturating_mul(k) && b_len <= a_len.saturating_mul(k)
+}
+
 /// The one rule for comparing tags: surrounding whitespace ignored, Unicode
 /// case-insensitive. Used by [`Item::is_card`] and, in the app, by every tag lookup.
 pub fn tag_matches(a: &str, b: &str) -> bool {
     let (a, b) = (a.trim(), b.trim());
+    // Before any scan or lowercasing: lengths that cannot match end the call at once, so the
+    // work below is bounded by a small multiple of the shorter trimmed tag. `trim` above still
+    // scans any padding at either end, so a tag padded with whitespace that is already in a
+    // vault or was made in the app costs a linear scan per call; imported tags are capped.
+    if !lengths_can_match(a.len(), b.len()) {
+        return false;
+    }
     // `str::to_lowercase` maps character by character except for one context rule: a
     // word-final capital sigma becomes "ς", not "σ" (so "ΟΔΟΣ" matches "οδος"). Without
     // a "Σ" on either side the lazy comparison below gives exactly the same answer.
     if a.contains('\u{3a3}') || b.contains('\u{3a3}') {
         return a.to_lowercase() == b.to_lowercase();
     }
-    // Lazily, without allocating: a mismatch stops at its first differing character, so a
-    // multi-MiB tag compared against the template tags (sidebar, every frame) costs a few
-    // characters.
+    // Lazily, without allocating: a mismatch stops at its first differing character.
     a.chars()
         .flat_map(char::to_lowercase)
         .eq(b.chars().flat_map(char::to_lowercase))
@@ -649,6 +673,24 @@ pub fn tag_matches(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use secrecy::SecretString;
+
+    #[test]
+    fn length_gate_is_a_pure_number_check() {
+        let mib8 = 8 * 1024 * 1024;
+        assert!(!lengths_can_match(mib8, 4) && !lengths_can_match(4, mib8));
+        assert!(!lengths_can_match(1, 0) && lengths_can_match(0, 0));
+        assert!(lengths_can_match(mib8, mib8) && lengths_can_match(3, 1));
+        assert!(!lengths_can_match(usize::MAX, 1));
+        // Every character's lowercase form stays within the stated growth and shrink.
+        for c in (0..=0x10_ffff).filter_map(char::from_u32) {
+            let up = c.len_utf8();
+            let low: usize = c.to_lowercase().map(char::len_utf8).sum();
+            assert!(
+                low <= up * LOWERCASE_GROWTH && up <= low * LOWERCASE_SHRINK,
+                "{c:?}"
+            );
+        }
+    }
 
     #[test]
     fn kind_strings_match_serde_names() {

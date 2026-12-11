@@ -1632,7 +1632,7 @@ impl AppState {
                             this.remember_kdf(seen, cx);
                             this.unlocked_cx(cx);
                             this.end_unlock_toasts();
-                            this.password_unlocked(true);
+                            this.password_unlocked(true, true);
                             this.show_onboarding = true;
                         }
                         Outcome::Locked => {
@@ -1670,9 +1670,10 @@ impl AppState {
             Busy::Unlocking,
             cx,
             move || {
+                let watch = touch_seal::ProofWatch::before_unlock(&vault);
                 let result = vault.unlock(&password);
                 let after = match result {
-                    Ok(()) => Some(after_password_unlock(&mut vault, &password, &env)),
+                    Ok(()) => Some(after_password_unlock(&mut vault, &password, &env, &watch)),
                     Err(_) => None,
                 };
                 // L-01: the costs the file asks for now, to compare with the last ones seen.
@@ -1742,7 +1743,7 @@ impl AppState {
         self.remember_kdf(seen, cx);
         // A stale file raises the strip, which no later toast can hide (L-37).
         self.unlocked_from(after.opened, cx);
-        self.password_unlocked(true);
+        self.password_unlocked(true, after.proven);
         self.stale_cleaned(after.cleaned);
         self.format_upgraded(after.upgraded);
         // The unlock merged the file on disk: our enclave slot may be gone.
@@ -1764,7 +1765,7 @@ impl AppState {
         // Claimed first, so the lock keeps unsaved state in the right folder.
         self.claim_local(session, true);
         // Before the lock: the Touch ID entry is sealed under the key (04 §2).
-        self.password_unlocked(false);
+        self.password_unlocked(false, after.proven);
         if let Some(vault) = self.vault.as_mut() {
             let outcome = lock_vault(vault);
             self.report_lock(None, &outcome);
@@ -2426,6 +2427,9 @@ pub(super) struct AfterUnlock {
     opened: Option<Freshness>,
     cleaned: Option<Result<(), String>>,
     upgraded: Option<Upgrade>,
+    /// The header in memory is the one the password opened: no password change adopted
+    /// from another Mac by the unlock's merges (L-57). `false` withholds the seal.
+    proven: bool,
 }
 
 /// The thread half of every password unlock, right after `SyncedVault::unlock` succeeded
@@ -2434,7 +2438,9 @@ pub(super) fn after_password_unlock(
     vault: &mut SyncedVault,
     password: &SecretString,
     env: &UnlockEnv,
+    watch: &touch_seal::ProofWatch,
 ) -> AfterUnlock {
+    let proven = watch.holds(vault);
     let opened = vault.on_disk_freshness();
     // L-39: the vault just opened, judged against the stored Touch ID entry.
     let session = local_of(vault);
@@ -2456,6 +2462,7 @@ pub(super) fn after_password_unlock(
         opened,
         cleaned,
         upgraded,
+        proven,
     }
 }
 

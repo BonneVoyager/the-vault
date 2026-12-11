@@ -13,6 +13,7 @@ mod host;
 mod icloud;
 mod idle;
 mod pasteboard;
+mod quarantine;
 mod window;
 
 pub use acl::strip_acl;
@@ -25,6 +26,9 @@ pub use idle::{
     on_will_sleep, reduce_motion_enabled, seconds_since_user_input,
 };
 pub use pasteboard::{CONCEALED_TYPE, ChangeCount, Clipboard, PLAIN_TEXT_TYPE};
+#[cfg(feature = "test-support")]
+pub use quarantine::test_quarantine_properties;
+pub use quarantine::{QUARANTINE_AGENT, mark_quarantined};
 #[cfg(target_os = "macos")]
 pub use window::exclude_window_from_capture;
 #[cfg(feature = "test-support")]

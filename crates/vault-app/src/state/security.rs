@@ -16,6 +16,7 @@ use vault_core::{
 };
 use vault_sync::{SyncError, SyncedVault};
 
+use super::touch_seal::{HeaderPrint, ProofWatch};
 use super::{AppState, Busy, KDF_TARGET, KdfSeen, Navigation, Outcome, Toast};
 
 /// Unlock error for a wrong password when the file's Argon2 costs differ from the ones last
@@ -416,16 +417,23 @@ impl AppState {
             busy,
             cx,
             move || {
+                // L-57: a merge inside `work` (its save, or the password check re-reading
+                // the file) may adopt another Mac's password change.
+                let watch = ProofWatch::before_events(&vault);
                 let result = work(&mut vault);
-                (vault, result)
+                let proven = watch.holds(&vault);
+                (vault, result, proven)
             },
-            move |this, (mut vault, result), outcome, cx| match (outcome, result) {
+            move |this, (mut vault, result, proven), outcome, cx| match (outcome, result) {
                 (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
                     let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
-                    // A password proof: the Touch ID entry's seal, while the key is here.
-                    let seal = this.seal_of(&vault, super::touch_seal::unix_now());
+                    // A password proof: the Touch ID entry's seal, while the key is here;
+                    // withheld for a header adopted from another Mac (L-57).
+                    let seal = proven
+                        .then(|| this.seal_of(&vault, super::touch_seal::unix_now()))
+                        .flatten();
                     let lock = super::lock_vault(&mut vault);
                     this.vault = Some(vault);
                     let save_error = match result {
@@ -434,7 +442,9 @@ impl AppState {
                             // another device meanwhile (L-39). `done` before the KDF record:
                             // "Use this vault on this Mac" makes the entries writable.
                             this.claim_local(session, true);
-                            this.apply_seal(seal);
+                            if seal.is_some() {
+                                this.apply_seal(seal);
+                            }
                             let message = done(this);
                             this.remember_kdf(seen, cx);
                             this.set_toast(Toast::window(message));
@@ -450,8 +460,11 @@ impl AppState {
                     let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));
                     this.vault = Some(vault);
                     this.claim_local(session, true);
-                    // A password proof (and maybe new password slots and salt): resealed.
-                    this.password_proven();
+                    // A password proof (and maybe new password slots and salt): resealed,
+                    // unless the operation adopted another Mac's header (L-57).
+                    if proven {
+                        this.password_proven();
+                    }
                     this.security.form = None;
                     let message = done(this);
                     this.remember_kdf(seen, cx);
@@ -467,6 +480,10 @@ impl AppState {
                     // Proven, but the new header is only in memory: sealed by the save
                     // that writes it, never before (a lost save keeps the old seal valid).
                     this.touch.seal_pending = Some(super::touch_seal::unix_now());
+                    // The header this change made: the only one that save may seal (L-57).
+                    this.touch.pending_header = proven
+                        .then(|| this.unlocked_vault().map(HeaderPrint::of))
+                        .flatten();
                     this.security.form = None;
                     // Still dirty: the next edit's autosave retries.
                     if let Some(msg) = this.record_save(Err(e)) {

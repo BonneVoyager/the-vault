@@ -272,6 +272,35 @@ impl PlainTemp {
         &mut self.file
     }
 
+    /// Marks the written temp quarantined, as a download is (security review 2026-12-11
+    /// L-61: an attachment may have arrived by sync from another Mac). By path, the only
+    /// public API; called after the last byte and before [`Self::publish`], never after the
+    /// rename. The mark is on the inode, so it survives the rename into place.
+    pub fn mark_quarantined(&self) -> io::Result<()> {
+        let Some(tmp) = self.tmp.as_ref() else {
+            return Err(io::Error::other(
+                "quarantine: the temp was already published",
+            ));
+        };
+        // Tests never reach the real API: each call adds a row to the developer's
+        // LaunchServices quarantine database. Recorded, then Ok or the injected failure.
+        #[cfg(test)]
+        {
+            test_hooks::MARKED.with(|m| m.borrow_mut().push(tmp.path().to_owned()));
+            test_hooks::ON_MARK.with(|h| {
+                if let Some(hook) = h.borrow_mut().as_mut() {
+                    hook(tmp.path());
+                }
+            });
+            match test_hooks::FAIL_MARK.with(std::cell::Cell::get) {
+                Some(kind) => Err(kind.into()),
+                None => Ok(()),
+            }
+        }
+        #[cfg(not(test))]
+        vault_macos::mark_quarantined(tmp.path())
+    }
+
     /// Renames the written temp over `target`'s file if the folder is still the one
     /// chosen; otherwise (or if the rename fails) the temp is emptied and removed. With
     /// `cancel` set (a lock meanwhile) nothing is published: `Ok(false)`, temp removed.
@@ -340,12 +369,38 @@ fn strip_acl(file: &fs::File) -> io::Result<()> {
 pub mod test_hooks {
     use std::cell::{Cell, RefCell};
 
+    /// [`ON_MARK`]'s hook.
+    pub type MarkHook = Box<dyn FnMut(&std::path::Path)>;
+
     thread_local! {
         /// Runs once inside the next [`super::PlainTemp::publish`], before its folder
         /// check.
         pub static BEFORE_PUBLISH: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
         /// Makes every ACL strip fail.
         pub static FAIL_STRIP: Cell<bool> = const { Cell::new(false) };
+        /// The temp paths [`super::PlainTemp::mark_quarantined`] was called for.
+        pub static MARKED: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
+        /// Runs at every quarantine mark with the temp's path (until cleared).
+        pub static ON_MARK: RefCell<Option<MarkHook>> = RefCell::new(None);
+        /// Makes every quarantine mark fail with this kind.
+        pub static FAIL_MARK: Cell<Option<std::io::ErrorKind>> = const { Cell::new(None) };
+    }
+
+    /// Takes the temp paths marked so far.
+    pub fn take_marked() -> Vec<std::path::PathBuf> {
+        MARKED.with(|m| std::mem::take(&mut *m.borrow_mut()))
+    }
+
+    /// Marks fail with `kind` until the guard drops.
+    pub fn fail_mark(kind: std::io::ErrorKind) -> impl Drop {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_MARK.with(|f| f.set(None));
+            }
+        }
+        FAIL_MARK.with(|f| f.set(Some(kind)));
+        Reset
     }
 
     pub fn before_publish(hook: impl FnOnce() + 'static) {

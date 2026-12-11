@@ -15,8 +15,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
@@ -27,6 +27,7 @@ use crate::atomic::parent_dir;
 use crate::attachments::parse_blob_name;
 use crate::error::SyncError;
 use crate::package::{self, VAULT_FILE_NAME, fold_name, strip_prefix_nfc};
+use vault_core::Uuid;
 
 /// Debounce window (03 §3).
 pub const DEBOUNCE: Duration = Duration::from_millis(500);
@@ -38,6 +39,34 @@ pub(crate) const SIGNAL_CAPACITY: usize = 1024;
 /// Most conflict candidates queued for `poll` at once. More are not lost: a dropped event
 /// requests a rescan, and a rescan that finds more than this pages through them by path.
 pub(crate) const MAX_PENDING_CANDIDATES: usize = 256;
+
+/// At most this many distinct blob ids are remembered between two polls; past it
+/// [`BlobChanges::overflow`] stands for "any blob may have changed".
+const MAX_BLOB_CHANGES: usize = 1024;
+
+/// Which of our package's blobs changed since `poll` last took the set (review 2026-12-11
+/// L-59 follow-up): a package waiting for blobs is looked at again only for the ids it waits
+/// on. Filled by the watcher thread, taken by `poll`.
+#[derive(Debug, Default)]
+pub(crate) struct BlobChanges {
+    pub(crate) ids: HashSet<Uuid>,
+    /// More than [`MAX_BLOB_CHANGES`] ids changed: treat every id as changed.
+    pub(crate) overflow: bool,
+}
+
+impl BlobChanges {
+    fn note(&mut self, id: Uuid) {
+        if self.overflow || self.ids.contains(&id) {
+            return;
+        }
+        if self.ids.len() >= MAX_BLOB_CHANGES {
+            self.ids.clear();
+            self.overflow = true;
+        } else {
+            self.ids.insert(id);
+        }
+    }
+}
 /// Most conflict candidates one `poll` processes; the rest stay queued for the next one, so
 /// the caller's thread is never held for long by a directory full of candidates.
 pub(crate) const CANDIDATES_PER_POLL: usize = 8;
@@ -128,6 +157,8 @@ pub(crate) struct Watcher {
     /// Set by the watcher thread when an attachment blob of our package changed (or events
     /// may have been lost); `poll` swaps it, so a burst of blobs coalesces into one event.
     pub(crate) attachments: Arc<AtomicBool>,
+    /// The blob ids behind [`Watcher::attachments`].
+    pub(crate) blob_changes: Arc<Mutex<BlobChanges>>,
     pub(crate) queue: CandidateQueue,
     /// The directory pass of the scan in progress (security scan 2026-12-05 finding 36: each
     /// page used to list both directories from the start).
@@ -153,6 +184,7 @@ impl Watcher {
         let (tx, signals) = crossbeam_channel::bounded(SIGNAL_CAPACITY);
         let rescan = Arc::new(AtomicBool::new(false));
         let attachments = Arc::new(AtomicBool::new(false));
+        let blob_changes = Arc::new(Mutex::new(BlobChanges::default()));
 
         let classifier = Classifier {
             package: [package.to_owned(), canonical(package)],
@@ -161,6 +193,7 @@ impl Watcher {
             tx,
             rescan: rescan.clone(),
             attachments: attachments.clone(),
+            blob_changes: blob_changes.clone(),
         };
         let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, _>(
             DEBOUNCE,
@@ -178,6 +211,7 @@ impl Watcher {
             signals,
             rescan,
             attachments,
+            blob_changes,
             queue: CandidateQueue::default(),
             pass: None,
             package: package.to_owned(),
@@ -396,8 +430,8 @@ enum Place<'a> {
     /// A per-file conflict candidate directly inside our package ([`classify_inner`]).
     Inner(&'a str),
     /// An attachment blob directly in our package's `attachments/`, named exactly as we name
-    /// blobs (`<32 lowercase hex>.bin`; not tmp files, not `orphaned/`).
-    Blob,
+    /// blobs (`<32 lowercase hex>.bin`; not tmp files, not `orphaned/`); carries its id.
+    Blob(Uuid),
     /// Anything else: the rest of `attachments/`, `backups/`, tmp files, other paths under
     /// the parent.
     Ignored,
@@ -415,12 +449,40 @@ struct Classifier {
     rescan: Arc<AtomicBool>,
     /// Shared with [`Watcher::attachments`].
     attachments: Arc<AtomicBool>,
+    /// Shared with [`Watcher::blob_changes`].
+    blob_changes: Arc<Mutex<BlobChanges>>,
 }
 
-/// `attachments/<blob name>` (as the components after the package).
-fn is_blob(dir: Option<Option<&str>>, file: Option<Option<&str>>) -> bool {
-    matches!((dir, file), (Some(Some(d)), Some(Some(f)))
-        if same_name(d, package::ATTACHMENTS_DIR) && parse_blob_name(f).is_some())
+impl Watcher {
+    /// The blob ids changed since the last call (and whether the set overflowed).
+    pub(crate) fn take_blob_changes(&self) -> BlobChanges {
+        std::mem::take(
+            &mut *self
+                .blob_changes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
+    }
+
+    /// Tests only: what the watcher thread records for an event at our blob `id`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn note_blob_change(&self, id: Uuid) {
+        self.blob_changes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .note(id);
+        self.attachments.store(true, Ordering::Release);
+    }
+}
+
+/// `attachments/<blob name>` (as the components after the package): the blob's id.
+fn is_blob(dir: Option<Option<&str>>, file: Option<Option<&str>>) -> Option<Uuid> {
+    match (dir, file) {
+        (Some(Some(d)), Some(Some(f))) if same_name(d, package::ATTACHMENTS_DIR) => {
+            parse_blob_name(f)
+        }
+        _ => None,
+    }
 }
 
 impl Classifier {
@@ -445,7 +507,7 @@ impl Classifier {
                     (None, _, _) => Place::Primary,
                     (Some(Some(f)), None, _) if same_name(f, VAULT_FILE_NAME) => Place::Primary,
                     (Some(Some(f)), None, _) if classify_inner(f).is_some() => Place::Inner(f),
-                    (d, f @ Some(_), None) if is_blob(d, f) => Place::Blob,
+                    (d, f @ Some(_), None) => is_blob(d, f).map_or(Place::Ignored, Place::Blob),
                     _ => Place::Ignored,
                 };
             }
@@ -468,11 +530,7 @@ impl Classifier {
         };
         if same_name(name, &self.package_name) {
             if blob.is_some() {
-                return if is_blob(inner, blob) {
-                    Place::Blob
-                } else {
-                    Place::Ignored
-                };
+                return is_blob(inner, blob).map_or(Place::Ignored, Place::Blob);
             }
             // Case-insensitive volume: another spelling of our own package.
             return if inner.is_none() || inner_is_vault_file {
@@ -523,7 +581,13 @@ impl Classifier {
                     // Any kind (create, rename into or out of place, data or metadata change
                     // when a provider materialises a placeholder, removal): FSEvents coalesces
                     // flags, so the kind is not a reliable filter. One flag per batch.
-                    Place::Blob => self.attachments.store(true, Ordering::Release),
+                    Place::Blob(id) => {
+                        self.blob_changes
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .note(id);
+                        self.attachments.store(true, Ordering::Release);
+                    }
                     Place::Ignored => {}
                 }
             }
@@ -581,6 +645,7 @@ mod tests {
             tx,
             rescan: Arc::default(),
             attachments: Arc::default(),
+            blob_changes: Arc::default(),
         };
         (c, rx)
     }
@@ -604,7 +669,7 @@ mod tests {
             // Another spelling of our own package on a case-insensitive volume.
             "/d/test.vault/attachments/00000000000000000000000000000001.bin",
         ] {
-            assert_eq!(c.place(Path::new(blob)), Place::Blob, "{blob}");
+            assert!(matches!(c.place(Path::new(blob)), Place::Blob(_)), "{blob}");
         }
         for ignored in [
             "/d/Test.vault/attachments",
@@ -725,6 +790,7 @@ mod tests {
             tx,
             rescan: Arc::default(),
             attachments: Arc::default(),
+            blob_changes: Arc::default(),
         };
         (c, rx)
     }
@@ -744,7 +810,10 @@ mod tests {
             let inner = format!("{dir}/{NFD_NAME}/vault 2.bin");
             assert_eq!(c.place(Path::new(&inner)), Place::Inner("vault 2.bin"));
             let blob = format!("{dir}/{NFD_NAME}/attachments/00000000000000000000000000000001.bin");
-            assert_eq!(c.place(Path::new(&blob)), Place::Blob, "{blob}");
+            assert!(
+                matches!(c.place(Path::new(&blob)), Place::Blob(_)),
+                "{blob}"
+            );
             for ignored in [
                 format!(
                     "{dir}/{NFD_NAME}/attachments/orphaned/00000000000000000000000000000001.bin"
@@ -973,6 +1042,7 @@ mod tests {
             tx,
             rescan: rescan.clone(),
             attachments: Arc::default(),
+            blob_changes: Arc::default(),
         };
         c.send(WatchSignal::PrimaryChanged);
         c.send(WatchSignal::PrimaryChanged);
