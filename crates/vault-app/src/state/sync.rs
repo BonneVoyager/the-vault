@@ -870,6 +870,7 @@ impl AppState {
             return;
         };
         if let Mode::Edit(buffer) = &mut self.mode {
+            buffer.touch();
             buffer.mark_remote(&stored);
         }
     }

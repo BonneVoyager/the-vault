@@ -468,3 +468,56 @@ fn a_later_text_field_is_exported_instead_of_a_sensitive_one() {
     let rec = rdr.records().next().unwrap().unwrap();
     assert_eq!(&rec[1], "alice");
 }
+
+fn only_record(v: &UnlockedVault) -> csv::StringRecord {
+    let out = export_csv(v);
+    let mut rdr = csv::Reader::from_reader(out.0.as_slice());
+    rdr.records().next().unwrap().unwrap()
+}
+
+/// A one-time-code field or one of a kind this build does not know, named `notes` or `url`,
+/// is not exported in the visible notes or url column (02 `export_csv`).
+#[test]
+fn totp_and_unknown_kind_fields_named_notes_or_url_are_not_in_visible_columns() {
+    let mut other = field("notes", FieldKind::Other, "SECRET-UNKNOWN");
+    other.kind_raw = Some("number".to_owned());
+    let mut i = Item::new("t", Uuid::nil(), 1);
+    i.fields
+        .push(field("notes", FieldKind::Totp, "SECRET-TOTP-N"));
+    i.fields
+        .push(field("url", FieldKind::Totp, "SECRET-TOTP-U"));
+    i.fields.push(other);
+    let mut j = Item::new("u", Uuid::nil(), 1);
+    let mut other_url = field("url", FieldKind::Other, "SECRET-UNKNOWN-U");
+    other_url.kind_raw = Some("number".to_owned());
+    j.fields.push(other_url);
+    for item in [i, j] {
+        let rec = only_record(&vault(vec![item]));
+        // title,username,password,url,notes,totp
+        assert_eq!((&rec[1], &rec[3], &rec[4]), ("", "", ""), "{rec:?}");
+        for (idx, cell) in rec.iter().enumerate() {
+            if idx != 2 && idx != 5 {
+                assert!(!cell.contains("SECRET-"), "column {idx}: {cell}");
+            }
+        }
+        assert!(!rec[2].contains("SECRET-UNKNOWN"), "{rec:?}");
+    }
+}
+
+/// 02 "Stated consequence": a Text field named `password` takes the password column, and a
+/// password-kind field named `username` then has no column at all; the masked secret is
+/// lost from the file silently (documented).
+#[test]
+fn a_masked_field_named_username_beside_a_text_password_is_in_no_column() {
+    let mut i = Item::new("t", Uuid::nil(), 1);
+    i.fields.push(field("password", FieldKind::Text, "TEXT-PW"));
+    i.fields
+        .push(field("username", FieldKind::Password, "MASKED-SECRET"));
+    let rec = only_record(&vault(vec![i]));
+    assert_eq!(&rec[2], "TEXT-PW", "{rec:?}");
+    assert_eq!(&rec[1], "", "{rec:?}");
+    assert!(
+        rec.iter().all(|c| !c.contains("MASKED-SECRET")),
+        "the masked secret is in a column: {rec:?}"
+    );
+}

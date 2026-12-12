@@ -1471,6 +1471,17 @@ fn password_typed_username_is_sensitive() {
     ] {
         assert_eq!(kind(login), FieldKind::Text, "{login}");
     }
+    // Hand-made files: case and padding do not hide the secret; other types stay text.
+    for ft in ["p", " P ", "\\tp\\n"] {
+        let login =
+            format!(r#"{{"fieldType":"{ft}","designation":"username","value":"hunter2-secret"}}"#);
+        assert_eq!(kind(&login), FieldKind::Password, "{ft:?}");
+    }
+    for ft in ["T", "PP", "", "  "] {
+        let login =
+            format!(r#"{{"fieldType":"{ft}","designation":"username","value":"hunter2-secret"}}"#);
+        assert_eq!(kind(&login), FieldKind::Text, "{ft:?}");
+    }
     // A repeated fieldType takes the last value.
     assert_eq!(
         kind(

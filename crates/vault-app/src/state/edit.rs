@@ -53,11 +53,22 @@ pub struct EditBuffer {
     pub limited_names: Vec<u64>,
     /// Rows whose last value input (typed, generated or scanned) was cut likewise.
     pub limited_values: Vec<u64>,
-    /// The last tag input was cut to [`Self::FIELD_LIMIT_BYTES`].
-    pub limited_tag: bool,
+    /// The last tag input was cut: the note to show, [`Self::TAG_LIMIT_MESSAGE`] (the tag
+    /// past [`vault_core::item::MAX_TAG_LEN`]) or [`Self::FIELD_LIMIT_MESSAGE`] (the whole
+    /// input past [`Self::FIELD_LIMIT_BYTES`]).
+    pub limited_tag: Option<&'static str>,
     /// Row just added from "Add field": the editor focuses and reveals it once its
     /// inputs exist (05 §2.5, owner 2026-11-12). Dropped with the buffer on Cancel.
     pub focus_row: Option<u64>,
+    /// [`Self::rev`].
+    rev: u64,
+}
+
+/// Source of [`EditBuffer::rev`] values, process-wide so no two buffers ever share one.
+static NEXT_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_rev() -> u64 {
+    NEXT_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The first [`EditBuffer::FIELD_LIMIT_BYTES`] of `text`, ending on a character
@@ -65,6 +76,18 @@ pub struct EditBuffer {
 fn capped(text: &str) -> Option<&str> {
     let limit = EditBuffer::FIELD_LIMIT_BYTES;
     (text.len() > limit).then(|| &text[..text.floor_char_boundary(limit)])
+}
+
+/// The tag input's text cut so the tag it commits (trimmed, leading `#` stripped, as
+/// [`normalize_tag`]) is at most [`vault_core::item::MAX_TAG_LEN`] bytes, ending on a
+/// character boundary (owner decision 2026-12-12); `None` when it fits. The leading spaces
+/// and `#` are kept, so the input shows the typed text up to the cut.
+fn capped_tag(raw: &str) -> Option<&str> {
+    let body = raw.trim_start().trim_start_matches('#').trim_start();
+    let start = raw.len() - body.len();
+    let body = body.trim_end();
+    let limit = vault_core::item::MAX_TAG_LEN;
+    (body.len() > limit).then(|| &raw[..start + body.floor_char_boundary(limit)])
 }
 
 /// Puts `key` in `keys` when `limited`, else takes it out.
@@ -89,6 +112,10 @@ impl EditBuffer {
     /// Inline note next to a field whose input was cut to [`Self::FIELD_LIMIT_BYTES`].
     pub const FIELD_LIMIT_MESSAGE: &str = "Field limited to 1 MiB";
 
+    /// The same note under the tag input when a tag was cut to
+    /// [`vault_core::item::MAX_TAG_LEN`] bytes.
+    pub const TAG_LIMIT_MESSAGE: &str = "Tag limited to 256 bytes";
+
     pub fn new(item: Item) -> Self {
         let keys = (0..item.fields.len() as u64).collect();
         Self {
@@ -108,9 +135,23 @@ impl EditBuffer {
             limited_title: false,
             limited_names: Vec::new(),
             limited_values: Vec::new(),
-            limited_tag: false,
+            limited_tag: None,
             focus_row: None,
+            rev: next_rev(),
         }
+    }
+
+    /// Changes whenever the buffer may have changed (security review 2026-12-11 I-41): set
+    /// fresh at creation and by [`Self::touch`], which every mutable borrow of the buffer
+    /// in `AppState` calls. Equal revisions mean equal contents, so the editor's per-frame
+    /// notice refresh can skip a frame in which neither it nor the vault moved.
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    /// Marks the buffer changed (see [`Self::rev`]).
+    pub fn touch(&mut self) {
+        self.rev = next_rev();
     }
 
     /// The row to focus after an add, once; see [`Self::focus_row`].
@@ -347,20 +388,31 @@ impl EditBuffer {
     /// Takes the tag input's text as the draft. Every comma-terminated part is committed
     /// as a tag; returns the text after the last comma when there was one (the input
     /// should then show just that).
-    /// Text past [`Self::FIELD_LIMIT_BYTES`] is cut first, and the kept text returned.
+    /// Text past [`Self::FIELD_LIMIT_BYTES`] is cut first; then each tag (committed parts
+    /// and the draft) is cut by [`capped_tag`], and the kept text returned.
     pub fn type_tags(&mut self, text: &str) -> Option<String> {
         let cut = capped(text);
-        self.limited_tag = cut.is_some();
+        let mut limited = cut.map(|_| Self::FIELD_LIMIT_MESSAGE);
         let text = cut.unwrap_or(text);
-        let Some((done, rest)) = text.rsplit_once(',') else {
-            self.tag_draft = text.to_owned();
-            return cut.map(str::to_owned);
+        let (done, rest) = match text.rsplit_once(',') {
+            Some((done, rest)) => (Some(done), rest),
+            None => (None, text),
         };
-        for part in done.split(',') {
-            self.add_tag(part);
+        for part in done.into_iter().flat_map(|d| d.split(',')) {
+            let part_cut = capped_tag(part);
+            if part_cut.is_some() {
+                limited = Some(Self::TAG_LIMIT_MESSAGE);
+            }
+            self.add_tag(part_cut.unwrap_or(part));
         }
+        let rest_cut = capped_tag(rest);
+        if rest_cut.is_some() {
+            limited = Some(Self::TAG_LIMIT_MESSAGE);
+        }
+        let rest = rest_cut.unwrap_or(rest);
+        self.limited_tag = limited;
         self.tag_draft = rest.to_owned();
-        Some(rest.to_owned())
+        (done.is_some() || cut.is_some() || rest_cut.is_some()).then(|| rest.to_owned())
     }
 
     /// True when committing the draft would add a tag (not blank, not a duplicate).
@@ -372,7 +424,7 @@ impl EditBuffer {
     /// Enter in the tag input: commits the draft. The input is then cleared (without a
     /// Change event), so the limit note goes too.
     pub fn commit_tag_draft(&mut self) {
-        self.limited_tag = false;
+        self.limited_tag = None;
         let draft = std::mem::take(&mut self.tag_draft);
         self.add_tag(&draft);
     }
@@ -730,10 +782,14 @@ impl AppState {
         }
     }
 
+    /// The buffer to change: its revision moves ([`EditBuffer::rev`]).
     pub fn edit_buffer_mut(&mut self) -> Option<&mut EditBuffer> {
         match &mut self.mode {
             Mode::View => None,
-            Mode::Edit(b) | Mode::New(_, b) => Some(b),
+            Mode::Edit(b) | Mode::New(_, b) => {
+                b.touch();
+                Some(b)
+            }
         }
     }
 

@@ -150,7 +150,17 @@ fn ambiguous(name: &str, n: usize) -> anyhow::Error {
 }
 
 /// Check the whole plan against the item without changing anything.
+/// Refuse a tag longer than [`vault_core::item::MAX_TAG_LEN`] bytes; the message names no tag text.
+pub fn check_tags(tags: &[String]) -> Result<()> {
+    if tags.iter().all(|t| vault_core::item::tag_fits(t)) {
+        Ok(())
+    } else {
+        bail!("tag is longer than {} bytes", vault_core::item::MAX_TAG_LEN)
+    }
+}
+
 fn validate(item: &Item, plan: &EditPlan) -> Result<()> {
+    check_tags(&plan.tags_add)?;
     let mut created: Vec<&str> = Vec::new();
     for (target, _) in plan.sets.iter().chain(&plan.secret_sets) {
         match target {
@@ -344,6 +354,25 @@ mod tests {
         }
         let id = v.insert(i, 1);
         (v, id)
+    }
+
+    #[test]
+    fn tags_over_the_limit_are_refused_without_naming_them() {
+        let ok = "t".repeat(256);
+        assert!(check_tags(&[ok.clone(), "x".into()]).is_ok());
+        let long = "SECRETTAG".repeat(30);
+        let e = check_tags(&[ok, long.clone()]).unwrap_err().to_string();
+        assert_eq!(e, "tag is longer than 256 bytes");
+        assert!(!e.contains("SECRETTAG"));
+        // Through `apply`: nothing changes.
+        let (mut v, id) = vault_with(&[]);
+        let plan = EditPlan {
+            title: Some("renamed".into()),
+            tags_add: vec![long],
+            ..Default::default()
+        };
+        assert!(apply(&mut v, id, &plan, 2).is_err());
+        assert_eq!(v.get(id).unwrap().title, "t");
     }
 
     #[test]

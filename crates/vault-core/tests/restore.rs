@@ -2148,13 +2148,27 @@ fn a_replaced_value_is_recorded_past_a_used_or_removed_history_stamp() {
 #[test]
 fn every_other_stamp_at_the_ceiling_still_refuses_the_restore() {
     type Plant = fn(&mut Item);
-    let plant: [(&str, Plant); 4] = [
+    let plant: [(&str, Plant); 9] = [
         ("field", |i| i.fields[1].modified_at = u64::MAX),
         ("title", |i| i.title_modified_at = Some(u64::MAX)),
         ("icon", |i| i.icon_modified_at = Some(u64::MAX)),
         ("field marker", |i| {
             i.removed_fields.push(vault_core::FieldTombstone {
                 id: Uuid::from_u128(0x63),
+                removed_at: u64::MAX,
+            });
+        }),
+        ("favorite", |i| i.favorite_modified_at = Some(u64::MAX)),
+        ("tags", |i| i.tags_modified_at = Some(u64::MAX)),
+        ("deleted_at", |i| i.deleted_at = Some(u64::MAX)),
+        ("attachment added_at", |i| {
+            let mut r = new_ref("a.bin", 1, T0).unwrap();
+            r.added_at = u64::MAX;
+            i.attachments.push(r);
+        }),
+        ("attachment removal marker", |i| {
+            i.removed_attachments.push(vault_core::AttachmentTombstone {
+                id: Uuid::from_u128(0x64),
                 removed_at: u64::MAX,
             });
         }),
@@ -2176,6 +2190,42 @@ fn every_other_stamp_at_the_ceiling_still_refuses_the_restore() {
             assert_eq!(records(&a), before, "all or nothing");
         }
     }
+}
+
+/// The documented edge (03 §4, "Stated limits"): a restore's free-stamp walk for a history
+/// entry ends on a deleted-history marker at the greatest value and records nothing. Pinned as
+/// the current behaviour: the restore is `Ok` and the replaced value is in no history.
+#[test]
+fn a_free_stamp_walk_ending_on_a_removed_marker_at_the_ceiling_records_nothing() {
+    let (mut a, poisoned, _) = vault_with_a_history_stamp_at_the_ceiling();
+    a.remove_history_entry(poisoned, u64::MAX, T0 + 1).unwrap();
+    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
+    let backup = reopen(&a, dev_a());
+    a.set_field_named(
+        poisoned,
+        "password",
+        secret("replaced by the restore"),
+        T0 + 2,
+    )
+    .unwrap();
+
+    // A clock at the greatest value: the restore stamp, and the walk, start on the marker.
+    let report = a
+        .restore_content_from(&backup, RestoreSource::SameKey, u64::MAX)
+        .expect("restore is accepted");
+    assert_eq!(report.restored, 1);
+    assert_eq!(value(&a, poisoned, "password"), "p\u{e4}ss-1-hunter2");
+    assert!(
+        history_values(&a, poisoned)
+            .iter()
+            .all(|(v, _)| v != "replaced by the restore"),
+        "the replaced value is recorded nowhere: {:?}",
+        history_values(&a, poisoned)
+            .iter()
+            .map(|(_, at)| *at)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
 }
 
 #[test]

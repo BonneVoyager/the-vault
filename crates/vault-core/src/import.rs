@@ -114,7 +114,7 @@ const ITEM_OVERHEAD: usize = std::mem::size_of::<Item>() + 64;
 const FIELD_OVERHEAD: usize = std::mem::size_of::<Field>() + 64;
 /// Longest imported tag in raw UTF-8 bytes, padding included (stored as given); a longer one is dropped (not cut, not
 /// an error). A real tag is a few words; the app compares tags on every redraw.
-pub const MAX_IMPORTED_TAG_LEN: usize = 256;
+pub const MAX_IMPORTED_TAG_LEN: usize = crate::item::MAX_TAG_LEN;
 /// Per tag: the `String` and its allocation.
 const TAG_OVERHEAD: usize = std::mem::size_of::<String>() + 16;
 /// Per history entry.
@@ -921,7 +921,9 @@ fn convert_1pux_item(
         }
         let (name, kind) = match lf.designation.as_str() {
             // A password-typed field designated as the username is still a secret (L-42).
-            "username" if lf.field_type.as_str() == "P" => ("username", FieldKind::Password),
+            "username" if lf.field_type.as_str().trim().eq_ignore_ascii_case("p") => {
+                ("username", FieldKind::Password)
+            }
             "username" => ("username", FieldKind::Text),
             "password" => ("password", FieldKind::Password),
             _ => continue,

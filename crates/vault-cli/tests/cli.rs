@@ -15,6 +15,9 @@ fn backups_root(file: &Path) -> std::path::PathBuf {
 /// know their vault override it with [`backups_root`].
 fn bin() -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_vault"));
+    // `attach get` marks its output as downloaded; the real mark writes into the user's
+    // LaunchServices database. Debug builds of the binary skip it when this is set.
+    c.env("VAULT_CLI_SKIP_QUARANTINE_MARK", "1");
     c.env(
         "VAULT_BACKUPS_DIR",
         Path::new(env!("CARGO_TARGET_TMPDIR")).join("backups-default"),
@@ -312,6 +315,17 @@ fn init_allow_weak_bypasses_check() {
     assert!(f.exists());
 }
 
+/// A successful `attach get` marks its output as downloaded, which writes a row into the user's
+/// LaunchServices database; only debug builds of the binary honour the switch that skips it, so
+/// the tests that reach one skip themselves otherwise.
+fn skip_real_quarantine_mark() -> bool {
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    eprintln!("skipped: needs a debug_assertions build (the release binary would mark for real)");
+    true
+}
+
 fn attach_setup() -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("a.vault");
@@ -326,6 +340,9 @@ fn attach_setup() -> (tempfile::TempDir, std::path::PathBuf) {
 
 #[test]
 fn attach_round_trip() {
+    if skip_real_quarantine_mark() {
+        return;
+    }
     let (dir, f) = attach_setup();
     let empty = dir.path().join("empty.bin");
     let big = dir.path().join("big.bin");
@@ -1355,6 +1372,7 @@ fn exit_code_with_closed_stderr(file: &Path, pw: &str, args: &[&str]) -> i32 {
     let rc_file = dir.path().join("rc");
     let script = r#"{ "$@" 2>&1 >/dev/null; echo $? > "$RC_FILE"; } | { true; }"#;
     let status = Command::new("sh")
+        .env("VAULT_CLI_SKIP_QUARANTINE_MARK", "1")
         .args(["-c", script, "sh", env!("CARGO_BIN_EXE_vault")])
         .args([
             "--vault",
@@ -1746,6 +1764,9 @@ fn assert_private_no_acl(p: &Path) {
 
 #[test]
 fn plaintext_outputs_carry_no_inherited_acl() {
+    if skip_real_quarantine_mark() {
+        return;
+    }
     let (dir, f) = attach_setup();
     let inh = inheriting_dir(dir.path());
     let csv = inh.join("out.csv");
@@ -2022,4 +2043,62 @@ fn edit_set_env_warns_when_the_field_will_be_visible() {
     assert_eq!(edit(&["--set-env", "brandnew=SE_SECRET"]), 0);
     assert_eq!(edit(&["--add", "text:t2", "--set", "t2=x"]), 0);
     assert_eq!(edit(&["--set", "vis=y"]), 0);
+}
+
+/// Tags typed on the command line are capped like imported ones: refused before any change,
+/// without naming the tag.
+#[test]
+fn tags_over_256_bytes_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    let long = format!("SECRETTAG{}", "x".repeat(250)); // 259 bytes
+    let edge = "y".repeat(256);
+    let o = vault(&f, PW, &["add", "--title", "Bad", "--tag", &long]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("tag is longer than 256 bytes"), "{err}");
+    assert!(!err.contains("SECRETTAG"), "{err}");
+    assert_eq!(ok(&vault(&f, PW, &["list"])).trim(), "", "item was added");
+
+    ok(&vault(&f, PW, &["add", "--title", "Good", "--tag", &edge]));
+    let o = vault(
+        &f,
+        PW,
+        &["edit", "Good", "--title", "Renamed", "--tag", &long],
+    );
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("tag is longer than 256 bytes"), "{err}");
+    assert!(!err.contains("SECRETTAG"), "{err}");
+    let list = ok(&vault(&f, PW, &["list"]));
+    assert!(list.contains("Good") && !list.contains("Renamed"), "{list}");
+}
+
+/// `attach get` on an existing target is refused and leaves no temp file.
+#[test]
+fn attach_get_existing_target_leaves_no_temp() {
+    let (dir, f) = attach_setup();
+    let src = dir.path().join("src.bin");
+    std::fs::write(&src, b"attachment bytes").unwrap();
+    let id = ok(&vault(
+        &f,
+        PW,
+        &["attach", "add", "Docs", src.to_str().unwrap()],
+    ));
+    let out = dir.path().join("out.bin");
+    std::fs::write(&out, b"mine").unwrap();
+    let before = std::fs::read_dir(dir.path()).unwrap().count();
+    let o = vault(
+        &f,
+        PW,
+        &["attach", "get", "Docs", id.trim(), out.to_str().unwrap()],
+    );
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("exists"), "{err}");
+    assert!(err.contains(out.to_str().unwrap()), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+    let after = std::fs::read_dir(dir.path()).unwrap().count();
+    assert_eq!(before, after, "temp left behind");
 }

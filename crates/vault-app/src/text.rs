@@ -131,6 +131,13 @@ pub fn sanitize_line(s: &str, max: usize) -> String {
     sanitize(s, max, false)
 }
 
+/// A stored attachment name (or the file name of one being added) for display (security
+/// review 2026-12-11 I-41): [`sanitize_line`] with no cut of its own; the rows cut with an
+/// ellipsis at their width.
+pub fn attachment_name(name: &str) -> String {
+    sanitize_line(name, usize::MAX)
+}
+
 /// [`sanitize_line`] for a field or section label: the same set becomes U+FFFD except
 /// the zero-width non-joiner and joiner (U+200C, U+200D), shaping characters that
 /// Persian, Indic and emoji names need and that cannot reorder or hide text.

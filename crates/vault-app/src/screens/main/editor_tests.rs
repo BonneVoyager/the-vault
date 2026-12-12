@@ -2169,6 +2169,73 @@ fn audit_runs_do_not_rescore_the_edited_item(cx: &mut TestAppContext) {
     assert!(scored() > before, "a vault change rescored");
 }
 
+/// Owner decision 2026-12-12: a pasted 300-byte tag leaves 256 bytes in the tag input and
+/// the note under the tags row; an ordinary tag shows none.
+#[gpui::test]
+fn tag_input_is_cut_with_its_note(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, main, mut vcx) = open(dir.path(), cx);
+    let item = pw_login("Bank", "123", &state, &vcx);
+    insert_and_select(&state, item, &mut vcx);
+    state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+    vcx.run_until_parked();
+    let tags = main.read_with(&vcx, |m, cx| m.editor.read(cx).tags.clone());
+    vcx.update(|window, cx| ui::focus_input(&tags, window, cx));
+    vcx.simulate_input("home");
+    vcx.run_until_parked();
+    let note = "field-limit-tag Tag limited to 256 bytes";
+    assert!(vcx.debug_bounds("field-limit-tag").is_none());
+    assert!(vcx.debug_bounds(note).is_none());
+    vcx.update(|window, cx| ui::set_input(&tags, "", window, cx));
+    vcx.simulate_input(&"\u{e9}".repeat(150));
+    vcx.run_until_parked();
+    assert_eq!(vcx.update(|_, cx| ui::input_text(&tags, cx)).len(), 256);
+    assert!(vcx.debug_bounds(note).is_some());
+}
+
+/// I-41: the notice refresh runs only when the buffer, the vault or the session moved.
+/// Redraws with no change refresh nothing; one keystroke in the password refreshes once.
+#[gpui::test]
+fn notice_refresh_skips_frames_with_no_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, main, mut vcx) = open(dir.path(), cx);
+    let item = pw_login("Bank", "123", &state, &vcx);
+    insert_and_select(&state, item, &mut vcx);
+    state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+    vcx.run_until_parked();
+    let key = state.read_with(&vcx, |s, _| {
+        let b = s.edit_buffer().unwrap();
+        b.keys[b
+            .item
+            .fields
+            .iter()
+            .position(|f| f.kind == FieldKind::Password)
+            .unwrap()]
+    });
+    let input = value_input(&main, key, &mut vcx);
+    vcx.update(|window, cx| ui::focus_input(&input, window, cx));
+    vcx.run_until_parked();
+    let refreshes = || super::NOTICE_REFRESHES.with(std::cell::Cell::get);
+    let drawn = || super::NOTICE_STEPS.with(std::cell::Cell::get);
+    let before = (refreshes(), drawn());
+    for _ in 0..10 {
+        state.update(&mut vcx, |_, cx| cx.notify());
+        vcx.update(|window, _| window.refresh());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+    }
+    vcx.run_until_parked();
+    assert_eq!((refreshes(), drawn()), before, "no change, no refresh");
+    vcx.simulate_keystrokes("4");
+    vcx.run_until_parked();
+    assert_eq!(refreshes(), before.0 + 1, "one keystroke, one refresh");
+    let value = state.read_with(&vcx, |s, _| {
+        let b = s.edit_buffer().unwrap();
+        let i = b.keys.iter().position(|k| *k == key).unwrap();
+        b.item.fields[i].value.expose_secret().to_owned()
+    });
+    assert_eq!(value, "1234");
+}
+
 /// The key-mismatch banner's master password (sync_banners): revealed, it never reaches
 /// the pasteboard.
 #[gpui::test]

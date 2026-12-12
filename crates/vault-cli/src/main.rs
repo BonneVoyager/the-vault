@@ -271,6 +271,7 @@ fn backups_root() -> Option<PathBuf> {
 /// scan 2026-12-05 findings 40, 81).
 fn create_private(path: &Path) -> Result<fs::File> {
     let f = OpenOptions::new()
+        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
@@ -909,15 +910,144 @@ fn attach_get(sv: &SyncedVault, item: Uuid, id: Uuid, out: &Path) -> Result<()> 
     if !known {
         bail!("attachment not found: {id}");
     }
-    let mut reader = sv.open_attachment(item, id).map_err(sync_err)?;
-    write_new_private_verified(out, &mut reader)
+    write_new_private_verified(out, || sv.open_attachment(item, id).map_err(sync_err))
 }
 
-/// Copy `reader` (which authenticates as it is read) into a hidden 0600 temp beside `out`,
-/// fsync it, and only then publish it under `out` without replacing anything. The target name
+/// Mark a finished download as one (macOS quarantine). The only place the real call is made:
+/// under `cfg(test)` it records the path and returns the injected result; in a debug build the
+/// environment variable [`SKIP_QUARANTINE_VAR`] skips it, so the test suites that run the real
+/// binary never write into the user's LaunchServices database. Release builds ignore the variable.
+fn mark_downloaded(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    let result = quarantine_probe::call(path);
+    #[cfg(all(not(test), debug_assertions))]
+    let result = if std::env::var_os(SKIP_QUARANTINE_VAR).is_some() {
+        Ok(())
+    } else {
+        vault_macos::mark_quarantined(path)
+    };
+    #[cfg(all(not(test), not(debug_assertions)))]
+    let result = vault_macos::mark_quarantined(path);
+    result
+}
+
+/// Debug builds only: when set (any value), `attach get` does not call the quarantine API.
+#[cfg(all(not(test), debug_assertions))]
+const SKIP_QUARANTINE_VAR: &str = "VAULT_CLI_SKIP_QUARANTINE_MARK";
+
+#[cfg(test)]
+mod quarantine_probe {
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        /// Paths the code under test asked to mark, with whether the file held bytes then.
+        pub static CALLS: RefCell<Vec<(PathBuf, Vec<u8>)>> = const { RefCell::new(Vec::new()) };
+        pub static WARNINGS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        /// Directory listing (names) seen at each mark call.
+        pub static LISTINGS: RefCell<Vec<Vec<String>>> = const { RefCell::new(Vec::new()) };
+        pub static RESULT: RefCell<Option<std::io::ErrorKind>> = const { RefCell::new(None) };
+    }
+
+    pub fn call(path: &Path) -> std::io::Result<()> {
+        let content = std::fs::read(path).unwrap_or_default();
+        let mut names: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        LISTINGS.with(|l| l.borrow_mut().push(names));
+        CALLS.with(|c| c.borrow_mut().push((path.to_owned(), content)));
+        match RESULT.with(|r| *r.borrow()) {
+            Some(kind) => Err(std::io::Error::from(kind)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One stderr line for a failed mark; nothing for success or `Unsupported` (no such API here).
+fn quarantine_warning(out: &Path, result: &std::io::Result<()>) -> Option<String> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::Unsupported => {
+            let name = out.file_name().map_or_else(
+                || out.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            Some(format!(
+                "warning: could not mark {} as downloaded: {}",
+                sanitize_line(&name),
+                e.kind()
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// `mark_downloaded` plus its warning line; `warned` makes it at most one line per download.
+fn mark_and_warn(file: &Path, out: &Path, warned: &std::cell::Cell<bool>) {
+    if let Some(w) = quarantine_warning(out, &mark_downloaded(file))
+        && !warned.replace(true)
+    {
+        emit_warning(&w);
+    }
+}
+
+fn emit_warning(line: &str) {
+    #[cfg(test)]
+    quarantine_probe::WARNINGS.with(|w| w.borrow_mut().push(line.to_owned()));
+    #[cfg(not(test))]
+    eprintln!("{line}");
+}
+
+/// `hard_link` errors that mean the volume has no hard links (not a permission or a missing
+/// folder): EPERM, ENOTSUP / EOPNOTSUPP, or `ErrorKind::Unsupported`.
+fn link_unsupported(e: &std::io::Error) -> bool {
+    #[cfg(target_os = "macos")]
+    const UNSUPPORTED: [i32; 2] = [45, 102]; // ENOTSUP, EOPNOTSUPP
+    #[cfg(not(target_os = "macos"))]
+    const UNSUPPORTED: [i32; 1] = [95]; // EOPNOTSUPP (= ENOTSUP)
+    const EPERM: i32 = 1;
+    e.kind() == std::io::ErrorKind::Unsupported
+        || e.raw_os_error()
+            .is_some_and(|c| c == EPERM || UNSUPPORTED.contains(&c))
+}
+
+fn fsync_parent(out: &Path) {
+    if let Some(dir) = out.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(d) = fs::File::open(dir)
+    {
+        let _ = d.sync_all();
+    }
+}
+
+/// Copy the reader from `open_reader` (which authenticates as it is read) into a hidden 0600
+/// temp beside `out`, fsync it, mark it as downloaded, and only then publish it under `out`
+/// without replacing anything. An existing `out` is refused (lstat) before the reader is
+/// opened or any temp is made; the no-replace publish stays the real guard. The target name
 /// never holds partial or unauthenticated plaintext; on any error the temp is removed and
 /// `out` is untouched (security scan 2026-12-05 finding 59).
-fn write_new_private_verified(out: &Path, reader: &mut impl std::io::Read) -> Result<()> {
+fn write_new_private_verified<R: std::io::Read>(
+    out: &Path,
+    open_reader: impl FnOnce() -> Result<R>,
+) -> Result<()> {
+    publish_verified(out, open_reader, |a, b| fs::hard_link(a, b))
+}
+
+/// [`write_new_private_verified`] with the link step injectable (tests).
+fn publish_verified<R: std::io::Read>(
+    out: &Path,
+    open_reader: impl FnOnce() -> Result<R>,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    use std::io::{Seek as _, SeekFrom};
+    let exists = || {
+        anyhow::Error::new(std::io::Error::from_raw_os_error(17))
+            .context(format!("creating {}", out.display()))
+    };
+    if fs::symlink_metadata(out).is_ok() {
+        return Err(exists());
+    }
+    let mut reader = open_reader()?;
     let dir = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -932,34 +1062,56 @@ fn write_new_private_verified(out: &Path, reader: &mut impl std::io::Read) -> Re
                 temp = Some((tmp, f));
                 break;
             }
-            Err(e) => last = Some(e),
+            Err(e) => {
+                let collision = e
+                    .root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists);
+                last = Some(e);
+                if !collision {
+                    break;
+                }
+            }
         }
     }
     let Some((tmp, mut f)) = temp else {
-        return Err(last.expect("at least one attempt"));
+        // Name the target the user typed, not the hidden temp.
+        let e = last.expect("at least one attempt");
+        return Err(anyhow::anyhow!(
+            "creating {}: {}",
+            out.display(),
+            e.root_cause()
+        ));
     };
     if let Ok(meta) = f.metadata() {
         sweep_stale_export_temps(dir, meta.uid());
     }
-    let result = std::io::copy(reader, &mut f)
+    let warned = std::cell::Cell::new(false);
+    let result = std::io::copy(&mut reader, &mut f)
         .map(drop)
         .and_then(|()| f.sync_all())
         .with_context(|| format!("writing {}", out.display()))
-        .and_then(|()| match fs::hard_link(&tmp, out) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                Err(anyhow::Error::new(e).context(format!("creating {}", out.display())))
-            }
-            // Volume without hard links: the data is already complete and authenticated, so
-            // copy it with the exclusive create.
-            Err(_) => {
-                let mut src =
-                    fs::File::open(&tmp).with_context(|| format!("reading {}", tmp.display()))?;
-                write_new_private(out, &mut src)
+        .and_then(|()| {
+            // After the last byte and fsync, before the file can be seen under its name.
+            mark_and_warn(&tmp, out, &warned);
+            match link(&tmp, out) {
+                Ok(()) => Ok(()),
+                Err(e) if link_unsupported(&e) => {
+                    // Volume without hard links: the data is complete and authenticated, so
+                    // copy it from the same handle with the exclusive create. The copy is a
+                    // new file: marked while still empty, before any byte is in it.
+                    f.seek(SeekFrom::Start(0))
+                        .with_context(|| format!("reading {}", tmp.display()))?;
+                    write_new_private_with(out, &mut f, |p| mark_and_warn(p, out, &warned))
+                }
+                Err(e) => Err(anyhow::Error::new(e).context(format!("creating {}", out.display()))),
             }
         });
     drop(f);
     let _ = fs::remove_file(&tmp);
+    if result.is_ok() {
+        fsync_parent(out);
+    }
     result
 }
 
@@ -967,7 +1119,17 @@ fn write_new_private_verified(out: &Path, reader: &mut impl std::io::Read) -> Re
 /// create the partial file is removed. Used by `attach get` and `export` without `--force`
 /// (security review 2026-11-26 L-25).
 fn write_new_private(out: &Path, reader: &mut impl std::io::Read) -> Result<()> {
+    write_new_private_with(out, reader, |_| {})
+}
+
+/// [`write_new_private`] with a hook run on the new, still empty file before any byte is copied.
+fn write_new_private_with(
+    out: &Path,
+    reader: &mut impl std::io::Read,
+    after_create: impl FnOnce(&Path),
+) -> Result<()> {
     let mut f = create_private(out)?;
+    after_create(out);
     let result = std::io::copy(reader, &mut f)
         .map(drop)
         .and_then(|()| f.sync_all())
@@ -1117,6 +1279,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("created {}", path.display());
         }
         Cmd::Add(a) => {
+            edit::check_tags(&a.tags)?;
             let path = vault_path(&cli)?;
             let pw = master_password(&cli, false)?;
             let item_pw = if a.password_field {
@@ -1257,6 +1420,7 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Edit(a) => {
+            edit::check_tags(&a.tags)?;
             let mut plan = edit::EditPlan {
                 title: a.title.clone(),
                 favorite: if a.favorite {
@@ -2182,24 +2346,220 @@ mod tests {
         let names = |d: &Path| fs::read_dir(d).unwrap().count();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("a.bin");
-        let e = write_new_private_verified(&out, &mut Failing(false, out.clone())).unwrap_err();
+        let e = write_new_private_verified(&out, || Ok(Failing(false, out.clone()))).unwrap_err();
         assert!(format!("{e:#}").contains("authentication failed"), "{e:#}");
         assert_eq!(names(dir.path()), 0, "target or temp left behind");
 
+        // An existing target is refused before the reader is opened; no temp is made.
         fs::write(&out, b"old").unwrap();
-        let e = write_new_private_verified(&out, &mut &b"new"[..]).unwrap_err();
+        let e = write_new_private_verified(&out, || -> Result<&[u8]> {
+            panic!("reader opened for an existing target")
+        })
+        .unwrap_err();
         assert!(format!("{e:#}").contains("exists"), "{e:#}");
+        assert!(
+            format!("{e:#}").contains(&out.display().to_string()),
+            "{e:#}"
+        );
         assert_eq!(fs::read(&out).unwrap(), b"old");
         assert_eq!(names(dir.path()), 1, "temp left behind");
+        // Also a dangling symlink at the target.
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &link).unwrap();
+        assert!(write_new_private_verified(&link, || Ok(&b"x"[..])).is_err());
+        assert_eq!(names(dir.path()), 2);
 
         let ok = dir.path().join("b.bin");
-        write_new_private_verified(&ok, &mut &b"full content"[..]).unwrap();
+        write_new_private_verified(&ok, || Ok(&b"full content"[..])).unwrap();
         assert_eq!(fs::read(&ok).unwrap(), b"full content");
         assert_eq!(
             fs::metadata(&ok).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        assert_eq!(names(dir.path()), 2, "temp left behind");
+        assert_eq!(names(dir.path()), 3, "temp left behind");
+    }
+
+    #[test]
+    fn verified_write_link_errors() {
+        let names = |d: &Path| fs::read_dir(d).unwrap().count();
+        // Any link error that is not "unsupported": returned, no target, no temp.
+        let bad: [fn() -> std::io::Error; 3] = [
+            || std::io::Error::from_raw_os_error(13),
+            || std::io::Error::from_raw_os_error(28),
+            || std::io::Error::other("boom"),
+        ];
+        for kind in bad {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("t.bin");
+            let msg = kind().to_string();
+            let e = publish_verified(&out, || Ok(&b"data"[..]), |_, _| Err(kind())).unwrap_err();
+            assert!(format!("{e:#}").contains(&msg), "{e:#}");
+            assert!(
+                format!("{e:#}").contains(&out.display().to_string()),
+                "{e:#}"
+            );
+            assert_eq!(names(dir.path()), 0);
+        }
+        // Links unsupported: the full content is copied from the temp handle, never replacing.
+        let unsupported: [fn() -> std::io::Error; 3] = [
+            || std::io::Error::from_raw_os_error(1),
+            || std::io::Error::from_raw_os_error(45),
+            || std::io::Error::from(std::io::ErrorKind::Unsupported),
+        ];
+        for kind in unsupported {
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("t.bin");
+            let big = vec![7u8; 300_000];
+            publish_verified(&out, || Ok(&big[..]), |_, _| Err(kind())).unwrap();
+            assert_eq!(fs::read(&out).unwrap(), big);
+            assert_eq!(names(dir.path()), 1, "temp left behind");
+        }
+        // Fallback race: the target appears after the first check; it is never replaced.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("t.bin");
+        let target = out.clone();
+        let e = publish_verified(
+            &out,
+            || Ok(&b"new"[..]),
+            |_, _| {
+                fs::write(&target, b"theirs").unwrap();
+                Err(std::io::Error::from_raw_os_error(1))
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{e:#}").contains("exists"), "{e:#}");
+        assert_eq!(fs::read(&out).unwrap(), b"theirs");
+        assert_eq!(names(dir.path()), 1);
+    }
+
+    /// A copy that fails part way (the fallback's second copy) removes the target it created and
+    /// returns the error.
+    #[test]
+    fn failed_fallback_copy_removes_the_target() {
+        struct Failing(bool);
+        impl std::io::Read for Failing {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(std::io::Error::other("read failed"));
+                }
+                buf[..4].copy_from_slice(b"part");
+                Ok(4)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("c.bin");
+        let e = write_new_private_with(&out, &mut Failing(false), |_| {}).unwrap_err();
+        assert!(format!("{e:#}").contains("read failed"), "{e:#}");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn verified_write_names_the_target_when_the_folder_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("nofolder").join("a.bin");
+        let e = write_new_private_verified(&out, || Ok(&b"x"[..])).unwrap_err();
+        let text = format!("{e:#}");
+        assert!(text.contains(&out.display().to_string()), "{text}");
+        assert!(!text.contains(".vault-attach-"), "{text}");
+    }
+
+    #[test]
+    fn quarantine_mark_comes_after_the_last_byte_and_before_the_name() {
+        use quarantine_probe::{CALLS, RESULT};
+        CALLS.with(|c| c.borrow_mut().clear());
+        RESULT.with(|r| *r.borrow_mut() = None);
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("q.bin");
+        write_new_private_verified(&out, || Ok(&b"payload"[..])).unwrap();
+        CALLS.with(|c| {
+            let c = c.borrow();
+            assert_eq!(c.len(), 1);
+            let (path, content) = &c[0];
+            assert_ne!(path, &out, "marked the published name, not the temp");
+            assert!(
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".vault-attach-")
+            );
+            assert_eq!(
+                content, b"payload",
+                "marked before the last byte was written"
+            );
+        });
+        // A refused existing target never reaches the mark.
+        CALLS.with(|c| c.borrow_mut().clear());
+        assert!(write_new_private_verified(&out, || Ok(&b"x"[..])).is_err());
+        assert!(CALLS.with(|c| c.borrow().is_empty()));
+        // Fallback copy: the temp, then the new file while still empty.
+        let out2 = dir.path().join("q2.bin");
+        publish_verified(
+            &out2,
+            || Ok(&b"abc"[..]),
+            |_, _| Err(std::io::Error::from_raw_os_error(1)),
+        )
+        .unwrap();
+        CALLS.with(|c| {
+            let c = c.borrow();
+            assert_eq!(c.len(), 2, "the temp, then the empty copy");
+            assert!(
+                c[0].0
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".vault-attach-")
+            );
+            assert_eq!(c[0].1, b"abc");
+            assert_eq!(c[1], (out2.clone(), Vec::new()));
+        });
+        // A failed mark does not fail the download.
+        RESULT.with(|r| *r.borrow_mut() = Some(std::io::ErrorKind::PermissionDenied));
+        let out3 = dir.path().join("q3.bin");
+        write_new_private_verified(&out3, || Ok(&b"abc"[..])).unwrap();
+        assert_eq!(fs::read(&out3).unwrap(), b"abc");
+        RESULT.with(|r| *r.borrow_mut() = None);
+
+        // Fallback with both marks failing: one warning line, no extra names at any mark.
+        use quarantine_probe::{LISTINGS, WARNINGS};
+        CALLS.with(|c| c.borrow_mut().clear());
+        LISTINGS.with(|l| l.borrow_mut().clear());
+        WARNINGS.with(|w| w.borrow_mut().clear());
+        RESULT.with(|r| *r.borrow_mut() = Some(std::io::ErrorKind::PermissionDenied));
+        let dir = tempfile::tempdir().unwrap();
+        let out4 = dir.path().join("q4.bin");
+        publish_verified(
+            &out4,
+            || Ok(&b"abc"[..]),
+            |_, _| Err(std::io::Error::from_raw_os_error(1)),
+        )
+        .unwrap();
+        RESULT.with(|r| *r.borrow_mut() = None);
+        assert_eq!(CALLS.with(|c| c.borrow().len()), 2);
+        let w = WARNINGS.with(|w| w.borrow().clone());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("q4.bin") && !w[0].contains(".vault-attach-"),
+            "{w:?}"
+        );
+        LISTINGS.with(|l| {
+            let l = l.borrow();
+            assert_eq!(l.len(), 2);
+            assert!(l.iter().flatten().all(|n| !n.ends_with(".lnk")), "{l:?}");
+            assert_eq!(l[0].len(), 1, "temp only: {:?}", l[0]);
+            assert_eq!(l[1].len(), 2, "temp and the empty copy: {:?}", l[1]);
+        });
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn quarantine_warning_text() {
+        let out = Path::new("/x/re\u{1b}[31mport.pdf");
+        let w = quarantine_warning(out, &Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+        assert!(w.starts_with("warning: could not mark "), "{w}");
+        assert!(w.ends_with(" as downloaded: permission denied"), "{w}");
+        assert!(!w.contains('\u{1b}') && !w.contains("/x/"), "{w:?}");
+        assert!(quarantine_warning(out, &Err(std::io::ErrorKind::Unsupported.into())).is_none());
+        assert!(quarantine_warning(out, &Ok(())).is_none());
     }
 
     #[test]

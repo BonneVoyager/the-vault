@@ -686,15 +686,17 @@ impl BackupWindow {
         });
         let message = match id {
             Some(_) if dropped => crate::state::COPIED_WITHOUT_ATTACHMENTS.to_owned(),
-            Some(_) => format!(
-                "Copied \u{2018}{}\u{2019} into the current vault",
-                item.title
-            ),
+            Some(_) => crate::state::copied_message(&item.title),
             // L-62: the same words as the main window's toast.
             None if self.state.read(cx).backup_key_is_later(backup) => {
                 crate::state::COPY_FROM_LATER_KEY.to_owned()
             }
-            None => "Could not copy the item".to_owned(),
+            None => self
+                .state
+                .read(cx)
+                .copy_too_large
+                .clone()
+                .unwrap_or_else(|| crate::state::COPY_FAILED.to_owned()),
         };
         self.show_status(message, cx);
         id
@@ -3010,6 +3012,40 @@ mod tests {
             assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), words);
             assert_eq!(s.unlocked_vault().unwrap().items().count(), 1);
         });
+    }
+
+    /// I-41 (owner wording 2026-12-12): a copy refused by the size check says so here in the
+    /// same words as the main window's toast; nothing is inserted.
+    #[gpui::test]
+    fn copy_over_the_file_cap_says_why(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup) = setup(dir.path(), cx);
+        let (view, mut vcx) = window(&state, &backup, cx);
+        view.update(&mut vcx, |w, cx| w.unlock(SecretString::new(PW.into()), cx));
+        vcx.run_until_parked();
+        let id = view.read_with(&vcx, |w, _| w.item_ids()[0]);
+        view.update(&mut vcx, |w, cx| w.select(id, cx));
+        let (count, size) = state.read_with(&vcx, |s, _| {
+            let v = s.unlocked_vault().unwrap();
+            (v.items().count(), v.serialized_len() as u64)
+        });
+        let copied = crate::state::with_import_cap(size, || {
+            view.update(&mut vcx, |w, cx| w.copy_to_current(cx))
+        });
+        assert!(copied.is_none());
+        let words = crate::state::copy_too_large_message(size);
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.status.clone()).as_deref(),
+            Some(words.as_str())
+        );
+        state.read_with(&vcx, |s, _| {
+            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), words);
+            assert_eq!(s.unlocked_vault().unwrap().items().count(), count);
+        });
+        // A later copy that fits clears the refusal (it is reset at every copy).
+        let copied = view.update(&mut vcx, |w, cx| w.copy_to_current(cx));
+        assert!(copied.is_some());
+        assert!(state.read_with(&vcx, |s, _| s.copy_too_large.is_none()));
     }
 
     /// Tags starts as the main window's at unlock time and toggles in this window only.

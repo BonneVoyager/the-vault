@@ -320,6 +320,7 @@ impl AppState {
                         Mode::Edit(b) | Mode::New(_, b)
                             if same_session && Some(b.item.id) == target.item =>
                         {
+                            b.touch();
                             // Capped like typed input (§2.3).
                             b.field(target.key)
                                 .is_some_and(|f| f.kind == FieldKind::Totp)

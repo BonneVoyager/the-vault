@@ -446,6 +446,11 @@ struct IssueCache {
     in_flight: HashSet<ValueKey>,
     /// Set to stop that task (the edit ended).
     cancel: Arc<AtomicBool>,
+    /// `(item, EditBuffer::rev, content_version)` at the last full refresh (security review
+    /// 2026-12-11 I-41): while it holds, a frame refreshes nothing but the waiting rows.
+    stamp: Option<(Uuid, u64, u64)>,
+    /// Rows whose score was pending at the last refresh: a frame looks up only these.
+    waiting: Vec<u64>,
 }
 
 impl IssueCache {
@@ -453,6 +458,29 @@ impl IssueCache {
     /// fills in pending scores that have arrived, and drops the entries of rows that are gone
     /// or no longer passwords.
     fn update(&mut self, buffer: &EditBuffer, s: &AppState) {
+        let stamp = (buffer.item.id, buffer.rev(), s.content_version());
+        let typed = &self.typed;
+        let rescore = |key: &ValueKey| s.audit_score(key).or_else(|| typed.get(key).copied());
+        if self.stamp == Some(stamp) {
+            // Nothing moved: the full refresh would only fill in arrived scores (lookups).
+            let rows = &mut self.rows;
+            self.waiting.retain(|k| {
+                let Some(row) = rows.get_mut(k).filter(|r| r.bits.is_none()) else {
+                    return false;
+                };
+                let Some(bits) = rescore(&row.key) else {
+                    return true;
+                };
+                row.bits = Some(bits);
+                row.issues =
+                    ScoredValue::issues_for(row.value.expose_secret(), row.bits, row.others);
+                false
+            });
+            return;
+        }
+        #[cfg(test)]
+        NOTICE_REFRESHES.with(|n| n.set(n.get() + 1));
+        self.stamp = Some(stamp);
         let item = Some(buffer.item.id);
         let version = Some(s.content_version());
         if self.item != item || self.version != version {
@@ -460,7 +488,6 @@ impl IssueCache {
             self.version = version;
             self.rows.clear();
         }
-        let typed = &self.typed;
         let in_flight = &self.in_flight;
         let overflow = refresh_rows(
             &mut self.rows,
@@ -473,9 +500,15 @@ impl IssueCache {
                 let bits = bits.or_else(|| typed.get(&key).copied());
                 (key, bits, users, in_flight.contains(&key))
             },
-            |key| s.audit_score(key).or_else(|| typed.get(key).copied()),
+            rescore,
             strength_bits,
         );
+        self.waiting = self
+            .rows
+            .iter()
+            .filter(|(_, r)| r.bits.is_none())
+            .map(|(k, _)| *k)
+            .collect();
         self.in_flight.extend(overflow.iter().map(|(key, _)| *key));
         self.overflow.extend(overflow);
     }
@@ -628,6 +661,8 @@ thread_local! {
     pub(super) static NOTICE_STEPS: Cell<usize> = const { Cell::new(0) };
     /// Typed values the notice refresh scored inline (zxcvbn on the main thread).
     pub(super) static INLINE_SCORED: Cell<usize> = const { Cell::new(0) };
+    /// Full notice refreshes ([`refresh_rows`] calls from [`IssueCache::update`]).
+    pub(super) static NOTICE_REFRESHES: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Tests only: while alive, ↑/↓ are drawn on every row, as the cursor audit's scan moves
@@ -1537,7 +1572,17 @@ fn limit_note(
     selector: String,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
-    ui::muted(EditBuffer::FIELD_LIMIT_MESSAGE, cx)
+    limit_note_saying(EditBuffer::FIELD_LIMIT_MESSAGE, id, selector, cx)
+}
+
+/// [`limit_note`] with the input's own limit message ("Tag limited to 256 bytes").
+fn limit_note_saying(
+    message: &'static str,
+    id: impl Into<gpui::ElementId>,
+    selector: String,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    ui::muted(message, cx)
         .id(id)
         .debug_selector(move || selector.clone())
         .text_xs()
@@ -1981,8 +2026,13 @@ impl Render for Editor {
                 &self.state,
                 cx,
             ))
-            .when(buffer.limited_tag, |col| {
-                col.child(limit_note("field-limit-tag", "field-limit-tag".into(), cx))
+            .when_some(buffer.limited_tag, |col, message| {
+                col.child(limit_note_saying(
+                    message,
+                    "field-limit-tag",
+                    format!("field-limit-tag {message}"),
+                    cx,
+                ))
             })
             .children(prompts::discard(s, &self.state, cx))
             .when_some(buffer.error.clone(), |col, error| {

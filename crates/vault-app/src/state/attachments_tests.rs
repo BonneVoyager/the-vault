@@ -1166,3 +1166,84 @@ fn saved_copy_is_quarantined_before_the_rename(cx: &mut TestAppContext) {
         assert!(!toast.to_lowercase().contains("fail"), "{toast}");
     }
 }
+
+/// I-41: the add-failure toast draws the file's name with control, bidi and invisible
+/// characters as U+FFFD, as the rows do.
+#[test]
+fn add_failure_toast_names_the_file_sanitised() {
+    let failed = [("a\u{202e}b\u{7}.txt".to_owned(), "why".to_owned())];
+    assert_eq!(
+        add_failed_message(&failed, None).unwrap(),
+        "Could not add \u{2018}a\u{fffd}b\u{fffd}.txt\u{2019}: why"
+    );
+}
+
+/// Review of S3a: a save-panel path that arrives after the ITEM was deleted (merged in from
+/// another device, then in this app) is dropped: no confirm sheet, a confirm writes nothing.
+#[gpui::test]
+fn late_save_path_after_the_item_was_deleted_is_dropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids) = setup(dir.path(), FakeStore::new(), cx);
+    add(&state, vec![file(dir.path(), "a.txt", b"secret notes")], cx);
+    let id = refs(&state, ids[0], cx)[0].0;
+    let (held, _, _) = held_save_panel(&state, cx);
+    let late = dir.path().join("late.txt");
+
+    // Deleted elsewhere, still selected.
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    let done = held.borrow_mut().take().expect("panel up");
+    state.update(cx, |s, cx| {
+        let now = text::now_millis();
+        s.vault
+            .as_mut()
+            .unwrap()
+            .edit(|v| v.delete(ids[0], now))
+            .unwrap()
+            .unwrap();
+        s.vault_changed();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(
+            s.shown_item().is_none_or(|i| i.id != ids[0]),
+            "the deleted item is no longer shown"
+        );
+    });
+    done(Some(late.clone()));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.attachments.save_confirm.is_none()));
+    state.update(cx, |s, cx| s.confirm_save_copy(cx));
+    cx.run_until_parked();
+    assert!(!late.exists(), "nothing written");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("late.txt").parent().unwrap())
+            .unwrap()
+            .filter(|e| crate::plain_temps::is_own_temp(&e.as_ref().unwrap().file_name()))
+            .count(),
+        0,
+        "no temp either"
+    );
+
+    // Deleted in this app (⌘⌫ and its confirm) while the panel is up.
+    state.update(cx, |s, cx| s.select(ids[1], cx));
+    add(&state, vec![file(dir.path(), "b.txt", b"more notes")], cx);
+    let id = refs(&state, ids[1], cx)[0].0;
+    state.update(cx, |s, cx| s.save_attachment_copy(id, cx));
+    let done = held.borrow_mut().take().expect("panel up");
+    state.update(cx, |s, cx| {
+        s.request_delete(cx);
+        s.confirm_delete(cx);
+    });
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        let item = s.unlocked_vault().unwrap().get(ids[1]).unwrap();
+        assert!(item.is_deleted(), "deleted");
+    });
+    done(Some(late.clone()));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| assert!(s.attachments.save_confirm.is_none()));
+    state.update(cx, |s, cx| s.confirm_save_copy(cx));
+    cx.run_until_parked();
+    assert!(!late.exists(), "nothing written");
+}

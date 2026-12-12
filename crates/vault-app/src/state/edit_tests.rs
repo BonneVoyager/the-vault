@@ -46,6 +46,46 @@ fn stored(s: &AppState, id: Uuid) -> Item {
     s.unlocked_vault().unwrap().get(id).unwrap().clone()
 }
 
+/// Owner decision 2026-12-12: a tag already longer than 256 bytes (another device, an
+/// older file) is kept byte-identical through Edit and Save, also with a tag added beside
+/// it, and can still be removed.
+#[gpui::test]
+fn an_existing_long_tag_survives_edit_and_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, gh, _) = setup(dir.path(), cx);
+    let long = format!("  #{}  ", "\u{e9}".repeat(199));
+    assert_eq!(long.len(), 403);
+    state.update(cx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        vault
+            .edit(|v| v.update(gh, 20, |i| i.tags = vec![long.clone()]))
+            .unwrap()
+            .unwrap();
+        s.vault_changed();
+        s.select(gh, cx);
+        s.begin_edit(cx);
+        assert_eq!(s.edit_buffer().unwrap().limited_tag, None);
+        s.save_edit(cx);
+        assert_eq!(
+            stored(s, gh).tags,
+            std::slice::from_ref(&long),
+            "Edit, Save: untouched"
+        );
+
+        s.begin_edit(cx);
+        s.edit(cx, |b| {
+            b.type_tags("work");
+        });
+        s.save_edit(cx);
+        assert_eq!(stored(s, gh).tags, [long.clone(), "work".to_owned()]);
+
+        s.begin_edit(cx);
+        s.edit(cx, |b| b.remove_tag(0));
+        s.save_edit(cx);
+        assert_eq!(stored(s, gh).tags, ["work"]);
+    });
+}
+
 #[gpui::test]
 fn save_changes_one_field_and_bumps_only_its_stamp(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -999,9 +1039,15 @@ fn edit_buffer_caps_every_field_input() {
     assert_eq!(b.item.fields[0].name.len(), limit);
     assert_eq!(b.limited_names, vec![key]);
 
-    assert_eq!(b.type_tags(&over).map(|t| t.len()), Some(limit));
-    assert_eq!(b.tag_draft.len(), limit);
-    assert!(b.limited_tag);
+    // A tag has its own, lower limit (owner decision 2026-12-12).
+    let tag_limit = vault_core::item::MAX_TAG_LEN;
+    assert_eq!(b.type_tags(&over).map(|t| t.len()), Some(tag_limit));
+    assert_eq!(b.tag_draft.len(), tag_limit);
+    assert_eq!(b.limited_tag, Some(EditBuffer::TAG_LIMIT_MESSAGE));
+    // Past 1 MiB of commas and short tags, the whole input's note.
+    let commas = "a,".repeat(limit / 2 + 1);
+    assert!(b.type_tags(&commas).is_some());
+    assert_eq!(b.limited_tag, Some(EditBuffer::FIELD_LIMIT_MESSAGE));
 }
 
 /// A short name after a cut value (and the reverse) keeps the row's note: name and
@@ -1037,12 +1083,54 @@ fn committing_a_cut_tag_clears_the_note() {
     let over = "x".repeat(EditBuffer::FIELD_LIMIT_BYTES + 1);
     let mut b = EditBuffer::new(Item::new("t", Uuid::new_v4(), 1));
     b.type_tags(&over);
-    assert!(b.limited_tag);
+    assert_eq!(b.limited_tag, Some(EditBuffer::TAG_LIMIT_MESSAGE));
     b.commit_tag_draft();
-    assert!(!b.limited_tag);
+    assert_eq!(b.limited_tag, None);
     assert!(b.tag_draft.is_empty());
     assert_eq!(b.item.tags.len(), 1);
-    assert_eq!(b.item.tags[0].len(), EditBuffer::FIELD_LIMIT_BYTES);
+    assert_eq!(b.item.tags[0].len(), vault_core::item::MAX_TAG_LEN);
+}
+
+/// Owner decision 2026-12-12: a tag typed or pasted in the app is cut to 256 bytes after
+/// the commit's trimming and `#` stripping, on a character boundary; the note says so
+/// only while the input is past it; pasted comma-separated tags are cut the same way.
+#[test]
+fn tags_are_cut_to_256_bytes() {
+    use vault_core::item::{MAX_TAG_LEN, tag_fits};
+    assert_eq!(
+        EditBuffer::TAG_LIMIT_MESSAGE,
+        format!("Tag limited to {MAX_TAG_LEN} bytes")
+    );
+    let mut b = EditBuffer::new(Item::new("t", Uuid::new_v4(), 1));
+    // 300 bytes: "a" then 2-byte "é"s, so byte 256 falls inside a character.
+    let typed = format!("  ##a{}", "\u{e9}".repeat(150));
+    assert_eq!(typed.len(), 4 + 301);
+    let kept = b.type_tags(&typed).expect("cut, the input is reset");
+    assert_eq!(kept, format!("  ##a{}", "\u{e9}".repeat(127)));
+    assert_eq!(b.tag_draft, kept);
+    assert_eq!(b.limited_tag, Some(EditBuffer::TAG_LIMIT_MESSAGE));
+    // Typing one more character after the cut is cut again; the note stays.
+    assert!(b.type_tags(&format!("{kept}xx")).is_some());
+    assert_eq!(b.limited_tag, Some(EditBuffer::TAG_LIMIT_MESSAGE));
+    // Deleting below the limit removes the note.
+    assert_eq!(b.type_tags("work"), None);
+    assert_eq!(b.limited_tag, None);
+    assert!(b.type_tags(&kept).is_none(), "the kept text itself fits");
+    b.commit_tag_draft();
+    let tag = b.item.tags.last().unwrap();
+    assert_eq!(tag.len(), 1 + 2 * 127);
+    assert!(tag_fits(tag));
+
+    // A paste of several tags: each is cut, the note shows.
+    let mut b = EditBuffer::new(Item::new("t", Uuid::new_v4(), 1));
+    let long = "b".repeat(300);
+    assert_eq!(b.type_tags(&format!("{long},ok,")).as_deref(), Some(""));
+    assert_eq!(b.item.tags, ["b".repeat(MAX_TAG_LEN), "ok".to_owned()]);
+    assert_eq!(b.limited_tag, Some(EditBuffer::TAG_LIMIT_MESSAGE));
+    // Ordinary tags: no note.
+    let mut b = EditBuffer::new(Item::new("t", Uuid::new_v4(), 1));
+    assert_eq!(b.type_tags("home, work").as_deref(), Some(" work"));
+    assert_eq!(b.limited_tag, None);
 }
 
 /// A value set from outside the editor (generator, QR scan) is capped and always pushed

@@ -19,6 +19,7 @@ use super::{ReadParsed, SyncedVault, run_before_primary_write};
 use crate::atomic::{FileId, Mode};
 use crate::backup::BackupKind;
 use crate::error::{SaveBlocked, SyncError};
+use crate::event::SyncEvent;
 use crate::lock::PackageLock;
 
 /// What [`SyncedVault::restore_from`] did (03 §4, §8).
@@ -29,9 +30,11 @@ pub enum RestoreOutcome {
     /// key and header were kept; nothing of the backup's header or key was written.
     /// `saved` is false when the save after the restore failed: the restored content is in
     /// memory and dirty (the next save retries, as after any edit) and the error was emitted
-    /// as [`crate::SyncEvent`]s. `other_key` is true when the backup was sealed under another
-    /// vault key than the current one (a backup from before a key replacement; core then drops
-    /// backup-only attachment references under the old key). `clock_ahead` is true when
+    /// as [`crate::SyncEvent`]s; until that next save succeeds, a file that lands meanwhile
+    /// is still kept as a pre-restore snapshot before it is merged (L-60). `other_key` is
+    /// true when the backup was sealed under another vault key than the current one (a
+    /// backup from before a key replacement; core then drops backup-only attachment
+    /// references under the old key). `clock_ahead` is true when
     /// `report.stamp` (the greatest stamp written) is more than [`CLOCK_AHEAD_LIMIT`] past
     /// this Mac's clock: some item already carried a stamp from a clock that ran ahead, and
     /// a change made later on a correct clock loses to it until then. Logged as a warning.
@@ -86,6 +89,10 @@ enum RestorePath {
 pub(super) struct PreRestore {
     /// The blake3 of the bytes last kept as a pre-restore copy (`None`: none was kept).
     kept: Option<[u8; 32]>,
+    /// The restore call is still running. After it ended `saved: false`, a snapshot that
+    /// cannot be written disarms the guard instead of failing the read (review of S1: a
+    /// backups folder that stays broken must not block every save).
+    in_restore: bool,
 }
 
 /// The backup as read and unlocked by `restore_from`.
@@ -107,7 +114,17 @@ impl SyncedVault {
         let was_locked = self.unlocked.is_none();
         let replace = mode == RestoreMode::ReplaceUnopenable;
         let result = self.restore_attempts(backup, password, replace);
-        self.pre_restore = None;
+        // Restore residual (owner go 2026-12-12): after a restamp whose save failed, the
+        // restored content is still to be written over whatever lands next, so the guard
+        // stays armed until the next successful save (`save_locked`), `lock` or another
+        // restore clears it. Every other end clears it here.
+        if matches!(result, Ok(RestoreOutcome::Restamped { saved: false, .. })) {
+            if let Some(pre) = &mut self.pre_restore {
+                pre.in_restore = false;
+            }
+        } else {
+            self.pre_restore = None;
+        }
         if result.is_err() && was_locked && self.unlocked.is_some() {
             self.relock_after_refusal();
         }
@@ -273,6 +290,7 @@ impl SyncedVault {
                 kept: current
                     .as_ref()
                     .map(|read| *blake3::hash(&read.bytes).as_bytes()),
+                in_restore: true,
             });
             run_before_restore_merge();
             if self.reconcile_primary()? {
@@ -356,11 +374,15 @@ impl SyncedVault {
         Ok(RestorePath::Restamp)
     }
 
-    /// L-60, from `reconcile_primary` while a restamping restore runs: keep `bytes` (the
-    /// primary just read) as another pre-restore Snapshot when they differ from the copy kept
-    /// last and open with our key, exactly as the first copy was judged. Anything else is left
-    /// to the reconcile (a key mismatch refuses the restore; damage is kept by the save as a
-    /// damaged copy; another vault's file blocks the save). Outside a restore: nothing.
+    /// L-60, from `reconcile_primary` while a restamping restore runs, and after one that
+    /// ended `saved: false` until the next successful save: keep `bytes` (the primary just
+    /// read) as another pre-restore Snapshot when they differ from the copy kept last and
+    /// open with our key, exactly as the first copy was judged. A failure during the restore
+    /// fails that read (the restore is refused, or its save fails), never drops the file;
+    /// after the restore it is reported as [`SyncEvent::BackupFailed`] once and the guard is
+    /// disarmed (the read is merged as usual). Anything
+    /// else is left to the reconcile (a key mismatch refuses the restore; damage is kept by
+    /// the save as a damaged copy; another vault's file blocks the save). Otherwise: nothing.
     pub(super) fn keep_landed_primary(&mut self, bytes: &[u8]) -> Result<(), SyncError> {
         let Some(pre) = &self.pre_restore else {
             return Ok(());
@@ -376,10 +398,29 @@ impl SyncedVault {
         if !opens {
             return Ok(());
         }
-        tracing::warn!(path = %self.file.display(), "vault file changed during the restore; keeping that version too");
-        self.snapshot(bytes, SystemTime::now(), BackupKind::Snapshot, true)?;
-        self.pre_restore = Some(PreRestore { kept: Some(hash) });
-        Ok(())
+        tracing::warn!(path = %self.file.display(), "vault file changed since the restore began; keeping that version too");
+        let in_restore = pre.in_restore;
+        match self.snapshot(bytes, SystemTime::now(), BackupKind::Snapshot, true) {
+            Ok(_) => {
+                if let Some(pre) = &mut self.pre_restore {
+                    pre.kept = Some(hash);
+                }
+                Ok(())
+            }
+            Err(e) if in_restore => Err(e),
+            // After the restore: one attempt. Reported like a failed automatic snapshot, the
+            // guard disarmed, and this read goes on as an ordinary reconcile (merged, then
+            // saved), as before the guard outlived the restore.
+            Err(e) => {
+                tracing::warn!(error = %e, "could not keep the vault file that landed after an unsaved restore; merging it without a copy");
+                self.pre_restore = None;
+                self.emit(SyncEvent::BackupFailed {
+                    unsafe_dir: matches!(e, SyncError::UnsafePackageDir(_)),
+                    message: format!("backup failed: {e}"),
+                });
+                Ok(())
+            }
+        }
     }
 
     /// The restamp path after the pre-restore copy and the merge of the file on disk (no key

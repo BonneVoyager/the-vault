@@ -34,8 +34,10 @@ pub const QUARANTINE_AGENT: &str = "Vault";
 /// Errors:
 /// - `InvalidInput` if `path` is a symlink or not a regular file (never followed);
 /// - `Unsupported` if the filesystem does not keep extended attributes
-///   (`ENOTSUP`/`EOPNOTSUPP`/`EPERM`, or the call reported success but no
+///   (`ENOTSUP`/`EOPNOTSUPP`, or the call reported success but no
 ///   `com.apple.quarantine` attribute is present afterwards);
+/// - `PermissionDenied` on `EPERM`/`EACCES` (a refusal by policy or
+///   permissions, not a filesystem limit);
 /// - any other I/O error as reported.
 ///
 /// Off macOS this does nothing and returns `Ok`.
@@ -187,13 +189,23 @@ mod imp {
         }
     }
 
-    /// `ENOTSUP`/`EOPNOTSUPP`/`EPERM` → `Unsupported`; everything else kept.
+    /// `ENOTSUP`/`EOPNOTSUPP` → `Unsupported` (a filesystem limit);
+    /// `EPERM`/`EACCES` → `PermissionDenied` (a refusal, kept as the raw errno,
+    /// whose kind std already reports as `PermissionDenied`); everything else
+    /// kept.
     pub(super) fn map_os(e: io::Error) -> io::Error {
         match e.raw_os_error() {
-            Some(code @ (libc::ENOTSUP | libc::EOPNOTSUPP | libc::EPERM)) => io::Error::new(
+            Some(code @ (libc::ENOTSUP | libc::EOPNOTSUPP)) => io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
                     "quarantine: extended attributes not supported here ({})",
+                    io::Error::from_raw_os_error(code)
+                ),
+            ),
+            Some(code @ (libc::EPERM | libc::EACCES)) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "quarantine: refused ({})",
                     io::Error::from_raw_os_error(code)
                 ),
             ),
@@ -260,13 +272,24 @@ mod tests {
     // test (FAT and exFAT images emulate them with AppleDouble `._` files), so
     // the errno mapping is checked directly.
     #[test]
-    fn unsupported_errnos_map_to_unsupported() {
-        for code in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EPERM] {
-            let e = super::imp::map_os(io::Error::from_raw_os_error(code));
+    fn errno_mapping() {
+        use super::imp::map_os;
+        for code in [libc::ENOTSUP, libc::EOPNOTSUPP] {
+            let e = map_os(io::Error::from_raw_os_error(code));
             assert_eq!(e.kind(), io::ErrorKind::Unsupported, "errno {code}");
         }
-        let e = super::imp::map_os(io::Error::from_raw_os_error(libc::EACCES));
-        assert_eq!(e.raw_os_error(), Some(libc::EACCES));
+        // A refusal by policy or permissions is not a filesystem limit.
+        for code in [libc::EPERM, libc::EACCES] {
+            let e = map_os(io::Error::from_raw_os_error(code));
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "errno {code}");
+        }
+        for code in [libc::ENOENT, libc::EIO, libc::EROFS, libc::ENOSPC] {
+            let e = map_os(io::Error::from_raw_os_error(code));
+            assert_eq!(e.raw_os_error(), Some(code), "passed through");
+        }
+        // The post-write check maps the same way.
+        let e = super::imp::post_check(Err(io::Error::from_raw_os_error(libc::EPERM)));
+        assert_eq!(e.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
     }
 
     #[test]

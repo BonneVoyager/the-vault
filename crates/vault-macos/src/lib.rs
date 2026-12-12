@@ -17,7 +17,9 @@ mod quarantine;
 mod window;
 
 pub use acl::strip_acl;
-pub use device::{BUNDLE_ID, DEVICE_ID_ENV, device_id, device_id_in, try_device_id};
+pub use device::{
+    BUNDLE_ID, DEVICE_ID_ENV, device_id, device_id_in, device_id_is_temporary, try_device_id,
+};
 pub use error::MacError;
 pub use host::{model_identifier, os_version};
 pub use icloud::{CloudError, ICloudHooks, PIN_INTERVAL, POLL_INTERVAL, is_in_icloud};

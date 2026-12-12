@@ -203,6 +203,7 @@ impl AppState {
         };
         let value = self.generator.preview().clone();
         if let Mode::Edit(b) | Mode::New(_, b) = &mut self.mode {
+            b.touch();
             // Capped like typed input (§2.3).
             b.fill_value(key, value);
         }

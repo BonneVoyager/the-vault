@@ -99,6 +99,7 @@ impl AppState {
         backup: &UnlockedVault,
         cx: &mut Context<Self>,
     ) -> Option<Uuid> {
+        self.copy_too_large = None;
         let live = self.vault.as_ref()?.vault()?;
         let same_key = backup.local_state_tag() == live.local_state_tag();
         if self.backup_key_is_later(backup) {
@@ -136,6 +137,23 @@ impl AppState {
             strip_other_key_attachments(&mut copy)
         };
         let now = text::now_millis();
+        // Security review 2026-12-11 I-41: the import's size check, so a copy that would put
+        // the vault past the file cap `save` enforces is refused with nothing inserted.
+        let live = self.vault.as_ref()?.vault()?;
+        let cap = super::transfer::import_cap();
+        match super::transfer::import_over_cap(live, std::slice::from_ref(&copy), now, cap) {
+            Ok(false) => {}
+            Ok(true) => {
+                let message = copy_too_large_message(cap);
+                self.copy_too_large = Some(message.clone());
+                self.show_toast(message, cx);
+                return None;
+            }
+            Err(e) => {
+                self.show_toast(format!("{COPY_FAILED}: {}", super::error_text(&e)), cx);
+                return None;
+            }
+        }
         let title = copy.title.clone();
         let result = self.vault.as_mut()?.edit(|v| Ok(v.insert(copy, now)));
         match edit_result(result) {
@@ -145,20 +163,44 @@ impl AppState {
                 let message = if dropped {
                     COPIED_WITHOUT_ATTACHMENTS.to_owned()
                 } else {
-                    format!("Copied \u{2018}{title}\u{2019} into the current vault")
+                    copied_message(&title)
                 };
                 self.show_toast(message, cx);
                 Some(id)
             }
             Err(e) => {
-                self.show_toast(
-                    format!("Could not copy the item: {}", super::error_text(&e)),
-                    cx,
-                );
+                self.show_toast(format!("{COPY_FAILED}: {}", super::error_text(&e)), cx);
                 None
             }
         }
     }
+}
+
+/// Item titles in the copy toast are cut at this many characters, as in the key-replacement
+/// messages and the discard prompt.
+const COPIED_TITLE_MAX: usize = 40;
+
+/// "Copied '<title>' into the current vault", in the main window's toast and the backup
+/// window. The title comes from a backup: control, bidi and invisible characters become
+/// U+FFFD and it is cut at [`COPIED_TITLE_MAX`] characters.
+pub fn copied_message(title: &str) -> String {
+    format!(
+        "Copied \u{2018}{}\u{2019} into the current vault",
+        text::sanitize_line(title, COPIED_TITLE_MAX)
+    )
+}
+
+/// "Copy to current vault" failed, in the main window's toast and the backup window.
+pub const COPY_FAILED: &str = "Could not copy the item";
+
+/// "Copy to current vault" refused because the vault with the copy would be over `cap`, the
+/// file cap `save` enforces (I-41; owner wording 2026-12-12), in the main window's toast and
+/// the backup window. The figure is built as the import refusal's.
+pub fn copy_too_large_message(cap: u64) -> String {
+    format!(
+        "This item would make the vault too large to save (limit {} MiB). Nothing was copied.",
+        super::transfer::cap_mib(cap)
+    )
 }
 
 /// "Copy to current vault" refused for a backup under a later vault key than the open file's
@@ -394,6 +436,43 @@ mod tests {
         });
     }
 
+    /// I-41: a copy that would take the vault past the file cap `save` enforces is refused
+    /// with the import's check, the generic copy failure said and nothing inserted; under
+    /// the cap the same copy goes in.
+    #[gpui::test]
+    fn copy_over_the_file_cap_is_refused(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), false, cx);
+        let item = backup.get(id).unwrap().clone();
+        let (count, size) = state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap().vault().unwrap();
+            (v.items().count(), v.serialized_len() as u64)
+        });
+        state.update(cx, |s, _| s.vault.as_mut().unwrap().save().unwrap());
+        let copied = super::super::transfer::with_import_cap(size, || {
+            state.update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx))
+        });
+        assert!(copied.is_none());
+        state.read_with(cx, |s, _| {
+            let v = s.vault.as_ref().unwrap().vault().unwrap();
+            assert_eq!(v.items().count(), count, "nothing inserted");
+            assert!(!s.vault.as_ref().unwrap().is_dirty());
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                copy_too_large_message(size)
+            );
+        });
+        // The approved words at the production cap, its figure built as the import's.
+        assert_eq!(
+            copy_too_large_message(vault_sync::MAX_VAULT_FILE_SIZE),
+            "This item would make the vault too large to save (limit 64 MiB). Nothing was copied."
+        );
+        let copied = super::super::transfer::with_import_cap(size * 2, || {
+            state.update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx))
+        });
+        assert!(copied.is_some(), "fits under a larger cap");
+    }
+
     /// The same key: copied whole, as before (references and icon kept, the old toast).
     #[gpui::test]
     fn copy_from_a_same_key_backup_keeps_its_attachments(cx: &mut TestAppContext) {
@@ -445,6 +524,24 @@ mod tests {
                     .as_ref()
                     .is_none_or(|t| !t.message.contains("Zebra"))
             );
+        });
+    }
+
+    /// The copied title from a backup is drawn sanitised and cut, in both windows' text.
+    #[gpui::test]
+    fn copied_title_is_sanitised_and_cut(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup, id) = setup(dir.path(), false, cx);
+        let mut item = backup.get(id).unwrap().clone();
+        item.title = format!("a\u{202e}b\u{7}{}", "x".repeat(60));
+        state.update(cx, |s, cx| s.copy_backup_item(&item, &backup, cx));
+        let want = format!(
+            "Copied \u{2018}a\u{fffd}b\u{fffd}{}\u{2026}\u{2019} into the current vault",
+            "x".repeat(36)
+        );
+        assert_eq!(copied_message(&item.title), want);
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), want);
         });
     }
 

@@ -352,9 +352,10 @@ impl SyncedVault {
             }
             Err(e) => return Err(e),
         };
-        // L-60: during a restore, a version that landed since the pre-restore copy is kept
-        // first. If that fails, this read never happened: the file is read and merged again
-        // by the next reconcile instead of being taken as already seen.
+        // L-60: during a restore (and after one whose save failed, until a save succeeds), a
+        // version that landed since the pre-restore copy is kept first. If that fails, this
+        // read never happened: the file is read and merged again by the next reconcile
+        // instead of being taken as already seen.
         if let Err(e) = self.keep_landed_primary(&bytes) {
             (self.last_written, self.primary_seen, self.primary_missing) = seen_before;
             return Err(e);

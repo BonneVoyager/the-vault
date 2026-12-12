@@ -50,7 +50,11 @@ mod transfer;
 mod trash;
 mod unlock_restore;
 mod viewer;
-pub use viewer::{COPIED_WITHOUT_ATTACHMENTS, COPY_FROM_LATER_KEY};
+#[cfg(test)]
+pub(crate) use transfer::with_import_cap;
+#[cfg(test)]
+pub(crate) use viewer::copy_too_large_message;
+pub use viewer::{COPIED_WITHOUT_ATTACHMENTS, COPY_FAILED, COPY_FROM_LATER_KEY, copied_message};
 
 #[cfg(test)]
 pub(crate) use attachments::fake::FakeStore;
@@ -873,6 +877,13 @@ pub struct AppState {
     biometrics: Arc<dyn Biometrics>,
     /// Login item status; `None` when not running from an app bundle.
     pub login_item: Option<vault_macos::LoginItemStatus>,
+    /// This run uses an unpersisted device id (`vault_macos::device_id_is_temporary`),
+    /// read once at app start (it cannot change within a process); tests set it directly.
+    /// Settings ▸ Sync & Backup and Copy diagnostics say so (owner decision 2026-12-12).
+    pub device_id_temporary: bool,
+    /// The last "Copy to current vault" was refused by the size check: the refusal text, for
+    /// the backup window's own feedback. Reset at every copy.
+    pub copy_too_large: Option<String>,
     /// A vault was created this session: show the tips card until dismissed.
     pub show_onboarding: bool,
     qr: Arc<dyn QrScanner>,
@@ -1081,6 +1092,8 @@ impl AppState {
             unlocked_with_password_at: None,
             boot_time: vault_macos::boot_time(),
             login_item: None,
+            device_id_temporary: false,
+            copy_too_large: None,
             show_onboarding: false,
             #[cfg(not(test))]
             qr: qr::image_scanner(),

@@ -184,7 +184,12 @@ impl SyncedVault {
         // Phase 1.
         // The password first: it also lifts a Touch ID session's unstamped-header block (L-02),
         // which would otherwise refuse the save below.
-        self.locked.unlock(old)?;
+        let verified = self.locked.unlock(old)?;
+        if self.needs_password_unlock {
+            // Finding 25 residual: the save below would stamp the key-slot session's
+            // unfiltered header (and keep it stamped if the rotation then stops).
+            self.adopt_password_filtered(verified)?;
+        }
         self.needs_password_unlock = false;
         // Before anything is re-sealed: an item holding one attachment id twice (only a key
         // holder's file can carry one) would make core refuse every rotation. The repair is

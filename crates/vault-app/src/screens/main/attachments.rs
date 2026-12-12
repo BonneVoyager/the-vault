@@ -61,8 +61,8 @@ pub fn section(
 
     let rows = shown.iter().map(|a| row(s, state, item.id, a, editing, cx));
     let pending_rows = pending.into_iter().map(|p| {
-        let name = p.name.clone();
-        row_shell(IconName::File, p.name.clone(), p.size, None, cx)
+        let name = shown_name(&p.name);
+        row_shell(IconName::File, name.clone(), p.size, None, cx)
             .debug_selector(move || format!("attachment-pending {name}"))
             .child(ui::muted("Encrypting\u{2026}", cx).text_xs())
             .child(Spinner::new().small())
@@ -104,14 +104,15 @@ pub(super) fn reference_section(s: &AppState, item: &Item, cx: &App) -> Option<A
             .gap(px(2.))
             .child(section_title(cx))
             .children(shown.into_iter().map(|a| {
-                let selector = format!("reference-attachment {}", a.name);
+                let name = shown_name(&a.name);
+                let selector = format!("reference-attachment {name}");
                 row_shell(
                     if preview_kind(&a.name, a.size) == Some(PreviewKind::Text) {
                         IconName::FileText
                     } else {
                         IconName::File
                     },
-                    a.name.clone().into(),
+                    name,
                     a.size,
                     tag_for(s.attachment_state(a.id)),
                     cx,
@@ -120,6 +121,13 @@ pub(super) fn reference_section(s: &AppState, item: &Item, cx: &App) -> Option<A
             }))
             .into_any_element(),
     )
+}
+
+/// An attachment name as every row, sheet and toast draws it (security review 2026-12-11
+/// I-41): [`text::attachment_name`]. The stored name and the save panel's suggested name
+/// are unchanged.
+fn shown_name(name: &str) -> SharedString {
+    text::attachment_name(name).into()
 }
 
 /// Icon, name, size and an optional state tag; actions are appended by the caller.
@@ -187,10 +195,10 @@ fn row(
         Some(PreviewKind::Text) => IconName::FileText,
         _ => IconName::File,
     };
-    let name: SharedString = a.name.clone().into();
+    let name = shown_name(&a.name);
     let selector = format!(
         "attachment-row {} {} {}",
-        a.name,
+        name,
         text::file_size(a.size),
         state_key(blob)
     );
@@ -415,16 +423,28 @@ pub fn save_sheet(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<An
                     .border_1()
                     .border_color(theme.border)
                     .shadow_lg()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child(format!(
-                        "Save a decrypted copy of \u{2018}{}\u{2019}?",
-                        request.name
-                    )))
+                    .child({
+                        let title = format!(
+                            "Save a decrypted copy of \u{2018}{}\u{2019}?",
+                            shown_name(&request.name)
+                        );
+                        let selector = format!("attachment-save-title {title}");
+                        div()
+                            .debug_selector(move || selector.clone())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title)
+                    })
                     .child(div().child("This writes an unencrypted copy to disk."))
-                    .child(
-                        ui::muted(request.path.display().to_string(), cx)
+                    .child({
+                        // Display only, cleaned like every shown path; the write uses
+                        // `request.path` as chosen.
+                        let path = crate::persist::path_shown(&request.path);
+                        let selector = format!("attachment-save-path {path}");
+                        ui::muted(path, cx)
+                            .debug_selector(move || selector.clone())
                             .text_xs()
-                            .truncate(),
-                    )
+                            .truncate()
+                    })
                     .child(
                         ui::h_flex()
                             .justify_end()
@@ -467,10 +487,11 @@ pub fn backup_section(item: &Item, cx: &App) -> Option<AnyElement> {
     }
     let theme = cx.theme();
     let rows = shown.into_iter().map(|a| {
-        let selector = format!("backup-attachment {} Missing", a.name);
+        let name = shown_name(&a.name);
+        let selector = format!("backup-attachment {name} Missing");
         row_shell(
             IconName::File,
-            a.name.clone().into(),
+            name,
             a.size,
             tag_for(AttachmentState::Missing),
             cx,
@@ -661,6 +682,82 @@ mod tests {
         let section = vcx.debug_bounds("attachments-section").unwrap();
         let footer = vcx.debug_bounds("detail-footer").unwrap();
         assert!(section.bottom() <= footer.top());
+    }
+
+    /// Renders the item window's and the backup viewer's attachment sections for `item`.
+    struct Shared {
+        state: Entity<AppState>,
+        item: Item,
+    }
+
+    impl gpui::Render for Shared {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            let s = self.state.read(cx);
+            div()
+                .size_full()
+                .children(reference_section(s, &self.item, cx))
+                .children(backup_section(&self.item, cx))
+        }
+    }
+
+    /// I-41: a stored name with U+202E and a control character is drawn with both as
+    /// U+FFFD in the pending row, the row, the save sheet, the item window's and the backup
+    /// viewer's rows (the toasts: `state::attachments` tests); the stored name is unchanged.
+    #[gpui::test]
+    fn attachment_names_are_drawn_sanitised(cx: &mut TestAppContext) {
+        const RAW: &str = "inv\u{202e}fdp.exe\u{7}.txt";
+        const SHOWN: &str = "inv\u{fffd}fdp.exe\u{fffd}.txt";
+        let dir = tempfile::tempdir().unwrap();
+        let (state, item, mut vcx) = open(dir.path(), crate::state::attachments_fake(), cx);
+        let path = file(dir.path(), RAW, b"k");
+        vcx.update(|_, cx| state.update(cx, |s, cx| s.add_attachment_files(vec![path], cx)));
+        vcx.update(|window, _| window.refresh());
+        let _ = vcx.update(|window, cx| window.draw(cx));
+        let pending: &'static str = Box::leak(format!("attachment-pending {SHOWN}").into());
+        assert!(shown(pending, &mut vcx));
+        vcx.run_until_parked();
+
+        let [id] = named(&state, item, [RAW], &vcx);
+        let row: &'static str = Box::leak(format!("attachment-row {SHOWN} 1 B Present").into());
+        assert!(shown(row, &mut vcx));
+        std::fs::create_dir(dir.path().join("out")).unwrap();
+        let out = dir.path().join("out").join(RAW);
+        vcx.update(|_, cx| state.update(cx, |s, cx| s.save_attachment_to(id, out.clone(), cx)));
+        vcx.run_until_parked();
+        let path: &'static str = Box::leak(
+            format!(
+                "attachment-save-path {}",
+                dir.path().join("out").join(SHOWN).display()
+            )
+            .into(),
+        );
+        assert!(shown(path, &mut vcx), "the path line is cleaned too");
+        let title: &'static str = Box::leak(
+            format!("attachment-save-title Save a decrypted copy of \u{2018}{SHOWN}\u{2019}?")
+                .into(),
+        );
+        assert!(shown(title, &mut vcx));
+        vcx.update(|_, cx| state.update(cx, |s, cx| s.cancel_save_copy(cx)));
+
+        let stored = state.read_with(&vcx, |s, _| s.selected_item().unwrap().clone());
+        assert_eq!(
+            stored.attachments[0].name, RAW,
+            "the stored name is unchanged"
+        );
+        let window = vcx.add_window(|_, _| Shared {
+            state: state.clone(),
+            item: stored,
+        });
+        let mut wcx = VisualTestContext::from_window(window.into(), &vcx);
+        wcx.run_until_parked();
+        let reference: &'static str = Box::leak(format!("reference-attachment {SHOWN}").into());
+        let backup: &'static str = Box::leak(format!("backup-attachment {SHOWN} Missing").into());
+        assert!(wcx.debug_bounds(reference).is_some());
+        assert!(wcx.debug_bounds(backup).is_some());
     }
 
     #[gpui::test]

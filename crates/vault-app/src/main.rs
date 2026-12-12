@@ -152,9 +152,11 @@ fn main() {
         // appears because this sets Regular (04 §5b). Activation follows the window.
         state::set_dock_icon(settings.show_in_dock, cx);
         let state = cx.new(|_| {
-            AppState::new(vault_macos::device_id(), persist::load_recent(), true)
+            let mut state = AppState::new(vault_macos::device_id(), persist::load_recent(), true)
                 .with_settings(settings)
-                .with_settings_reset(settings_reset)
+                .with_settings_reset(settings_reset);
+            state.device_id_temporary = vault_macos::device_id_is_temporary();
+            state
         });
         cx.set_global(RunningVault(state.clone()));
         register_actions(&state, cx);

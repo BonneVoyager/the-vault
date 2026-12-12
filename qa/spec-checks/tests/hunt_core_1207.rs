@@ -317,7 +317,7 @@ fn hc7_04_1pux_p_typed_username_is_masked() {
             mk("P", Some("P"), "CONCEALED-USER"),
             mk("T", Some("T"), "plain-t"),
             mk("N", None, "plain-none"),
-            mk("L", Some("p"), "plain-lower"),
+            mk("L", Some("p"), "CONCEALED-LOWER"),
         ]),
         Uuid::new_v4(),
         1_800_000_000_000,
@@ -329,7 +329,12 @@ fn hc7_04_1pux_p_typed_username_is_masked() {
     if got != vec![("username".to_string(), FieldKind::Password)] {
         bad.push(format!("P-typed username imported as {got:?}"));
     }
-    for (t, v) in [("T", "plain-t"), ("N", "plain-none"), ("L", "plain-lower")] {
+    // re-expected 2026-12-12: fieldType is matched trimmed and case-insensitively (owner go 2026-12-12)
+    let got = fval(by("L"), "CONCEALED-LOWER");
+    if got != vec![("username".to_string(), FieldKind::Password)] {
+        bad.push(format!("p-typed username imported as {got:?}"));
+    }
+    for (t, v) in [("T", "plain-t"), ("N", "plain-none")] {
         let got = fval(by(t), v);
         if got.len() != 1 || got[0].1.is_sensitive() {
             bad.push(format!("{t}: username imported as {got:?}, want visible"));

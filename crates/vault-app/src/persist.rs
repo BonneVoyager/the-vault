@@ -15,6 +15,7 @@ use std::fs::{self, Permissions};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -118,6 +119,26 @@ fn log_write(path: &Path, result: io::Result<()>) {
     }
 }
 
+/// Whether the failed write of `window.json` / `recent.json` was already logged in this
+/// process.
+static WINDOW_WARNED: AtomicBool = AtomicBool::new(false);
+static RECENT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Writes `value` to `dir/name` (security review 2026-12-11 I-41). A failure (the target is
+/// a symlink or a directory, the rename fails) is logged once per process per file, as a
+/// warning naming the file and the error kind only: the error's text could carry the path.
+/// Returns whether this call logged.
+fn save_small_json<T: Serialize>(dir: &Path, name: &str, value: &T, warned: &AtomicBool) -> bool {
+    match write_json(&dir.join(name), value) {
+        Ok(()) => false,
+        Err(e) if !warned.swap(true, Ordering::Relaxed) => {
+            log::warn!("could not save {name}: {:?}", e.kind());
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 pub fn load_window_state() -> Option<WindowState> {
     let state: WindowState = read_json(&support_dir()?.join(WINDOW_FILE))?;
     let sane = [state.x, state.y, state.width, state.height]
@@ -130,8 +151,7 @@ pub fn load_window_state() -> Option<WindowState> {
 
 pub fn save_window_state(state: &WindowState) {
     if let Some(dir) = support_dir() {
-        let path = dir.join(WINDOW_FILE);
-        log_write(&path, write_json(&path, state));
+        save_small_json(&dir, WINDOW_FILE, state, &WINDOW_WARNED);
     }
 }
 
@@ -144,11 +164,10 @@ pub fn load_recent() -> Vec<PathBuf> {
 
 pub fn save_recent(vaults: &[PathBuf]) {
     if let Some(dir) = support_dir() {
-        let path = dir.join(RECENT_FILE);
         let file = RecentFile {
             vaults: vaults.to_vec(),
         };
-        log_write(&path, write_json(&path, &file));
+        save_small_json(&dir, RECENT_FILE, &file, &RECENT_WARNED);
     }
 }
 
@@ -923,6 +942,58 @@ mod tests {
 
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    /// I-41: a `recent.json` / `window.json` that is a symlink or a directory is not
+    /// written through; the failure is logged once per file however often the save runs,
+    /// and a good save logs nothing.
+    #[test]
+    fn a_blocked_small_file_warns_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = dir.path().join("elsewhere.json");
+        std::fs::write(&elsewhere, b"{}").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, dir.path().join(RECENT_FILE)).unwrap();
+        std::fs::create_dir(dir.path().join(WINDOW_FILE)).unwrap();
+        let recent = RecentFile {
+            vaults: vec![PathBuf::from("/x.vault")],
+        };
+        let window = WindowState {
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+            columns: None,
+        };
+        let (recent_warned, window_warned) = (AtomicBool::new(false), AtomicBool::new(false));
+        let logged = |n: usize| {
+            (0..n)
+                .map(|_| {
+                    usize::from(save_small_json(
+                        dir.path(),
+                        RECENT_FILE,
+                        &recent,
+                        &recent_warned,
+                    )) + usize::from(save_small_json(
+                        dir.path(),
+                        WINDOW_FILE,
+                        &window,
+                        &window_warned,
+                    ))
+                })
+                .sum::<usize>()
+        };
+        assert_eq!(logged(3), 2, "one warning per file");
+        assert_eq!(
+            std::fs::read(&elsewhere).unwrap(),
+            b"{}",
+            "link not followed"
+        );
+        assert!(dir.path().join(WINDOW_FILE).is_dir());
+
+        let ok = tempfile::tempdir().unwrap();
+        let fresh = AtomicBool::new(false);
+        assert!(!save_small_json(ok.path(), RECENT_FILE, &recent, &fresh));
+        assert!(!fresh.load(Ordering::Relaxed));
     }
 
     /// L-09: after a save the folder is 0700 and every file 0600, files an older build left

@@ -158,6 +158,13 @@ pub fn diagnostics_text(s: &AppState, now: SystemTime, host: &Host) -> String {
         .to_owned()
     });
     lines.push(("watcher", open(watcher)));
+    // Whether the id is the one in this Mac's file; never the id itself.
+    let device = if s.device_id_temporary {
+        "temporary"
+    } else {
+        "persistent"
+    };
+    lines.push(("device id", device.to_owned()));
     lines.push(("Touch ID slot", has_slot(|k| *k == SlotKind::Enclave)));
     lines.push((
         "passkey slot",
@@ -194,7 +201,7 @@ mod tests {
     use super::super::SyncStatus;
     use super::*;
 
-    const KEYS: [&str; 20] = [
+    const KEYS: [&str; 21] = [
         "app version",
         "format version",
         "key epoch",
@@ -209,6 +216,7 @@ mod tests {
         "last save",
         "last sync event",
         "watcher",
+        "device id",
         "Touch ID slot",
         "passkey slot",
         "Show Vault in Dock",
@@ -413,5 +421,25 @@ mod tests {
         assert!(text.contains("last save: none this session, result: n/a"));
         assert!(text.contains("last sync event: none this session"));
         assert!(text.contains("macOS version: unknown\nMac model: unknown\n"));
+    }
+
+    /// Owner decision 2026-12-12: one line after the watcher's, the kind only, never the id.
+    #[gpui::test]
+    fn diagnostics_say_whether_the_device_id_is_temporary(cx: &mut TestAppContext) {
+        let device = Uuid::new_v4();
+        let state = cx.new(|_| AppState::new(device, Vec::new(), false));
+        let text = |cx: &mut TestAppContext| {
+            state.read_with(cx, |s, _| {
+                diagnostics_text(s, SystemTime::now(), &Host::default())
+            })
+        };
+        assert!(text(cx).contains("\nwatcher: no vault open\ndevice id: persistent\n"));
+        state.update(cx, |s, _| s.device_id_temporary = true);
+        let t = text(cx);
+        assert!(
+            t.contains("\nwatcher: no vault open\ndevice id: temporary\n"),
+            "{t}"
+        );
+        assert!(!t.contains(&device.to_string()) && !t.contains(&device.simple().to_string()));
     }
 }

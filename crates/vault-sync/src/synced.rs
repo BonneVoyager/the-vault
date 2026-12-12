@@ -250,7 +250,9 @@ pub struct SyncedVault {
     first_snapshot_due: Option<[u8; 32]>,
     /// Set while a restamping restore holds the package lock (review 2026-12-11 L-60): every
     /// read of the primary that differs from the bytes kept as the pre-restore copy is kept
-    /// as another pre-restore snapshot before it is merged.
+    /// as another pre-restore snapshot before it is merged. Left armed after a restore whose
+    /// save failed (`saved: false`) until the next successful save, `lock`, another restore,
+    /// or the first snapshot that fails after it (then `BackupFailed`, merged without a copy).
     pre_restore: Option<restore::PreRestore>,
 }
 
@@ -539,8 +541,16 @@ impl SyncedVault {
     ) -> Result<(), SyncError> {
         if self.unlocked.is_some() {
             if !self.key_mismatch {
-                if !check(&open(&self.locked)?) {
+                let verified = open(&self.locked)?;
+                if !check(&verified) {
                     return Err(SyncError::UnlockRefused);
+                }
+                if password_path && self.needs_password_unlock {
+                    // Finding 25 residual (owner decision 2026-12-12): the key-slot session
+                    // holds the never-stamped header unfiltered; the password-opened copy
+                    // holds only what the password verified. Take that one, so the save it
+                    // unblocks never stamps an unverified slot.
+                    self.adopt_password_filtered(verified)?;
                 }
                 if password_path {
                     self.needs_password_unlock = false;
@@ -702,6 +712,33 @@ impl SyncedVault {
         self.mark_corrupt();
     }
 
+    /// A session opened through a key slot over a never-stamped header (L-02) whose password
+    /// was just verified: `theirs` is the file this session last read, opened with that
+    /// password, so core dropped every slot of it the password does not verify (01 §2,
+    /// finding 25), the slot this session came in through included. It becomes the session's
+    /// vault with the session's items folded in (`merge_from` never adopts our unstamped
+    /// header), so unsaved edits survive and nothing came from disk that the session lacked.
+    /// Dirty only if it was, or the fold changed something.
+    pub(super) fn adopt_password_filtered(
+        &mut self,
+        mut theirs: UnlockedVault,
+    ) -> Result<(), SyncError> {
+        let Some(ours) = self.unlocked.as_ref() else {
+            return Err(SyncError::Locked);
+        };
+        theirs.set_device_id(self.device_id);
+        let report = theirs.merge_from(ours)?;
+        let dropped = ours.slots().count().saturating_sub(theirs.slots().count());
+        // Dropping the session's vault zeroises it.
+        self.unlocked = Some(theirs);
+        self.dirty = self.dirty || report.changed();
+        tracing::warn!(
+            dropped,
+            "password verified on a key-slot session of a never-stamped vault; keeping only the slots it verifies"
+        );
+        Ok(())
+    }
+
     fn install(&mut self, mut vault: UnlockedVault) {
         vault.set_device_id(self.device_id);
         self.unlocked = Some(vault);
@@ -767,6 +804,7 @@ impl SyncedVault {
         self.key_mismatch = false;
         self.primary_missing = false;
         self.first_snapshot_due = None;
+        self.pre_restore = None;
         // A corrupt primary seen while unlocked was scheduled for rewrite only through `dirty`,
         // which locking discards; carry it over so the next unlock still rewrites the file.
         if std::mem::take(&mut self.dirty_from_corrupt) {
@@ -994,6 +1032,9 @@ impl SyncedVault {
         durable?;
         self.dirty = false;
         self.dirty_from_corrupt = false;
+        // L-60: a restore whose save failed is saved now; what lands later is no longer a
+        // file the restore would overwrite.
+        self.pre_restore = None;
         self.maybe_backup(&bytes);
         self.orphan_cleanup(false);
         self.prune_stale_tmp(SystemTime::now() + self.prune_clock_offset);

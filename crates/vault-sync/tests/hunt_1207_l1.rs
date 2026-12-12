@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 use vault_core::attachment::blob_file_name;
-use vault_core::{Item, KdfParams, SecretString, Uuid};
+use vault_core::{Item, ItemIcon, KdfParams, SecretString, Uuid};
 use vault_sync::{NoopHooks, SyncEvent, SyncedVault, VAULT_FILE_NAME};
 
 const NOW: u64 = 1_700_000_000_000;
@@ -212,5 +212,71 @@ fn referenced_blob_missing_both_sides_waits() {
     );
     assert!(holds_ref(&v, item, y));
     assert!(!blob_path(&path, y).exists());
+    v.stop_watching();
+}
+
+/// (5) A permanent-delete tombstone of ours wins the whole item over the copy's live item
+/// that still holds X: the merged item references nothing, so X's blob is not published.
+#[test]
+fn our_tombstone_winning_the_item_blob_not_copied() {
+    let (dir, path, mut v, item, x) = ours(true);
+    let x = x.unwrap();
+    let staging = stage(&dir, &path, Some(x));
+    v.edit(|u| {
+        u.delete(item, NOW + 10).unwrap();
+        u.delete_permanently(item, NOW + 11).unwrap();
+    })
+    .unwrap();
+    v.save().unwrap();
+    // Cleanup moved the orphan away (on this or another device).
+    let _ = fs::remove_file(blob_path(&path, x));
+    let conflict = arrive(&dir, &staging);
+    assert!(absorb(&mut v, &conflict), "package not discarded");
+    assert!(
+        v.vault().unwrap().get(item).unwrap().is_deleted(),
+        "the tombstone did not win"
+    );
+    assert!(!holds_ref(&v, item, x), "the tombstoned item holds X");
+    assert!(
+        !blob_path(&path, x).exists(),
+        "a blob no merged item references was published"
+    );
+    v.stop_watching();
+}
+
+/// (6) The copy gave the item an image icon (kind "image", value = the attachment's id) that
+/// we lack: the merge keeps the reference, so the blob IS copied and opens on our side.
+#[test]
+fn icon_image_blob_we_lack_is_copied() {
+    let (dir, path, mut v, item, _) = ours(false);
+    let staging = stage(&dir, &path, None);
+    let mut y = Uuid::nil();
+    edit_staged(&staging, |b| {
+        y = b
+            .add_attachment(item, "icon.png", PAYLOAD, PAYLOAD.len() as u64, NOW + 10)
+            .unwrap();
+        b.edit(|u| {
+            u.update(item, NOW + 11, |it| {
+                it.icon = Some(ItemIcon::new("image", y.to_string()));
+            })
+            .unwrap();
+        })
+        .unwrap();
+    });
+    let conflict = arrive(&dir, &staging);
+    assert!(absorb(&mut v, &conflict), "package not discarded");
+    let icon = v.vault().unwrap().get(item).unwrap().icon.clone().unwrap();
+    assert_eq!((icon.kind.as_str(), icon.value), ("image", y.to_string()));
+    assert!(holds_ref(&v, item, y));
+    assert!(
+        blob_path(&path, y).exists(),
+        "the icon's blob was not copied"
+    );
+    let mut out = Vec::new();
+    v.open_attachment(item, y)
+        .unwrap()
+        .read_to_end(&mut out)
+        .unwrap();
+    assert_eq!(out, PAYLOAD);
     v.stop_watching();
 }

@@ -2,6 +2,11 @@
 # Regression tests for security scan 2026-12-05 findings 72, 60, 68 (scripts/two-mac/run.sh) and 50
 # (scripts/package.sh). Run: bash scripts/tests/scan_1205_e7.sh   (exit 0 = all pass). Bash 3.2 safe.
 set -u
+# The helper shells run under macOS's own /bin/bash (3.2) when it exists, so the suite proves 3.2,
+# not whatever bash is first on PATH (Homebrew's, here).
+BASH_BIN=bash
+[ -x /bin/bash ] && BASH_BIN=/bin/bash
+echo "bash under test: $BASH_BIN $("$BASH_BIN" -c 'echo $BASH_VERSION')"
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/scan1205e7.XXXXXX")" || exit 2
 trap 'rm -rf "$WORK"' EXIT
@@ -14,7 +19,7 @@ check() { if [ "$1" = 0 ]; then ok "$2"; else bad "$2"; fi; }
 RUN="${RUN_SH_UNDER_TEST:-$ROOT/scripts/two-mac/run.sh}"
 FAKE0="$(dirname "$RUN")/sourced-by-test.sh" # $0 of the sourcing shell: differs from the file, same directory
 runsh() { # runsh CODE: run CODE in a fresh bash that has run.sh's functions; prints nothing of run.sh itself
-  VAULT_TWO_MAC_SOURCE_ONLY=1 bash -c ". '$RUN'; SELF_TEST=1; $1" "$FAKE0" >"$WORK/out" 2>&1
+  VAULT_TWO_MAC_SOURCE_ONLY=1 "$BASH_BIN" -c ". '$RUN'; SELF_TEST=1; $1" "$FAKE0" >"$WORK/out" 2>&1
 }
 
 # ---- 72: remote reply in arithmetic, driven through the real preflight() with a stubbed transport ----
@@ -41,7 +46,7 @@ preflight
 DRV
 DRV_BODY="$WORK/driver72.body"
 drv() { # drv REPLY
-  (cd "$WORK/t72" && B_REPLY="$1" DRV_BODY="$DRV_BODY" RUN_SH="$RUN" VAULT_TWO_MAC_SOURCE_ONLY=1 bash -c '. "$RUN_SH"; . "$DRV_BODY"' "$FAKE0" ) >"$WORK/out72" 2>&1
+  (cd "$WORK/t72" && B_REPLY="$1" DRV_BODY="$DRV_BODY" RUN_SH="$RUN" VAULT_TWO_MAC_SOURCE_ONLY=1 "$BASH_BIN" -c '. "$RUN_SH"; . "$DRV_BODY"' "$FAKE0" ) >"$WORK/out72" 2>&1
 }
 drv 'x[$(touch SENTINEL)0]'; rc=$?
 [ "$rc" != 0 ] && [ ! -e "$WORK/t72/SENTINEL" ] && grep -q 'not a plain number of seconds' "$WORK/out72"
@@ -53,7 +58,7 @@ runsh "check_skew 100 0000000102 100 && check_skew 100 99 100"; check $? "72 lea
 runsh "CLOCK_SKEW_MAX=5; check_skew 100 200 100"; [ $? != 0 ]; check $? "72 real skew still rejected"
 
 # ---- guard: executed with the source-only variable must not look like a pass ----
-VAULT_TWO_MAC_SOURCE_ONLY=1 bash "$RUN" >"$WORK/out_g" 2>&1; rc=$?
+VAULT_TWO_MAC_SOURCE_ONLY=1 "$BASH_BIN" "$RUN" >"$WORK/out_g" 2>&1; rc=$?
 [ "$rc" = 2 ] && grep -q 'only for sourcing' "$WORK/out_g"; check $? "guard: executed run with VAULT_TWO_MAC_SOURCE_ONLY=1 exits 2 with a message (rc=$rc)"
 
 # ---- 60: marker file through a symlink ----
@@ -69,29 +74,29 @@ S="$WORK/t68"; mkdir -p "$S/src/attachments" "$S/evil"
 echo blob >"$S/src/attachments/a.bin"; echo txt >"$S/src/attachments/b.txt"
 echo secret >"$S/outside.bin"; ln -s "$S/outside.bin" "$S/src/attachments/c.bin"
 mkdir "$S/src/attachments/sub.bin"
-snip() { SNIP_S="$1" SNIP_D="$2" VAULT_TWO_MAC_SOURCE_ONLY=1 bash -c ". '$RUN'; blob_copy_snippet \"\$SNIP_S\" \"\$SNIP_D\"" "$FAKE0"; }
+snip() { SNIP_S="$1" SNIP_D="$2" VAULT_TWO_MAC_SOURCE_ONLY=1 "$BASH_BIN" -c ". '$RUN'; blob_copy_snippet \"\$SNIP_S\" \"\$SNIP_D\"" "$FAKE0"; }
 ln -s "$S/evil" "$S/dst-link"
-bash -c "$(snip "$S/src/attachments" "$S/dst-link")" >/dev/null 2>&1; rc=$?
+"$BASH_BIN" -c "$(snip "$S/src/attachments" "$S/dst-link")" >/dev/null 2>&1; rc=$?
 [ "$rc" != 0 ] && [ -z "$(ls -A "$S/evil")" ]; check $? "68 destination symlink: refused, target folder stays empty (rc=$rc)"
 : >"$S/dst-file"
-bash -c "$(snip "$S/src/attachments" "$S/dst-file")" >/dev/null 2>&1; [ $? != 0 ]; check $? "68 destination that is a regular file refused"
-bash -c "$(snip "$S/src/attachments" "$S/dst dir/attachments")" >/dev/null 2>&1; rc=$?
+"$BASH_BIN" -c "$(snip "$S/src/attachments" "$S/dst-file")" >/dev/null 2>&1; [ $? != 0 ]; check $? "68 destination that is a regular file refused"
+"$BASH_BIN" -c "$(snip "$S/src/attachments" "$S/dst dir/attachments")" >/dev/null 2>&1; rc=$?
 [ "$rc" = 0 ] && [ -f "$S/dst dir/attachments/a.bin" ] && [ "$(ls -A "$S/dst dir/attachments" | wc -l | tr -d ' ')" = 1 ]
 check $? "68 honest copy: only the regular .bin file (no .txt, no symlink, no directory), path with space ok"
 echo changed >"$S/src/attachments/a.bin"
-bash -c "$(snip "$S/src/attachments" "$S/dst dir/attachments")" >/dev/null 2>&1
+"$BASH_BIN" -c "$(snip "$S/src/attachments" "$S/dst dir/attachments")" >/dev/null 2>&1
 [ "$(cat "$S/dst dir/attachments/a.bin")" = blob ]; check $? "68 existing blob is not overwritten"
 if [ "$(id -u)" != 0 ]; then
   mkdir -p "$S/ro"; chmod 555 "$S/ro"
-  bash -c "$(snip "$S/src/attachments" "$S/ro")" >/dev/null 2>&1; rc=$?
+  "$BASH_BIN" -c "$(snip "$S/src/attachments" "$S/ro")" >/dev/null 2>&1; rc=$?
   chmod 755 "$S/ro"
   [ "$rc" != 0 ]; check $? "68 unwritable destination: the snippet fails (rc=$rc)"
 else
   echo "SKIP 68 unwritable destination (running as root)"
 fi
 ln -s "$S/src/attachments" "$S/src-link"
-bash -c "$(snip "$S/src-link" "$S/dst2")" >/dev/null 2>&1; [ $? != 0 ] && [ ! -e "$S/dst2" ]; check $? "68 source symlink refused"
-bash -c "$(snip "$S/nonexistent" "$S/dst3")" >/dev/null 2>&1; [ $? = 0 ] && [ ! -e "$S/dst3" ]; check $? "68 absent source: nothing to do, success"
+"$BASH_BIN" -c "$(snip "$S/src-link" "$S/dst2")" >/dev/null 2>&1; [ $? != 0 ] && [ ! -e "$S/dst2" ]; check $? "68 source symlink refused"
+"$BASH_BIN" -c "$(snip "$S/nonexistent" "$S/dst3")" >/dev/null 2>&1; [ $? = 0 ] && [ ! -e "$S/dst3" ]; check $? "68 absent source: nothing to do, success"
 
 # ---- 50: notary credentials never reach cargo ----
 T="$WORK/t50"; mkdir -p "$T/root/scripts" "$T/bin" "$T/home"

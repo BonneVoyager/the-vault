@@ -646,6 +646,18 @@ fn lengths_can_match(a_len: usize, b_len: usize) -> bool {
     a_len <= b_len.saturating_mul(k) && b_len <= a_len.saturating_mul(k)
 }
 
+/// Longest tag the apps accept, in bytes of UTF-8 as stored (padding included). The one limit for
+/// tags typed in the app, given on the CLI and imported ([`crate::import::MAX_IMPORTED_TAG_LEN`]).
+/// Core does NOT enforce it in `update` or `insert`: a peer or an older file may carry a longer
+/// tag, and a cap there would refuse merges. Callers that take a tag from a person check
+/// [`tag_fits`] first.
+pub const MAX_TAG_LEN: usize = 256;
+
+/// Whether `tag` is within [`MAX_TAG_LEN`] bytes.
+pub fn tag_fits(tag: &str) -> bool {
+    tag.len() <= MAX_TAG_LEN
+}
+
 /// The one rule for comparing tags: surrounding whitespace ignored, Unicode
 /// case-insensitive. Used by [`Item::is_card`] and, in the app, by every tag lookup.
 pub fn tag_matches(a: &str, b: &str) -> bool {
@@ -673,6 +685,16 @@ pub fn tag_matches(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use secrecy::SecretString;
+
+    #[test]
+    fn tag_fits_counts_stored_bytes() {
+        assert!(tag_fits("") && tag_fits(&"a".repeat(MAX_TAG_LEN)));
+        assert!(!tag_fits(&"a".repeat(MAX_TAG_LEN + 1)));
+        // Bytes, not characters: 129 two-byte characters are 258 bytes.
+        assert!(tag_fits(&"é".repeat(128)) && !tag_fits(&"é".repeat(129)));
+        assert!(!tag_fits(&format!("{}  ", "a".repeat(MAX_TAG_LEN))));
+        assert_eq!(crate::import::MAX_IMPORTED_TAG_LEN, MAX_TAG_LEN);
+    }
 
     #[test]
     fn length_gate_is_a_pure_number_check() {

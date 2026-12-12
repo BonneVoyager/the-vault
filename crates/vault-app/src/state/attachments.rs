@@ -903,7 +903,7 @@ impl AppState {
             ReadResult::Saved(path) => {
                 self.set_toast(Toast::window(format!(
                     "Saved a decrypted copy to {}",
-                    text::file_name(&path)
+                    text::attachment_name(&text::file_name(&path))
                 )));
                 return;
             }
@@ -998,7 +998,10 @@ impl AppState {
 fn add_failed_message(failed: &[(String, String)], save_error: Option<String>) -> Option<String> {
     match (failed, save_error) {
         ([], None) => None,
-        ([(name, why)], None) => Some(format!("Could not add \u{2018}{name}\u{2019}: {why}")),
+        ([(name, why)], None) => Some(format!(
+            "Could not add \u{2018}{}\u{2019}: {why}",
+            text::attachment_name(name)
+        )),
         ([], Some(e)) => Some(format!("Added, but not saved yet: {e}")),
         (many, _) => Some(format!("{} files could not be added", many.len())),
     }

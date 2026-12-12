@@ -14,7 +14,7 @@
 //! provider before anything is written (security review 2026-11-26 L-12).
 
 use std::fs::{OpenOptions, Permissions};
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -128,7 +128,10 @@ fn write_export(
     let mut temp = plain_temps::create_temp(target, plain_temps::EXPORT_PREFIX)?;
     let file = temp.file();
     file.set_permissions(Permissions::from_mode(0o600))?;
-    file.write_all(bytes)?;
+    // Dropping `temp` on a cancel empties and removes it.
+    if !write_chunks(file, bytes, cancel)? {
+        return Ok(false);
+    }
     file.sync_all()?;
     if !temp.publish(target, cancel)? {
         return Ok(false);
@@ -138,6 +141,38 @@ fn write_export(
         let _ = d.sync_all();
     }
     Ok(true)
+}
+
+/// The piece of the export written between two looks at the cancel flag (security review
+/// 2026-12-11 I-41): a lock stops the write within one chunk instead of after up to 64 MiB.
+const EXPORT_CHUNK: usize = 1024 * 1024;
+
+/// Writes `bytes` to `out` in [`EXPORT_CHUNK`] pieces, checking `cancel` before each.
+/// `Ok(false)`: cancelled; the caller drops what was written.
+fn write_chunks(out: &mut impl Write, bytes: &[u8], cancel: &AtomicBool) -> io::Result<bool> {
+    for chunk in bytes.chunks(EXPORT_CHUNK) {
+        if cancel.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        out.write_all(chunk)?;
+        #[cfg(test)]
+        AFTER_CHUNK.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(chunk.len());
+            }
+        });
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+type ChunkHook = Box<dyn FnMut(usize)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called with each chunk's length after [`write_chunks`] wrote it.
+    static AFTER_CHUNK: std::cell::RefCell<Option<ChunkHook>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl AppState {
@@ -567,8 +602,19 @@ thread_local! {
     static CAP_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// [`IMPORT_CAP`], or a smaller one set by a test on this thread.
-fn import_cap() -> u64 {
+/// Runs `f` with the import cap set to `cap` on this thread (also used by the backup
+/// viewer's copy tests).
+#[cfg(test)]
+pub(crate) fn with_import_cap<R>(cap: u64, f: impl FnOnce() -> R) -> R {
+    CAP_OVERRIDE.with(|c| c.set(Some(cap)));
+    let r = f();
+    CAP_OVERRIDE.with(|c| c.set(None));
+    r
+}
+
+/// [`IMPORT_CAP`], or a smaller one set by a test on this thread. Also the cap "Copy to
+/// current vault" checks against (security review 2026-12-11 I-41).
+pub(super) fn import_cap() -> u64 {
     #[cfg(test)]
     if let Some(cap) = CAP_OVERRIDE.with(std::cell::Cell::get) {
         return cap;
@@ -582,7 +628,7 @@ fn import_cap() -> u64 {
 /// would write after `try_insert` of each item, encoding each item's plaintext once (the
 /// vault's and the import's), without changing `live`. `Err`: the error `try_insert` would
 /// give for an invalid item.
-fn import_over_cap(
+pub(super) fn import_over_cap(
     live: &vault_core::UnlockedVault,
     items: &[vault_core::Item],
     now: vault_core::Millis,
@@ -594,12 +640,17 @@ fn import_over_cap(
 /// The toast for an import refused by [`import_over_cap`] (owner decision 2026-12-05), with the
 /// cap in MiB as the save error states it.
 pub fn import_too_large_message(cap: u64) -> String {
-    const MIB: u64 = 1024 * 1024;
     format!(
         "This import would make the vault too large to save (limit {} MiB). Nothing was \
          imported.",
-        cap / MIB
+        cap_mib(cap)
     )
+}
+
+/// The cap in whole MiB, as the import and copy refusals state it (one figure for both).
+pub(super) fn cap_mib(cap: u64) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    cap / MIB
 }
 
 #[cfg(test)]
@@ -1316,6 +1367,52 @@ pub(crate) mod tests {
         state.read_with(cx, |s, _| assert!(s.toast.is_none() && s.busy.is_none()));
     }
 
+    /// I-41: a lock raised after the first chunk stops the export there: one chunk reached
+    /// the temp, which is then emptied and removed; nothing is published.
+    #[test]
+    fn a_cancel_stops_the_export_within_one_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = plain_temps::ChosenTarget::capture(&dir.path().join("v.csv")).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let written = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        AFTER_CHUNK.with(|h| {
+            let (cancel, written, dir) = (cancel.clone(), written.clone(), dir.path().to_owned());
+            *h.borrow_mut() = Some(Box::new(move |n| {
+                written.set(written.get() + n);
+                assert_eq!(own_temps(&dir), 1, "the temp is being written");
+                cancel.store(true, Ordering::SeqCst);
+            }));
+        });
+        let bytes = vec![b'x'; 3 * EXPORT_CHUNK + 5];
+        let result = write_export(&target, &bytes, &cancel);
+        AFTER_CHUNK.with(|h| h.borrow_mut().take());
+        assert!(!result.unwrap(), "cancelled");
+        assert_eq!(written.get(), EXPORT_CHUNK, "at most one chunk written");
+        assert!(
+            std::fs::read_dir(dir.path()).unwrap().next().is_none(),
+            "temp removed, nothing published"
+        );
+    }
+
+    /// Without a cancel every chunk is written, the last one short, and published whole.
+    #[test]
+    fn an_export_is_written_whole_in_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.csv");
+        let target = plain_temps::ChosenTarget::capture(&path).unwrap();
+        let chunks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        AFTER_CHUNK.with(|h| {
+            let chunks = chunks.clone();
+            *h.borrow_mut() = Some(Box::new(move |n| chunks.borrow_mut().push(n)));
+        });
+        let bytes: Vec<u8> = (0..2 * EXPORT_CHUNK + 7).map(|i| i as u8).collect();
+        let result = write_export(&target, &bytes, &AtomicBool::new(false));
+        AFTER_CHUNK.with(|h| h.borrow_mut().take());
+        assert!(result.unwrap());
+        assert_eq!(*chunks.borrow(), [EXPORT_CHUNK, EXPORT_CHUNK, 7]);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
     fn toast_of_state(s: &AppState) -> String {
         s.toast
             .as_ref()
@@ -1521,10 +1618,7 @@ pub(crate) mod tests {
 
     /// Runs `f` with the import cap set to [`CAP`] on this thread.
     fn at_small_cap<R>(f: impl FnOnce() -> R) -> R {
-        CAP_OVERRIDE.with(|c| c.set(Some(CAP)));
-        let r = f();
-        CAP_OVERRIDE.with(|c| c.set(None));
-        r
+        with_import_cap(CAP, f)
     }
 
     /// An unlocked state whose saved vault is about 200 KiB under [`CAP`] (one big note),

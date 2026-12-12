@@ -127,6 +127,11 @@ impl SettingsView {
     }
 }
 
+/// Sync & Backup, under the Vault package status line, while this run's device id is
+/// temporary (owner decision 2026-12-12, option A).
+pub const TEMPORARY_DEVICE_ID: &str = "This Mac's device identity file cannot be read. A \
+     temporary identity is used until the file is removed.";
+
 /// Placeholder of the restore prompt's field.
 const RESTORE_PLACEHOLDER: &str = "Master password of the backup";
 
@@ -470,6 +475,8 @@ impl SettingsView {
     }
 
     /// Sync & Backup (§2.5, 03 §4). The path shown and revealed is the `.vault` package.
+    /// Under the status line, only while this run's device id is temporary (owner decision
+    /// 2026-12-12), [`TEMPORARY_DEVICE_ID`] in the same muted style.
     fn sync(&self, cx: &App) -> gpui::Div {
         let s = self.state.read(cx);
         let theme = cx.theme();
@@ -532,6 +539,12 @@ impl SettingsView {
                     .child(crate::persist::path_shown(&path)),
             )
             .child(ui::muted(status, cx))
+            .when(s.device_id_temporary, |col| {
+                col.child(
+                    ui::muted(TEMPORARY_DEVICE_ID, cx)
+                        .debug_selector(|| "settings-device-id-temporary".into()),
+                )
+            })
             .when_some(sync_error, |col, e| {
                 col.child(
                     div()
@@ -1678,6 +1691,63 @@ mod tests {
             vcx.run_until_parked();
             assert_eq!(vcx.update(|_, cx| cx.windows().len()), windows, "no viewer");
         }
+    }
+
+    /// Owner decision 2026-12-12: the temporary-device-id line sits under the status line
+    /// only while the flag is set; without it the row is exactly as tall as before.
+    #[gpui::test]
+    fn temporary_device_id_line(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = SyncedVault::create(
+            &dir.path().join("t.vault"),
+            &SecretString::new("pw".into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        cx.update(gpui_component::init);
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        let window = cx.add_window(|window, cx| {
+            theme::apply(window, cx);
+            let view = cx.new(|cx| SettingsView::new(state.clone(), window, cx));
+            Root::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        state.update(&mut vcx, |s, cx| {
+            s.install_unlocked_for_tests(vault);
+            s.open_settings(true, cx);
+        });
+        vcx.run_until_parked();
+        show_tab(SYNC_TAB, &state, &mut vcx);
+        let row = |vcx: &mut VisualTestContext| vcx.debug_bounds("settings-row sync 0").unwrap();
+        let line = "settings-device-id-temporary";
+        let hidden = row(&mut vcx);
+        assert!(vcx.debug_bounds(line).is_none());
+
+        let set = |on: bool, vcx: &mut VisualTestContext| {
+            state.update(vcx, |s, cx| {
+                s.device_id_temporary = on;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        };
+        set(true, &mut vcx);
+        let shown = row(&mut vcx);
+        let text = vcx.debug_bounds(line).expect("line drawn");
+        assert!(
+            text.top() >= hidden.bottom() - px(10.),
+            "under the status line"
+        );
+        assert!(shown.size.height > hidden.size.height);
+        assert_eq!(
+            TEMPORARY_DEVICE_ID,
+            "This Mac's device identity file cannot be read. A temporary identity is used \
+             until the file is removed."
+        );
+        set(false, &mut vcx);
+        assert!(vcx.debug_bounds(line).is_none());
+        assert_eq!(row(&mut vcx), hidden, "same height as before");
     }
 
     #[test]

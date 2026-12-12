@@ -2,6 +2,7 @@
 # Black-box CLI checks against target/debug/vault (README "CLI quick example", 02/03 specs).
 # Usage: qa/spec-checks/cli/run_all.sh   (after `cargo build -p vault-cli`)
 set -u
+export VAULT_CLI_SKIP_QUARANTINE_MARK=1  # the debug binary skips the macOS quarantine mark; the mark writes a row into the user's LaunchServices database (04 §4c)
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 V="$ROOT/target/debug/vault"
 TMPROOT="$ROOT/qa/spec-checks/tmp"

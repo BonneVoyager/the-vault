@@ -967,3 +967,70 @@ fn moved_folder_strip_offers_open_vault_then_backups(cx: &mut TestAppContext) {
         assert!(s.vault.is_none(), "the vault was closed, as by ⌘O");
     });
 }
+
+/// Companion of `moved_folder_strip_offers_open_vault_then_backups`, with the watcher ON:
+/// the watcher's own report of the moved folder (waited for, bounded) is handled after the
+/// refused save's, and the strip stays up, same text and both links, across later ticks.
+#[gpui::test]
+fn moved_folder_strip_survives_the_watchers_own_event(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    let pkg = package(&state, &mut vcx);
+    assert!(state.read_with(&vcx, |s, _| s.is_watching()), "watcher on");
+    std::fs::rename(&pkg, dir.path().join("away.vault")).unwrap();
+    std::fs::create_dir(&pkg).unwrap();
+    state.update(&mut vcx, |s, cx| {
+        s.set_reduce_motion(true, cx);
+        s.toggle_favorite(cx);
+        let result = s.vault.as_mut().unwrap().save();
+        s.finish_autosave_for_test(result, cx);
+    });
+    frame(&mut vcx);
+    let strip_up = |state: &gpui::Entity<AppState>, vcx: &mut VisualTestContext, when: &str| {
+        state.read_with(vcx, |s, _| {
+            let notice = s
+                .save_blocked()
+                .unwrap_or_else(|| panic!("{when}: strip state"));
+            assert_eq!(
+                notice.message.as_ref(),
+                crate::state::FOLDER_MOVED,
+                "{when}"
+            );
+            assert!(notice.offers_open_vault && notice.offers_backups, "{when}");
+        });
+        frame(vcx);
+        let banner = bounds(BANNER, vcx);
+        for link in ["save-blocked-open-vault", "save-blocked-show-backups"] {
+            let b = bounds(link, vcx);
+            assert!(banner.contains(&b.origin), "{when}: {link} {b:?}");
+        }
+    };
+    // The watcher's signal for the move (FSEvents, another thread): polled directly until
+    // it has been drained, at most 10 s (no tick runs meanwhile, so nothing else takes it).
+    // One tick then handles the refused save's event and, after it, the watcher's.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let drained = state.update(&mut vcx, |s, _| s.vault.as_mut().unwrap().poll());
+        if drained > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no watcher signal for the moved folder within 10 s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    state.update(&mut vcx, |s, cx| s.tick(0.0, cx));
+    vcx.run_until_parked();
+    strip_up(
+        &state,
+        &mut vcx,
+        "after the save's and the watcher's events",
+    );
+    // Further ticks change nothing.
+    for _ in 0..3 {
+        state.update(&mut vcx, |s, cx| s.tick(0.0, cx));
+    }
+    vcx.run_until_parked();
+    strip_up(&state, &mut vcx, "after more ticks");
+}
