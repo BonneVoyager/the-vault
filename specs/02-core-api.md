@@ -142,7 +142,7 @@ impl UnlockedVault {
 
     // out
     pub fn serialized_len(&self) -> usize;   // 2026-12-06: exactly `serialize().len()` for the current state, by adding up encoded lengths: no key use, no encryption, no copy of the items; shares the writer's builders, and `serialize` checks the two agree in debug builds
-    pub fn serialized_len_with(&self, extra: &[Item], now: Millis) -> Result<usize, VaultError>;   // exactly the length after `try_insert(item, now)` of each item in order, or the first error `try_insert` would give, with nothing mutated; the same number for any `now` ≥ 2^32; for callers that must refuse an insert that would pass a size cap before making it (the app's import check, scan 2026-12-05 finding 13)
+    pub fn serialized_len_with(&self, extra: &[Item], now: Millis) -> Result<usize, VaultError>;   // exactly the length after `try_insert(item, now)` of each item in order, or the first error `try_insert` would give, with nothing mutated; the same number for any `now` ≥ 2^32 as long as no stamp inside the given items is below 2^32 (a smaller stamp encodes shorter; corrected 2026-12-11, security review 2026-12-11 I-42); for callers that must refuse an insert that would pass a size cap before making it (the app's import check, scan 2026-12-05 finding 13)
     pub fn serialize(&self) -> Vec<u8>;    // fresh nonces every call; never fails; a never-stamped header is written stamped with 1 (01 §2, L-02)
     pub fn device_id(&self) -> Uuid;
     pub fn local_state_tag(&self) -> [u8; 32];   // 01 §3 (L-39): HKDF of the vault key under its own label; for applications to tell this vault from another file with the same vault_id; not a key, never written to the vault file; changes on rotation

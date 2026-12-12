@@ -603,9 +603,12 @@ fn import_csv_within(
 
 const MAX_HISTORY: usize = 10;
 /// Upper bound on the decompressed size of `export.data` (zip-bomb guard). 16 MiB, down from
-/// 64 MiB (security review 2026-11-26 L-16, owner decision): the parsed `serde_json::Value`
-/// tree costs up to about 40x the JSON bytes, so this bounds it near 640 MB. A real export's
-/// `export.data` is a few MB for thousands of items; attachments are separate entries.
+/// 64 MiB (security review 2026-11-26 L-16, owner decision). It bounds the inflated JSON
+/// held in memory while it is parsed. The parse itself no longer multiplies that: the JSON
+/// is read into the typed model of `import::model`, one item at a time and under per-item
+/// caps, not into a `serde_json::Value` tree (which is what the figure was first sized
+/// for). A real export's `export.data` is a few MB for thousands of items; attachments are
+/// separate entries.
 const MAX_EXPORT_DATA: u64 = 16 * 1024 * 1024;
 
 fn malformed(msg: &str) -> ImportError {

@@ -101,22 +101,25 @@ impl AppState {
     ) -> Option<Uuid> {
         let live = self.vault.as_ref()?.vault()?;
         let same_key = backup.local_state_tag() == live.local_state_tag();
-        // Security review 2026-12-11 L-62: restore's key-direction rule (finding 77). A
-        // backup under a later key than the open file's would bring its newer items under
-        // the retired key: refused, nothing inserted. Equal epochs stay allowed.
-        let (backup_epoch, vault_epoch) = (backup.key_epoch(), live.key_epoch());
-        if !same_key && backup_epoch > vault_epoch {
-            let refused = vault_sync::SyncError::RestoreFromLaterKey {
-                backup_epoch,
-                vault_epoch,
-            };
-            self.show_toast(
-                format!("Could not copy the item: {}", super::error_text(&refused)),
-                cx,
-            );
+        if self.backup_key_is_later(backup) {
+            self.show_toast(COPY_FROM_LATER_KEY, cx);
             return None;
         }
         self.copy_item(item, same_key, cx)
+    }
+
+    /// Security review 2026-12-11 L-62, restore's key-direction rule (finding 77): `backup`
+    /// is under another vault key with a later `key_epoch` than the open file's, so its items
+    /// would come under the retired key; "Copy to current vault" refuses it. Equal epochs
+    /// stay allowed, as in restore.
+    pub fn backup_key_is_later(&self, backup: &UnlockedVault) -> bool {
+        self.vault
+            .as_ref()
+            .and_then(vault_sync::SyncedVault::vault)
+            .is_some_and(|live| {
+                backup.local_state_tag() != live.local_state_tag()
+                    && backup.key_epoch() > live.key_epoch()
+            })
     }
 
     fn copy_item(&mut self, item: &Item, same_key: bool, cx: &mut Context<Self>) -> Option<Uuid> {
@@ -157,6 +160,12 @@ impl AppState {
         }
     }
 }
+
+/// "Copy to current vault" refused for a backup under a later vault key than the open file's
+/// (L-62; owner wording 2026-12-11), in the main window's toast and the backup window.
+pub const COPY_FROM_LATER_KEY: &str = "This backup was saved after the vault key was replaced, \
+     and the vault file open here still uses the earlier key. Its items cannot be copied into \
+     this file.";
 
 /// Toast for an item copied from a backup under an earlier vault key that held attachments.
 pub const COPIED_WITHOUT_ATTACHMENTS: &str = "Copied to the current vault. Attachments were not \
@@ -376,8 +385,12 @@ mod tests {
             let v = s.vault.as_ref().unwrap().vault().unwrap();
             assert_eq!(v.items().count(), 1, "nothing inserted");
             assert!(!s.vault.as_ref().unwrap().is_dirty());
-            let toast = s.toast.as_ref().unwrap().message.to_string();
-            assert!(toast.starts_with("Could not copy the item: "), "{toast}");
+            assert!(s.backup_key_is_later(&backup));
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                "This backup was saved after the vault key was replaced, and the vault file \
+                 open here still uses the earlier key. Its items cannot be copied into this file."
+            );
         });
     }
 

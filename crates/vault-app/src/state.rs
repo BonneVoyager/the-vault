@@ -50,7 +50,7 @@ mod transfer;
 mod trash;
 mod unlock_restore;
 mod viewer;
-pub use viewer::COPIED_WITHOUT_ATTACHMENTS;
+pub use viewer::{COPIED_WITHOUT_ATTACHMENTS, COPY_FROM_LATER_KEY};
 
 #[cfg(test)]
 pub(crate) use attachments::fake::FakeStore;

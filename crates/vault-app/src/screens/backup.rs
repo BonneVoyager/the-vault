@@ -690,6 +690,10 @@ impl BackupWindow {
                 "Copied \u{2018}{}\u{2019} into the current vault",
                 item.title
             ),
+            // L-62: the same words as the main window's toast.
+            None if self.state.read(cx).backup_key_is_later(backup) => {
+                crate::state::COPY_FROM_LATER_KEY.to_owned()
+            }
             None => "Could not copy the item".to_owned(),
         };
         self.show_status(message, cx);
@@ -2949,6 +2953,63 @@ mod tests {
             view.read_with(&vcx, |w, cx| w.item(kept, cx).unwrap().title.clone()),
             "Kept"
         );
+    }
+
+    /// L-62 (owner wording 2026-12-11): a backup under a later vault key than the open
+    /// file's is refused with the same words here as in the main window's toast.
+    #[gpui::test]
+    fn copy_from_a_later_key_backup_says_why(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vault");
+        let mut vault = SyncedVault::create(
+            &path,
+            &SecretString::new(PW.into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        crate::state::test_backups_root(&mut vault);
+        let device = vault.device_id();
+        vault
+            .edit(|v| v.insert(Item::new("Docs", device, 1), 1))
+            .unwrap();
+        vault.save().unwrap();
+        let old_file = std::fs::read(path.join("vault.bin")).unwrap();
+        vault
+            .rotate_key(
+                &SecretString::new(PW.into()),
+                None,
+                None,
+                text::now_millis(),
+                &mut |_| vault_sync::ResealControl::Continue,
+            )
+            .unwrap();
+        let backup = vault.backup_now().unwrap();
+        drop(vault);
+        std::fs::write(path.join("vault.bin"), &old_file).unwrap();
+        let mut live = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        crate::state::test_backups_root(&mut live);
+        live.unlock(&SecretString::new(PW.into())).unwrap();
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        state.update(cx, |s, _| s.install_unlocked_for_tests(live));
+        let (view, mut vcx) = window_with(&state, &backup, None, cx);
+        view.update(&mut vcx, |w, cx| w.unlock(SecretString::new(PW.into()), cx));
+        vcx.run_until_parked();
+        let id = view.read_with(&vcx, |w, _| w.item_ids()[0]);
+        view.update(&mut vcx, |w, cx| w.select(id, cx));
+        let copied = view.update(&mut vcx, |w, cx| w.copy_to_current(cx));
+        assert!(copied.is_none());
+        let words = "This backup was saved after the vault key was replaced, and the vault file \
+                     open here still uses the earlier key. Its items cannot be copied into this file.";
+        assert_eq!(
+            view.read_with(&vcx, |w, _| w.status.clone()).as_deref(),
+            Some(words)
+        );
+        state.read_with(&vcx, |s, _| {
+            assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), words);
+            assert_eq!(s.unlocked_vault().unwrap().items().count(), 1);
+        });
     }
 
     /// Tags starts as the main window's at unlock time and toggles in this window only.

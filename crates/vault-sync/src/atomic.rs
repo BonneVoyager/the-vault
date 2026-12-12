@@ -56,12 +56,12 @@ impl FileId {
         }
     }
 
-    /// The same identity, recording that the version's bytes hash to `hash` (blake3).
     /// The blake3 recorded with [`FileId::with_hash`], if any.
     pub(crate) fn hash(&self) -> Option<[u8; 32]> {
         self.hash
     }
 
+    /// The same identity, recording that the version's bytes hash to `hash` (blake3).
     pub(crate) fn with_hash(self, hash: [u8; 32]) -> Self {
         Self {
             hash: Some(hash),
@@ -69,17 +69,18 @@ impl FileId {
         }
     }
 
-    /// Whether the file now at `path` is still this version (03 §2 step 4): the same
-    /// `(dev, ino, size, mtime)`, or, when only `(dev, ino)` differ, the same size and blake3
-    /// of its current bytes (SMB/FUSE mounts renumber inodes on lookup; iCloud rewrites the
-    /// same bytes). The bytes are read through one no-follow handle, at most `size + 1` of
-    /// them. Missing, symlinked or unreadable counts as changed.
     /// Same device, inode, size and mtime (the hash, if any, is not compared).
     pub(crate) fn same_stat(&self, other: &FileId) -> bool {
         (self.dev, self.ino, self.size, self.mtime)
             == (other.dev, other.ino, other.size, other.mtime)
     }
 
+    /// Whether the file now at `path` is still this version (03 §2 step 4): the same
+    /// `(dev, ino, size, mtime)`, or, when only `(dev, ino)` differ, the same size and mtime
+    /// and the recorded blake3 of its current bytes (SMB/FUSE mounts renumber inodes on
+    /// lookup; iCloud rewrites the same bytes). The bytes are read through one no-follow
+    /// handle, at most `size + 1` of them, and never for a size past the vault read cap.
+    /// Missing, symlinked or unreadable counts as changed.
     fn still_at(&self, path: &Path) -> bool {
         let Ok(meta) = fs::symlink_metadata(path) else {
             return false;
@@ -202,8 +203,9 @@ fn is_unsupported(e: &std::io::Error) -> bool {
 }
 
 /// 03 §2 step 5: a directory fsync error that is ignored (the filesystem cannot fsync a
-/// directory: ENOTSUP / EOPNOTSUPP / EINVAL, or anything std classifies as `Unsupported`,
-/// which includes ENOSYS). Anything else (EIO, ENOSPC, EACCES, ...) is surfaced.
+/// directory): ENOTSUP / EOPNOTSUPP / EINVAL by code, and anything std classifies as
+/// `ErrorKind::Unsupported`, which covers ENOSYS as well as ENOTSUP / EOPNOTSUPP. Anything
+/// else (EIO, ENOSPC, EACCES, ...) is surfaced.
 pub(crate) fn dir_sync_ignorable(e: &std::io::Error) -> bool {
     use rustix::io::Errno;
     e.kind() == ErrorKind::Unsupported

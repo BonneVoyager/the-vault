@@ -1,8 +1,8 @@
-//! Error types per `specs/01-vault-format.md` §7, plus documented extensions:
-//! [`VaultError::NoUsableSlot`] (forward compatibility, 01 §9) and the field-identity pair
-//! [`VaultError::FieldNotFound`] / [`VaultError::AmbiguousField`] (02 `set_field`,
-//! `set_field_named`, `remove_field`) are not in the §7 listing yet and are pending a spec
-//! amendment; so are [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02) and
+//! Error types per `specs/01-vault-format.md` §7. The listing there carries every variant,
+//! the later additions included: [`VaultError::NoUsableSlot`] (forward compatibility, 01
+//! §9), the field-identity pair [`VaultError::FieldNotFound`] /
+//! [`VaultError::AmbiguousField`] (02 `set_field`, `set_field_named`, `remove_field`),
+//! [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02) and
 //! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35).
 
 use uuid::Uuid;
