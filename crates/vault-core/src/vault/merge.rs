@@ -61,6 +61,11 @@ use crate::item::{
     Item, Millis,
 };
 
+pub(crate) mod five;
+#[cfg(test)]
+mod model5;
+#[cfg(test)]
+mod model5_tests;
 #[cfg(test)]
 mod oracle;
 
@@ -293,9 +298,11 @@ impl UnlockedVault {
     /// signature returns a bare `MergeReport` but says "same `vault_id` (else error)"; a
     /// `Result` is the only way to report that.)
     pub fn merge_from(&mut self, other: &UnlockedVault) -> Result<MergeReport, VaultError> {
-        // These are the format 4 rules; neither side may be past them (see the guard).
-        self.format_4_rules_only()?;
-        other.format_4_rules_only()?;
+        // From format 5 on either side: the format 5 rules, and the result is format 5
+        // (`five.rs`). Everything below is the merge of two vaults before it, frozen.
+        if self.header.format_version.max(other.header.format_version) >= format::VALUE_ID_VERSION {
+            return self.merge_from_5(other);
+        }
         if self.header.vault_id != other.header.vault_id {
             return Err(VaultError::Malformed("vault_id mismatch".into()));
         }
@@ -452,6 +459,10 @@ impl UnlockedVault {
 }
 
 /// Merge two versions of the same item (same `id`). Pure; see the module docs for the rules.
+///
+/// These are the rules between two vaults **below format 5**, whatever the items hold.
+/// [`UnlockedVault::merge_from`] applies other rules as soon as either vault is at format
+/// 5; a caller that must know what it will leave asks [`UnlockedVault::merged_item`].
 pub fn merge_items(ours: &Item, theirs: &Item) -> Item {
     debug_assert_eq!(ours.id, theirs.id);
     let modified_at = ours.modified_at.max(theirs.modified_at);
@@ -1412,6 +1423,10 @@ pub(crate) fn same_record(a: &Item, a_keys: &Extras, b: &Item, b_keys: &Extras) 
 /// value alone is not a change of content. Whether the merged *record* changed, which is
 /// what decides a restamp and a `MergeReport` entry, is [`same_record`] (this plus
 /// `created_at`). Test helpers that need exact equality compare `created_at` themselves.
+///
+/// From format 5 on an item's content includes the ids of its values, their lineage and
+/// the id markers of deleted history entries (`docs/format-5-design.md` §3): two items that
+/// differ in one of those are not equal. Nothing changes for items of a vault below it.
 pub fn item_eq(a: &Item, b: &Item) -> bool {
     a.id == b.id
         && a.title == b.title
@@ -1441,4 +1456,21 @@ pub fn item_eq(a: &Item, b: &Item) -> bool {
         && a.removed_attachments == b.removed_attachments
         && a.removed_history == b.removed_history
         && a.removed_fields == b.removed_fields
+        && ids_eq(a, b)
+}
+
+/// The members format 5 adds, for two items whose fields and history already match one to
+/// one: every field's `rev` and `prior`, every history entry's `rev`, the id markers, each
+/// list in the order held. Below [`format::VALUE_ID_VERSION`] no item of a vault carries any
+/// of them (every write there ends in `lineage::forget_ids`), so there this is always true
+/// and [`item_eq`] is what it was. Its own clause, so that the two comparisons the frozen
+/// format 4 merge calls on its way (`field_eq`, `history_entry_eq`) stay as they are.
+fn ids_eq(a: &Item, b: &Item) -> bool {
+    let same_value_ids = |(x, y): (&Field, &Field)| x.rev == y.rev && x.prior == y.prior;
+    a.removed_history_ids == b.removed_history_ids
+        && a.fields.iter().zip(&b.fields).all(same_value_ids)
+        && a.history
+            .iter()
+            .zip(&b.history)
+            .all(|(x, y)| x.rev == y.rev)
 }

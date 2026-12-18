@@ -2485,6 +2485,20 @@ pub(crate) fn field_canonical_bytes(f: &Field) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(encode(&canonicalize(field_to_value(f, PRE_VALUE_ID))))
 }
 
+/// The format 5 merge's tie-break between two copies of one field that carry the same `rev`
+/// at the same stamp (`docs/format-5-design.md` §4 "Field merge"): the canonical CBOR bytes
+/// of the field map exactly as the writer emits it at [`VALUE_ID_VERSION`], `rev` included,
+/// with the `prior` entry left out. `prior` is unioned by every merge, so bytes that held it
+/// would make the winner depend on which copies had met before. Holds the plaintext value,
+/// hence zeroizing.
+pub(crate) fn field_tie_bytes(f: &Field) -> Zeroizing<Vec<u8>> {
+    let mut map = field_to_value(f, VALUE_ID_VERSION);
+    if let Value::Map(entries) = &mut map {
+        entries.retain(|(key, _)| key.as_text() != Some("prior"));
+    }
+    Zeroizing::new(encode(&canonicalize(map)))
+}
+
 /// Canonical CBOR bytes of any value; the merge's symmetric tie-break for item attributes.
 pub(crate) fn canonical_bytes(v: Value) -> Vec<u8> {
     encode(&canonicalize(v))

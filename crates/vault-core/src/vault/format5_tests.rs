@@ -20,7 +20,7 @@ macro_rules! fixtures {
 
 /// At least one file of every version below 5: with attachments, unknown keys, a legacy
 /// tombstone, a rotated key.
-const FIXTURES: [(&str, &[u8]); 9] = fixtures![
+pub(super) const FIXTURES: [(&str, &[u8]); 9] = fixtures![
     "v1-basic",
     "v1-attach",
     "v1-meta",
@@ -250,7 +250,6 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
         call!(v => v.rotate_vault_key(&pw(), 1)),
         call!(v => v.change_password_and_rotate(&pw(), &pw(), kdf(), 1)),
         call!(v => v.replace_attachment_refs_and_rotate(&[], &pw(), None, None, 1)),
-        call!(v => v.merge_from(&peer)),
         call!(v => v.restore_content_from(&peer, RestoreSource::SameKey, 1)),
     ];
     let before = state(&five);
@@ -271,10 +270,10 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
         assert_eq!(five.upgrade_format(&password, 1), Ok(()));
         assert!(state(&five) == before && five.header.format_version == V5);
     }
-    // A format 4 vault does not take a format 5 one in by its own rules either.
+    // A format 4 vault does not restore from a format 5 one by its own rules either.
+    // (`merge_from` has its format 5 rules: `merge_from5_tests`.)
     let before = state(&four);
     let newer = Err(VaultError::UnsupportedVersion(V5));
-    assert_eq!(four.merge_from(&five).map(|_| ()), newer);
     assert_eq!(
         four.restore_content_from(&five, RestoreSource::SameKey, 1)
             .map(|_| ()),

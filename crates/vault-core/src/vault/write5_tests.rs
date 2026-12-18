@@ -20,7 +20,7 @@ use crate::item::{Field, FieldKind, HistoryTombstone, Rev};
 static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| upgraded(&rich(), 10_000).serialize());
 
 /// That vault with the ids of `login`, of its password and of its text field.
-fn five() -> (UnlockedVault, Uuid, Uuid, Uuid) {
+pub(super) fn five() -> (UnlockedVault, Uuid, Uuid, Uuid) {
     let v = open(&BASE);
     let login = titled(&v, "login");
     let ids = (login.id, login.fields[0].id, login.fields[1].id);
@@ -36,7 +36,7 @@ fn rev(f: &Field) -> Rev {
 }
 
 /// An id no vault ever made, for a caller that carries one in.
-fn forged() -> Rev {
+pub(super) fn forged() -> Rev {
     Rev::from_bytes([9; 16])
 }
 
@@ -515,13 +515,17 @@ fn the_purge_drops_markers_older_than_the_cutoff_by_removed_at() {
 }
 
 /// One call: `(which, item, field, value, bits, clock step)`.
-type Op = (u8, usize, usize, usize, u8, u64);
+pub(super) type Op = (u8, usize, usize, usize, u8, u64);
 
 /// Run one of the opened calls, or (4) put a marker on a value in use, as a merge can
 /// leave it and no call here does. Errors a call may return (no such name, two of them,
 /// a duplicate field id, a current value, not deleted, a vault the purge emptied) are part
 /// of the walk.
-fn apply(v: &mut UnlockedVault, (which, item, field, value, bits, step): Op, now: &mut Millis) {
+pub(super) fn apply(
+    v: &mut UnlockedVault,
+    (which, item, field, value, bits, step): Op,
+    now: &mut Millis,
+) {
     *now += step;
     let nth = item % v.items.len().max(1);
     let id = v.items.keys().nth(nth).copied().unwrap_or(Uuid::nil());
@@ -531,8 +535,8 @@ fn apply(v: &mut UnlockedVault, (which, item, field, value, bits, step): Op, now
         .map_or((&[][..], &[][..]), |i| (&i.fields, &i.history));
     let pick = |len: usize| (len > 0).then(|| field % len);
     let field_id = pick(fields.len()).map(|at| fields[at].id);
-    let old =
-        pick(entries.len()).map(|at| (entries[at].replaced_at, entries[at].rev.clone().unwrap()));
+    // Below format 5 an entry has no id (the fleet of `fleet5` walks devices at 4 too).
+    let old = pick(entries.len()).map(|at| (entries[at].replaced_at, entries[at].rev.clone()));
     let cutoff = [4_500, *now, u64::MAX][usize::from(bits % 3)];
     let value = secret(["a", "b", ""][value]);
     let bit = |n: u8| bits & (1 << n) != 0;
@@ -558,8 +562,8 @@ fn apply(v: &mut UnlockedVault, (which, item, field, value, bits, step): Op, now
                 (0..u64::from(bits % 16)).map(|n| entry(n, stamp(n), field_id.filter(|_| bit(2))));
             new.history = entries.collect();
             // The size of the save is known before the insert, random ids or not, and an
-            // id the vault holds is refused by both.
-            let held = v.items.contains_key(&new.id);
+            // id the vault holds is refused by both (at 5; below it the insert replaces).
+            let held = v.items.contains_key(&new.id) && v.header.format_version >= V5;
             let predicted = v.serialized_len_with(std::slice::from_ref(&new), *now);
             let stored = v.try_insert(new, *now).map(|_| v.serialized_len());
             assert!(predicted == stored && stored.is_ok() != held);
@@ -597,7 +601,10 @@ fn apply(v: &mut UnlockedVault, (which, item, field, value, bits, step): Op, now
         }
         5 => drop(field_id.map(|f| v.remove_field(id, f, *now))),
         6 => drop(old.map(|(at, _)| v.remove_history_entry(id, at, *now))),
-        7 => drop(old.map(|(_, rev)| v.remove_history_entry_by_rev(id, &rev, *now))),
+        7 => drop(
+            old.and_then(|o| o.1)
+                .map(|rev| v.remove_history_entry_by_rev(id, &rev, *now)),
+        ),
         8 => drop(v.clear_history(id, *now)),
         9 => drop(if bit(0) {
             v.delete(id, *now)

@@ -78,9 +78,17 @@ use crate::item::{
 use crate::kdf::KdfParams;
 
 #[cfg(test)]
+mod fleet5;
+#[cfg(test)]
 mod format5_tests;
+#[cfg(test)]
+mod laws5_tests;
 pub(crate) mod lineage;
 pub mod merge;
+#[cfg(test)]
+mod merge5_tests;
+#[cfg(test)]
+mod merge_from5_tests;
 #[cfg(test)]
 mod write5_tests;
 pub use merge::MergeReport;
@@ -2000,7 +2008,7 @@ impl UnlockedVault {
     /// (2026-12-18): `insert` / `try_insert`, `update`, `set_field`, `set_field_named`,
     /// `remove_field`, the history deletions, `delete`, `recover`, `delete_permanently`,
     /// `expire_deleted`, `purge_tombstones_older_than`. Still closed: attachments, slots,
-    /// password change, rotation. Each of those, [`UnlockedVault::merge_from`] and
+    /// password change, rotation. Each of those and
     /// [`UnlockedVault::restore_content_from`] call this first and change nothing when it
     /// fails, so no rule of format 4 (a history entry without an id, a value changed
     /// under its old id, a strip that leaves id markers) is ever applied to such a vault.
