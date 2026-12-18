@@ -38,6 +38,7 @@ fn loaded_vault() -> (UnlockedVault, Uuid) {
         value: secret("old-pw"),
         replaced_at: 900,
         field_id: None,
+        rev: None,
     });
     item.removed_history.push(800);
     item.removed_fields.push(FieldTombstone {
@@ -128,6 +129,7 @@ fn has_content_checks_each_of_the_seven_lists() {
         value: secret("v"),
         replaced_at: 1,
         field_id: None,
+        rev: None,
     });
     assert!(i.has_content());
 
@@ -638,6 +640,7 @@ fn strip_and_expire_saturate_at_u64_max() {
         value: secret("old"),
         replaced_at: u64::MAX,
         field_id: None,
+        rev: None,
     });
     let id = v.insert(item, u64::MAX);
     assert_eq!(v.get(id).unwrap().modified_at, u64::MAX);

@@ -77,6 +77,9 @@ use crate::item::{
 };
 use crate::kdf::KdfParams;
 
+#[cfg(test)]
+mod format5_tests;
+pub(crate) mod lineage;
 pub mod merge;
 pub use merge::MergeReport;
 mod restore;
@@ -84,6 +87,10 @@ pub use restore::{RestoreReport, RestoreSource};
 
 /// Maximum number of `history` entries kept per item (01 §4, 02 "set_field").
 pub const HISTORY_CAP: usize = 10;
+/// Most `(rev, stamp)` pairs a field's lineage list holds ([`crate::Field::prior`], format 5
+/// design §3, owner decision 2026-12-12): the 32 greatest by `(stamp, rev)`. Applied by
+/// `lineage::normalize`, so on every read of an item at [`format::VALUE_ID_VERSION`].
+pub const LINEAGE_CAP: usize = 32;
 /// Target number of attachment removal markers (`removed_attachments`, 01 §4) per item,
 /// newest first. Same discipline as [`FIELD_TOMBSTONE_CAP`]: applied only inside the merge,
 /// and only over markers whose reference is absent on both input sides; local removals
@@ -893,6 +900,7 @@ impl UnlockedVault {
     /// id held twice or a duplicate field id as `Malformed` instead of panicking. Nothing
     /// is inserted on error.
     pub fn try_insert(&mut self, mut item: Item, now: Millis) -> Result<Uuid, VaultError> {
+        self.format_4_rules_only()?;
         let id = item.id;
         let replaced = self.items.get(&id).map(|existing| existing.modified_at);
         prepare_insert(&mut item, replaced, now, self.device_id)?;
@@ -955,6 +963,7 @@ impl UnlockedVault {
         now: Millis,
         f: F,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let before = item.clone();
@@ -1074,6 +1083,7 @@ impl UnlockedVault {
         value: SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let item_floor = stamp(now, item.modified_at);
@@ -1107,6 +1117,7 @@ impl UnlockedVault {
                 value: previous,
                 replaced_at: at,
                 field_id: Some(field_id),
+                rev: None,
             });
             merge::normalize_history(&mut item.history);
         }
@@ -1130,6 +1141,7 @@ impl UnlockedVault {
         value: SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let field_id = self.resolve_field_name(id, name)?;
         self.set_field(id, field_id, value, now)
     }
@@ -1168,6 +1180,7 @@ impl UnlockedVault {
         field_id: Uuid,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let idx = item
@@ -1205,6 +1218,7 @@ impl UnlockedVault {
         replaced_at: Millis,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.history.iter().any(|h| h.replaced_at == replaced_at) {
@@ -1233,6 +1247,7 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")`.
     pub fn clear_history(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if item.history.is_empty() {
@@ -1275,6 +1290,7 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")` if `id` is not in the vault.
     pub fn delete(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if item.is_deleted() && !item.is_trashed() {
@@ -1308,6 +1324,7 @@ impl UnlockedVault {
     /// slot): 01 §7 has no variant for a caller-side precondition and the messages are
     /// distinct.
     pub fn recover(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.is_deleted() {
@@ -1348,6 +1365,7 @@ impl UnlockedVault {
     /// deleted")` if it is live (delete first; stripping a live item would be a silent data
     /// loss path). See [`UnlockedVault::recover`] for why `Malformed`.
     pub fn delete_permanently(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.is_deleted() {
@@ -1367,6 +1385,9 @@ impl UnlockedVault {
     /// `now - 30 days`. Live items and tombstones inside the window are untouched. Does not
     /// drop records; that stays [`UnlockedVault::purge_tombstones_older_than`].
     pub fn expire_deleted(&mut self, cutoff: Millis, now: Millis) -> usize {
+        if self.format_4_rules_only().is_err() {
+            return 0;
+        }
         let device_id = self.device_id;
         let mut count = 0;
         for (id, item) in &mut self.items {
@@ -1409,6 +1430,7 @@ impl UnlockedVault {
         r: AttachmentRef,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         attachment::validate_ref(&r)
             .map_err(|e| VaultError::Malformed(format!("attachment {}: {e}", r.id)))?;
         let device_id = self.device_id;
@@ -1457,6 +1479,7 @@ impl UnlockedVault {
         attachment: Uuid,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let idx = item
@@ -1559,6 +1582,7 @@ impl UnlockedVault {
         swaps: &[(Uuid, Uuid, AttachmentRef)],
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let items = self.stage_attachment_swaps(swaps, now)?;
         self.items.extend(items);
         Ok(())
@@ -1664,6 +1688,9 @@ impl UnlockedVault {
     /// skew, and `vault-sync` should purge only after a successful merge of every known peer
     /// copy, never on unlock.
     pub fn purge_tombstones_older_than(&mut self, cutoff: Millis) -> usize {
+        if self.format_4_rules_only().is_err() {
+            return 0;
+        }
         let before = self.items.len();
         self.items
             .retain(|_, item| !matches!(item.deleted_at, Some(d) if d < cutoff));
@@ -1704,6 +1731,10 @@ impl UnlockedVault {
     /// under this one password, so a slot that had opened with another password stopped
     /// doing so at the upgrade anyway. A vault at version 3 keeps all of its password
     /// slots on the way to 4 (its whole header is bound by its manifest).
+    ///
+    /// **Format 5 is under construction** (`docs/format-5-design.md`): the move to it exists
+    /// behind [`UnlockedVault::upgrade_format_to`], which only in-crate tests call with 5.
+    /// This function still moves to [`FORMAT_VERSION`], which is 4.
     ///
     /// Call this only when
     /// `header().format_version < FORMAT_VERSION`; otherwise it is a no-op that does not
@@ -1764,7 +1795,21 @@ impl UnlockedVault {
         password: &SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
-        if self.header.format_version >= FORMAT_VERSION {
+        self.upgrade_format_to(FORMAT_VERSION, password, now)
+    }
+
+    /// [`UnlockedVault::upgrade_format`] to `target`: every slot kept is wrapped under the
+    /// AAD of `target` and [`UnlockedVault::enter_version`] does the rest. From below
+    /// [`format::VALUE_ID_VERSION`] to it or past it, every item (live, in the trash or a
+    /// stripped shell) is converted by [`lineage::enter_format_5`]: ids are derived, so two
+    /// devices upgrading the same state hold the same items, and nothing is restamped.
+    fn upgrade_format_to(
+        &mut self,
+        target: u16,
+        password: &SecretString,
+        now: Millis,
+    ) -> Result<(), VaultError> {
+        if self.header.format_version >= target {
             return Ok(());
         }
         let (kek, verified) = self.verify_password(password)?;
@@ -1778,11 +1823,11 @@ impl UnlockedVault {
             .retain(|s| s.is_key_of(SlotKind::Password));
         for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
             let nonce = crypto::random_nonce();
-            let aad = slot_aad(FORMAT_VERSION, vault_id, slot.id, &slot.kind);
+            let aad = slot_aad(target, vault_id, slot.id, &slot.kind);
             slot.wrapped_key = crypto::wrap_key(&kek, &nonce, &aad, &self.keys.vault_key);
             slot.nonce = nonce;
         }
-        self.enter_version(FORMAT_VERSION);
+        self.enter_version(target);
         self.bump_slots_stamp(now);
         Ok(())
     }
@@ -1815,7 +1860,41 @@ impl UnlockedVault {
                 .extras
                 .retain(|(k, _)| k.as_text() != Some(format::KEY_EPOCH));
         }
+        // Format 5 (design §6): every value and history entry gets its id and the item its
+        // normal form. Ids of existing data are derived, never random, and no stamp moves.
+        if from < format::VALUE_ID_VERSION && version >= format::VALUE_ID_VERSION {
+            for item in self.items.values_mut() {
+                // Whatever ids a caller carried into memory are not this vault's state:
+                // its file never held them. The session converts what the file holds.
+                lineage::forget_ids(item);
+                lineage::enter_format_5(item);
+            }
+        }
         self.header.format_version = version;
+    }
+
+    /// The interim guard of format 5 (`docs/format-5-design.md` §10): until the format 5
+    /// write rules, merge and restore exist, a vault at [`format::VALUE_ID_VERSION`] is
+    /// read-only. Every mutation, [`UnlockedVault::merge_from`] and
+    /// [`UnlockedVault::restore_content_from`] call this first and change nothing when it
+    /// fails, so no rule of format 4 (a history entry without an id, a value changed
+    /// under its old id, a strip that leaves id markers) is ever applied to such a vault.
+    /// The mutators that cannot return an error do nothing instead
+    /// ([`UnlockedVault::expire_deleted`], [`UnlockedVault::purge_tombstones_older_than`])
+    /// or panic like on any other refusal ([`UnlockedVault::insert`],
+    /// [`UnlockedVault::add_enclave_slot`]). No production path makes such a vault:
+    /// [`FORMAT_VERSION`] is 4 and [`format::VaultFile::parse`] refuses 5.
+    ///
+    /// # Errors
+    ///
+    /// `UnsupportedVersion` with the vault's version.
+    pub(crate) fn format_4_rules_only(&self) -> Result<(), VaultError> {
+        match self.header.format_version {
+            version if version >= format::VALUE_ID_VERSION => {
+                Err(VaultError::UnsupportedVersion(version))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Drop every plaintext unknown key that a file below
@@ -2070,6 +2149,7 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let (_old_kek, verified) = self.verify_password(old)?;
         let new_kek = crypto::derive_kek(new, &kdf)?;
         let version = self.header.format_version;
@@ -2168,6 +2248,7 @@ impl UnlockedVault {
         created_at: u64,
         now: Millis,
     ) -> Result<Uuid, VaultError> {
+        self.format_4_rules_only()?;
         let kek = crypto::kek_from_bytes(kek)?;
         if self.header.slots.len() >= format::MAX_SLOTS {
             return Err(format::too_many_slots());
@@ -2200,6 +2281,7 @@ impl UnlockedVault {
     /// `Malformed("cannot remove last password slot")` / `Malformed("cannot remove last
     /// slot")` when refused.
     pub fn remove_slot(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let slots = &mut self.header.slots;
         let index = slots
             .iter()
@@ -2305,6 +2387,7 @@ impl UnlockedVault {
         password: &SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let rotation = self.stage_rotation(password, None)?;
         self.commit_rotation(rotation, now);
         Ok(())
@@ -2477,6 +2560,7 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let rotation = self.stage_rotation(old, Some((new, kdf)))?;
         self.commit_rotation(rotation, now);
         Ok(())
@@ -2559,6 +2643,7 @@ impl UnlockedVault {
         kdf: Option<KdfParams>,
         now: Millis,
     ) -> Result<(), VaultError> {
+        self.format_4_rules_only()?;
         let change = match (new, kdf) {
             (Some(new), Some(kdf)) => Some((new, kdf)),
             (None, None) => None,
@@ -2652,7 +2737,7 @@ impl UnlockedVault {
         let mut records = Vec::with_capacity(self.items.len());
         let mut entries = Vec::with_capacity(self.items.len());
         for (id, item) in &self.items {
-            let plain = format::encode_item_plain(item);
+            let plain = format::encode_item_plain_for(version, item);
             let nonce = crypto::random_nonce();
             let aad = item_aad(version, vault_id, *id, item.modified_at);
             let ct = crypto::seal(&self.keys.item_key, &nonce, &aad, &plain);
@@ -2677,6 +2762,12 @@ impl UnlockedVault {
         // one place this crate writes a manifest, and not inside the public encoder, which
         // tools and round-trip tests call with entry lists of any order.
         debug_assert!(entries.windows(2).all(|w| w[0].id < w[1].id));
+        // From format 5 on no item of a vault is without its ids; the encoder's derived
+        // id for a missing one is a backstop that a correct write path never reaches.
+        debug_assert!(
+            version < format::VALUE_ID_VERSION || self.items.values().all(lineage::has_ids),
+            "an item of a version 5 vault has a field or history entry without a rev"
+        );
         let item_count = u32::try_from(records.len()).expect("more than u32::MAX items");
         let nonce = crypto::random_nonce();
         let digest = header.digest();
@@ -2770,7 +2861,7 @@ impl UnlockedVault {
             prepare_insert(&mut item, replaced, now, self.device_id)?;
             let measured = Measured {
                 modified_at: item.modified_at,
-                plain_len: format::encode_item_plain(&item).len(),
+                plain_len: format::encode_item_plain_for(self.header.format_version, &item).len(),
             };
             pending.insert(item.id, measured);
         }
@@ -2790,7 +2881,7 @@ impl UnlockedVault {
                 continue;
             }
             let extras = self.record_extras.get(id).unwrap_or(&none);
-            let plain_len = format::encode_item_plain(item).len();
+            let plain_len = format::encode_item_plain_for(header.format_version, item).len();
             len.item(*id, item.modified_at, extras, plain_len);
         }
         for (id, item) in pending {

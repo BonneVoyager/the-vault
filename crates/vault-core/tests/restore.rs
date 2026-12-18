@@ -1959,6 +1959,7 @@ fn vault_with_a_history_stamp_at_the_ceiling() -> (UnlockedVault, Uuid, Uuid) {
         value: secret("imported long ago"),
         replaced_at: u64::MAX,
         field_id: None,
+        rev: None,
     });
     let poisoned = a.insert(item, T0);
     let plain = a.insert(sample_item(2, T0), T0);
@@ -2077,6 +2078,7 @@ fn an_item_with_a_history_stamp_at_the_ceiling_is_trashed_at_the_clocks_stamp() 
         value: secret("imported long ago"),
         replaced_at: u64::MAX,
         field_id: None,
+        rev: None,
     });
     let created = a.insert(item, T0 + 1);
 
@@ -2111,6 +2113,7 @@ fn a_replaced_value_is_recorded_past_a_used_or_removed_history_stamp() {
             value: secret(value),
             replaced_at,
             field_id: None,
+            rev: None,
         });
     }
     let id = a.insert(item, T0);

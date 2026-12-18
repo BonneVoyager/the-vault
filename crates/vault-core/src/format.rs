@@ -84,7 +84,7 @@ use crate::crypto::{KEY_LEN, NONCE_LEN, TAG_LEN, WRAPPED_KEY_LEN};
 use crate::error::VaultError;
 use crate::item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,
-    Item, ItemIcon, Millis,
+    HistoryTombstone, Item, ItemIcon, Millis, Rev,
 };
 use crate::kdf::KdfParams;
 
@@ -147,6 +147,14 @@ pub const RECORD_HASH_VERSION: u16 = 4;
 /// exist: a header key of that name is an unknown key like any other and is never
 /// interpreted.
 pub const KEY_EPOCH_VERSION: u16 = 4;
+/// The format version from which every field value and every history entry carries an id
+/// of its own (`rev`, `prior`, `removed_history_ids`; `docs/format-5-design.md` §3).
+///
+/// **This is not the version this build reads or writes: that is [`FORMAT_VERSION`], which
+/// stays below this constant until the format 5 rules are complete.** Until then nothing
+/// creates, upgrades to, parses or merges a file at this version; the constant only names
+/// the gate the format 5 code is written against.
+pub const VALUE_ID_VERSION: u16 = 5;
 /// `magic(4) || format_version(2) || header_len(4)`.
 pub const PREFIX_LEN: usize = 10;
 /// The only KDF algorithm the format knows.
@@ -504,8 +512,17 @@ fn bytes(b: &[u8]) -> Value {
 /// Build a map from known entries plus extras. Extras whose key collides with a known key are
 /// dropped so a map can never contain duplicate keys.
 fn build_map(known: Vec<(&str, Value)>, extras: &Extras) -> Value {
+    build_map_reserving(known, &[], extras)
+}
+
+/// [`build_map`] that also drops extras named like one of `reserved`: known keys this call
+/// happens not to write. A key the reader always interprets (a format 5 `prior`) must never
+/// be written from an unknown entry of that name, which an item read below
+/// [`VALUE_ID_VERSION`] may still carry.
+fn build_map_reserving(known: Vec<(&str, Value)>, reserved: &[&str], extras: &Extras) -> Value {
     // Known values (which may be plaintext field values) are moved, never cloned.
-    let known_keys: Vec<&str> = known.iter().map(|(k, _)| *k).collect();
+    let mut known_keys: Vec<&str> = known.iter().map(|(k, _)| *k).collect();
+    known_keys.extend_from_slice(reserved);
     let mut entries: Vec<(Value, Value)> = known.into_iter().map(|(k, v)| (text(k), v)).collect();
     for (k, v) in extras {
         let collides = matches!(k, Value::Text(s) if known_keys.contains(&s.as_str()));
@@ -691,6 +708,37 @@ fn as_fixed<const N: usize>(v: Value, what: &str) -> Result<[u8; N], VaultError>
 
 fn as_uuid(v: Value, what: &str) -> Result<Uuid, VaultError> {
     Ok(Uuid::from_bytes(as_fixed::<16>(v, what)?))
+}
+
+/// A format 5 value id: exactly 16 bytes. The error names the length found and never a
+/// byte: a [`Rev`] can be a hash of a secret value. The decoded buffer is wiped (the
+/// `Value` it came from is not; the limitation stated on [`decode_item_plain`]).
+fn as_rev(v: Value, what: &str) -> Result<Rev, VaultError> {
+    let mut b = as_bytes(v, what)?;
+    let rev = <[u8; 16]>::try_from(b.as_slice())
+        .map(Rev::from_bytes)
+        .map_err(|_| malformed(format!("{what}: expected 16 bytes, got {}", b.len())));
+    b.zeroize();
+    rev
+}
+
+/// `items` newest first by `key`, which starts `(stamp, rev)`: the order every format 5
+/// list is written in (`history`, `prior`, `removed_history_ids`). The key covers the whole
+/// content of an element, so the order is a function of what the list holds and never of
+/// the order memory holds it in.
+fn newest_first<'a, T, K: Ord>(items: &'a [T], key: impl Fn(&'a T) -> K) -> Vec<&'a T> {
+    let mut sorted: Vec<&T> = items.iter().collect();
+    sorted.sort_by_key(|item| std::cmp::Reverse(key(item)));
+    sorted
+}
+
+/// What a format 5 history is ordered by, greatest first: `(replaced_at, rev)`, then the
+/// rest of the entry, so that two entries of one stamp and one `rev` (a damaged file; one
+/// `rev` names one entry) still have one order. Two entries equal in all four are the same
+/// entry. The value is compared as plain bytes, in memory only; nothing is printed.
+pub(crate) fn history_order_key(h: &HistoryEntry) -> (Millis, Option<&Rev>, Option<Uuid>, &str) {
+    let value: &str = h.value.expose_secret();
+    (h.replaced_at, h.rev.as_ref(), h.field_id, value)
 }
 
 /// Like `as_fixed::<32>` for key material: the intermediate `Vec` is wiped and the result
@@ -2106,6 +2154,14 @@ impl VaultFile {
     /// record at a time, so the transient value tree never spans more than a record and
     /// the peak stays near the size of the file.
     pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
+        Self::parse_up_to(bytes, FORMAT_VERSION)
+    }
+
+    /// [`VaultFile::parse`] with `newest` as the newest version read. Only in-crate tests
+    /// pass anything but [`FORMAT_VERSION`]: format 5 has a codec and an upgrade before
+    /// its merge and write rules exist, and until they do no file at 5 may be opened by
+    /// a build that would then write to it.
+    pub(crate) fn parse_up_to(bytes: &[u8], newest: u16) -> Result<Self, VaultError> {
         if bytes.len() < MAGIC.len() {
             return Err(VaultError::Truncated);
         }
@@ -2116,7 +2172,7 @@ impl VaultFile {
             return Err(VaultError::Truncated);
         }
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
+        if !(MIN_FORMAT_VERSION..=newest).contains(&version) {
             return Err(VaultError::UnsupportedVersion(version));
         }
         let header_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -2381,7 +2437,14 @@ fn icon_from_value(value: Value) -> Result<ItemIcon, VaultError> {
 /// the field has a non-empty one ([`Field::icon_name`]); without it the key is not reserved,
 /// so an `icon` entry in `extras` is emitted verbatim (the same rule as `removed_history`:
 /// the reader never produces such an extra, it is how tests write a `null` or a wrong type).
-fn field_to_value(f: &Field) -> Value {
+///
+/// From [`VALUE_ID_VERSION`] on the map also carries `rev` (`bytes(16)`) and, when the field
+/// has any, `prior` (`[[rev, stamp], ...]`, newest first by `(stamp, rev)`); both names are
+/// then the format's own and an extra of either name is never written (`rev` is always
+/// written, `prior` is reserved). Below it neither member is written, whatever the field
+/// holds.
+fn field_to_value(f: &Field, format_version: u16) -> Value {
+    let ids = format_version >= VALUE_ID_VERSION;
     let mut known = vec![
         ("id", bytes(f.id.as_bytes())),
         ("name", text(&f.name)),
@@ -2393,14 +2456,33 @@ fn field_to_value(f: &Field) -> Value {
     if let Some(icon) = f.icon_name() {
         known.push(("icon", text(icon)));
     }
-    build_map(known, &f.extras)
+    if ids {
+        // A field without an id is written under the one the conversion to format 5 gives
+        // it: a payload at 5 always reads back. Never relied on, see `lineage::has_ids`.
+        let derived = || Rev::for_value(f.id, f.value.expose_secret());
+        let rev = f
+            .rev
+            .as_ref()
+            .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
+        known.push(("rev", rev));
+    }
+    // `prior` belongs to an id the field has: under the derived one above it starts empty.
+    if ids && f.rev.is_some() && !f.prior.is_empty() {
+        let pairs = newest_first(&f.prior, |(rev, at)| (*at, rev))
+            .into_iter()
+            .map(|(rev, at)| Value::Array(vec![bytes(rev.as_bytes()), Value::from(*at)]));
+        known.push(("prior", Value::Array(pairs.collect())));
+    }
+    let reserved: &[&str] = if ids { &["prior"] } else { &[] };
+    build_map_reserving(known, reserved, &f.extras)
 }
 
 /// Canonical CBOR bytes of one field map (the exact bytes the writer emits for it inside
 /// `fields`). Used by the merge as the final, symmetric tie-break between two versions of
-/// the same field (03 §5). Holds the plaintext value, hence zeroizing.
+/// the same field (03 §5). Holds the plaintext value, hence zeroizing. The shape below
+/// [`VALUE_ID_VERSION`], always: this is the frozen format 4 merge's tie-break.
 pub(crate) fn field_canonical_bytes(f: &Field) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(encode(&canonicalize(field_to_value(f))))
+    Zeroizing::new(encode(&canonicalize(field_to_value(f, PRE_VALUE_ID))))
 }
 
 /// Canonical CBOR bytes of any value; the merge's symmetric tie-break for item attributes.
@@ -2432,6 +2514,18 @@ fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), 
     let section = opt_text(m.take("section"), "field.section")?;
     // Missing, null and "" are all "no icon" (01 §4); any other non-text is structural.
     let icon = opt_text(m.take("icon"), "field.icon")?.filter(|s| !s.is_empty());
+    // From `VALUE_ID_VERSION` on `rev` is required and `prior` is read; below it neither
+    // key is taken, so both stay in `extras` like any unknown key and are never interpreted.
+    let (rev, prior) = if format_version >= VALUE_ID_VERSION {
+        let rev = as_rev(m.required("rev")?, "field.rev")?;
+        let prior = match m.take("prior") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => prior_from_value(v)?,
+        };
+        (Some(rev), prior)
+    } else {
+        (None, Vec::new())
+    };
     Ok((
         Field {
             id: id.unwrap_or(Uuid::nil()),
@@ -2442,10 +2536,28 @@ fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), 
             modified_at,
             section,
             icon,
+            rev,
+            prior,
             extras: m.finish()?,
         },
         id.is_some(),
     ))
+}
+
+/// `Field.prior` (format 5): an array of `[rev, stamp]` pairs, read in the order given.
+/// Anything else, a pair of another length included, is `Malformed`.
+fn prior_from_value(value: Value) -> Result<Vec<(Rev, Millis)>, VaultError> {
+    as_array(value, "field.prior")?
+        .into_iter()
+        .map(|pair| {
+            let mut parts = as_array(pair, "field.prior[]")?.into_iter();
+            let (Some(rev), Some(at), None) = (parts.next(), parts.next(), parts.next()) else {
+                return Err(malformed("field.prior[]: expected [rev, stamp]"));
+            };
+            let rev = as_rev(rev, "field.prior[].rev")?;
+            Ok((rev, as_u64(at, "field.prior[].stamp")?))
+        })
+        .collect()
 }
 
 /// By position, [`Field::derived_id`] of every decoded field that carries no id of its own
@@ -2508,8 +2620,9 @@ fn fields_from_value(
     Ok(fields)
 }
 
-/// `HistoryEntry` map (01 §4). `field_id` (format version 2) is written only when `Some`.
-fn history_to_value(h: &HistoryEntry) -> Value {
+/// `HistoryEntry` map (01 §4). `field_id` (format version 2) is written only when `Some`;
+/// `rev` always from [`VALUE_ID_VERSION`] on. `item_id` is the namespace of a derived id.
+fn history_to_value(h: &HistoryEntry, format_version: u16, item_id: Uuid) -> Value {
     let mut entries = vec![
         (text("value"), text(h.value.expose_secret())),
         (text("replaced_at"), Value::from(h.replaced_at)),
@@ -2517,10 +2630,21 @@ fn history_to_value(h: &HistoryEntry) -> Value {
     if let Some(id) = h.field_id {
         entries.push((text("field_id"), bytes(id.as_bytes())));
     }
+    if format_version >= VALUE_ID_VERSION {
+        // The same backstop as for a field; from the stamp as held, which nothing has
+        // clamped while the entry had no id (`lineage::normalize`).
+        let namespace = h.field_id.unwrap_or(item_id);
+        let derived = || Rev::for_entry(namespace, h.replaced_at, h.value.expose_secret());
+        let rev = h
+            .rev
+            .as_ref()
+            .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
+        entries.push((text("rev"), rev));
+    }
     Value::Map(entries)
 }
 
-fn history_from_value(value: Value) -> Result<HistoryEntry, VaultError> {
+fn history_from_value(value: Value, format_version: u16) -> Result<HistoryEntry, VaultError> {
     let mut m = MapReader::sealed("history", value)?;
     let value = SecretString::new(as_text(m.required("value")?, "history.value")?);
     let replaced_at = as_u64(m.required("replaced_at")?, "history.replaced_at")?;
@@ -2530,12 +2654,34 @@ fn history_from_value(value: Value) -> Result<HistoryEntry, VaultError> {
         None | Some(Value::Null) => None,
         Some(v) => Some(as_uuid(v, "history.field_id")?),
     };
+    // Required from `VALUE_ID_VERSION` on; below it an unknown key like any other.
+    let rev = match format_version >= VALUE_ID_VERSION {
+        true => Some(as_rev(m.required("rev")?, "history.rev")?),
+        false => None,
+    };
     // HistoryEntry has no extras slot; unknown keys here are dropped.
     Ok(HistoryEntry {
         value,
         replaced_at,
         field_id,
+        rev,
     })
+}
+
+/// One `removed_history_ids` marker (format 5): `{ "rev": bytes(16), "removed_at": u64 }`.
+fn history_tombstone_to_value(t: &HistoryTombstone) -> Value {
+    Value::Map(vec![
+        (text("rev"), bytes(t.rev.as_bytes())),
+        (text("removed_at"), Value::from(t.removed_at)),
+    ])
+}
+
+fn history_tombstone_from_value(value: Value) -> Result<HistoryTombstone, VaultError> {
+    let mut m = MapReader::sealed("removed_history_id", value)?;
+    let rev = as_rev(m.required("rev")?, "removed_history_id.rev")?;
+    let removed_at = as_u64(m.required("removed_at")?, "removed_history_id.removed_at")?;
+    // No extras slot (like FieldTombstone); unknown keys here are dropped.
+    Ok(HistoryTombstone { rev, removed_at })
 }
 
 fn field_tombstone_to_value(t: &FieldTombstone) -> Value {
@@ -2568,7 +2714,40 @@ fn field_tombstone_from_value(value: Value) -> Result<FieldTombstone, VaultError
 /// entry with a known field carries `field_id`, whatever the file's version. No `kind` key
 /// is written (removed 2026-10-30); one read from an older file is in `item.extras` and is
 /// re-emitted from there, unchanged.
+///
+/// This is the payload of every format version **below [`VALUE_ID_VERSION`]**: no `rev`,
+/// `prior` or `removed_history_ids` is written, whatever the item holds. It is also the
+/// frozen format 4 merge's item tie-break. [`encode_item_plain_for`] writes the payload of
+/// a given version.
 pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
+    encode_item_plain_for(PRE_VALUE_ID, item)
+}
+
+/// A format version below [`VALUE_ID_VERSION`]; every one of them has the same payload.
+const PRE_VALUE_ID: u16 = VALUE_ID_VERSION - 1;
+
+/// [`encode_item_plain`] for a file at `format_version`. Below [`VALUE_ID_VERSION`] the
+/// output is exactly that function's. From it on (`docs/format-5-design.md` §3):
+///
+/// - every field writes its `rev` and a non-empty `prior`, every history entry its `rev`,
+///   and the item a non-empty `removed_history_ids` (`[{ "rev", "removed_at" }]`);
+/// - `history`, `prior` and `removed_history_ids` are written newest first by `(stamp,
+///   rev)` and then by the rest of the element ([`history_order_key`]), whatever order
+///   memory holds them in;
+/// - the three names belong to the format: an unknown entry called `rev` or `prior` on a
+///   field, or `removed_history_ids` on the item, is not written.
+///
+/// A field or entry whose `rev` is `None` is written under its derived id ([`Rev::for_value`],
+/// [`Rev::for_entry`]), the one [`crate::vault::lineage::enter_format_5`] would have given
+/// it, so the payload always decodes at this version. That is a backstop and nothing may
+/// rely on it: every item of a version 5 vault carries its ids in memory, which `serialize`
+/// asserts in debug builds (here it would be in the way of tools and tests).
+pub fn encode_item_plain_for(format_version: u16, item: &Item) -> Zeroizing<Vec<u8>> {
+    let ids = format_version >= VALUE_ID_VERSION;
+    let history: Vec<&HistoryEntry> = match ids {
+        true => newest_first(&item.history, history_order_key),
+        false => item.history.iter().collect(),
+    };
     // NOTE: the `ciborium::Value` tree built here holds plaintext field values and attachment
     // keys as ordinary `String`s / `Vec<u8>`s and cannot be zeroized; only the encoded output
     // is. Known entries are moved, not cloned, and `encode` allocates once, to keep the number
@@ -2587,11 +2766,21 @@ pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
         ),
         (
             "fields",
-            Value::Array(item.fields.iter().map(field_to_value).collect()),
+            Value::Array(
+                item.fields
+                    .iter()
+                    .map(|f| field_to_value(f, format_version))
+                    .collect(),
+            ),
         ),
         (
             "history",
-            Value::Array(item.history.iter().map(history_to_value).collect()),
+            Value::Array(
+                history
+                    .into_iter()
+                    .map(|h| history_to_value(h, format_version, item.id))
+                    .collect(),
+            ),
         ),
         (
             "attachments",
@@ -2626,15 +2815,13 @@ pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
         ));
     }
     if !item.removed_history.is_empty() {
-        known.push((
-            "removed_history",
-            Value::Array(
-                item.removed_history
-                    .iter()
-                    .map(|s| Value::from(*s))
-                    .collect(),
-            ),
-        ));
+        // The legacy stamps: in memory order below format 5 (as ever), newest first from it.
+        let stamps: Vec<&Millis> = match ids {
+            true => newest_first(&item.removed_history, |stamp| *stamp),
+            false => item.removed_history.iter().collect(),
+        };
+        let stamps = stamps.into_iter().map(|stamp| Value::from(*stamp));
+        known.push(("removed_history", Value::Array(stamps.collect())));
     }
     if !item.removed_fields.is_empty() {
         known.push((
@@ -2647,13 +2834,29 @@ pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
             ),
         ));
     }
-    Zeroizing::new(encode(&canonicalize(build_map(known, &item.extras))))
+    if ids && !item.removed_history_ids.is_empty() {
+        let markers = newest_first(&item.removed_history_ids, |t| (t.removed_at, &t.rev));
+        let markers = markers.into_iter().map(history_tombstone_to_value);
+        known.push(("removed_history_ids", Value::Array(markers.collect())));
+    }
+    let reserved: &[&str] = if ids { &["removed_history_ids"] } else { &[] };
+    let map = build_map_reserving(known, reserved, &item.extras);
+    Zeroizing::new(encode(&canonicalize(map)))
 }
 
 /// Decode a decrypted `ItemPlain`; `id` and `modified_at` come from the plaintext record and
 /// `format_version` from the file prefix (01 §9 "version 2 and migration"): under version 1
 /// a field without an `id` key gets [`Field::derived_id`] (see [`fields_from_value`]), under
 /// version 2 every field must carry one. Everything else reads the same under both.
+///
+/// From [`VALUE_ID_VERSION`] on every field and every history entry must carry `rev`
+/// (missing, `null` or not 16 bytes is `Malformed`), and `prior` and `removed_history_ids`
+/// are read; a wrong type anywhere inside them is `Malformed`. What is well-typed is then
+/// repaired, never refused ([`crate::vault::lineage::normalize`]): stamps past the item's
+/// or the field's own are clamped, and `prior`, `history` and the markers come back in
+/// their normal form, whatever order or surplus the file holds. Below that version none of the three names is interpreted: on a field and
+/// on the item they are unknown keys kept in `extras`, in a history entry they are dropped
+/// like every unknown key there. No message carries a byte of a `rev`.
 pub fn decode_item_plain(
     plain: &[u8],
     id: Uuid,
@@ -2677,7 +2880,7 @@ pub fn decode_item_plain(
         None | Some(Value::Null) => Vec::new(),
         Some(v) => as_array(v, "item.history")?
             .into_iter()
-            .map(history_from_value)
+            .map(|h| history_from_value(h, format_version))
             .collect::<Result<Vec<_>, _>>()?,
     };
     // Optional on read: a v1 writer always emits `[]`, but tolerate a missing or null key.
@@ -2707,6 +2910,17 @@ pub fn decode_item_plain(
             .map(|s| as_u64(s, "item.removed_history[]"))
             .collect::<Result<Vec<_>, _>>()?,
     };
+    // Format 5 only; below it the key is not taken and stays in `extras`.
+    let removed_history_ids = match format_version >= VALUE_ID_VERSION {
+        true => match m.take("removed_history_ids") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(v) => as_array(v, "item.removed_history_ids")?
+                .into_iter()
+                .map(history_tombstone_from_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        },
+        false => Vec::new(),
+    };
     // Optional (format version 2; a version 1 file never has it, but the key is read under
     // any version): missing or null is "no removals".
     let removed_fields = match m.take("removed_fields") {
@@ -2731,7 +2945,7 @@ pub fn decode_item_plain(
         opt_u64(m.take("favorite_modified_at"), "item.favorite_modified_at")?;
     let tags_modified_at = opt_u64(m.take("tags_modified_at"), "item.tags_modified_at")?;
     let icon_modified_at = opt_u64(m.take("icon_modified_at"), "item.icon_modified_at")?;
-    Ok(Item {
+    let mut item = Item {
         id,
         title,
         deleted_at,
@@ -2749,10 +2963,17 @@ pub fn decode_item_plain(
         attachments,
         removed_attachments,
         removed_history,
+        removed_history_ids,
         removed_fields,
         modified_at,
         extras: m.finish()?,
-    })
+    };
+    if format_version >= VALUE_ID_VERSION {
+        // Format 5 keeps its invariants by repairing what it reads, not by refusing it
+        // (design §6): stamps are clamped and the three lists brought to their normal form.
+        crate::vault::lineage::normalize(&mut item);
+    }
+    Ok(item)
 }
 
 /// One entry of the manifest payload (01 §4): what the manifest vouches for about one item
@@ -3345,7 +3566,9 @@ mod tests {
         type Decode = fn(Value) -> Result<(), VaultError>;
         let inner: [(&str, Decode); 6] = [
             ("field", |v| field_from_value(v, FORMAT_VERSION).map(|_| ())),
-            ("history", |v| history_from_value(v).map(|_| ())),
+            ("history", |v| {
+                history_from_value(v, FORMAT_VERSION).map(|_| ())
+            }),
             ("attachment", |v| attachment_from_value(v).map(|_| ())),
             ("icon", |v| icon_from_value(v).map(|_| ())),
             ("removed_field", |v| {

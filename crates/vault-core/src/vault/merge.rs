@@ -293,6 +293,9 @@ impl UnlockedVault {
     /// signature returns a bare `MergeReport` but says "same `vault_id` (else error)"; a
     /// `Result` is the only way to report that.)
     pub fn merge_from(&mut self, other: &UnlockedVault) -> Result<MergeReport, VaultError> {
+        // These are the format 4 rules; neither side may be past them (see the guard).
+        self.format_4_rules_only()?;
+        other.format_4_rules_only()?;
         if self.header.vault_id != other.header.vault_id {
             return Err(VaultError::Malformed("vault_id mismatch".into()));
         }
@@ -755,6 +758,7 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
                 value: lost.value.clone(),
                 replaced_at: at,
                 field_id: Some(lost.id),
+                rev: None,
             });
         }
     }
@@ -837,6 +841,8 @@ fn merge_live<'a>(ours: &'a Item, theirs: &'a Item) -> Item {
         attachments,
         removed_attachments,
         removed_history,
+        // Format 4 rules: no id markers exist below `format::VALUE_ID_VERSION`.
+        removed_history_ids: Vec::new(),
         removed_fields,
         modified_at: ours.modified_at.max(theirs.modified_at),
         extras: winner.extras.clone(),

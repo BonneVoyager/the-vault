@@ -14,6 +14,7 @@ fn entry(value: &str, replaced_at: u64) -> HistoryEntry {
         replaced_at,
         // As a 1PUX import writes them: no field id.
         field_id: None,
+        rev: None,
     }
 }
 

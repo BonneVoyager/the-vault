@@ -899,6 +899,7 @@ fn finding_46b_a_loser_at_the_last_stamp_is_not_recorded_and_nothing_spins() {
                 value: secret(V0),
                 replaced_at: u64::MAX,
                 field_id: Some(password),
+                rev: None,
             });
         })
         .unwrap();
@@ -1186,6 +1187,7 @@ fn a_version_1_entry_at_the_losers_stamp_is_no_proof_that_the_field_is_unwritten
                 value: secret(V0),
                 replaced_at: 3_000,
                 field_id: None,
+                rev: None,
             });
         })
         .unwrap();

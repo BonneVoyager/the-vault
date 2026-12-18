@@ -236,6 +236,9 @@ impl UnlockedVault {
         source: RestoreSource,
         now: Millis,
     ) -> Result<RestoreReport, VaultError> {
+        // These are the format 4 rules; neither side may be past them (see the guard).
+        self.format_4_rules_only()?;
+        backup.format_4_rules_only()?;
         if self.header.vault_id != backup.header.vault_id {
             return Err(VaultError::RestoreRefused(RestoreRefusal::OtherVault));
         }
@@ -465,6 +468,7 @@ fn restored_item(
                 value: previous.value.clone(),
                 replaced_at,
                 field_id: Some(field.id),
+                rev: None,
             });
             written = replaced_at;
             replaced_at = replaced_at.saturating_add(1);

@@ -2954,6 +2954,7 @@ fn trashing_one_of_three_same_stamp_entries_counts_all_three(cx: &mut TestAppCon
                         value: SecretString::new(v.into()),
                         replaced_at: 5000,
                         field_id: None,
+                        rev: None,
                     })
                     .collect();
                 v.insert(it, 10)

@@ -239,6 +239,7 @@ pub(super) fn merge_live_reference<'a>(ours: &'a Item, theirs: &'a Item) -> Item
                 value: lost.value.clone(),
                 replaced_at: at,
                 field_id: Some(lost.id),
+                rev: None,
             });
         }
     }
@@ -321,6 +322,8 @@ pub(super) fn merge_live_reference<'a>(ours: &'a Item, theirs: &'a Item) -> Item
         attachments,
         removed_attachments,
         removed_history,
+        // Format 4 rules: no id markers exist below `format::VALUE_ID_VERSION`.
+        removed_history_ids: Vec::new(),
         removed_fields,
         modified_at: ours.modified_at.max(theirs.modified_at),
         extras: winner.extras.clone(),
@@ -387,6 +390,7 @@ mod tests {
                 value: secret(value),
                 replaced_at,
                 field_id,
+                rev: None,
             },
         );
         let marker =
@@ -541,6 +545,7 @@ mod tests {
             value: secret(value),
             replaced_at: 4,
             field_id: Some(Uuid::from_u128(0xF0)),
+            rev: None,
         };
         let mut kept = Item::new("Twin", Uuid::from_u128(0xD0), 9);
         kept.id = Uuid::from_u128(0x17E3);
@@ -609,6 +614,7 @@ mod tests {
                             value: secret("older"),
                             replaced_at: 1_000,
                             field_id: Some(f.id),
+                            rev: None,
                         });
                     }
                 }

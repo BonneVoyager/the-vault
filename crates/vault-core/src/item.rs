@@ -1,15 +1,19 @@
 //! Item model (`02-core-api.md` "Core types", `01-vault-format.md` §4 `ItemPlain`).
 //!
 //! `Item`, `Field` and `HistoryEntry` hold secrets, so none of them derive `Debug`; the manual
-//! impls redact field values and history.
+//! impls redact field values and history. A [`Rev`] is treated the same way: it can be a hash
+//! of a secret value, so no formatting of any type here ever shows its bytes.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use ciborium::Value;
+use rand::{RngCore, rngs::OsRng};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Unix milliseconds. Always passed in by the caller; the core never reads a clock.
 pub type Millis = u64;
@@ -117,6 +121,113 @@ impl FieldKind {
     }
 }
 
+/// The id of one VALUE a field has held (format 5 design §2, §3 `rev`): a new one whenever
+/// the value changes, the same one through a rename or a change of kind, section or icon. A
+/// history entry carries the `Rev` of the value it preserves, and that is its identity.
+///
+/// **Handle it like a secret.** An id made for data written before
+/// [`crate::format::VALUE_ID_VERSION`] is derived from the value itself (UUIDv5), so a short
+/// PIN could be guessed from it. What the type guarantees is that it is never printed,
+/// logged or exported by accident: there is no `Display`, `Debug` prints no byte, there is
+/// no public accessor, and the bytes are wiped on drop. It is NOT a boundary against code
+/// in the same process: `Hash` feeds the bytes to the caller's hasher, `Ord` allows a
+/// bisection, and the public item encoder writes them. Never print, log, export or show
+/// one. Equality, ordering (by the 16 bytes, the order the format's tie-breaks use) and
+/// hashing are what callers get; none of them is constant-time, and none needs to be: a
+/// `Rev` is an identifier inside the item's ciphertext, never an authenticator.
+///
+/// `None` wherever one is optional in every vault below
+/// [`crate::format::VALUE_ID_VERSION`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Rev(Zeroizing<[u8; 16]>);
+
+impl Rev {
+    /// A fresh id for a new value: a random version 4 UUID from `OsRng`.
+    pub fn random() -> Self {
+        let mut raw = [0u8; 16];
+        OsRng.fill_bytes(&mut raw);
+        let id = uuid::Builder::from_random_bytes(raw).into_uuid();
+        Self(Zeroizing::new(id.into_bytes()))
+    }
+
+    /// The id with exactly these bytes. The caller's array is a copy this type cannot wipe.
+    pub fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(Zeroizing::new(bytes))
+    }
+
+    /// The 16 bytes, for the codec and the id derivation only.
+    pub(crate) fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+
+    /// The id of a field's value that was written before format 5 gave values ids (design
+    /// §6, the "field form"): UUIDv5(namespace = the field's id, name = `"v"` || value).
+    /// The value goes in as the exact UTF-8 bytes stored, with no normalisation, so two
+    /// devices that hold the same field with the same value derive the same id.
+    pub(crate) fn for_value(field_id: Uuid, value: &str) -> Self {
+        let mut name = Zeroizing::new(Vec::with_capacity(1 + value.len()));
+        name.push(b'v');
+        name.extend_from_slice(value.as_bytes());
+        Self::derived(field_id, &name)
+    }
+
+    /// The id of a history entry written before format 5 (design §6, the "history form"):
+    /// UUIDv5(namespace, name = `"h"` || `replaced_at` as u64 big-endian || value), where
+    /// `namespace` is the entry's `field_id`, or the item's id when it has none.
+    /// `replaced_at` must be the stamp as STORED, never a clamped one: a legacy deletion
+    /// stamp finds its entry by deriving this id again.
+    pub(crate) fn for_entry(namespace: Uuid, replaced_at: Millis, value: &str) -> Self {
+        let mut name = Zeroizing::new(Vec::with_capacity(9 + value.len()));
+        name.push(b'h');
+        name.extend_from_slice(&replaced_at.to_be_bytes());
+        name.extend_from_slice(value.as_bytes());
+        Self::derived(namespace, &name)
+    }
+
+    /// UUIDv5 of `name` under `namespace`. The name holds a secret value and is wiped by
+    /// the caller's buffer (sized up front, so it never moved). Stated limit: the `uuid`
+    /// crate hashes inside `new_v5` and hands back a plain `Uuid`; its SHA-1 state and that
+    /// return value cannot be wiped from here. The copy this function holds is.
+    fn derived(namespace: Uuid, name: &[u8]) -> Self {
+        let mut bytes = Uuid::new_v5(&namespace, name).into_bytes();
+        let rev = Self(Zeroizing::new(bytes));
+        bytes.zeroize();
+        rev
+    }
+
+    /// Whether this id was derived from pre-5 data ([`Rev::for_value`], [`Rev::for_entry`])
+    /// and not made by [`Rev::random`]: the UUID version bits say 5, not 4. That is all
+    /// "derived" ever means; nothing is stored beside the id. Which of the two forms it is
+    /// can only be told by deriving again from a value (and a stamp) and comparing.
+    pub(crate) fn is_derived(&self) -> bool {
+        self.0[6] >> 4 == 5
+    }
+}
+
+impl Ord for Rev {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_bytes().cmp(other.as_bytes())
+    }
+}
+
+impl PartialOrd for Rev {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Hash for Rev {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_bytes().hash(state);
+    }
+}
+
+impl fmt::Debug for Rev {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Rev([REDACTED])")
+    }
+}
+
 /// One named value inside an item. The field is the merge unit (03-sync.md §5), identified
 /// by [`Field::id`], never by name.
 ///
@@ -149,6 +260,14 @@ pub struct Field {
     /// change). Part of the field: it travels with the field in a merge (03 §5) and a change
     /// to it alone restamps the field.
     pub icon: Option<String>,
+    /// The id of the current value (format 5 `rev`). `None` in every vault below
+    /// [`crate::format::VALUE_ID_VERSION`] and on a field a caller built that no vault has
+    /// taken yet. See [`Rev`] for how to handle it.
+    pub rev: Option<Rev>,
+    /// The values this one descends from or has beaten (format 5 `prior`): `(rev, stamp)`,
+    /// newest first by `(stamp, rev)`, one pair per rev, at most
+    /// [`crate::vault::LINEAGE_CAP`]. Empty below [`crate::format::VALUE_ID_VERSION`].
+    pub prior: Vec<(Rev, Millis)>,
     /// Unknown keys preserved from the file (01 §9).
     pub extras: Extras,
 }
@@ -165,6 +284,8 @@ impl Field {
             modified_at: now,
             section: None,
             icon: None,
+            rev: None,
+            prior: Vec::new(),
             extras: Vec::new(),
         }
     }
@@ -218,6 +339,11 @@ impl fmt::Debug for Field {
             .field("modified_at", &self.modified_at)
             .field("section", &self.section)
             .field("icon", &self.icon)
+            .field("rev", &self.rev)
+            .field(
+                "prior",
+                &format_args!("[{} revs redacted]", self.prior.len()),
+            )
             .field(
                 "extras",
                 &format_args!("[{} extras redacted]", self.extras.len()),
@@ -237,6 +363,23 @@ pub struct HistoryEntry {
     /// union key (`(value, replaced_at)`), so a v1 entry and its id-carrying twin dedupe to
     /// the one with the id.
     pub field_id: Option<Uuid>,
+    /// The id of the value this entry preserves, and the entry's identity (format 5 `rev`).
+    /// `None` in every vault below [`crate::format::VALUE_ID_VERSION`]. See [`Rev`].
+    pub rev: Option<Rev>,
+}
+
+impl HistoryEntry {
+    /// An entry without a [`HistoryEntry::rev`], the only shape below
+    /// [`crate::format::VALUE_ID_VERSION`]. Prefer this to a struct literal, which stops
+    /// compiling whenever the entry gains a member.
+    pub fn new(value: SecretString, replaced_at: Millis, field_id: Option<Uuid>) -> Self {
+        Self {
+            value,
+            replaced_at,
+            field_id,
+            rev: None,
+        }
+    }
 }
 
 impl fmt::Debug for HistoryEntry {
@@ -245,8 +388,21 @@ impl fmt::Debug for HistoryEntry {
             .field("value", &"[REDACTED]")
             .field("replaced_at", &self.replaced_at)
             .field("field_id", &self.field_id)
+            .field("rev", &self.rev)
             .finish()
     }
+}
+
+/// Removal marker for a history entry, by the entry's id (format 5 `removed_history_ids`).
+/// Replaces the stamps of [`Item::removed_history`] from
+/// [`crate::format::VALUE_ID_VERSION`] on, so that a deletion names one entry exactly. Never
+/// holds the value, but the [`Rev`] can be derived from it, so `Debug` shows no byte of it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HistoryTombstone {
+    /// The removed entry's id.
+    pub rev: Rev,
+    /// The item stamp of the removal (unix millis).
+    pub removed_at: Millis,
 }
 
 /// Removal marker for a field (01 §4 `removed_fields`, format version 2). Written by
@@ -432,6 +588,11 @@ pub struct Item {
     /// [`crate::UnlockedVault::remove_history_entry`] / `clear_history` so the item is
     /// restamped; a merge drops every history entry whose stamp is in this list.
     pub removed_history: Vec<Millis>,
+    /// Removal markers for history entries by id (format 5 `removed_history_ids`), in the
+    /// normal form of `vault::lineage`. Not part of a vault below
+    /// [`crate::format::VALUE_ID_VERSION`]: nothing writes it there and the move to that
+    /// version starts it empty.
+    pub removed_history_ids: Vec<HistoryTombstone>,
     /// Removal markers for fields (01 §4 `removed_fields`, format version 2), newest first,
     /// one per id. Written only when
     /// non-empty. Maintained by [`crate::UnlockedVault::update`] /
@@ -465,6 +626,7 @@ impl Item {
             attachments: Vec::new(),
             removed_attachments: Vec::new(),
             removed_history: Vec::new(),
+            removed_history_ids: Vec::new(),
             removed_fields: Vec::new(),
             modified_at: now,
             extras: Vec::new(),
@@ -617,6 +779,7 @@ impl fmt::Debug for Item {
             .field("attachments", &self.attachments)
             .field("removed_attachments", &self.removed_attachments)
             .field("removed_history", &self.removed_history)
+            .field("removed_history_ids", &self.removed_history_ids)
             .field("removed_fields", &self.removed_fields)
             .field("modified_at", &self.modified_at)
             .field(
@@ -685,6 +848,171 @@ pub fn tag_matches(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
     use secrecy::SecretString;
+
+    /// Sixteen bytes no other member of the test values below can produce in any spelling.
+    const REV_BYTES: [u8; 16] = [
+        0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+        0xb0,
+    ];
+
+    /// Panics if `out` shows `REV_BYTES` as hex (either case, with or without the hyphens
+    /// of a UUID) or as the decimal list a byte array prints as, plain or pretty.
+    fn assert_no_rev_bytes(out: &str) {
+        let lower = out.to_lowercase().replace('-', "");
+        assert!(!lower.contains("a1a2"), "hex of a rev in: {out}");
+        let digits: String = out.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(!digits.contains("161,162"), "bytes of a rev in: {out}");
+        assert!(out.contains("REDACTED"), "nothing redacted in: {out}");
+    }
+
+    #[test]
+    fn debug_of_field_entry_marker_and_item_shows_no_rev_bytes() {
+        let rev = || Rev::from_bytes(REV_BYTES);
+        let mut field = Field::new("pin", FieldKind::Pin, SecretString::new("1234".into()), 5);
+        field.id = Uuid::nil();
+        field.rev = Some(rev());
+        field.prior = vec![(rev(), 3), (rev(), 2)];
+        let mut entry = HistoryEntry::new(SecretString::new("0000".into()), 4, None);
+        entry.rev = Some(rev());
+        let marker = HistoryTombstone {
+            rev: rev(),
+            removed_at: 6,
+        };
+        let mut item = Item::new("Card", Uuid::nil(), 7);
+        item.id = Uuid::nil();
+        item.fields.push(field.clone());
+        item.history.push(entry.clone());
+        item.removed_history_ids.push(marker.clone());
+
+        let shown = [
+            format!("{:?}", rev()),
+            format!("{field:?}"),
+            format!("{entry:?}"),
+            format!("{marker:?}"),
+            format!("{item:?}"),
+            format!("{:#?}", rev()),
+            format!("{field:#?}"),
+            format!("{entry:#?}"),
+            format!("{marker:#?}"),
+            format!("{item:#?}"),
+        ];
+        for out in &shown {
+            assert_no_rev_bytes(out);
+        }
+        // The check itself has teeth: both spellings of the bytes are caught.
+        let hex = Uuid::from_bytes(REV_BYTES).to_string();
+        let list = format!("{REV_BYTES:?}");
+        for leak in [hex, list] {
+            let caught = std::panic::catch_unwind(|| assert_no_rev_bytes(&leak));
+            assert!(caught.is_err(), "not caught: {leak}");
+        }
+        // What is not secret stays readable.
+        assert!(format!("{marker:?}").contains("removed_at: 6"));
+        assert!(format!("{field:?}").contains("[2 revs redacted]"));
+    }
+
+    #[test]
+    fn rev_orders_and_compares_by_its_bytes() {
+        let at = |i: usize, b: u8| {
+            let mut bytes = [0x55u8; 16];
+            bytes[i] = b;
+            bytes
+        };
+        let samples = [
+            [0u8; 16],
+            [0xffu8; 16],
+            at(0, 0x00),
+            at(0, 0x80),
+            at(0, 0xff),
+            at(15, 0x00),
+            at(15, 0xff),
+            at(7, 0x54),
+            at(7, 0x56),
+            REV_BYTES,
+        ];
+        for a in samples {
+            for b in samples {
+                let (ra, rb) = (Rev::from_bytes(a), Rev::from_bytes(b));
+                assert_eq!(ra.cmp(&rb), a.cmp(&b), "{a:?} against {b:?}");
+                assert_eq!(ra.partial_cmp(&rb), Some(a.cmp(&b)));
+                assert_eq!(ra == rb, a == b);
+                assert_eq!(ra.as_bytes(), &a);
+            }
+        }
+        // Equal ids hash alike, so a set holds each once.
+        let set: std::collections::HashSet<Rev> = samples
+            .iter()
+            .chain(&samples)
+            .map(|b| Rev::from_bytes(*b))
+            .collect();
+        assert_eq!(set.len(), samples.len());
+    }
+
+    #[test]
+    fn a_random_rev_is_a_version_4_uuid_and_a_new_one_each_time() {
+        let (a, b) = (Rev::random(), Rev::random());
+        assert_ne!(a, b);
+        for rev in [&a, &b] {
+            let id = Uuid::from_bytes(*rev.as_bytes());
+            assert_eq!(id.get_version_num(), 4);
+            assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+        }
+    }
+
+    /// Design §6, pinned. Computed outside this crate, twice (Python `hashlib` and OpenSSL
+    /// `sha1` over namespace || name, version and variant bits set by hand).
+    #[test]
+    fn derived_ids_match_the_pinned_vectors() {
+        let field = Uuid::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        let item = Uuid::from_u128(0x0f0e_0d0c_0b0a_0908_0706_0504_0302_0100);
+        let (value, at) = ("correct horse é🔑", 1_700_000_000_123);
+        let vectors: [(Rev, u128); 6] = [
+            (
+                Rev::for_value(field, value),
+                0x4ade_3634_7b38_540d_a111_1a3c_4f5e_8233,
+            ),
+            (
+                Rev::for_value(field, ""),
+                0xfe98_477a_53e5_5abe_a68a_32c0_3f20_d7e3,
+            ),
+            (
+                Rev::for_entry(field, at, value),
+                0x14cf_bf8d_90d8_516d_8aea_5469_d742_b86b,
+            ),
+            (
+                Rev::for_entry(item, at, value),
+                0x67da_c1b4_17c8_5158_bacc_504b_996e_f4cf,
+            ),
+            (
+                Rev::for_entry(field, 0, ""),
+                0x3c01_e728_f8ce_5297_959d_e319_4347_6971,
+            ),
+            (
+                Rev::for_entry(field, u64::MAX, value),
+                0x5c36_0611_3fb1_5c15_af8d_0211_8160_0ce8,
+            ),
+        ];
+        for (i, (rev, want)) in vectors.into_iter().enumerate() {
+            // No `assert_eq!`: a failure names the vector and never shows an id.
+            assert!(rev == Rev::from_bytes(want.to_be_bytes()), "vector {i}");
+            assert!(rev.is_derived(), "vector {i}");
+        }
+        assert!(!Rev::random().is_derived());
+    }
+
+    #[test]
+    fn a_built_field_entry_and_item_carry_no_format_5_ids() {
+        let field = Field::new("a", FieldKind::Text, SecretString::new("v".into()), 1);
+        assert!(field.rev.is_none() && field.prior.is_empty());
+        let entry = HistoryEntry::new(SecretString::new("v".into()), 1, Some(field.id));
+        assert!(entry.rev.is_none());
+        assert_eq!((entry.replaced_at, entry.field_id), (1, Some(field.id)));
+        assert!(
+            Item::new("t", Uuid::nil(), 1)
+                .removed_history_ids
+                .is_empty()
+        );
+    }
 
     #[test]
     fn tag_fits_counts_stored_bytes() {
@@ -855,6 +1183,7 @@ mod tests {
             value: SecretString::new("hunter1".to_owned()),
             replaced_at: 0,
             field_id: Some(item.fields[0].id),
+            rev: None,
         });
         item.extras.push((
             Value::Text("attachments".into()),

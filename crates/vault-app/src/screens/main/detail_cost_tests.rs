@@ -25,6 +25,7 @@ fn entry(value: &str, replaced_at: u64, field_id: Option<Uuid>) -> HistoryEntry 
         value: SecretString::new(value.into()),
         replaced_at,
         field_id,
+        rev: None,
     }
 }
 

@@ -2405,6 +2405,7 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
         value: SecretString::new(v.into()),
         replaced_at: 2000,
         field_id: None,
+        rev: None,
     };
     state.update(cx, |s, cx| {
         let mut vault = create(dir.path());

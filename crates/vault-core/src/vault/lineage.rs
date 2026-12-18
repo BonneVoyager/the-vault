@@ -1,0 +1,582 @@
+//! The normal form of an item's format 5 members (`docs/format-5-design.md` §3, §4): the
+//! lineage list `prior` of every field, the deletion markers `removed_history_ids` and the
+//! history. Every function here is a function of the item's content alone, never of the
+//! order a list is held in, and applying it twice changes nothing.
+//!
+//! The format 5 decoder applies [`normalize`] to every item it reads ("clamped on read, not
+//! refused", §6), so an item read from a version 5 file is in this form. The encoder does
+//! not rely on that: [`crate::format::encode_item_plain_for`] orders the lists itself.
+//!
+//! Not applied here, because it cannot be decided from one item: the cap on
+//! `removed_history_ids` (§4 "Deletion"), which drops only markers whose `rev` *neither
+//! side* of a merge holds.
+//!
+//! [`enter_format_5`] is how an item written before format 5 comes into it (§6).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use secrecy::ExposeSecret;
+use uuid::Uuid;
+
+use super::{HISTORY_CAP, LINEAGE_CAP, merge};
+use crate::format::history_order_key;
+use crate::item::{HistoryEntry, HistoryTombstone, Item, Millis, Rev};
+
+/// Bring every format 5 member of `item` to its normal form. Nothing else is touched, and
+/// no stamp of the item or of a field moves.
+pub(crate) fn normalize(item: &mut Item) {
+    for field in &mut item.fields {
+        normalize_prior(&mut field.prior, field.rev.as_ref(), field.modified_at);
+    }
+    normalize_markers(&mut item.removed_history_ids, item.modified_at);
+    // The legacy stamps keep the form format 4 gave them (newest first, one each, at most
+    // `HISTORY_CAP`); format 5 never adds one and never clamps one: they are matched by
+    // value. The bound also bounds `legacy_removes`.
+    merge::normalize_removed_history(&mut item.removed_history);
+    normalize_history(item);
+}
+
+/// Bring an item written before format 5 into it (design §6): what the upgrade does to
+/// every item, and what a format 5 merge or restore does to an item of a format 4 file.
+/// Deterministic, so two devices converting equal items hold equal items. In this order:
+///
+/// 1. the three names format 5 owns stop being unknown keys: an extra called `rev` or
+///    `prior` on a field, or `removed_history_ids` on the item, is dropped (no writer of
+///    this project ever made one; from here on the name means the member);
+/// 2. every field without an id gets [`Rev::for_value`] and an empty `prior`, every history
+///    entry without one [`Rev::for_entry`] of its `replaced_at` **as stored**;
+/// 3. [`normalize`]: legacy stamps and markers are applied, then stamps are clamped, then
+///    the lists are ordered and cut.
+///
+/// A field or entry that already has an id keeps it, so converting twice is converting
+/// once. No stamp of the item or of a field moves: the conversion restamps nothing.
+pub(crate) fn enter_format_5(item: &mut Item) {
+    item.extras
+        .retain(|(key, _)| key.as_text() != Some("removed_history_ids"));
+    for field in &mut item.fields {
+        field
+            .extras
+            .retain(|(key, _)| !matches!(key.as_text(), Some("rev" | "prior")));
+        if field.rev.is_none() {
+            field.rev = Some(Rev::for_value(field.id, field.value.expose_secret()));
+            field.prior.clear();
+        }
+    }
+    for entry in &mut item.history {
+        if entry.rev.is_none() {
+            let namespace = entry.field_id.unwrap_or(item.id);
+            let value = entry.value.expose_secret();
+            entry.rev = Some(Rev::for_entry(namespace, entry.replaced_at, value));
+        }
+    }
+    normalize(item);
+}
+
+/// Take every format 5 id off `item`. Below format 5 the ids are not part of an item's
+/// state (no file holds them), but memory can: a field or entry copied whole from
+/// somewhere that had them. Whoever takes an item out of a pre-5 vault into format 5 calls
+/// this first and [`enter_format_5`] second, so that a session and its own saved file
+/// convert to the same bytes (design §6: two upgrades of one state are equal).
+pub(crate) fn forget_ids(item: &mut Item) {
+    for field in &mut item.fields {
+        (field.rev, field.prior) = (None, Vec::new());
+    }
+    item.history.iter_mut().for_each(|entry| entry.rev = None);
+    item.removed_history_ids.clear();
+}
+
+/// Whether every field and every history entry of `item` carries its id, as every item of
+/// a version 5 vault must: [`enter_format_5`] and each write assign them, nothing removes
+/// them.
+pub(crate) fn has_ids(item: &Item) -> bool {
+    item.fields.iter().all(|f| f.rev.is_some()) && item.history.iter().all(|h| h.rev.is_some())
+}
+
+/// Whether a legacy stamp of `removed_history` removes this entry (design §3): only when
+/// `rev` is the history-form id of (the entry's namespace, that stamp, the entry's value),
+/// whatever stamp the entry carries now. So a stamp removes exactly the entries format 4
+/// removed with it, and never an entry that only sits at that stamp: one with an id of its
+/// own, one derived from another stamp and clamped since, one derived for another value.
+/// It never looks at a field. Cost, paid on every read of an item at format 5: one SHA-1
+/// over the value per legacy stamp for each DERIVED entry, so at most `HISTORY_CAP` (ten)
+/// per entry, and the number of entries is bounded by the file size cap.
+fn legacy_removes(item_id: Uuid, entry: &HistoryEntry, rev: &Rev, stamps: &[Millis]) -> bool {
+    let namespace = entry.field_id.unwrap_or(item_id);
+    let derived = |at: &Millis| Rev::for_entry(namespace, *at, entry.value.expose_secret());
+    rev.is_derived() && stamps.iter().any(|at| *rev == derived(at))
+}
+
+/// A field's `prior`: one pair per `rev` with the greatest stamp seen for it, never the
+/// field's own `rev`, newest first by `(stamp, rev)`, the [`LINEAGE_CAP`] greatest.
+///
+/// Stamps are first clamped to the field's `modified_at` (security review 2026-12-15 N3;
+/// **beyond the design text**, which clamps only `replaced_at`): every pair a write or a
+/// merge adds is at or below the stamp of the copy that holds it, so only a damaged or
+/// hand-made file is changed, and without the clamp one `u64::MAX` pair would rank first
+/// in every lineage it is ever unioned into.
+fn normalize_prior(prior: &mut Vec<(Rev, Millis)>, own: Option<&Rev>, field_at: Millis) {
+    for pair in prior.iter_mut() {
+        pair.1 = pair.1.min(field_at);
+    }
+    prior.sort_by(|a, b| (b.1, &b.0).cmp(&(a.1, &a.0)));
+    first_per_rev(prior, |(rev, _)| Some(rev));
+    prior.retain(|(rev, _)| Some(rev) != own);
+    prior.truncate(LINEAGE_CAP);
+}
+
+/// `removed_history_ids`: one marker per `rev` with the greatest `removed_at`, newest first
+/// by `(removed_at, rev)`. `removed_at` is first clamped to the item's `modified_at` (N3,
+/// as for [`normalize_prior`]: a removal stamps the item, so no honest marker is ahead).
+fn normalize_markers(markers: &mut Vec<HistoryTombstone>, item_at: Millis) {
+    for marker in markers.iter_mut() {
+        marker.removed_at = marker.removed_at.min(item_at);
+    }
+    markers.sort_by(|a, b| (b.removed_at, &b.rev).cmp(&(a.removed_at, &a.rev)));
+    first_per_rev(markers, |marker| Some(&marker.rev));
+}
+
+/// `history`, given normalised markers. In this order:
+///
+/// 1. an entry whose `rev` is under a marker of this item, or that a legacy stamp removes
+///    ([`legacy_removes`]), is dropped. §4 states that under "History merge"; it is applied
+///    on read as well because no write or merge leaves such an entry, and a file that holds
+///    one would otherwise not be a fixpoint of a merge with itself and would let a deleted
+///    value keep one of the ten places;
+/// 2. `replaced_at` is clamped to the item's `modified_at` (§4 "Restore": the invariant
+///    that makes a restore's entry the newest, and the end of `u64::MAX` history stamps);
+/// 3. one entry per `rev`: the one with the greatest `replaced_at`, and of several at that
+///    stamp the first by [`history_order_key`], so the choice never depends on position;
+/// 4. newest first by that key, and of each field the [`HISTORY_CAP`] newest stay. Entries
+///    of a field the item no longer holds, or without `field_id`, share one such group.
+///
+/// An entry without a `rev` (none exists in a version 5 vault) is only counted. It is not
+/// clamped: its id, when it gets one, must come from the stamp as stored.
+fn normalize_history(item: &mut Item) {
+    let marked: BTreeSet<&Rev> = item.removed_history_ids.iter().map(|m| &m.rev).collect();
+    let live: BTreeSet<Uuid> = item.fields.iter().map(|f| f.id).collect();
+    let (item_id, legacy) = (item.id, &item.removed_history);
+    let history: &mut Vec<HistoryEntry> = &mut item.history;
+    history.retain(|h| {
+        let removed = |rev| marked.contains(rev) || legacy_removes(item_id, h, rev, legacy);
+        !h.rev.as_ref().is_some_and(removed)
+    });
+    for entry in history.iter_mut().filter(|h| h.rev.is_some()) {
+        entry.replaced_at = entry.replaced_at.min(item.modified_at);
+    }
+    history.sort_by(|a, b| history_order_key(b).cmp(&history_order_key(a)));
+    first_per_rev(history, |h| h.rev.as_ref());
+    let mut held: BTreeMap<Option<Uuid>, usize> = BTreeMap::new();
+    history.retain(|h| {
+        let group = h.field_id.filter(|id| live.contains(id));
+        let count = held.entry(group).or_insert(0);
+        *count += 1;
+        *count <= HISTORY_CAP
+    });
+}
+
+/// Of the elements that share a `rev`, keep the first; one without a `rev` always stays.
+fn first_per_rev<T>(items: &mut Vec<T>, rev: impl Fn(&T) -> Option<&Rev>) {
+    let mut seen = BTreeSet::new();
+    let first: Vec<bool> = items
+        .iter()
+        .map(|item| rev(item).is_none_or(|rev| seen.insert(rev)))
+        .collect();
+    let mut first = first.into_iter();
+    items.retain(|_| first.next().unwrap_or(true));
+}
+
+#[cfg(test)]
+mod tests {
+    use ciborium::Value;
+    use proptest::prelude::*;
+    use secrecy::{ExposeSecret, SecretString};
+
+    use super::*;
+    use crate::format::{VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain_for};
+    use crate::item::{Field, FieldKind};
+
+    const MAX: Millis = u64::MAX;
+
+    fn rev(n: u8) -> Rev {
+        Rev::from_bytes([n; 16])
+    }
+
+    fn entry(n: u8, at: Millis, field: u128, value: &str) -> HistoryEntry {
+        let field_id = (field != 0).then(|| Uuid::from_u128(field));
+        let mut entry = HistoryEntry::new(SecretString::new(value.into()), at, field_id);
+        entry.rev = Some(rev(n));
+        entry
+    }
+
+    /// An item stamped `at` with the live fields 1 and 2 (revs 1 and 2), each stamped `at`.
+    fn item(at: Millis) -> Item {
+        let mut item = Item::new("t", Uuid::nil(), at);
+        item.id = Uuid::from_u128(0x17);
+        for n in 1..=2u8 {
+            let mut f = Field::new("f", FieldKind::Password, SecretString::new("v".into()), at);
+            (f.id, f.rev) = (Uuid::from_u128(n.into()), Some(rev(n)));
+            item.fields.push(f);
+        }
+        item
+    }
+
+    type Pairs = Vec<(u8, Millis)>;
+    type Entries = Vec<(u8, Millis, u128, String)>;
+
+    /// The format 5 members as plain data: each field's `prior`, the history, the markers.
+    fn view(item: &Item) -> (Vec<Pairs>, Entries, Pairs) {
+        let n = |rev: &Rev| rev.as_bytes()[0];
+        let prior = |f: &Field| f.prior.iter().map(|(rev, at)| (n(rev), *at)).collect();
+        let entry = |h: &HistoryEntry| {
+            let field = h.field_id.map_or(0, |id| id.as_u128());
+            let value = h.value.expose_secret().clone();
+            (n(h.rev.as_ref().unwrap()), h.replaced_at, field, value)
+        };
+        let marker = |m: &HistoryTombstone| (n(&m.rev), m.removed_at);
+        (
+            item.fields.iter().map(prior).collect(),
+            item.history.iter().map(entry).collect(),
+            item.removed_history_ids.iter().map(marker).collect(),
+        )
+    }
+
+    #[test]
+    fn prior_and_markers_keep_one_pair_per_rev_clamped_newest_first() {
+        let mut it = item(50);
+        // Field 1 (own rev 1): a rev twice, its own rev, a stamp past the field's, a tie.
+        it.fields[0].prior = vec![(2, 10), (2, 30), (1, 20), (3, MAX), (4, 30), (5, 60)]
+            .into_iter()
+            .map(|(n, at)| (rev(n), at))
+            .collect();
+        // Field 2: 40 revs at 40 stamps; the 32 newest stay.
+        it.fields[1].prior = (0..40u8).map(|i| (rev(10 + i), i.into())).collect();
+        it.removed_history_ids = [(1, 10), (1, 30), (2, MAX), (3, 30)]
+            .map(|(n, removed_at)| HistoryTombstone {
+                rev: rev(n),
+                removed_at,
+            })
+            .to_vec();
+        normalize(&mut it);
+        let (prior, _, markers) = view(&it);
+        assert_eq!(prior[0], [(5, 50), (3, 50), (4, 30), (2, 30)]);
+        let newest: Vec<(u8, Millis)> = (8..40u8).rev().map(|i| (10 + i, i.into())).collect();
+        assert_eq!(prior[1], newest);
+        assert_eq!(markers, [(2, 50), (3, 30), (1, 30)]);
+    }
+
+    #[test]
+    fn history_is_clamped_then_ordered_one_entry_per_rev_ten_per_field() {
+        let mut it = item(50);
+        it.removed_history_ids.push(HistoryTombstone {
+            rev: rev(9),
+            removed_at: 5,
+        });
+        // Field 2: clamped first, so the greater rev leads although its stamp was the
+        // smaller; a rev twice (the later stamp stays); a rev twice at one stamp (the
+        // greater value stays); an entry under the marker (dropped).
+        it.history = vec![
+            entry(1, 70, 2, "x"),
+            entry(8, 60, 2, "x"),
+            entry(5, 20, 2, "old"),
+        ];
+        it.history
+            .extend([entry(5, 30, 2, "new"), entry(6, 30, 2, "a")]);
+        it.history
+            .extend([entry(6, 30, 2, "b"), entry(9, 40, 2, "gone")]);
+        // Field 1 holds twelve, the dead field 7 and the id-less entries eight each.
+        it.history
+            .extend((0..12u8).map(|i| entry(100 + i, i.into(), 1, "one")));
+        it.history
+            .extend((0..8u8).map(|i| entry(120 + i, (2 * i).into(), 7, "dead")));
+        it.history
+            .extend((0..8u8).map(|i| entry(140 + i, (2 * i + 1).into(), 0, "none")));
+        it.history.reverse();
+        normalize(&mut it);
+        let (_, history, _) = view(&it);
+        let of = |field| -> Entries { history.iter().filter(|h| h.2 == field).cloned().collect() };
+        let two = [(8, 50, "x"), (1, 50, "x"), (6, 30, "b"), (5, 30, "new")];
+        assert_eq!(
+            of(2),
+            two.map(|(n, at, value)| (n, at, 2, value.to_owned()))
+        );
+        let one: Entries = (2..12u8)
+            .rev()
+            .map(|i| (100 + i, i.into(), 1, "one".into()))
+            .collect();
+        assert_eq!(of(1), one);
+        // One group of ten for both: stamps 15 down to 6, taken from either by stamp alone.
+        let shared: Vec<Millis> = history
+            .iter()
+            .filter(|h| h.2 == 7 || h.2 == 0)
+            .map(|h| h.1)
+            .collect();
+        assert_eq!(shared, (6..16).rev().collect::<Vec<Millis>>());
+        assert!(
+            history
+                .windows(2)
+                .all(|w| (w[0].1, w[0].0) > (w[1].1, w[1].0))
+        );
+    }
+
+    /// `item(at)` as it is below format 5: no field has an id.
+    fn old(at: Millis) -> Item {
+        let mut it = item(at);
+        it.fields.iter_mut().for_each(|f| f.rev = None);
+        it
+    }
+
+    fn old_entry(at: Millis, field: u128, value: &str) -> HistoryEntry {
+        HistoryEntry {
+            rev: None,
+            ..entry(0, at, field, value)
+        }
+    }
+
+    /// Every member format 5 adds or orders, compared in the order held. Never printed.
+    fn same(a: &Item, b: &Item) -> bool {
+        let fields = |i: &Item| -> Vec<_> {
+            let of = |f: &Field| (f.rev.clone(), f.prior.clone(), f.extras.len());
+            i.fields.iter().map(of).collect()
+        };
+        let entries = |i: &Item| -> Vec<_> {
+            let of = |h: &HistoryEntry| {
+                let (at, rev, field, value) = history_order_key(h);
+                (at, rev.cloned(), field, value.to_owned())
+            };
+            i.history.iter().map(of).collect()
+        };
+        (
+            fields(a),
+            entries(a),
+            &a.removed_history_ids,
+            &a.removed_history,
+            a.extras.len(),
+        ) == (
+            fields(b),
+            entries(b),
+            &b.removed_history_ids,
+            &b.removed_history,
+            b.extras.len(),
+        )
+    }
+
+    #[test]
+    fn the_conversion_derives_from_stored_stamps_then_clamps_and_owns_the_three_names() {
+        let mut it = old(50);
+        let extra = |name: &str| (Value::Text(name.into()), Value::Null);
+        it.extras = vec![extra("removed_history_ids"), extra("kept")];
+        it.fields[0].extras = vec![extra("rev"), extra("prior"), extra("kept")];
+        it.fields[0].prior = vec![(rev(9), 1)];
+        it.history = vec![
+            old_entry(MAX, 1, "a"),
+            old_entry(70, 0, "b"),
+            old_entry(20, 1, "c"),
+        ];
+        assert!(!has_ids(&it));
+        enter_format_5(&mut it);
+        let one = Uuid::from_u128(1);
+        assert!(
+            it.fields[0].rev == Some(Rev::for_value(one, "v")) && it.fields[0].prior.is_empty()
+        );
+        assert!(it.fields[0].extras == [extra("kept")] && it.extras == [extra("kept")]);
+        // Ids from the stamps as stored, stamps clamped afterwards; an entry without a
+        // field id is named under the item's.
+        let (a, b) = (
+            Rev::for_entry(one, MAX, "a"),
+            Rev::for_entry(it.id, 70, "b"),
+        );
+        let want = [(b, 50), (a, 50), (Rev::for_entry(one, 20, "c"), 20)];
+        let got: Vec<_> = it
+            .history
+            .iter()
+            .map(|h| (h.rev.clone().unwrap(), h.replaced_at))
+            .collect();
+        assert!(got.len() == 3 && want.iter().all(|w| got.contains(w)) && has_ids(&it));
+        // Nothing is restamped.
+        assert!(it.modified_at == 50 && it.fields.iter().all(|f| f.modified_at == 50));
+        // The normal form alone never clamps an entry that has no id yet: the id it gets
+        // later (here, or from the encoder) must still come from the stamp as stored.
+        let mut bare = old(50);
+        bare.history = vec![old_entry(MAX, 1, "a")];
+        normalize(&mut bare);
+        assert!(bare.history[0].replaced_at == MAX && bare.history[0].rev.is_none());
+    }
+
+    #[test]
+    fn a_legacy_stamp_removes_only_the_history_form_of_that_stamp() {
+        let one = Uuid::from_u128(1);
+        let mut it = item(30);
+        it.removed_history = vec![30];
+        // A field's current value is never looked at, whatever id it carries.
+        it.fields[0].rev = Some(Rev::for_entry(one, 30, "v"));
+        let with = |rev: Rev, value: &str| HistoryEntry {
+            rev: Some(rev),
+            ..entry(0, 30, 1, value)
+        };
+        it.history = vec![
+            with(Rev::for_entry(one, 30, "gone"), "gone"), // what format 4 removed with 30
+            with(Rev::for_entry(one, 30, "a"), "b"),       // an id made for another value
+            with(Rev::for_entry(one, 99, "c"), "c"),       // from another stamp, clamped since
+            with(Rev::for_entry(it.id, 30, "d"), "d"),     // under another namespace
+            with(Rev::for_value(one, "e"), "e"),           // the field form
+            with(Rev::random(), "f"),                      // an id of its own
+        ];
+        normalize(&mut it);
+        let mut left: Vec<&str> = it
+            .history
+            .iter()
+            .map(|h| h.value.expose_secret().as_str())
+            .collect();
+        left.sort_unstable();
+        assert_eq!(left, ["b", "c", "d", "e", "f"]);
+        assert!(it.fields[0].rev == Some(Rev::for_entry(one, 30, "v")));
+        // Through the conversion every entry format 4 held at a marked stamp goes, as it
+        // did there, and the stamps stay: newest first, one each, never added to.
+        let mut it = old(40);
+        it.removed_history = vec![7, 30, 30];
+        it.history = vec![
+            old_entry(30, 1, "x"),
+            old_entry(30, 0, "y"),
+            old_entry(31, 1, "x"),
+        ];
+        enter_format_5(&mut it);
+        assert!(it.history.len() == 1 && it.history[0].replaced_at == 31);
+        assert_eq!(it.removed_history, [30, 7]);
+    }
+
+    /// A pre-5 item: no ids, entries of live, dead and no field around its own stamp (and
+    /// at `u64::MAX`), values that repeat, legacy stamps that hit and miss, in any order.
+    fn old_item() -> impl Strategy<Value = Item> {
+        let stamp = prop_oneof![4 => 0u64..8, 1 => Just(MAX)];
+        let entries = prop::collection::vec((stamp.clone(), 0u128..4, "[ab]"), 0..30);
+        (3u64..8, entries, prop::collection::vec(stamp, 0..3)).prop_map(|(at, entries, legacy)| {
+            let mut it = old(at);
+            it.history = entries
+                .iter()
+                .map(|(at, f, v)| old_entry(*at, *f, v))
+                .collect();
+            it.removed_history = legacy;
+            // A `prior` on a field without an id (carried in by a caller) on every other.
+            it.fields[at as usize % 2].prior = vec![(rev(9), 1)];
+            it
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn the_conversion_is_idempotent_blind_to_order_and_what_the_codec_gives(raw in old_item()) {
+            let mut once = raw.clone();
+            enter_format_5(&mut once);
+            prop_assert!(has_ids(&once));
+            let mut twice = once.clone();
+            enter_format_5(&mut twice);
+            prop_assert!(same(&twice, &once));
+            // Written at 5 and read back, the converted item is itself.
+            let plain = encode_item_plain_for(V5, &once);
+            prop_assert!(same(&read(&plain, &raw), &once));
+            // The encoder's backstop: the item written at 5 WITHOUT its ids reads back as
+            // exactly what the conversion assigns.
+            prop_assert!(same(&read(&encode_item_plain_for(V5, &raw), &raw), &once));
+            // Another device holding the same item, in another order, gets the same bytes.
+            let mut other = raw.clone();
+            other.history.reverse();
+            other.removed_history.reverse();
+            enter_format_5(&mut other);
+            prop_assert!(*encode_item_plain_for(V5, &other) == *plain);
+        }
+    }
+
+    /// An item with colliding revs, stamps on both sides of its own (and `u64::MAX`),
+    /// entries of live, dead and no field, and lists longer than their limits.
+    fn raw_item() -> impl Strategy<Value = Item> {
+        let stamp = prop_oneof![4 => 0u64..60, 1 => Just(MAX)];
+        let pairs = prop::collection::vec((0u8..40, stamp.clone()), 0..45);
+        let entries = prop::collection::vec((0u8..40, stamp.clone(), 0u128..4, "[ab]"), 0..45);
+        let markers = prop::collection::vec((0u8..40, stamp), 0..5);
+        (20u64..50, pairs.clone(), pairs, entries, markers).prop_map(
+            |(at, p1, p2, entries, markers)| {
+                let mut it = item(at);
+                for (field, pairs) in it.fields.iter_mut().zip([p1, p2]) {
+                    field.prior = pairs.into_iter().map(|(n, at)| (rev(n), at)).collect();
+                }
+                it.history = entries
+                    .iter()
+                    .map(|(n, at, f, v)| entry(*n, *at, *f, v))
+                    .collect();
+                let marker = |(n, removed_at)| HistoryTombstone {
+                    rev: rev(n),
+                    removed_at,
+                };
+                it.removed_history_ids = markers.into_iter().map(marker).collect();
+                it
+            },
+        )
+    }
+
+    fn read(plain: &[u8], like: &Item) -> Item {
+        decode_item_plain(plain, like.id, like.modified_at, V5).unwrap()
+    }
+
+    /// `plain` with every array of the payload turned by `turn` places and reversed.
+    fn shuffled(plain: &[u8], turn: usize) -> Vec<u8> {
+        fn shuffle(value: &mut Value, turn: usize) {
+            match value {
+                Value::Array(items) => {
+                    items.iter_mut().for_each(|v| shuffle(v, turn));
+                    // A `prior` pair is an array too, and its two places are not a list.
+                    if !matches!(items.first(), Some(Value::Bytes(_))) && !items.is_empty() {
+                        let by = turn % items.len();
+                        items.rotate_left(by);
+                        items.reverse();
+                    }
+                }
+                Value::Map(entries) => entries.iter_mut().for_each(|(_, v)| shuffle(v, turn)),
+                _ => {}
+            }
+        }
+        let mut tree: Value = ciborium::from_reader(plain).unwrap();
+        // The order of `fields` is content; only the three lists inside them are turned.
+        let Value::Map(entries) = &mut tree else {
+            panic!()
+        };
+        for (key, value) in entries.iter_mut() {
+            match key.as_text() {
+                Some("fields") => value.as_array_mut().unwrap().iter_mut().for_each(|f| {
+                    f.as_map_mut()
+                        .unwrap()
+                        .iter_mut()
+                        .for_each(|(_, v)| shuffle(v, turn))
+                }),
+                Some("history" | "removed_history_ids") => shuffle(value, turn),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        ciborium::into_writer(&tree, &mut out).unwrap();
+        out
+    }
+
+    proptest! {
+        #[test]
+        fn the_normal_form_is_idempotent_a_codec_fixpoint_and_blind_to_order(
+            raw in raw_item(),
+            turn in 0usize..50,
+        ) {
+            let mut once = raw.clone();
+            normalize(&mut once);
+            let mut twice = once.clone();
+            normalize(&mut twice);
+            prop_assert!(view(&twice) == view(&once));
+            // The decoder applies it, and what it reads is a fixpoint of write and read.
+            let plain = encode_item_plain_for(V5, &raw);
+            let decoded = read(&plain, &raw);
+            prop_assert!(view(&decoded) == view(&once));
+            let written = encode_item_plain_for(V5, &decoded);
+            prop_assert!(view(&read(&written, &raw)) == view(&once));
+            // The same content in another order is the same item, to the byte.
+            let other = read(&shuffled(&plain, turn), &raw);
+            prop_assert!(*encode_item_plain_for(V5, &other) == *written);
+            prop_assert!(view(&other) == view(&once));
+        }
+    }
+}

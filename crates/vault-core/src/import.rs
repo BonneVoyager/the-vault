@@ -1017,6 +1017,7 @@ fn convert_1pux_item(
             // Imported history is not tied to a field id (lead decision: importers only
             // gain ids through `Field::new`, nothing else changes).
             field_id: None,
+            rev: None,
         });
     }
     // The normal form every other writer keeps: sorted, no duplicate (value, stamp).

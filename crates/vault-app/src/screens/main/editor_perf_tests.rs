@@ -71,6 +71,7 @@ fn big_item(state: &Entity<AppState>, vcx: &mut VisualTestContext) {
                 value: secret(format!("old-{i}")),
                 replaced_at: 1_000 + i,
                 field_id: Some(it.fields[(i as usize) % 20].id),
+                rev: None,
             })
             .collect();
         items.push(it);

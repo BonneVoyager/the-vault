@@ -7,10 +7,10 @@ use std::io::Write;
 use std::path::Path;
 use vault_core::attachment::seal;
 use vault_core::format::{
-    ManifestEntry, VaultFile, encode_item_plain, encode_manifest_entries, item_record_digest,
-    record_hash,
+    ManifestEntry, VALUE_ID_VERSION, VaultFile, encode_item_plain, encode_item_plain_for,
+    encode_manifest_entries, item_record_digest, record_hash,
 };
-use vault_core::{LockedVault, SecretString};
+use vault_core::{HistoryTombstone, LockedVault, Rev, SecretString};
 
 #[path = "../../fuzz_targets/common/attachment.rs"]
 mod fixed_attachment;
@@ -38,6 +38,24 @@ fn main() {
         for (i, item) in v.items_including_deleted().enumerate() {
             let out = encode_item_plain(item).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}")), out).unwrap();
+            // The same item as a format 5 payload, where every field and entry must carry
+            // an id: placeholder ids, one lineage pair and one marker, so the fuzzer starts
+            // inside the version 5 decoder instead of at its first refusal.
+            let rev = |n: usize| Rev::from_bytes([(n % 251) as u8; 16]);
+            let mut five = item.clone();
+            for (n, f) in five.fields.iter_mut().enumerate() {
+                f.rev = Some(rev(n));
+                f.prior = vec![(rev(n + 100), f.modified_at)];
+            }
+            for (n, h) in five.history.iter_mut().enumerate() {
+                h.rev = Some(rev(n + 50));
+            }
+            five.removed_history_ids.push(HistoryTombstone {
+                rev: rev(200),
+                removed_at: five.modified_at,
+            });
+            let out = encode_item_plain_for(VALUE_ID_VERSION, &five).to_vec();
+            std::fs::write(inner.join(format!("{stem}-item{i}-v5")), out).unwrap();
         }
         // The manifest plaintext exactly as the file's version shapes it (01 section 4):
         // `[id, modified_at]`, v3 `(, extras_digest)`, v4 `[id, modified_at, record_hash(,

@@ -242,6 +242,7 @@ fn history_union_and_cap() {
             value: secret("shared"),
             replaced_at: 1_999,
             field_id: None,
+            rev: None,
         });
     })
     .unwrap();
@@ -250,6 +251,7 @@ fn history_union_and_cap() {
             value: secret("shared"),
             replaced_at: 1_999,
             field_id: None,
+            rev: None,
         });
     })
     .unwrap();

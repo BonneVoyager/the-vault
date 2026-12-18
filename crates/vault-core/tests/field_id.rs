@@ -1288,6 +1288,7 @@ fn history_carries_field_id_and_its_on_disk_shape() {
             value: secret("p\u{e4}ss-7-hunter2"),
             replaced_at: 2_000,
             field_id: None,
+            rev: None,
         });
     })
     .unwrap();

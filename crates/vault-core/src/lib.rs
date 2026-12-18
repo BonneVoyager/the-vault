@@ -20,7 +20,7 @@ pub use error::{ResealRefusal, RestoreRefusal, TamperKind, VaultError};
 pub use format::{FORMAT_VERSION, Header, KeySlot, MAGIC, OpaqueSlot, Slot, SlotKind};
 pub use item::{
     AttachmentRef, AttachmentTombstone, Extras, Field, FieldKind, FieldTombstone, HistoryEntry,
-    Item, ItemIcon, Millis,
+    HistoryTombstone, Item, ItemIcon, Millis, Rev,
 };
 pub use kdf::KdfParams;
 #[cfg(feature = "sync")]

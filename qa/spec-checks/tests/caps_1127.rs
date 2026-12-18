@@ -20,7 +20,7 @@ fn desc<T>(r: &Result<Vec<T>, ImportError>) -> String {
 /// imported text". CSV: 100 000 rows import, 100 001 do not; one 65 MiB value does not.
 /// Re-expected 2026-11-28 (02 import budget, security review 2026-11-28 M-07/M-08 follow-up):
 /// every element now pays a fixed cost, so "100 000 title-only CSV rows still import, rows with
-/// two fields stop near 63 000": the item cap is checked on title-only rows, and 100 000 rows with
+/// two fields stop near 57 000": the item cap is checked on title-only rows, and 100 000 rows with
 /// a username and a password are now `TooLarge`.
 #[test]
 fn ic01_csv_item_and_text_caps() {
@@ -83,7 +83,7 @@ fn ic01_csv_item_and_text_caps() {
 
 /// 02 import budget (security review 2026-11-28 M-07, M-08): "plus a fixed cost per element,
 /// close to its size in memory: per item `size_of::<Item>()` + 64 bytes, per field
-/// `size_of::<Field>()` + 64, per tag 40 ..."; "rows with two fields stop near 63 000". The cutoff
+/// `size_of::<Field>()` + 64, per tag 40 ..."; "rows with two fields stop near 57 000". The cutoff
 /// for CSV rows `t<k>,u,p` is predicted from the public struct sizes (title, the `login` template
 /// tag, two fields with their names and values) and checked 2 % either side.
 #[test]
@@ -106,8 +106,8 @@ fn ib01_csv_budget_charges_per_element() {
     }
     eprintln!("INFO predicted CSV cutoff for two-field rows: {cut}");
     assert!(
-        (58_000..=68_000).contains(&cut),
-        "prediction {cut} is not near 63 000 (02): the struct sizes changed, update the check"
+        (52_000..=62_000).contains(&cut),
+        "prediction {cut} is not near 57 000 (02): the struct sizes changed, update the check"
     );
     let mk = |n: usize| {
         let mut s = String::from("title,username,password,url,notes,totp\n");

@@ -305,7 +305,7 @@ fn export_matches_field_names_case_insensitively() {
 
 /// Security review 2026-11-28: the byte budget also charges a fixed cost per item, field and
 /// tag; the largest accepted import is still 100 000 minimal rows (a title only), and one more is refused. A row with two fields costs
-/// about 1 KB charged, so such a file stops near 63 000 rows.
+/// about 1 KB charged, so such a file stops near 57 000 rows.
 #[test]
 fn a_hundred_thousand_minimal_rows_are_accepted_and_one_more_is_not() {
     let build = |rows: usize| {

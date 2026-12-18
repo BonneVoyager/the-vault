@@ -689,6 +689,7 @@ impl ItemSpec {
                 value: secret("h".repeat(*value)),
                 replaced_at: *replaced_at,
                 field_id: of.and_then(|n| item.fields.get(n)).map(|f| f.id),
+                rev: None,
             });
         }
         for (id, name, size, added_at, extras) in &self.attachments {

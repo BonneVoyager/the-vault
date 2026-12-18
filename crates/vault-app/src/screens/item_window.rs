@@ -1006,6 +1006,7 @@ mod tests {
             value: SecretString::new(v.into()),
             replaced_at: 2000,
             field_id: None,
+            rev: None,
         };
         let set_history = |order: [&str; 2], title: &str, cx: &mut TestAppContext| {
             state.update(cx, |s, cx| {
@@ -1068,6 +1069,7 @@ mod tests {
             value: SecretString::new(v.into()),
             replaced_at: 2000,
             field_id: None,
+            rev: None,
         };
         state.update(cx, |s, _| {
             let vault = s.vault.as_mut().unwrap();
@@ -1244,6 +1246,7 @@ mod tests {
                                 value: SecretString::new(v.into()),
                                 replaced_at: 5000,
                                 field_id: None,
+                                rev: None,
                             })
                             .collect();
                     })

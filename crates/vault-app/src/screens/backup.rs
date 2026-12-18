@@ -2155,6 +2155,7 @@ mod tests {
                     value: SecretString::new("Old-passphrase-42".into()),
                     replaced_at: 5,
                     field_id: Some(pw.id),
+                    rev: None,
                 });
                 item.fields = vec![
                     pw,

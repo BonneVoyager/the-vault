@@ -101,6 +101,7 @@ fn remove_history_entry_records_stamp_and_restamps() {
             value: secret("twin"),
             replaced_at: 2_003,
             field_id: None,
+            rev: None,
         });
     })
     .unwrap();
@@ -483,6 +484,7 @@ fn set_field_fails_instead_of_hanging_when_stamps_reach_u64_max() {
                     value: secret("top"),
                     replaced_at: u64::MAX,
                     field_id: Some(f.id),
+                    rev: None,
                 });
             }
         })

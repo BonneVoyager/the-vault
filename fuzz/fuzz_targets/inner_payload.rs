@@ -2,23 +2,34 @@
 //! version-aware manifest decoder (`format::decode_manifest_for`, public), fed directly. Every
 //! input is decoded under each supported format version (`1..=FORMAT_VERSION`, so a version
 //! bump is covered without an edit here; v1 derives missing field ids, later versions require
-//! them; from version 4 a manifest entry carries `record_hash`, 01 section 4). The input is the
-//! plaintext CBOR itself.
+//! them; from version 4 a manifest entry carries `record_hash`, 01 section 4). The item
+//! payload is also decoded as format 5 (`VALUE_ID_VERSION`), whose codec exists before any
+//! file of that version does. The input is the plaintext CBOR itself.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
 use vault_core::format::{
-    RECORD_HASH_VERSION, decode_item_plain, decode_manifest_for, encode_item_plain,
-    encode_manifest_entries,
+    RECORD_HASH_VERSION, VALUE_ID_VERSION, decode_item_plain, decode_manifest_for,
+    encode_item_plain_for, encode_manifest_entries,
 };
 use vault_core::{FORMAT_VERSION, Uuid, VaultError};
 
 fuzz_target!(|plain: &[u8]| {
     let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
-    for version in 1..=FORMAT_VERSION {
-        match decode_item_plain(plain, id, 1_700_000_000_000, version) {
+    let at = 1_700_000_000_000;
+    for version in 1..=FORMAT_VERSION.max(VALUE_ID_VERSION) {
+        match decode_item_plain(plain, id, at, version) {
             Ok(item) => {
-                let _ = encode_item_plain(&item);
+                // What decodes is written as a payload of the same version that decodes
+                // again, to an item that is written as the same bytes. At format 5 a decoded
+                // item always carries its ids, so the writer never omits a `rev`.
+                let written = encode_item_plain_for(version, &item);
+                let again = decode_item_plain(&written, id, at, version)
+                    .expect("an encoded item payload decodes");
+                assert!(
+                    *encode_item_plain_for(version, &again) == *written,
+                    "item payload changed over a re-encode at version {version}"
+                );
             }
             Err(VaultError::Malformed(text)) => {
                 assert!(text.chars().count() <= 200, "Malformed text too long");

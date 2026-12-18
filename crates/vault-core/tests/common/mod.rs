@@ -125,6 +125,7 @@ pub fn sample_item(i: u64, now: u64) -> Item {
             value: secret(format!("old-{i}")),
             replaced_at: now.saturating_sub(100),
             field_id: None,
+            rev: None,
         });
     }
     item

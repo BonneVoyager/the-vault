@@ -1723,6 +1723,7 @@ fn hc7_22_loser_with_no_free_stamp_is_not_a_spin() {
                     value: pw(&format!("h{k}")),
                     replaced_at: max - 9 + k,
                     field_id: Some(fid),
+                    rev: None,
                 })
                 .collect();
         }) {

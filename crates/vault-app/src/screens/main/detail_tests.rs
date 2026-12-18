@@ -1592,6 +1592,7 @@ fn removed_field_history_falls_back_to_a_password_or_pin_row() {
         value: SecretString::new("old".into()),
         replaced_at: 5,
         field_id: Some(Uuid::new_v4()),
+        rev: None,
     };
     let card = pin_item("Visa", "1", d);
     assert_eq!(history_row(&card.fields, &entry), Some(0));
@@ -1611,6 +1612,7 @@ fn removed_field_history_falls_back_to_a_password_or_pin_row() {
     assert_eq!(history_row(&two.fields, &entry), Some(1), "first password");
     let own = |field: usize| HistoryEntry {
         field_id: Some(two.fields[field].id),
+        rev: None,
         ..entry.clone()
     };
     assert_eq!(history_row(&two.fields, &own(1)), Some(1));
