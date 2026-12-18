@@ -1,6 +1,6 @@
 //! Format 5 at the vault level, while it is under construction: the upgrade behind an
 //! explicit version, a file at 5 written and read back, and the interim guard that keeps
-//! every rule of format 4 off a vault at 5. In-crate, because only this crate can ask the
+//! every rule of format 4 off a vault at 5 (the calls opened so far: `write5_tests`). In-crate, because only this crate can ask the
 //! parser for a version beyond `FORMAT_VERSION` or upgrade to one.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -32,33 +32,33 @@ const FIXTURES: [(&str, &[u8]); 9] = fixtures![
     "v4-epoch"
 ];
 
-fn pw() -> SecretString {
+pub(super) fn pw() -> SecretString {
     SecretString::new("correct horse battery staple".into())
 }
 
-fn secret(s: &str) -> SecretString {
+pub(super) fn secret(s: &str) -> SecretString {
     SecretString::new(s.into())
 }
 
 /// Unlock `bytes` with a reader that goes up to format 5.
-fn open(bytes: &[u8]) -> UnlockedVault {
+pub(super) fn open(bytes: &[u8]) -> UnlockedVault {
     let file = VaultFile::parse_up_to(bytes, V5).unwrap();
     let mut vault = LockedVault { file }.unlock(&pw()).unwrap();
     vault.set_device_id(Uuid::from_u128(0xD));
     vault
 }
 
-fn upgraded(bytes: &[u8], now: Millis) -> UnlockedVault {
+pub(super) fn upgraded(bytes: &[u8], now: Millis) -> UnlockedVault {
     let mut vault = open(bytes);
     vault.upgrade_format_to(V5, &pw(), now).unwrap();
     vault
 }
 
-type State = (Vec<u8>, Vec<(Uuid, Millis, Vec<u8>)>, usize);
+pub(super) type State = (Vec<u8>, Vec<(Uuid, Millis, Vec<u8>)>, usize);
 
 /// Everything a save writes except its nonces: the header, each item's stamp and payload
 /// at the vault's version, and how many plaintext unknown keys ride along.
-fn state(v: &UnlockedVault) -> State {
+pub(super) fn state(v: &UnlockedVault) -> State {
     let payload = |i: &Item| encode_item_plain_for(v.header.format_version, i).to_vec();
     let items = v.items.values().map(|i| (i.id, i.modified_at, payload(i)));
     let keys = v.record_extras.len() + v.manifest_extras.len();
@@ -80,7 +80,7 @@ fn content(v: &UnlockedVault) -> Vec<(Uuid, Millis, Vec<u8>)> {
 
 /// A format 4 vault holding what format 5 has rules for: a password set four times with one
 /// history entry deleted (a legacy stamp), an item in the trash and a stripped shell.
-fn rich() -> Vec<u8> {
+pub(super) fn rich() -> Vec<u8> {
     let mut v = UnlockedVault::create(&pw(), KdfParams::for_tests(), Uuid::from_u128(0xD));
     let mut login = Item::new("login", Uuid::nil(), 1_000);
     let field = |name: &str, kind, value| Field::new(name, kind, secret(value), 1_000);
@@ -108,7 +108,7 @@ fn rich() -> Vec<u8> {
     v.serialize()
 }
 
-fn titled<'a>(v: &'a UnlockedVault, title: &str) -> &'a Item {
+pub(super) fn titled<'a>(v: &'a UnlockedVault, title: &str) -> &'a Item {
     v.items.values().find(|i| i.title == title).unwrap()
 }
 
@@ -145,11 +145,9 @@ fn every_version_upgrades_to_5_restamps_nothing_and_reads_back() {
         extra
             .fields
             .push(Field::new("pin", FieldKind::Pin, secret("0000"), 1));
-        extra.fields[0].rev = Some(Rev::random());
         let predicted = new.serialized_len_with(std::slice::from_ref(&extra), 7);
         let mut with = open(&saved);
-        prepare_insert(&mut extra, None, 7, with.device_id).unwrap();
-        with.items.insert(extra.id, extra);
+        with.insert(extra, 7);
         assert_eq!(predicted, Ok(with.serialize().len()), "{name}");
 
         // 5 is in every AAD: the same bytes labelled 4 open nothing, by password or by
@@ -236,26 +234,12 @@ macro_rules! call {
 fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
     let bytes = rich();
     let (mut five, mut four) = (upgraded(&bytes, 10_000), open(&bytes));
-    let (id, bin) = (titled(&five, "login").id, titled(&five, "trashed").id);
-    let (field, at) = (
-        titled(&five, "login").fields[0].id,
-        titled(&five, "login").history[0].replaced_at,
-    );
+    let id = titled(&five, "login").id;
     let kek = SecretVec::new(vec![7u8; 32]);
     let kdf = KdfParams::for_tests;
     let peer = open(&bytes);
     #[rustfmt::skip]
     let calls = [
-        call!(v => v.try_insert(Item::new("new", Uuid::nil(), 1), 1)),
-        call!(v => v.update(id, 1, |i| i.title.push('x'))),
-        call!(v => v.set_field(id, field, secret("p4"), 1)),
-        call!(v => v.set_field_named(id, "no such name", secret("p4"), 1)),
-        call!(v => v.remove_field(id, field, 1)),
-        call!(v => v.remove_history_entry(id, at, 1)),
-        call!(v => v.clear_history(id, 1)),
-        call!(v => v.delete(id, 1)),
-        call!(v => v.recover(bin, 1)),
-        call!(v => v.delete_permanently(bin, 1)),
         call!(v => v.add_attachment_ref(id, crate::attachment::new_ref("a", 1, 1).unwrap(), 1)),
         call!(v => v.remove_attachment_ref(id, Uuid::nil(), 1)),
         call!(v => v.replace_attachment_refs(&[], 1)),
@@ -278,19 +262,9 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
         );
         assert!(state(&five) == before, "{name} changed the vault");
     }
-    // The ones that cannot report an error: two do nothing, two panic as on any refusal.
-    assert_eq!(
-        (
-            five.expire_deleted(u64::MAX, 1),
-            five.purge_tombstones_older_than(u64::MAX)
-        ),
-        (0, 0)
-    );
-    let insert = catch_unwind(AssertUnwindSafe(|| {
-        five.insert(Item::new("new", Uuid::nil(), 1), 1)
-    }));
+    // The one that cannot report an error panics as on any refusal.
     let enroll = catch_unwind(AssertUnwindSafe(|| five.add_enclave_slot(&kek, 1)));
-    assert!(insert.is_err() && enroll.is_err() && state(&five) == before);
+    assert!(enroll.is_err() && state(&five) == before);
     // `upgrade_format` has nothing to do at 5, whatever the password: it must never wrap
     // such a vault for the older version this build still writes.
     for password in [pw(), secret("wrong")] {

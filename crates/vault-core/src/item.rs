@@ -660,9 +660,10 @@ impl Item {
             && self.is_card()
     }
 
-    /// `true` when any of the seven lists a stripped tombstone empties (02 "Recently
+    /// `true` when any of the eight lists a stripped tombstone empties (02 "Recently
     /// Deleted") is non-empty: `fields`, `history`, `attachments`, `removed_fields`,
-    /// `removed_attachments`, `removed_history` or `extras`. Content is what a strip removes;
+    /// `removed_attachments`, `removed_history`, `removed_history_ids` (format 5; always
+    /// empty below it) or `extras`. Content is what a strip removes;
     /// whether a tombstone is *in the trash* is [`Item::is_trashed`], which also covers a
     /// tombstone that never had content (a title-only item). Meaningful on live items too (an
     /// empty live item has no content), but only tombstones are ever stripped.
@@ -673,6 +674,7 @@ impl Item {
             && self.removed_fields.is_empty()
             && self.removed_attachments.is_empty()
             && self.removed_history.is_empty()
+            && self.removed_history_ids.is_empty()
             && self.extras.is_empty())
     }
 

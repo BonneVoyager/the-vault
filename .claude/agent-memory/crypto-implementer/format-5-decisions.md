@@ -1,6 +1,6 @@
 ---
 name: format-5-decisions
-description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION stays 4 until the format 5 merge and write rules exist, gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved
+description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION stays 4 until the format 5 merge and write rules exist, gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved; write-rule slice W1 (2026-12-18: lineage::settle_write behind insert / update / set_field / set_field_named, ids stripped below 5, the no-ids assertion in serialize) with what slice W2 must know; the review fix batch (insert over a held id refused at 5, taken-rev rule, field form for entries without field_id, indexed settle_write) and a STATE OF THE TREE AT THE END OF THE WRITE RULES paragraph for the merge; write-rule slice W2 (2026-12-18: history deletion by id markers, remove_history_entry_by_rev, no local marker cap, strip/has_content/purge learn removed_history_ids) and what package 2 must know
 metadata:
   type: project
 ---
@@ -288,6 +288,10 @@ must end in it. A function of content only, idempotent.
 
 ## STATE OF THE TREE AT THE END OF PACKAGE 1 (start here for the write-rule slices)
 
+(Since 2026-12-18 the write rules are built and reviewed on top of this. Whoever builds
+the merge starts at "STATE OF THE TREE AT THE END OF THE WRITE RULES", the last section
+of this file; item (1) of the list below is DONE, the next work is item (2).)
+
 `FORMAT_VERSION` is 4. Nothing in production creates, parses, upgrades to or merges a
 version 5 file; `format::VALUE_ID_VERSION = 5` is the gate everything new is written
 against. What exists for 5: the types (`Rev`, `Field.rev/prior`, `HistoryEntry.rev`,
@@ -374,3 +378,280 @@ orchestrator (import budget).
 5. The W5 list above (strip/has_content, format 5 `item_eq`, canonical bytes with `rev`,
    `tests/common` and fuzz sealing with the file's version) and the v4-empty fixture
    before the bump.
+
+## WRITE-RULE SLICE W1 AS BUILT (2026-12-18, on 22568e2, uncommitted at the time of writing)
+
+Opened at 5: `try_insert` / `insert`, `update`, `set_field`, `set_field_named` (W2 opened
+more, see its section). `FORMAT_VERSION` still 4. Accepted by the orchestrator as one
+slice; decisions 2-8 below accepted; the insert-over-an-existing-id question goes to the
+security reviewer after W2 (do not change it meanwhile).
+
+**One rule function: `lineage::settle_write(version, item, before: Option<&Item>)`**, the
+last statement of `prepare_insert` (`before = None`; it gained a `version: u16` parameter)
+and of `update` / `set_field` (`before` = the item cloned when the call began). Below 5 it
+is `forget_ids` and nothing else. At 5, in this order:
+1. reserved extras dropped (`drop_reserved_names`, shared with `enter_format_5`);
+2. `removed_history_ids` AND legacy `removed_history` are replaced by the ones held before
+   (empty for an insert): a closure or a carried item cannot write a marker, and nothing
+   is ever added to the legacy list;
+3. a history entry keeps its id only if `before` holds one equal in all four members
+   (`history_order_key`); any other gets `rev = None` for now;
+4. per field, by id against `before`: not held (or held without a rev) -> fresh random
+   rev, empty `prior`; same value -> rev and prior of before; other value -> fresh rev,
+   prior = before's + (old rev, OLD stamp), and when `prev.kind` keeps history an entry
+   {old rev, or a fresh one when the old rev is under an id marker; old value; field id;
+   `replaced_at` = the field's NEW stamp};
+5. `normalize`; random ids for the entries left without one; `normalize` again.
+**Why two normalisations:** the limit of ten must cut the caller's entries BEFORE they get
+random ids, or which entries stay (and so the file length) depends on a random number and
+`serialized_len_with` stops being exact (mutant M10 fails only the walk's size check).
+
+**Decisions where the design was silent (reported to the orchestrator; the owner can
+overrule):**
+- `insert` is a function of the carried item alone: it never reads the stored item (keeps
+  `serialized_len_with` copy-free and exact). SUPERSEDED IN PART 2026-12-18 (security
+  review, option b): **at 5 an insert over an id the vault holds, live or tombstone, is
+  REFUSED** (`prepare_insert`, first statement: `Malformed("item .. is already in the
+  vault; change it through update")`, nothing changed; `serialized_len_with` returns the
+  same error, also for an id twice in one `extra`). Reason: a replacement started a new
+  lineage and dropped the markers, so a clone taken before a deletion brought the deleted
+  value back. Below 5 a replacement works as before.
+- Carried history on insert: values kept, fresh ids, the ten-per-group limit applied,
+  `replaced_at` clamped to the item's stamp (the orchestrator's reading). Carried legacy
+  `removed_history` is dropped at 5 too (it could match nothing: only derived ids match).
+- `update`: history entries the closure adds or alters keep their value under a fresh id;
+  one it removes is gone without a marker (as at 4); markers and legacy stamps cannot be
+  changed through the closure at all.
+- `update` at 5 RECORDS the old password / PIN when the closure changes the value (design
+  "a write"); below 5 it still records nothing (only `set_field` does). An unchanged field
+  is not restamped by `update` (its diff rule); "same value restamps" is `set_field`.
+- `set_field` at 5 with the value the field already has records NOTHING (at 4 it pushes a
+  duplicate entry); no stamp walk, so no "history stamps exhausted" error at 5.
+- `set_field` at 5 clones the whole item as `before` (one rule path for the reviewer,
+  the cost `update` already pays); the format 4 branch is untouched (`by_stamp`).
+- The kind check uses the kind before the write; a value changed back to an old value is
+  a new value (fresh rev): revs are never reused by value.
+
+**Assertion added in `serialize`:** below 5 every item passes `lineage::has_no_ids` (no
+rev, no `prior`, no id marker). Holds over the whole workspace suite and the ledger; no
+downstream crate names `Rev`, `prior` or `removed_history_ids`.
+
+**Tests:** `src/vault/write5_tests.rs` (in-crate). `five()` opens a version 5 file built
+once (`BASE`, the `rich()` vault of `format5_tests`, whose helpers are now `pub(super)`);
+`settled(v)` = every item a fixpoint of `normalize` (`lineage::tests::same`, now
+`pub(crate)`), `has_ids`, `replaced_at <= modified_at`; `check(v)` = settled + the saved
+file reads back equal in memory order and payload bytes, twice. Six rule tests and one
+proptest walk (`apply`: 0 insert incl. replacement with a size prediction, 1 set_field,
+2 set_field_named, 3 update with eight closure behaviours, 4 a marker planted directly
+then normalised). Twelve mutants of the rule lines, in a scratch copy: all fail a test.
+**For W2:** add each opened call to `apply` and replace op 4 by the real deletion calls;
+take its four entries out of the guard table; a new `&mut self` method goes into it.
+
+**What W2 must know:**
+- Deletion calls write `removed_history_ids` directly and end in `lineage::normalize`
+  (NOT through `settle_write`, which would restore the markers from `before`).
+  The app's order `remove_history(..)` then `apply_edit(..)` (vault-app `state/edit.rs`)
+  works with that: the later `update` keeps the markers it finds.
+- `remove_field` needs no id rule (a removal records no value, design §8), only the guard
+  lift and the normal form; through `update` a removed field already works at 5 and its
+  entries fall into the shared group.
+- The fresh-rev-under-a-marker rule looks only at ID markers of the item. W2's "deleting a
+  derived entry also marks the field-form id unless current" is what puts a field's own
+  rev under a marker in practice.
+- `strip_tombstone` / `Item::has_content` + `removed_history_ids`: unchanged W5 item.
+- `update` and `set_field` work on tombstones at 5 as at 4 (the walk includes the trashed
+  item and the stripped shell).
+
+**Not yet in the bump list above (add to the bump checkpoint):**
+6. Spec text for 02: `update` records a changed password at 5; `set_field` with the same
+   value records nothing; insert trusts no id; a replacement through insert (open above).
+7. vault-app / vault-cli tests that plant history through an `update` closure or assert a
+   planted `replaced_at` ahead of the item stamp will see fresh ids and the clamp at 5;
+   the app's edit buffer keys removals by stamp (`removed_history: Vec<Millis>`), which a
+   closure can no longer write at 5 (design §7: keyed by rev).
+8. vault-app's `apply_edit`: check that a changed password is not recorded twice once
+   `update` records at 5 (it is not, if the value goes through `set_field` first and the
+   later `update` sees an equal value; verify when the app slice starts).
+
+**Process:** the scratch prototype is GONE (`f5-proto/src` and `tests` are empty
+directories since 2026-12-17); the design text is the only reference. Size: W1 came to
++523/-46 against a 350 target (rule code ~115 lines with docs, tests 364): the ten named
+rule tests plus a walk cost ~250 + ~110 lines after rustfmt. Plan W2's tests at that rate
+and propose the split BEFORE writing, e.g. rules + rule tests, then the walk.
+
+## WRITE-RULE SLICE W2 AS BUILT (2026-12-18, on top of W1, uncommitted at the time of writing)
+
+Opened at 5: `remove_field`, `remove_history_entry`, `clear_history`, `delete`, `recover`,
+`delete_permanently`, `expire_deleted`, `purge_tombstones_older_than`; new public
+`remove_history_entry_by_rev(id, &Rev, now)`. STILL GUARDED (the table in
+`format5_tests.rs`, 12 entries): `add_attachment_ref`, `remove_attachment_ref`,
+`replace_attachment_refs`, `change_password`, `try_add_enclave_slot` (+
+`_with_created_at`), `remove_slot`, the three rotations, `merge_from`,
+`restore_content_from`; `add_enclave_slot` panics through its twin.
+
+**Deletion (design §4 "Deletion", §6), in `lineage.rs`:**
+- `is_current(item, entry)`: the entry names a LIVE field whose `rev` AND value equal the
+  entry's. Never deleted. An entry that only borrows the rev (other value) is deletable.
+- `deletion_marks(item, pick) -> Vec<Rev>`: for every picked entry that is not current,
+  its own rev; and, when that rev `is_derived()` AND the entry has a `field_id`, also
+  `Rev::for_value(field_id, value)` unless the live field of that id holds that value NOW
+  (by value). A dead field has no current value, so the field form is marked. An entry
+  WITHOUT `field_id` (W3 of the review, fixed 2026-12-18): the field form is marked under
+  EVERY live password or PIN field that does not hold the value now; text fields never.
+  Cost accepted: the same value as a stale pre-upgrade device's current value of ANOTHER
+  password field of the item is then not recorded when it loses a merge.
+- `remove_marked(item, revs)`: markers at `removed_at = item.modified_at` (the caller
+  restamps FIRST, else the clamp pulls the marker back), then `normalize`, which is what
+  takes the entries out. Consequence, accepted: an entry already stored under the field
+  form of that value (a loser a merge recorded) goes with it, same value of the same field.
+- `UnlockedVault::delete_history(id, now, pick) -> Result<bool>` (private) is the one path:
+  marks, restamps `stamp(now, modified_at)`, `remove_marked`; `Ok(false)` = nothing
+  deletable, nothing changed, NO restamp.
+- `remove_history_entry` (stamp-keyed, signature unchanged) at 5: every entry at that
+  stamp that may be deleted; current ones stay; `Malformed(".. is the current value ..")`
+  only when nothing at the stamp was deletable; unknown stamp as before. Stamps are NOT
+  unique at 5 (no stamp walk, clamps), so the app needs the rev-keyed call: added.
+- `remove_history_entry_by_rev`: below 5 always `Malformed("unknown history entry ..")`
+  (no entry has an id); no message ever holds the id.
+- `clear_history` at 5: everything but current entries; no-op without restamp when
+  nothing is deletable.
+- **No marker cap in a write (decision).** The design's cap drops only markers "neither
+  side holds as an entry or a current value"; inside one item a marked entry never stays,
+  so a local cap would drop exactly the markers a stale peer still needs. Growth is one or
+  two markers per user deletion, bounded by the purge and by the merge's cap.
+  PACKAGE 2 MUST apply max(64, 10 x (password and PIN fields + 1)) in the merge.
+
+**Other calls:**
+- `remove_field` at 5: guard lift + `lineage::normalize` (its entries join the shared
+  group of ten, the oldest can leave); `prior` goes with the field; no value recorded, no
+  history marker (design §8).
+- `delete`, `recover`: guard lift only (they only raise `modified_at`; a raised stamp
+  keeps the normal form). Whole-item rules unchanged.
+- `strip_tombstone` empties `removed_history_ids` too and `Item::has_content` counts them
+  (W5 item DONE): a tombstone holding only markers is in the trash, so a strip reaches it.
+  Below 5 the list is always empty, so nothing changes there.
+- `expire_deleted`: guard lift. `purge_tombstones_older_than`: also drops id markers with
+  `removed_at < cutoff` (one unconditional line), legacy stamps as at 4; no restamp.
+- `item_eq` was NOT touched: no write needs it. Still on the bump list for package 2.
+
+**Reading the orchestrator asked a test for:** a deleted value that is SET AGAIN and then
+replaced IS recorded again (new use, fresh rev, no marker names it; design: "so the value
+just replaced is not swallowed by that marker"); the deleted RECORDS stay deleted. Pinned.
+
+**Could be opened with a guard lift + tests (not opened, by reading only):** the three
+attachment-ref calls (they touch attachments and the item stamp only), `change_password`,
+`try_add_enclave_slot*`, `remove_slot` (header only, slot AAD from the header's version).
+The three rotations keep the version from 4 up (`stage_rotation`), so 5 stays 5, but they
+re-seal everything: they want their own tests at 5, not a one-line lift.
+
+**Insert over an existing id: call-site answer (2026-12-18).** No production code does it:
+merge and restore write `self.items` directly; importers build `Item::new`; the app
+inserts new items (`state/edit.rs`), `as_new_item` and `copy_item` (`state/viewer.rs`: a
+whole clone of a backup item under a fresh id, so it carries ids, history and markers in);
+the CLI adds and imports. Measured with a probe (scratch copy, `try_insert` panicking on
+an existing id, every suite run): TESTS that replace through insert, mostly the idiom
+"clone the stored item, change it, insert it back": vault-core `roundtrip`
+(insert_stamps_modified_at_and_device_id), `mutation` (try_insert_over_an_existing_id_..),
+`serialized_len` (3), `tamper` (guarantee_6_rollback_item_record), `recently_deleted`
+(delete_on_stripped_tombstone_..), the two format 5 tests of `write5_tests`; vault-sync
+`tests/restore_restamp.rs` (8 tests, helper `rename`); the ledger's
+`hunt_core_1207::hc7_09`; vault-app 9 history tests (helpers like `set_history` in
+`screens/item_window.rs`, detail history tests, one in `state_tests.rs`); vault-cli none.
+At the bump those helpers lose lineage and markers at 5 unless the rule changes or they
+move to `update`. Probe lesson: grep the failure text, not only FAIL lines (the ledger's
+other failures in a scratch copy are its CLI binary path, not the probe).
+
+**Tests (`write5_tests.rs`):** five rule tests for W2 (`marked()`, `is_current_value()`
+helpers) and the walk extended to 13 ops (4 = a marker planted on a value in use, which no
+call makes and only a merge can; 5-12 the opened calls; the vault may be emptied by the
+purge). Twelve mutants in a scratch copy, all killed; note the walk alone does NOT catch
+"strip keeps markers", "markers are not content" or "remove_field without normalize": the
+rule tests do.
+**Size:** W2 +341/-39 (rules ~160 with docs, tests ~180), measured after the rule tests.
+
+**Added to the bump list (beyond W1's 6-8):**
+9. The merge must apply the marker cap (above); no write does. A marker on a value in
+   use is a legal state after a merge (the walk's op 4 plants it); W1's fresh-rev rule is
+   what handles the next write.
+10. vault-app: history rows keyed by `rev` and deleted through
+    `remove_history_entry_by_rev`; an entry that `is_current` is not listed (design §9.2;
+    `lineage::is_current` is pub(crate): the app needs a public way to ask, e.g. a method
+    on `Item`). Spec 02 text for the new call and for the stamp-keyed call at 5.
+11. 02 / 03 text: `has_content` and the strip count eight lists; the purge drops id
+    markers by `removed_at`; no field-form marker for an entry without `field_id`.
+
+## REVIEW FIX BATCH OF THE WRITE RULES (2026-12-18; review: ship with warnings, no critical)
+
+- **W1 insert over a held id refused at 5** (see the corrected W1 decision above).
+  `copy_item` in the app (a whole clone under a NEW id: values under fresh ids, markers
+  dropped) is confirmed right and unchanged.
+- **N1 taken rev:** `settle_write` records the replaced value under a FRESH rev not only
+  when the old rev is under a marker but also when `before` holds an entry with that rev
+  and ANOTHER value (a damaged or planted entry; it would win "one entry per rev" at a
+  later stamp and swallow the value). Same-rev same-value (the rename-wins twin) still
+  shares the rev and dedupes.
+- **N3 index:** `settle_write` looks `before` up through a `BTreeSet` of
+  `history_order_key`, a `BTreeMap` rev -> value (valid because `before` is in the normal
+  form, one entry per rev) and a `BTreeSet` of marked revs. Measured on 4,000 password
+  fields / 40,000 entries: ~35 ms per write release, ~0.28 s debug, the same for one or
+  all fields changed (the reviewer's scan figure: 0.6 s). No timing test.
+- **W3** above; **N2** doc of `remove_history_entry_by_rev` (two entries can leave);
+  **N4** doc of `not_deleted` back on it.
+- **Tests now pin the rules:** the reviewer's seven surviving mutants (reconstructed from
+  the descriptions) and five for the new rules all fail a test. Lesson: a rule test must
+  use a state where the wrong rule gives another result: a field WITH a lineage, a clock
+  BEHIND the item (field stamp != item stamp, `stamp(now, ..)` != `now`), two entries at
+  one stamp, a field that is GONE, a closure that alters a value under a kept id.
+
+**For the owner and the bump list (recorded, NOT built):**
+- N5: a marker with a derived id is a UUIDv5 of the deleted value; the field-form one
+  holds no stamp, so a deleted PIN is guessable by a key holder until the marker leaves.
+  No write caps markers, and `purge_tombstones_older_than` has no production caller
+  (`vault-app/src/state.rs:436`).
+- N6: delete a derived entry while its value is in use (no field form marked), replace
+  the value, delete the new record: no field-form marker exists and a pre-upgrade file
+  returns the value. A variant of the §6 transitional limit.
+- A stale clone written through `update(|i| *i = older_clone)` brings a deleted value
+  back under a fresh id (an entry the closure adds is the caller's new entry by rule): a
+  stated limit of the API unless the owner wants otherwise.
+- App before the bump: `remove_history(..)?` aborts the whole Save on the current-value
+  refusal (`state/edit.rs:723`, `:1251`); two passwords changed in one Save share
+  `replaced_at`, so the stamp-keyed delete removes both: the app must use
+  `remove_history_entry_by_rev`.
+- Test helpers that replace by insert run at 4 today and must "move to `update` or a
+  version 4 vault" at the bump: vault-core `roundtrip`, `mutation`, `serialized_len` (3),
+  `tamper`, `recently_deleted`; vault-sync `tests/restore_restamp.rs` (`rename`, 8
+  tests); ledger `hunt_core_1207::hc7_09`; vault-app 9 history tests (`set_history` in
+  `screens/item_window.rs` and the detail / state history tests).
+
+## STATE OF THE TREE AT THE END OF THE WRITE RULES (2026-12-18; start here for the merge)
+
+`FORMAT_VERSION` is still 4; a version 5 vault exists only in in-crate tests
+(`upgrade_format_to(5, ..)`, `parse_up_to`). At 5 every item-content mutator has its rule:
+`try_insert` / `insert` (new ids only), `update`, `set_field`, `set_field_named`,
+`remove_field`, `remove_history_entry`, `remove_history_entry_by_rev`, `clear_history`,
+`delete`, `recover`, `delete_permanently`, `expire_deleted`, `purge_tombstones_older_than`.
+Still refused at 5 by `format_4_rules_only` (table of 12 in `vault/format5_tests.rs`): the
+three attachment-ref calls, `change_password`, the enclave-slot calls, `remove_slot`, the
+three rotations, `merge_from`, `restore_content_from`.
+**What a state written by these rules looks like (the merge's input):**
+- every item is a fixpoint of `lineage::normalize`, `has_ids`, `replaced_at <=
+  item.modified_at`; every `prior` pair and marker is at or below the stamp of what holds
+  it; below 5 no item carries an id (`has_no_ids`, asserted in `serialize`);
+- a field's `rev` changes exactly when its value changes; `prior` gains (old rev, OLD
+  stamp); the recorded entry is {old rev | fresh rev if marked or taken, old value,
+  field id, `replaced_at` = the field's NEW stamp}, only when the kind BEFORE kept history;
+- an entry may carry the rev AND value of its live field only after a merge (no write
+  makes one; `is_current` protects it); a marker on a rev in use is likewise only a
+  merge's doing; a write never caps markers and never adds to legacy `removed_history`;
+- a deletion writes the entry's own marker, plus the field form(s) for derived entries,
+  all at the item's new stamp, and the entries are gone in the same call;
+- a stripped shell holds no marker; `has_content` counts markers.
+**The merge must supply:** its own `item_eq` / `same_record` over `rev`, `prior`, markers;
+canonical field bytes that see `rev` but not `prior`; the marker cap; conversion of a
+pre-5 side (`forget_ids` then `enter_format_5`); a result that is again a fixpoint of
+`normalize` with the invariant (the walk in `write5_tests.rs` and its `settled` / `check`
+helpers are the pattern for the merge's property tests; real version 5 states come from
+`five()` and the walk's `apply`). The laws are in `docs/format-5-design.md` §5 and
+`PROGRESS.md`; the prototype is gone. Bump list: sections "PRECONDITIONS OF THE BUMP",
+W1 6-8, W2 9-11 and the fix batch list above.

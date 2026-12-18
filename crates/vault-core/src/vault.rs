@@ -73,7 +73,7 @@ use crate::format::{
 };
 use crate::item::{
     AttachmentRef, AttachmentTombstone, Extras, FieldKind, FieldTombstone, HistoryEntry, Item,
-    Millis,
+    Millis, Rev,
 };
 use crate::kdf::KdfParams;
 
@@ -81,6 +81,8 @@ use crate::kdf::KdfParams;
 mod format5_tests;
 pub(crate) mod lineage;
 pub mod merge;
+#[cfg(test)]
+mod write5_tests;
 pub use merge::MergeReport;
 mod restore;
 pub use restore::{RestoreReport, RestoreSource};
@@ -107,6 +109,12 @@ pub const FIELD_TOMBSTONE_CAP: usize = 64;
 /// only extension to the §7 enum so far is `NoUsableSlot` (documented in `error.rs`).
 fn unknown_item(id: Uuid) -> VaultError {
     VaultError::Malformed(format!("unknown item {id}"))
+}
+
+/// The refusal to delete a history entry that is the current value of its field (format 5).
+fn current_value(id: Uuid) -> VaultError {
+    let what = format!("the history entry on item {id} is the current value of its field");
+    VaultError::Malformed(what)
 }
 
 /// The error for `recover` / `delete_permanently` on an item that is not a tombstone. Same
@@ -873,7 +881,8 @@ impl UnlockedVault {
     /// `device_id = self.device_id`. Replacing an existing id additionally requires
     /// `modified_at > existing.modified_at` (never rolls back, always strictly advances) and
     /// drops the old record's unknown plaintext extras, since the new body is not the record
-    /// they came with.
+    /// they came with. A format 5 vault does not replace: an id it already holds is
+    /// refused (see [`UnlockedVault::try_insert`]; here that is a panic).
     ///
     /// Field names need not be unique within an item and may be empty; fields are identified
     /// by [`crate::Field::id`], which **must** be unique within the item (the parser rejects
@@ -899,11 +908,25 @@ impl UnlockedVault {
     /// [`UnlockedVault::insert`] that reports an invalid attachment reference, an attachment
     /// id held twice or a duplicate field id as `Malformed` instead of panicking. Nothing
     /// is inserted on error.
+    ///
+    /// No format 5 id is taken from the caller (`lineage::settle_write`). Below format 5
+    /// `rev`, `prior`, entry ids and `removed_history_ids` are cleared. In a format 5 vault
+    /// every field gets a fresh random `rev` and an empty `prior`, every carried history
+    /// entry keeps its value under a fresh random id (the limit of ten per field applies,
+    /// `replaced_at` is clamped to the item's stamp), and carried deletion markers and
+    /// legacy `removed_history` stamps are dropped.
+    ///
+    /// **A format 5 vault refuses an id it already holds**, live or tombstone, with
+    /// `Malformed("item .. is already in the vault ..")` and changes nothing (security
+    /// review 2026-12-18): an insert never reads the stored item, so a replacement would
+    /// start a new lineage and drop the item's deletion markers, and a clone taken before
+    /// a deletion would bring the deleted value back. Change a stored item through
+    /// [`UnlockedVault::update`]. Below format 5 a replacement works as before.
     pub fn try_insert(&mut self, mut item: Item, now: Millis) -> Result<Uuid, VaultError> {
-        self.format_4_rules_only()?;
         let id = item.id;
         let replaced = self.items.get(&id).map(|existing| existing.modified_at);
-        prepare_insert(&mut item, replaced, now, self.device_id)?;
+        let version = self.header.format_version;
+        prepare_insert(&mut item, replaced, now, self.device_id, version)?;
         if replaced.is_some() {
             self.record_extras.remove(&id);
         }
@@ -957,14 +980,24 @@ impl UnlockedVault {
     /// out of a file already holding an id twice stays editable, and `f` may drop the
     /// extra copy), `Malformed("duplicate field id ..")` if two fields share an id; the
     /// item is then restored to its pre-call state.
+    ///
+    /// # Format 5
+    ///
+    /// The ids are never `f`'s to set (`lineage::settle_write`, design §4 "Writes"): `rev`
+    /// and `prior` of a field come from the item as it was, a changed VALUE gets a fresh
+    /// `rev` and, for a field that was a password or PIN before the call, a history entry
+    /// for the old value at the field's new stamp; deletion markers and legacy stamps stay
+    /// as they were; a history entry `f` added or altered keeps its value under a fresh
+    /// id, one it removed is gone without a marker. Below format 5 whatever ids `f` left
+    /// are cleared, and a changed value records nothing (only `set_field` does there).
     pub fn update<F: FnOnce(&mut Item)>(
         &mut self,
         id: Uuid,
         now: Millis,
         f: F,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
+        let version = self.header.format_version;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let before = item.clone();
         f(item);
@@ -1048,6 +1081,7 @@ impl UnlockedVault {
                 *stamp = None;
             }
         }
+        lineage::settle_write(version, item, Some(&before));
         Ok(())
     }
 
@@ -1076,6 +1110,13 @@ impl UnlockedVault {
     /// (interpretation: callers add fields through `update`). `Malformed("history stamps
     /// .. exhausted ..")` if a history-keeping field's stamp walk would pass `u64::MAX`
     /// (a peer file may carry such stamps); nothing is changed on error.
+    ///
+    /// # Format 5
+    ///
+    /// The stamp is `stamp(now, field.modified_at)` and no more: nothing is keyed by a
+    /// stamp, so there is no walk to a free one and no exhaustion error. The value's id
+    /// and the history entry follow `lineage::settle_write` (design §4 "Writes"); setting
+    /// the value the field already has restamps it, keeps its `rev` and records nothing.
     pub fn set_field(
         &mut self,
         id: Uuid,
@@ -1083,17 +1124,20 @@ impl UnlockedVault {
         value: SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
+        let version = self.header.format_version;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let item_floor = stamp(now, item.modified_at);
+        // Format 5 records the replaced value by its id, from the item as it was.
+        let before = (version >= format::VALUE_ID_VERSION).then(|| item.clone());
         let field = item
             .fields
             .iter_mut()
             .find(|f| f.id == field_id)
             .ok_or(VaultError::FieldNotFound)?;
         let mut at = stamp(now, field.modified_at);
-        if merge::keeps_history(field.kind) {
+        let by_stamp = before.is_none() && merge::keeps_history(field.kind);
+        if by_stamp {
             // Every history entry on an item gets a stamp of its own: `removed_history` is
             // keyed by stamp alone (03 §5), so two entries sharing one would be removed
             // together. Skip removed stamps and stamps already used by this item's history
@@ -1112,7 +1156,7 @@ impl UnlockedVault {
         }
         let previous = std::mem::replace(&mut field.value, value);
         field.modified_at = at;
-        if merge::keeps_history(field.kind) {
+        if by_stamp {
             item.history.push(HistoryEntry {
                 value: previous,
                 replaced_at: at,
@@ -1122,6 +1166,9 @@ impl UnlockedVault {
             merge::normalize_history(&mut item.history);
         }
         restamp(item, item_floor, device_id);
+        if let Some(before) = &before {
+            lineage::settle_write(version, item, Some(before));
+        }
         Ok(())
     }
 
@@ -1141,7 +1188,6 @@ impl UnlockedVault {
         value: SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let field_id = self.resolve_field_name(id, name)?;
         self.set_field(id, field_id, value, now)
     }
@@ -1169,7 +1215,10 @@ impl UnlockedVault {
     /// Markers are kept newest first, one per id, capped at [`FIELD_TOMBSTONE_CAP`] only by a
     /// merge that finds the field absent on both sides (never by a local removal), and
     /// purged by [`UnlockedVault::purge_tombstones_older_than`]. History entries that
-    /// mention the field are left alone.
+    /// mention the field are left alone. In a format 5 vault they then belong to no live
+    /// field and share one group of ten with the entries that name none (design §4, §8),
+    /// so the oldest can leave here; the field's `prior` goes with it, no value is
+    /// recorded and no history marker is written.
     ///
     /// # Errors
     ///
@@ -1180,8 +1229,8 @@ impl UnlockedVault {
         field_id: Uuid,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
+        let at_5 = self.header.format_version >= format::VALUE_ID_VERSION;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let idx = item
             .fields
@@ -1196,6 +1245,9 @@ impl UnlockedVault {
         });
         merge::normalize_field_tombstones(&mut item.removed_fields);
         restamp(item, floor, device_id);
+        if at_5 {
+            lineage::normalize(item);
+        }
         Ok(())
     }
 
@@ -1212,25 +1264,92 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")` / `Malformed("unknown history entry ..")` if no history
     /// entry carries `replaced_at`.
+    ///
+    /// # Format 5
+    ///
+    /// Nothing is keyed by a stamp there and several entries can share one, so this call
+    /// deletes every entry at `replaced_at`, each by a marker on its own id in
+    /// `removed_history_ids` (design §4 "Deletion", §6; `lineage::deletion_marks`), and
+    /// leaves an entry that is the current value of its live field. If nothing else is at
+    /// that stamp it fails with `Malformed(".. is the current value ..")` and changes
+    /// nothing. To delete one entry use [`UnlockedVault::remove_history_entry_by_rev`].
     pub fn remove_history_entry(
         &mut self,
         id: Uuid,
         replaced_at: Millis,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
+        let at_5 = self.header.format_version >= format::VALUE_ID_VERSION;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.history.iter().any(|h| h.replaced_at == replaced_at) {
             return Err(VaultError::Malformed(format!(
                 "unknown history entry {replaced_at} on item {id}"
             )));
         }
+        if at_5 {
+            return match self.delete_history(id, now, |h| h.replaced_at == replaced_at)? {
+                true => Ok(()),
+                false => Err(current_value(id)),
+            };
+        }
         item.history.retain(|h| h.replaced_at != replaced_at);
         item.removed_history.push(replaced_at);
         merge::normalize_removed_history(&mut item.removed_history);
         restamp(item, stamp(now, item.modified_at), device_id);
         Ok(())
+    }
+
+    /// Delete the history entry of item `id` whose id is `rev` (format 5, design §4
+    /// "Deletion"): the call a list of entries should use, since a stamp does not name one
+    /// entry there. Marks and restamps as [`UnlockedVault::remove_history_entry`] does. For
+    /// an entry written before format 5 the field form of its value is marked too (§6), so
+    /// a second entry can leave with it: one a merge recorded for the same value of the
+    /// same field under that id.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("unknown item ..")`; `Malformed("unknown history entry ..")` if no entry
+    /// has that id, which is every call below format 5; `Malformed(".. is the current
+    /// value ..")` for an entry that is the current value of its live field. No message
+    /// holds the id. Nothing is changed on error.
+    pub fn remove_history_entry_by_rev(
+        &mut self,
+        id: Uuid,
+        rev: &Rev,
+        now: Millis,
+    ) -> Result<(), VaultError> {
+        let named = |h: &HistoryEntry| h.rev.as_ref() == Some(rev);
+        let item = self.items.get(&id).ok_or_else(|| unknown_item(id))?;
+        let below_5 = self.header.format_version < format::VALUE_ID_VERSION;
+        if below_5 || !item.history.iter().any(named) {
+            let what = format!("unknown history entry on item {id}");
+            return Err(VaultError::Malformed(what));
+        }
+        match self.delete_history(id, now, named)? {
+            true => Ok(()),
+            false => Err(current_value(id)),
+        }
+    }
+
+    /// The format 5 deletion behind the three history calls: mark every entry `pick`
+    /// chooses that may be deleted, restamp the item, normal form. `Ok(false)`, with
+    /// nothing changed and no restamp, when there is none.
+    fn delete_history(
+        &mut self,
+        id: Uuid,
+        now: Millis,
+        pick: impl Fn(&HistoryEntry) -> bool,
+    ) -> Result<bool, VaultError> {
+        let device_id = self.device_id;
+        let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
+        let marks = lineage::deletion_marks(item, pick);
+        if marks.is_empty() {
+            return Ok(false);
+        }
+        restamp(item, stamp(now, item.modified_at), device_id);
+        lineage::remove_marked(item, marks);
+        Ok(true)
     }
 
     /// Delete every history entry of item `id` and record all their stamps in
@@ -1243,11 +1362,17 @@ impl UnlockedVault {
     /// merge. Accepted (lead decision 2026-10-29): history is itself capped at the same
     /// number, so this only affects entries that were already deleted before.
     ///
+    /// In a format 5 vault every entry is marked by its id instead, except one that is the
+    /// current value of its live field, which stays (design §4 "Deletion"); with nothing
+    /// to delete the item is left untouched as well. The markers are not capped here.
+    ///
     /// # Errors
     ///
     /// `Malformed("unknown item ..")`.
     pub fn clear_history(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
+        if self.header.format_version >= format::VALUE_ID_VERSION {
+            return self.delete_history(id, now, |_| true).map(|_| ());
+        }
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if item.history.is_empty() {
@@ -1290,7 +1415,6 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")` if `id` is not in the vault.
     pub fn delete(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if item.is_deleted() && !item.is_trashed() {
@@ -1324,7 +1448,6 @@ impl UnlockedVault {
     /// slot): 01 §7 has no variant for a caller-side precondition and the messages are
     /// distinct.
     pub fn recover(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.is_deleted() {
@@ -1345,7 +1468,9 @@ impl UnlockedVault {
     }
 
     /// Strip a tombstone (02 "Recently Deleted"): empty `fields`, `history`, `attachments`,
-    /// `removed_fields`, `removed_attachments`, `removed_history` and `extras`, keep `id`,
+    /// `removed_fields`, `removed_attachments`, `removed_history`, `removed_history_ids`
+    /// (format 5: an id derived from a deleted value must not outlive it) and `extras`,
+    /// keep `id`,
     /// `title`, `tags`, `favorite`, `icon`, `created_at`, `deleted_at` and the per-attribute
     /// stamps, and restamp (`modified_at = stamp(now, previous)`, `device_id =
     /// self.device_id`). The restamp is what propagates the strip: both sides are tombstones,
@@ -1365,7 +1490,6 @@ impl UnlockedVault {
     /// deleted")` if it is live (delete first; stripping a live item would be a silent data
     /// loss path). See [`UnlockedVault::recover`] for why `Malformed`.
     pub fn delete_permanently(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         if !item.is_deleted() {
@@ -1385,9 +1509,6 @@ impl UnlockedVault {
     /// `now - 30 days`. Live items and tombstones inside the window are untouched. Does not
     /// drop records; that stays [`UnlockedVault::purge_tombstones_older_than`].
     pub fn expire_deleted(&mut self, cutoff: Millis, now: Millis) -> usize {
-        if self.format_4_rules_only().is_err() {
-            return 0;
-        }
         let device_id = self.device_id;
         let mut count = 0;
         for (id, item) in &mut self.items {
@@ -1675,7 +1796,10 @@ impl UnlockedVault {
 
     /// Drop every item tombstone with `deleted_at < cutoff` (strictly older) and, on every
     /// remaining item, every attachment or field removal marker with `removed_at < cutoff`
-    /// and every `removed_history` stamp `< cutoff`. Returns how many *items* were removed.
+    /// and every `removed_history` stamp `< cutoff`; in a format 5 vault also every history
+    /// marker (`removed_history_ids`) with `removed_at < cutoff`, with the same trade-off:
+    /// the entry it named can come back from a file older than the deletion.
+    /// Returns how many *items* were removed.
     /// Live items are otherwise never touched (dropping a marker does not restamp the item:
     /// it changes nothing a peer could observe except that a stale copy of the reference,
     /// field or history entry could come back, which is the same trade-off as for item
@@ -1688,9 +1812,6 @@ impl UnlockedVault {
     /// skew, and `vault-sync` should purge only after a successful merge of every known peer
     /// copy, never on unlock.
     pub fn purge_tombstones_older_than(&mut self, cutoff: Millis) -> usize {
-        if self.format_4_rules_only().is_err() {
-            return 0;
-        }
         let before = self.items.len();
         self.items
             .retain(|_, item| !matches!(item.deleted_at, Some(d) if d < cutoff));
@@ -1699,6 +1820,7 @@ impl UnlockedVault {
         for item in self.items.values_mut() {
             item.removed_attachments.retain(|t| t.removed_at >= cutoff);
             item.removed_history.retain(|s| *s >= cutoff);
+            item.removed_history_ids.retain(|m| m.removed_at >= cutoff);
             item.removed_fields.retain(|t| t.removed_at >= cutoff);
         }
         before - self.items.len()
@@ -1873,17 +1995,19 @@ impl UnlockedVault {
         self.header.format_version = version;
     }
 
-    /// The interim guard of format 5 (`docs/format-5-design.md` §10): until the format 5
-    /// write rules, merge and restore exist, a vault at [`format::VALUE_ID_VERSION`] is
-    /// read-only. Every mutation, [`UnlockedVault::merge_from`] and
+    /// The interim guard of format 5 (`docs/format-5-design.md` §10): until its format 5
+    /// rule exists, a call refuses a vault at [`format::VALUE_ID_VERSION`]. Open so far
+    /// (2026-12-18): `insert` / `try_insert`, `update`, `set_field`, `set_field_named`,
+    /// `remove_field`, the history deletions, `delete`, `recover`, `delete_permanently`,
+    /// `expire_deleted`, `purge_tombstones_older_than`. Still closed: attachments, slots,
+    /// password change, rotation. Each of those, [`UnlockedVault::merge_from`] and
     /// [`UnlockedVault::restore_content_from`] call this first and change nothing when it
     /// fails, so no rule of format 4 (a history entry without an id, a value changed
     /// under its old id, a strip that leaves id markers) is ever applied to such a vault.
-    /// The mutators that cannot return an error do nothing instead
-    /// ([`UnlockedVault::expire_deleted`], [`UnlockedVault::purge_tombstones_older_than`])
-    /// or panic like on any other refusal ([`UnlockedVault::insert`],
-    /// [`UnlockedVault::add_enclave_slot`]). No production path makes such a vault:
-    /// [`FORMAT_VERSION`] is 4 and [`format::VaultFile::parse`] refuses 5.
+    /// The one that cannot return an error panics like on any other refusal
+    /// ([`UnlockedVault::add_enclave_slot`]). No
+    /// production path makes such a vault: [`FORMAT_VERSION`] is 4 and
+    /// [`format::VaultFile::parse`] refuses 5.
     ///
     /// # Errors
     ///
@@ -2768,6 +2892,11 @@ impl UnlockedVault {
             version < format::VALUE_ID_VERSION || self.items.values().all(lineage::has_ids),
             "an item of a version 5 vault has a field or history entry without a rev"
         );
+        // And below it none has one: every write there ends in `lineage::forget_ids`.
+        debug_assert!(
+            version >= format::VALUE_ID_VERSION || self.items.values().all(lineage::has_no_ids),
+            "an item of a vault below version 5 carries a rev, a prior or an id marker"
+        );
         let item_count = u32::try_from(records.len()).expect("more than u32::MAX items");
         let nonce = crypto::random_nonce();
         let digest = header.digest();
@@ -2844,7 +2973,8 @@ impl UnlockedVault {
     /// An item of `extra` whose id is already in the vault, or appears earlier in
     /// `extra`, is measured as what `try_insert` makes of it: a replacement of that item
     /// (stamped past it, the replaced record's unknown plaintext keys dropped), not an
-    /// addition. So the result is exact for any `extra`, not only for fresh ids.
+    /// addition. So the result is exact for any `extra`, not only for fresh ids. In a
+    /// format 5 vault such an item is the error `try_insert` returns for it.
     ///
     /// Each item of `extra` is cloned in turn (the clone is what the insert rules are run
     /// on), encoded to learn its length and dropped before the next: secret values are
@@ -2858,7 +2988,8 @@ impl UnlockedVault {
                 None => self.items.get(&item.id).map(|stored| stored.modified_at),
             };
             let mut item = item.clone();
-            prepare_insert(&mut item, replaced, now, self.device_id)?;
+            let version = self.header.format_version;
+            prepare_insert(&mut item, replaced, now, self.device_id, version)?;
             let measured = Measured {
                 modified_at: item.modified_at,
                 plain_len: format::encode_item_plain_for(self.header.format_version, &item).len(),
@@ -2899,15 +3030,23 @@ impl UnlockedVault {
 
 /// Everything [`UnlockedVault::try_insert`] does to an item before it stores it: the three
 /// checks, then the normalisations, the re-added-field rule and the stamps. `replaced` is
-/// the `modified_at` of the item now stored under that id, if there is one. On an error
-/// `item` is untouched. Shared with [`UnlockedVault::serialized_len_with`], which runs it
-/// on a copy to learn what would be stored, so the two can never disagree about it.
+/// the `modified_at` of the item now stored under that id, if there is one; `version` is
+/// the vault's, and decides what becomes of carried ids (`lineage::settle_write`: none is
+/// trusted). At format 5 an id the vault already holds is refused before anything else
+/// (see [`UnlockedVault::try_insert`]). On an error `item` is untouched. Shared with
+/// [`UnlockedVault::serialized_len_with`], which runs it on a copy to learn what would be
+/// stored, so the two can never disagree about it.
 fn prepare_insert(
     item: &mut Item,
     replaced: Option<Millis>,
     now: Millis,
     device_id: Uuid,
+    version: u16,
 ) -> Result<(), VaultError> {
+    if version >= format::VALUE_ID_VERSION && replaced.is_some() {
+        let what = "is already in the vault; change it through update";
+        return Err(VaultError::Malformed(format!("item {} {what}", item.id)));
+    }
     check_attachment_refs(item)?;
     check_attachment_ids(item, None)?;
     check_field_ids(item)?;
@@ -2940,6 +3079,7 @@ fn prepare_insert(
             *stamp = Some(at);
         }
     }
+    lineage::settle_write(version, item, None);
     Ok(())
 }
 
@@ -3035,7 +3175,7 @@ fn reconcile_field_tombstones(item: &mut Item, now: Millis) {
     item.removed_fields.retain(|t| !live.contains(&t.id));
 }
 
-/// Empty the seven content lists of a tombstone and restamp it (02 "Recently Deleted";
+/// Empty the eight content lists of a tombstone and restamp it (02 "Recently Deleted";
 /// see [`UnlockedVault::delete_permanently`]). Each list is replaced by an empty `Vec` so the
 /// old one, with every `SecretString` inside, is dropped (and zeroized) here rather than
 /// cleared in place and kept allocated. Everything else on the item is untouched; `restamp`
@@ -3048,6 +3188,7 @@ fn strip_tombstone(item: &mut Item, now: Millis, device_id: Uuid) {
     item.removed_fields = Vec::new();
     item.removed_attachments = Vec::new();
     item.removed_history = Vec::new();
+    item.removed_history_ids = Vec::new();
     item.extras = Vec::new();
     // Floor the restamp at `deleted_at` as well as `modified_at` (security review
     // 2026-11-06): a foreign file can carry a tombstone with `deleted_at > modified_at`

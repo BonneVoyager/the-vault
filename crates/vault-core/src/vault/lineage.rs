@@ -19,8 +19,8 @@ use secrecy::ExposeSecret;
 use uuid::Uuid;
 
 use super::{HISTORY_CAP, LINEAGE_CAP, merge};
-use crate::format::history_order_key;
-use crate::item::{HistoryEntry, HistoryTombstone, Item, Millis, Rev};
+use crate::format::{VALUE_ID_VERSION, history_order_key};
+use crate::item::{Field, HistoryEntry, HistoryTombstone, Item, Millis, Rev};
 
 /// Bring every format 5 member of `item` to its normal form. Nothing else is touched, and
 /// no stamp of the item or of a field moves.
@@ -51,12 +51,8 @@ pub(crate) fn normalize(item: &mut Item) {
 /// A field or entry that already has an id keeps it, so converting twice is converting
 /// once. No stamp of the item or of a field moves: the conversion restamps nothing.
 pub(crate) fn enter_format_5(item: &mut Item) {
-    item.extras
-        .retain(|(key, _)| key.as_text() != Some("removed_history_ids"));
+    drop_reserved_names(item);
     for field in &mut item.fields {
-        field
-            .extras
-            .retain(|(key, _)| !matches!(key.as_text(), Some("rev" | "prior")));
         if field.rev.is_none() {
             field.rev = Some(Rev::for_value(field.id, field.value.expose_secret()));
             field.prior.clear();
@@ -68,6 +64,102 @@ pub(crate) fn enter_format_5(item: &mut Item) {
             let value = entry.value.expose_secret();
             entry.rev = Some(Rev::for_entry(namespace, entry.replaced_at, value));
         }
+    }
+    normalize(item);
+}
+
+/// From format 5 on the three names are members, never unknown keys (the encoder does not
+/// write such an extra either, so memory and file stay equal).
+fn drop_reserved_names(item: &mut Item) {
+    item.extras
+        .retain(|(key, _)| key.as_text() != Some("removed_history_ids"));
+    for field in &mut item.fields {
+        field
+            .extras
+            .retain(|(key, _)| !matches!(key.as_text(), Some("rev" | "prior")));
+    }
+}
+
+/// The last step of a write (`insert`, `update`, `set_field`): what the format 5 members of
+/// `item` are once the caller's change is in it and every stamp is final. `before` is the
+/// item as the vault held it when the call began; `None` for an insert, which at format 5
+/// is only ever of an id the vault does not hold (`prepare_insert`). Below format 5 the ids
+/// are not state and are taken off ([`forget_ids`]). At 5 (design §4 "Writes") **no id, pair
+/// or marker is taken from the caller**:
+///
+/// - markers and legacy stamps are the ones held before; only the deletion calls write a
+///   marker, and nothing is ever added to the legacy list (§3);
+/// - a history entry equal in all four members to one held before keeps its id; any other
+///   is the caller's and keeps its value under a fresh random id;
+/// - a field held before with the same value keeps `rev` and `prior`, whatever else
+///   changed. With another value it gets a fresh `rev`, `prior` gains the old `(rev,
+///   stamp)`, and when the kind BEFORE the write keeps history the old value is recorded
+///   at the field's new stamp under the old `rev`, or under a fresh one when the old `rev`
+///   is under a marker or the history holds another value under it (a damaged or planted
+///   entry), so that neither can swallow the value just replaced;
+/// - a field not held before gets a fresh `rev` and an empty `prior`.
+///
+/// Ends in [`normalize`]. The history limit is applied before the caller's entries get
+/// their random ids, so which of them stay never depends on a random number and the
+/// length of an insert can be known beforehand (`serialized_len_with`).
+///
+/// Cost: every lookup into `before` goes through a sorted index, so a write is
+/// O((fields + entries) log entries); matching the entries by a scan was quadratic
+/// (security review 2026-12-18 N3: 0.6 s per write at 40,000 entries). Measured with the
+/// index on an item of 4,000 password fields and 40,000 entries: about 35 ms per write in
+/// a release build and 0.28 s in a debug build, the same whether one field changed or all
+/// of them; most of it is the two [`normalize`] passes and the caller's clone.
+pub(crate) fn settle_write(version: u16, item: &mut Item, before: Option<&Item>) {
+    if version < VALUE_ID_VERSION {
+        return forget_ids(item);
+    }
+    drop_reserved_names(item);
+    item.removed_history_ids = before.map_or_else(Vec::new, |b| b.removed_history_ids.clone());
+    item.removed_history = before.map_or_else(Vec::new, |b| b.removed_history.clone());
+    // What the vault held, indexed: its entries whole, the one value each rev names there
+    // (`before` is in the normal form: one entry per rev), and the marked revs.
+    let (mut held, mut value_of) = (BTreeSet::new(), BTreeMap::new());
+    for h in before.iter().flat_map(|b| &b.history) {
+        held.insert(history_order_key(h));
+        value_of.extend(
+            h.rev
+                .as_ref()
+                .map(|rev| (rev, h.value.expose_secret().as_str())),
+        );
+    }
+    let markers = before.iter().flat_map(|b| &b.removed_history_ids);
+    let marked: BTreeSet<&Rev> = markers.map(|m| &m.rev).collect();
+    for entry in &mut item.history {
+        if !held.contains(&history_order_key(entry)) {
+            entry.rev = None;
+        }
+    }
+    for field in &mut item.fields {
+        let prev = before.and_then(|b| b.field_by_id(field.id));
+        let Some((prev, old)) = prev.and_then(|p| Some((p, p.rev.clone()?))) else {
+            (field.rev, field.prior) = (Some(Rev::random()), Vec::new());
+            continue;
+        };
+        field.prior = prev.prior.clone();
+        if field.value.expose_secret() == prev.value.expose_secret() {
+            field.rev = Some(old);
+            continue;
+        }
+        field.rev = Some(Rev::random());
+        field.prior.push((old.clone(), prev.modified_at));
+        if merge::keeps_history(prev.kind) {
+            // One rev names one entry: under a marker, or beside another value that holds
+            // this rev already, the entry of the value just replaced would not survive.
+            let value = prev.value.expose_secret().as_str();
+            let taken = marked.contains(&old) || value_of.get(&old).is_some_and(|v| *v != value);
+            let mut entry = HistoryEntry::new(prev.value.clone(), field.modified_at, Some(prev.id));
+            entry.rev = Some(if taken { Rev::random() } else { old });
+            item.history.push(entry);
+        }
+    }
+    normalize(item);
+    for entry in item.history.iter_mut().filter(|h| h.rev.is_none()) {
+        entry.rev = Some(Rev::random());
     }
     normalize(item);
 }
@@ -90,6 +182,81 @@ pub(crate) fn forget_ids(item: &mut Item) {
 /// them.
 pub(crate) fn has_ids(item: &Item) -> bool {
     item.fields.iter().all(|f| f.rev.is_some()) && item.history.iter().all(|h| h.rev.is_some())
+}
+
+/// Whether `entry` is the current value of its live field: the field's `rev` AND its value
+/// (design §4 "Deletion", §9.2). Such an entry cannot be deleted: a marker on it would name
+/// the value in use. Both must match, so a planted entry that only borrows the `rev` is
+/// not protected.
+pub(crate) fn is_current(item: &Item, entry: &HistoryEntry) -> bool {
+    let field = entry.field_id.and_then(|id| item.field_by_id(id));
+    field.is_some_and(|f| {
+        entry.rev.is_some()
+            && f.rev == entry.rev
+            && f.value.expose_secret() == entry.value.expose_secret()
+    })
+}
+
+/// The ids a deletion of every entry `pick` chooses must mark (design §4 "Deletion"); empty
+/// when it chooses nothing that may be deleted. An entry that [`is_current`] is left out.
+/// For an entry with a DERIVED id (it was written before format 5) that names its field,
+/// the field-form id of its value is marked too (§6), so that the value does not come back
+/// as the loser of a merge with a pre-upgrade file, unless the field holds that value now
+/// (compared by value): the marker would then name the value in use. A derived entry
+/// without `field_id` (written before field ids existed, or imported) could have been the
+/// value of any field, so the field form is marked under every live password or PIN field
+/// that does not hold the value now.
+pub(crate) fn deletion_marks(item: &Item, pick: impl Fn(&HistoryEntry) -> bool) -> Vec<Rev> {
+    let mut marks = Vec::new();
+    for entry in item
+        .history
+        .iter()
+        .filter(|h| pick(h) && !is_current(item, h))
+    {
+        let Some(rev) = entry.rev.clone() else {
+            continue;
+        };
+        let value = entry.value.expose_secret();
+        let in_use = |f: &Field| f.value.expose_secret() == value;
+        let free = |f: &&Field| merge::keeps_history(f.kind) && !in_use(f);
+        match entry.field_id.filter(|_| rev.is_derived()) {
+            Some(id) if !item.field_by_id(id).is_some_and(in_use) => {
+                marks.push(Rev::for_value(id, value));
+            }
+            None if rev.is_derived() => {
+                marks.extend(
+                    item.fields
+                        .iter()
+                        .filter(free)
+                        .map(|f| Rev::for_value(f.id, value)),
+                );
+            }
+            _ => {}
+        }
+        marks.push(rev);
+    }
+    marks
+}
+
+/// Put a marker on each of `revs` at the item's stamp, which the caller has just advanced,
+/// and bring the item back to the normal form: that is what takes the marked entries out.
+/// No cap is applied here: §4 drops only markers "neither side holds", which one item
+/// cannot know (a marked entry never stays in its own item), so the cap is the merge's.
+pub(crate) fn remove_marked(item: &mut Item, revs: Vec<Rev>) {
+    let removed_at = item.modified_at;
+    let marker = |rev| HistoryTombstone { rev, removed_at };
+    item.removed_history_ids
+        .extend(revs.into_iter().map(marker));
+    normalize(item);
+}
+
+/// Whether `item` carries no format 5 id, pair or marker, as every item of a vault below
+/// format 5 must: each write there ends in [`forget_ids`].
+pub(crate) fn has_no_ids(item: &Item) -> bool {
+    let bare = |f: &Field| f.rev.is_none() && f.prior.is_empty();
+    item.removed_history_ids.is_empty()
+        && item.fields.iter().all(bare)
+        && item.history.iter().all(|h| h.rev.is_none())
 }
 
 /// Whether a legacy stamp of `removed_history` removes this entry (design §3): only when
@@ -186,7 +353,7 @@ fn first_per_rev<T>(items: &mut Vec<T>, rev: impl Fn(&T) -> Option<&Rev>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ciborium::Value;
     use proptest::prelude::*;
     use secrecy::{ExposeSecret, SecretString};
@@ -333,7 +500,7 @@ mod tests {
     }
 
     /// Every member format 5 adds or orders, compared in the order held. Never printed.
-    fn same(a: &Item, b: &Item) -> bool {
+    pub(crate) fn same(a: &Item, b: &Item) -> bool {
         let fields = |i: &Item| -> Vec<_> {
             let of = |f: &Field| (f.rev.clone(), f.prior.clone(), f.extras.len());
             i.fields.iter().map(of).collect()
