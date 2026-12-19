@@ -124,7 +124,8 @@ fn flip_at(bytes: &mut [u8], needle: &[u8]) {
 /// The three edits of the report, each without the key.
 #[derive(Debug, Clone, Copy)]
 enum Form {
-    /// The prefix version byte relabelled 4 -> 3.
+    /// The prefix version relabelled one version down (5 -> 4 since format 5; the report
+    /// had 4 -> 3). Either way the label no longer matches what every AAD was sealed under.
     Relabel,
     /// One bit in the password slot's wrapped key.
     Slot,
@@ -140,8 +141,9 @@ fn tamper(path: &Path, form: Form) -> Vec<u8> {
     let parsed = VaultFile::parse(&bytes).unwrap();
     match form {
         Form::Relabel => {
-            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), 4);
-            bytes[5] = 3;
+            let version = vault_core::FORMAT_VERSION;
+            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), version);
+            bytes[4..6].copy_from_slice(&(version - 1).to_be_bytes());
         }
         Form::Slot | Form::SlotAndRecord => {
             let wrapped = parsed

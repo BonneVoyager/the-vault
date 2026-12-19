@@ -84,6 +84,8 @@ mod format5_tests;
 #[cfg(test)]
 mod history_laws5_tests;
 #[cfg(test)]
+mod import5_tests;
+#[cfg(test)]
 mod laws5_tests;
 pub(crate) mod lineage;
 pub mod merge;
@@ -91,6 +93,8 @@ pub mod merge;
 mod merge5_tests;
 #[cfg(test)]
 mod merge_from5_tests;
+#[cfg(test)]
+mod mutators5_tests;
 #[cfg(test)]
 mod probes5_tests;
 #[cfg(test)]
@@ -696,11 +700,12 @@ impl UnlockedVault {
     /// 1)` and `slots_device_id = device_id`, so every new vault carries the `header_digest`
     /// binding (01 §4) from its first `serialize` and a by-hand edit of its slots or KDF is
     /// `Tampered(Manifest)` on every unlock path. Only files written before v1.1 are unstamped.
-    /// New vaults are [`FORMAT_VERSION`] (4): the digest covers the whole header and every
+    /// New vaults are [`FORMAT_VERSION`] (5): the digest covers the whole header and every
     /// record's unknown plaintext keys are bound too, so any by-hand edit of the plaintext
     /// is `Tampered(Manifest)` (header, manifest record) or `Tampered(Item(id))` (item record),
     /// and every manifest entry carries the hash of its record, so a record can be replaced
-    /// only by its own bytes.
+    /// only by its own bytes; every value an item is given gets its id from the write
+    /// (`docs/format-5-design.md` §4).
     ///
     /// # Panics
     ///
@@ -1567,7 +1572,6 @@ impl UnlockedVault {
         r: AttachmentRef,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         attachment::validate_ref(&r)
             .map_err(|e| VaultError::Malformed(format!("attachment {}: {e}", r.id)))?;
         let device_id = self.device_id;
@@ -1616,7 +1620,6 @@ impl UnlockedVault {
         attachment: Uuid,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let device_id = self.device_id;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let idx = item
@@ -1719,7 +1722,6 @@ impl UnlockedVault {
         swaps: &[(Uuid, Uuid, AttachmentRef)],
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let items = self.stage_attachment_swaps(swaps, now)?;
         self.items.extend(items);
         Ok(())
@@ -1870,9 +1872,16 @@ impl UnlockedVault {
     /// doing so at the upgrade anyway. A vault at version 3 keeps all of its password
     /// slots on the way to 4 (its whole header is bound by its manifest).
     ///
-    /// **Format 5 is under construction** (`docs/format-5-design.md`): the move to it exists
-    /// behind [`UnlockedVault::upgrade_format_to`], which only in-crate tests call with 5.
-    /// This function still moves to [`FORMAT_VERSION`], which is 4.
+    /// **To version 5** (`docs/format-5-design.md` §6) every item, live, in the trash or a
+    /// stripped shell, is converted by `lineage::enter_format_5`: each value and each
+    /// history entry gets its id, DERIVED from what the file holds (UUIDv5), so two devices
+    /// that upgrade the same state independently hold the same items; `prior` starts
+    /// empty, a legacy `removed_history` stamp stays, and no item is restamped. A vault at
+    /// 4 loses nothing else but its non-password slots. From then on the vault is written
+    /// and merged by the format 5 rules, and a merge with a copy still at 4 adopts that
+    /// copy ([`UnlockedVault::merge_from`]). The move is explicit and one-way: an unlock
+    /// (read-only or not) and a plain save never perform it, and a vault at 4 keeps the
+    /// format 4 rules until this call or a merge with a vault at 5.
     ///
     /// Call this only when
     /// `header().format_version < FORMAT_VERSION`; otherwise it is a no-op that does not
@@ -1913,8 +1922,9 @@ impl UnlockedVault {
     /// header then comes whole from the peer, and ours' record-level and manifest-record
     /// keys are dropped.
     ///
-    /// Payload-wise there is nothing to migrate: the reader already derived stable field ids
-    /// for a version 1 file and the writer emits them under every version, and version 3
+    /// Payload-wise there is nothing to migrate below version 5: the reader already derived
+    /// stable field ids for a version 1 file and the writer emits them under every version,
+    /// and version 3
     /// changes no CBOR shape at all; what the upgrade buys is the version 3 binding of every
     /// plaintext byte (header `created_at` and unknown keys, and from then on any
     /// record-level unknown key a version 3 writer adds) into the manifest
@@ -1937,10 +1947,13 @@ impl UnlockedVault {
     }
 
     /// [`UnlockedVault::upgrade_format`] to `target`: every slot kept is wrapped under the
-    /// AAD of `target` and [`UnlockedVault::enter_version`] does the rest. From below
-    /// [`format::VALUE_ID_VERSION`] to it or past it, every item (live, in the trash or a
-    /// stripped shell) is converted by [`lineage::enter_format_5`]: ids are derived, so two
-    /// devices upgrading the same state hold the same items, and nothing is restamped.
+    /// AAD of `target` and [`UnlockedVault::enter_version`] does the rest.
+    ///
+    /// Production passes [`FORMAT_VERSION`] and nothing else. The parameter is kept for
+    /// the in-crate tests, which pass 4 to get the vault that the upgrade of a build from
+    /// before format 5 left: the only way this build has to put a version 3 copy and a
+    /// version 4 copy of one vault side by side, a pair the frozen format 4 merge still
+    /// has to handle (a device that has not unlocked by password since).
     fn upgrade_format_to(
         &mut self,
         target: u16,
@@ -2011,20 +2024,23 @@ impl UnlockedVault {
         self.header.format_version = version;
     }
 
-    /// The interim guard of format 5 (`docs/format-5-design.md` §10): until its format 5
-    /// rule exists, a call refuses a vault at [`format::VALUE_ID_VERSION`]. Open so far
-    /// (2026-12-18): `insert` / `try_insert`, `update`, `set_field`, `set_field_named`,
-    /// `remove_field`, the history deletions, `delete`, `recover`, `delete_permanently`,
-    /// `expire_deleted`, `purge_tombstones_older_than`. Still closed: attachments, slots,
-    /// password change, rotation. Each of those calls this first, as does
-    /// [`UnlockedVault::restore_content_from`] of a vault below 5 on its backup, and
-    /// changes nothing when it
-    /// fails, so no rule of format 4 (a history entry without an id, a value changed
-    /// under its old id, a strip that leaves id markers) is ever applied to such a vault.
-    /// The one that cannot return an error panics like on any other refusal
-    /// ([`UnlockedVault::add_enclave_slot`]). No
-    /// production path makes such a vault: [`FORMAT_VERSION`] is 4 and
-    /// [`format::VaultFile::parse`] refuses 5.
+    /// The guard that keeps a rule of format 4 off a vault at [`format::VALUE_ID_VERSION`]
+    /// (`docs/format-5-design.md` §10). One caller is left:
+    /// [`UnlockedVault::restore_content_from`] of a vault below 5, on its backup.
+    ///
+    /// Every mutator has been open at 5 since 2026-12-19. The last nine needed no rule of
+    /// their own (design §3: header, key slots and attachments are unchanged by format 5):
+    ///
+    /// - `add_attachment_ref`, `remove_attachment_ref`, `replace_attachment_refs` write
+    ///   references, their markers, the icon and stamps, as `delete` and `recover` write
+    ///   stamps: no value, history entry, `rev`, `prior` or id marker is read or written.
+    ///   The item's stamp only rises, and the normal form bounds its members from above
+    ///   by that stamp (`lineage::normalize`), so the item stays in it.
+    /// - `change_password`, the enclave-slot calls and `remove_slot` write the header
+    ///   only; a slot is wrapped under the AAD of the header's own version.
+    /// - the three rotations keep the version from 4 on (`stage_rotation`), so 5 stays 5,
+    ///   and touch no item beyond what the reference swap does; `serialize` then seals
+    ///   every item as held, ids included, under the new key.
     ///
     /// # Errors
     ///
@@ -2290,7 +2306,6 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let (_old_kek, verified) = self.verify_password(old)?;
         let new_kek = crypto::derive_kek(new, &kdf)?;
         let version = self.header.format_version;
@@ -2389,7 +2404,6 @@ impl UnlockedVault {
         created_at: u64,
         now: Millis,
     ) -> Result<Uuid, VaultError> {
-        self.format_4_rules_only()?;
         let kek = crypto::kek_from_bytes(kek)?;
         if self.header.slots.len() >= format::MAX_SLOTS {
             return Err(format::too_many_slots());
@@ -2422,7 +2436,6 @@ impl UnlockedVault {
     /// `Malformed("cannot remove last password slot")` / `Malformed("cannot remove last
     /// slot")` when refused.
     pub fn remove_slot(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let slots = &mut self.header.slots;
         let index = slots
             .iter()
@@ -2483,8 +2496,9 @@ impl UnlockedVault {
     /// [`FORMAT_VERSION`], exactly as [`UnlockedVault::upgrade_format`] would (the password
     /// slots are wrapped under the new version's AAD, which a rotation does anyway; the
     /// unknown plaintext keys of a file below 3 and a header key named `key_epoch` are
-    /// dropped), and then counts the rotation, all in the one infallible commit: the result
-    /// is version 4 at `key_epoch` 1, or nothing changed. It costs no Argon2 run beyond the
+    /// dropped; every item gets its format 5 ids), and then counts the rotation, all in the
+    /// one infallible commit: the result is [`FORMAT_VERSION`] at `key_epoch` 1, or nothing
+    /// changed. A vault at 4 or 5 keeps its version through a rotation. It costs no Argon2 run beyond the
     /// rotation's own. Without it the rotated vault stayed at epoch 0, and a device still
     /// holding the pre-rotation copy that upgraded later, under the old password, won the
     /// header merge on its stamp and brought the old key back.
@@ -2528,7 +2542,6 @@ impl UnlockedVault {
         password: &SecretString,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let rotation = self.stage_rotation(password, None)?;
         self.commit_rotation(rotation, now);
         Ok(())
@@ -2701,7 +2714,6 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let rotation = self.stage_rotation(old, Some((new, kdf)))?;
         self.commit_rotation(rotation, now);
         Ok(())
@@ -2784,7 +2796,6 @@ impl UnlockedVault {
         kdf: Option<KdfParams>,
         now: Millis,
     ) -> Result<(), VaultError> {
-        self.format_4_rules_only()?;
         let change = match (new, kdf) {
             (Some(new), Some(kdf)) => Some((new, kdf)),
             (None, None) => None,
@@ -3309,9 +3320,12 @@ mod tests {
             }
             v
         };
-        let v3_bytes = {
+        // The same vault past version 3: as the upgrade of a build before format 5 left
+        // it (4; against it the frozen format 4 merge runs) and as this build's does.
+        let upgraded_bytes = |target: u16| {
             let mut v = open(&v1, 0xB);
-            v.upgrade_format(&pw, 5_000).unwrap();
+            v.upgrade_format_to(target, &pw, 5_000).unwrap();
+            assert_eq!(v.header.format_version, target);
             v.serialize()
         };
         let holds_none = |v: &UnlockedVault| {
@@ -3325,24 +3339,28 @@ mod tests {
                 })
         };
 
-        // The gate, ours at 3: a shared id ties, the planted key neither wins nor restamps;
-        // an id only the peer holds arrives without its key.
-        let mut ours = open(&v3_bytes, 0xB);
-        let mut peer = planted_v1(0xC);
-        let report = ours.merge_from(&peer).unwrap();
-        assert!(!report.changed(), "{report:?}");
-        let extra = peer.insert(Item::new("peer only", Uuid::nil(), 2_000), 2_000);
-        peer.record_extras.insert(extra, evil());
-        assert_eq!(ours.merge_from(&peer).unwrap().added, 1);
-        assert!(holds_none(&ours));
-        assert!(LockedVault::parse(&ours.serialize()).is_ok());
+        for target in [4, FORMAT_VERSION] {
+            let v3_bytes = upgraded_bytes(target);
+            // The gate, ours at 3 or later: a shared id ties, the planted key neither wins
+            // nor restamps; an id only the peer holds arrives without its key.
+            let mut ours = open(&v3_bytes, 0xB);
+            let mut peer = planted_v1(0xC);
+            let report = ours.merge_from(&peer).unwrap();
+            assert!(!report.changed(), "{target}: {report:?}");
+            let extra = peer.insert(Item::new("peer only", Uuid::nil(), 2_000), 2_000);
+            peer.record_extras.insert(extra, evil());
+            assert_eq!(ours.merge_from(&peer).unwrap().added, 1, "{target}");
+            assert!(holds_none(&ours), "{target}");
+            assert!(LockedVault::parse(&ours.serialize()).is_ok(), "{target}");
 
-        // The gate, ours below 3 adopting a version 3 header: ours' keys go in the same call.
-        let mut ours = planted_v1(0xC);
-        let report = ours.merge_from(&open(&v3_bytes, 0xB)).unwrap();
-        assert!(report.header_updated);
-        assert_eq!(ours.header.format_version, FORMAT_VERSION);
-        assert!(holds_none(&ours));
+            // The gate, ours below 3 adopting a header from 3 on: ours' keys go in the
+            // same call.
+            let mut ours = planted_v1(0xC);
+            let report = ours.merge_from(&open(&v3_bytes, 0xB)).unwrap();
+            assert!(report.header_updated, "{target}");
+            assert_eq!(ours.header.format_version, target);
+            assert!(holds_none(&ours), "{target}");
+        }
 
         // `upgrade_format` still drops whatever such a vault holds.
         let mut ours = planted_v1(0xC);

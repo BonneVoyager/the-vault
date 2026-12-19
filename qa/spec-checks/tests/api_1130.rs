@@ -656,7 +656,8 @@ fn ap06_key_epoch_in_v3_is_an_unknown_key() {
     }
     u.upgrade_format(&pw(FPW), 9_000).unwrap();
     let up = u.serialize();
-    if version_of(&up) != 4 || get(&split(&up).header, "key_epoch").is_some() || u.key_epoch() != 0
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `upgrade_format` moves a file to 5; the epoch still starts at 0.
+    if version_of(&up) != 5 || get(&split(&up).header, "key_epoch").is_some() || u.key_epoch() != 0
     {
         bad.push(format!(
             "upgrade: version {}, key_epoch {:?}, epoch {}",

@@ -410,9 +410,28 @@ mod tests {
 
     const TOTP_URI: &str = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
 
+    /// The committed empty vault at format 4 and its password (`vault-core/tests/fixtures`).
+    const V4_EMPTY: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-empty.vault");
+    const V4_PW: &str = "correct horse battery staple";
+
+    /// An unlocked vault at format 4 in `dir`: [`V4_EMPTY`] as the package's file. New vaults
+    /// are at format 5 since 2026-12-19; the tests of the history list as it is keyed today (by
+    /// stamp, field and rank among equal stamps, with a history in the order format 4 keeps
+    /// it, entries stamped ahead of their item, a replace by `insert`) run on a vault below 5,
+    /// where all of that still exists. Keying by the entry's id at 5 is its own work.
+    fn synced_at_4(dir: &std::path::Path) -> SyncedVault {
+        let pkg = dir.join("t.vault");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join(vault_sync::VAULT_FILE_NAME), V4_EMPTY).unwrap();
+        let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        vault.unlock(&SecretString::new(V4_PW.into())).unwrap();
+        assert_eq!(vault.vault().unwrap().header().format_version, 4);
+        vault
+    }
+
     /// An unlocked state with a plain item and an item with a TOTP field.
     fn setup(dir: &std::path::Path, cx: &mut TestAppContext) -> (Entity<AppState>, Uuid, Uuid) {
-        let mut vault = SyncedVault::create(
+        let vault = SyncedVault::create(
             &dir.join("t.vault"),
             &SecretString::new("pw".into()),
             KdfParams::for_tests(),
@@ -420,6 +439,18 @@ mod tests {
             Arc::new(NoopHooks),
         )
         .unwrap();
+        setup_in(vault, cx)
+    }
+
+    /// [`setup`] over a vault at format 4 ([`synced_at_4`]).
+    fn setup_at_4(
+        dir: &std::path::Path,
+        cx: &mut TestAppContext,
+    ) -> (Entity<AppState>, Uuid, Uuid) {
+        setup_in(synced_at_4(dir), cx)
+    }
+
+    fn setup_in(mut vault: SyncedVault, cx: &mut TestAppContext) -> (Entity<AppState>, Uuid, Uuid) {
         let device = vault.device_id();
         let (plain, totp) = vault
             .edit(|v| {
@@ -1001,7 +1032,7 @@ mod tests {
     fn reordered_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
         use vault_core::HistoryEntry;
         let dir = tempfile::tempdir().unwrap();
-        let (state, plain, _) = setup(dir.path(), cx);
+        let (state, plain, _) = setup_at_4(dir.path(), cx);
         let entry = |v: &str| HistoryEntry {
             value: SecretString::new(v.into()),
             replaced_at: 2000,
@@ -1064,7 +1095,7 @@ mod tests {
     fn a_save_that_merges_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
         use vault_core::HistoryEntry;
         let dir = tempfile::tempdir().unwrap();
-        let (state, plain, totp) = setup(dir.path(), cx);
+        let (state, plain, totp) = setup_at_4(dir.path(), cx);
         let entry = |v: &str| HistoryEntry {
             value: SecretString::new(v.into()),
             replaced_at: 2000,
@@ -1098,7 +1129,7 @@ mod tests {
             Arc::new(NoopHooks),
         )
         .unwrap();
-        peer.unlock(&SecretString::new("pw".into())).unwrap();
+        peer.unlock(&SecretString::new(V4_PW.into())).unwrap();
         let mut item = peer.vault().unwrap().get(plain).unwrap().clone();
         item.history.push(entry("h0"));
         item.modified_at += 10;
@@ -1231,7 +1262,7 @@ mod tests {
     #[gpui::test]
     fn history_entries_copy_and_reveal_in_the_item_window(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let (state, plain, _) = setup(dir.path(), cx);
+        let (state, plain, _) = setup_at_4(dir.path(), cx);
         let board = crate::clipboard::fake::FakePasteboard::default();
         state.update(cx, |s, _| {
             s.set_pasteboard(Box::new(board.clone()));

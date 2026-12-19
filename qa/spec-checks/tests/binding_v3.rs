@@ -23,7 +23,8 @@ fn v3_with_item() -> (Vec<u8>, Uuid) {
     let b = v.serialize();
     // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner
     // decision): new vaults are version 4, which binds the header exactly as 3 does.
-    assert_eq!(version_of(&b), 4, "01 §9: new vaults are version 4");
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): new vaults are version 5, whose plaintext is bound exactly as at 4.
+    assert_eq!(version_of(&b), 5, "01 §9: new vaults are version 5");
     (b, id)
 }
 

@@ -97,8 +97,18 @@ struct Net {
 impl Net {
     fn with_devices(ids: &[Uuid]) -> Net {
         let base = UnlockedVault::create(&pw("order"), KdfParams::for_tests(), Uuid::new_v4());
+        Net::on(base, "order", ids)
+    }
+    /// 2026-12-19, format 5 (01 §1, §9 "Version 5"): two devices on a vault at version 4, for the tie rule of 03 §5 that is version
+    /// 4's own (an exact tie of two items falls to the greater device id). At 5 it falls to
+    /// the greater canonical bytes of the item (`docs/format-5-design.md` §4).
+    fn at_4(n: usize) -> Net {
+        let ids: Vec<Uuid> = (0..n).map(|_| Uuid::new_v4()).collect();
+        Net::on(v4_vault(Uuid::new_v4()), FIXTURE_PW, &ids)
+    }
+    fn on(base: UnlockedVault, password: &str, ids: &[Uuid]) -> Net {
         let bytes = base.serialize();
-        let key = indep::open_file(&bytes, "order").vault_key;
+        let key = indep::open_file(&bytes, password).vault_key;
         let l = LockedVault::parse(&bytes).unwrap();
         let k = base.export_vault_key();
         Net {
@@ -309,7 +319,8 @@ fn fo03_later_edit_elsewhere_wins_order() {
 #[test]
 fn fo04_same_millisecond_tie_greater_device_wins_order() {
     for _ in 0..8 {
-        let mut n = Net::new(2);
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): on version 4 vaults, see `Net::at_4`.
+        let mut n = Net::at_4(2);
         let (id, [f, g, h]) = n.seed(1000);
         n.devs[0]
             .update(id, 2000, |it| arrange(it, &[h, g, f]))

@@ -444,7 +444,7 @@ fn add_and_remove_on_a_tombstone() {
 fn old_file_without_attachments_key_still_parses() {
     // A v1 writer always wrote `attachments: []`; the decoder also accepts a missing key.
     let item = Item::new("n", Uuid::nil(), 1);
-    let plain = vault_core::format::encode_item_plain(&item);
+    let plain = vault_core::format::encode_item_plain_for(vault_core::FORMAT_VERSION, &item);
     let mut v: ciborium::Value = ciborium::from_reader(plain.as_slice()).unwrap();
     let ciborium::Value::Map(entries) = &mut v else {
         panic!()
@@ -463,7 +463,8 @@ fn parser_rejects_inconsistent_refs() {
     let (mut v, id) = vault_with_item();
     let r = new_ref("a", 5, 1).unwrap();
     v.add_attachment_ref(id, r, 10).unwrap();
-    let plain_ok = vault_core::format::encode_item_plain(v.get(id).unwrap());
+    let encode = |item| vault_core::format::encode_item_plain_for(vault_core::FORMAT_VERSION, item);
+    let plain_ok = encode(v.get(id).unwrap());
     assert!(
         vault_core::format::decode_item_plain(&plain_ok, id, 10, vault_core::FORMAT_VERSION)
             .is_ok()
@@ -472,7 +473,7 @@ fn parser_rejects_inconsistent_refs() {
     // Too many nonces for the size.
     let mut bad = v.get(id).unwrap().clone();
     bad.attachments[0].chunk_nonces.push([0; 24]);
-    let plain = vault_core::format::encode_item_plain(&bad);
+    let plain = encode(&bad);
     assert!(matches!(
         vault_core::format::decode_item_plain(&plain, id, 10, vault_core::FORMAT_VERSION),
         Err(vault_core::VaultError::Malformed(_))
@@ -481,7 +482,7 @@ fn parser_rejects_inconsistent_refs() {
     let mut bad = v.get(id).unwrap().clone();
     bad.attachments[0].size = MAX_ATTACHMENT_SIZE + 1;
     bad.attachments[0].chunk_nonces = vec![[0; 24]; 96];
-    let plain = vault_core::format::encode_item_plain(&bad);
+    let plain = encode(&bad);
     assert!(matches!(
         vault_core::format::decode_item_plain(&plain, id, 10, vault_core::FORMAT_VERSION),
         Err(vault_core::VaultError::Malformed(_))
@@ -644,9 +645,10 @@ fn self_merge_is_a_no_op_for_refs_added_out_of_canonical_order() {
 /// accepts any order and normalises it without touching `modified_at`; the next encode then
 /// writes the canonical order. `encode_item_plain` writes the in-memory order verbatim, so a
 /// hand-built item with refs in descending `(added_at, id)` order stands in for such a file.
+/// Such a file is below format 5, so the payload is read as one of version 4 (no value ids).
 #[test]
 fn parser_normalises_a_non_canonical_ref_order_without_a_restamp() {
-    use vault_core::format::{FORMAT_VERSION, decode_item_plain, encode_item_plain};
+    use vault_core::format::{decode_item_plain, encode_item_plain};
 
     let mut item = sample_item(1, 100);
     item.modified_at = 500;
@@ -666,7 +668,7 @@ fn parser_normalises_a_non_canonical_ref_order_without_a_restamp() {
         encode_item_plain(&canonical).as_slice(),
         "the encoder keeps the given order, so the parser is what is under test"
     );
-    let back = decode_item_plain(&plain, item.id, item.modified_at, FORMAT_VERSION).unwrap();
+    let back = decode_item_plain(&plain, item.id, item.modified_at, 4).unwrap();
     assert_eq!(
         att_ids(&back),
         [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(0)]

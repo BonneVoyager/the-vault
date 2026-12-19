@@ -2349,9 +2349,14 @@ mod tests {
         });
         board.set("x");
         view.update(&mut vcx, |w, cx| {
-            let rev = w
+            // The entry's stamp as the vault holds it (a vault at format 5 keeps no entry
+            // stamped ahead of its item, so it is not the 5 the item was built with).
+            let (rev, at) = w
                 .selected_item(cx)
-                .map(|item| crate::state::history_rev(&item.history))
+                .map(|item| {
+                    let rev = crate::state::history_rev(&item.history);
+                    (rev, item.history[0].replaced_at)
+                })
                 .unwrap();
             let key = |replaced_at| HistoryKey {
                 replaced_at,
@@ -2360,9 +2365,9 @@ mod tests {
                 len: "Old-passphrase-42".len(),
                 rev,
             };
-            w.act(DetailAction::CopyHistory(key(5)), cx);
+            w.act(DetailAction::CopyHistory(key(at)), cx);
             // No such entry: nothing copied.
-            w.act(DetailAction::CopyHistory(key(6)), cx);
+            w.act(DetailAction::CopyHistory(key(at + 1)), cx);
         });
         assert_eq!(board.contents().as_deref(), Some("Old-passphrase-42"));
 

@@ -1017,18 +1017,18 @@ fn upgrading_an_impostor_never_removes_the_real_touch_id_item(cx: &mut TestAppCo
     assert_eq!(bio.with(|i| i.enrolled.clone()), keychain);
 }
 
-/// The "newer version" card is for format 5 and up now; 4 is this build's own.
+/// The "newer version" card is for format 6 and up now; 5 is this build's own.
 #[test]
-fn newer_version_starts_at_five() {
+fn newer_version_starts_at_six() {
     use vault_core::VaultError::UnsupportedVersion;
     // The one place the current version is pinned.
-    assert_eq!(vault_core::FORMAT_VERSION, 4);
-    assert_eq!(upgraded_short(), "Vault upgraded to format 4.");
-    assert!(newer_version(&SyncError::Vault(UnsupportedVersion(5))));
+    assert_eq!(vault_core::FORMAT_VERSION, 5);
+    assert_eq!(upgraded_short(), "Vault upgraded to format 5.");
+    assert!(newer_version(&SyncError::Vault(UnsupportedVersion(6))));
     assert!(newer_version(&SyncError::Vault(UnsupportedVersion(
         u16::MAX
     ))));
-    for v in [0, 1, 3, 4] {
+    for v in [0, 1, 3, 4, 5] {
         assert!(
             !newer_version(&SyncError::Vault(UnsupportedVersion(v))),
             "{v}"

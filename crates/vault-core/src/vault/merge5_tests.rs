@@ -1,6 +1,6 @@
 //! The format 5 item merge (`docs/format-5-design.md` §4, §6) and what it compares with.
-//! In-crate, because a vault at 5 exists only here. An id is compared, never printed:
-//! `assert!`, not `assert_eq!`, wherever one is.
+//! In-crate, because the item merge at 5 and the ids are crate-private. An id is compared,
+//! never printed: `assert!`, not `assert_eq!`, wherever one is.
 
 use ciborium::Value;
 use proptest::prelude::*;
@@ -214,7 +214,7 @@ fn what_format_5_leaves_alone_merges_as_the_frozen_rules_do() {
     a.items.get_mut(&id).unwrap().favorite_modified_at = None;
     let frozen = merge::merge_items(&a.items[&id], &b.items[&id]);
     for v in [&mut a, &mut b] {
-        v.upgrade_format_to(V5, &pw(), 9_000).unwrap();
+        v.upgrade_format(&pw(), 9_000).unwrap();
     }
     let m = merged(&a, &b, id);
     let shape = |i: &Item| {

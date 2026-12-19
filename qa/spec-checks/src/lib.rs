@@ -949,6 +949,21 @@ pub fn fixture(name: &str) -> Vec<u8> {
 /// Password of every committed fixture (01 §8).
 pub const FIXTURE_PW: &str = "correct horse battery staple";
 
+/// 2026-12-19, format 5 (01 §1, §9 "Version 5"): `create` makes version 5 vaults. A check of a rule that is version 4's own (the
+/// merge and history rules of 03 §5 as written, which two copies below 5 still merge by,
+/// `docs/format-5-design.md` §6 "Rules by version") takes its vault from here: the committed
+/// `v4-empty.vault` (version 4, no item), unlocked with [`FIXTURE_PW`] as `device`. A plain save
+/// keeps it at 4.
+pub fn v4_vault(device: uuid::Uuid) -> vault_core::UnlockedVault {
+    let mut v = vault_core::LockedVault::parse(&fixture("v4-empty.vault"))
+        .expect("v4-empty parses")
+        .unlock(&pw(FIXTURE_PW))
+        .expect("v4-empty opens");
+    assert_eq!(v.header().format_version, 4);
+    v.set_device_id(device);
+    v
+}
+
 /// RFC 8949 §4.2.1 canonical form: map keys sorted by encoded bytes, recursively.
 pub fn canon(v: Value) -> Value {
     match v {

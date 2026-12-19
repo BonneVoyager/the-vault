@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use proptest::prelude::*;
 use secrecy::ExposeSecret;
 
-use super::fleet5::{Fleet, Step, What, copy, steps};
+use super::fleet5::{Fleet, Step, What, copy, reopen, steps};
 use super::format5_tests::{pw, secret, state};
 use super::laws5_tests::{exempt, sound};
 use super::merge5_tests::{cases, identical};
@@ -208,9 +208,15 @@ impl Observer {
     /// trashed the item at the deleter's stamp, and its tombstone won); the purge after the
     /// deletion and any `update` closure that re-keyed or dropped entries since the value
     /// was written (no §8 sentence; recorded in slices 5 and 9, pinned in `laws5_tests` and
-    /// `upgrade_laws5_tests`).
-    fn returned(&self, fleet: &Fleet, v: &UnlockedVault) -> bool {
+    /// `upgrade_laws5_tests`). `purged` names, for a replay of a saved file, the items that
+    /// file brought back whole as a tombstone after a purge forgot it (the whole-item rule
+    /// again; final review of package 4, W4;
+    /// [`a_purged_tombstone_comes_back_whole_from_an_earlier_file_with_a_deleted_record`]).
+    fn returned(&self, fleet: &Fleet, v: &UnlockedVault, purged: impl Fn(Uuid) -> bool) -> bool {
         self.deleted.iter().filter(|del| del.judged).any(|del| {
+            if purged(del.item) {
+                return false;
+            }
             let later = |what| fleet.when(what, del.item).any(|n| n > del.event);
             let ever = self.rewritten(fleet, del.item, &del.value);
             let again = self
@@ -285,13 +291,13 @@ fn a_value_deleted_after_the_upgrade_stays_deleted_on_a_device_that_replaced_it_
     for (b_upgraded, both_at_4) in [(false, false), (true, false), (false, true)] {
         let mut d = Fleet::new(3, 0).devices;
         if b_upgraded {
-            d[1].upgrade_format_to(V5, &pw(), 15_000).unwrap();
+            d[1].upgrade_format(&pw(), 15_000).unwrap();
         }
         d[1].set_field(item, password, secret("y"), 20_001).unwrap();
         if both_at_4 {
             d[0].set_field(item, password, secret("z"), 20_000).unwrap();
         }
-        d[0].upgrade_format_to(V5, &pw(), 25_000).unwrap();
+        d[0].upgrade_format(&pw(), 25_000).unwrap();
         if !both_at_4 {
             d[0].set_field(item, password, secret("z"), 30_000).unwrap();
         }
@@ -302,7 +308,7 @@ fn a_value_deleted_after_the_upgrade_stays_deleted_on_a_device_that_replaced_it_
         let (stale, mut a, mut third) = (copy(&d[1]), copy(&d[0]), copy(&d[2]));
         assert!(a.merge_from(&stale).unwrap().changed() && !held(&a) && sound(&a));
         assert!(!a.merge_from(&stale).unwrap().changed());
-        third.upgrade_format_to(V5, &pw(), 26_000).unwrap();
+        third.upgrade_format(&pw(), 26_000).unwrap();
         third.merge_from(&stale).unwrap();
         assert!(held(&third));
         a.merge_from(&third).unwrap();
@@ -315,7 +321,7 @@ fn a_value_deleted_after_the_upgrade_stays_deleted_on_a_device_that_replaced_it_
             .unwrap();
         assert!(!held(&restored) && sound(&restored));
         for v in &mut d[1..] {
-            v.upgrade_format_to(V5, &pw(), 26_000).unwrap();
+            v.upgrade_format(&pw(), 26_000).unwrap();
         }
         assert!(six(&d).iter().all(|v| !held(v) && sound(v)));
     }
@@ -332,7 +338,7 @@ fn a_record_deleted_while_its_value_is_in_use_returns_from_a_pre_upgrade_record(
     b.set_field(item, password, secret("y"), 20_001).unwrap();
     a.set_field(item, password, secret("z"), 20_000).unwrap();
     a.set_field(item, password, secret("b"), 20_002).unwrap();
-    a.upgrade_format_to(V5, &pw(), 25_000).unwrap();
+    a.upgrade_format(&pw(), 25_000).unwrap();
     let mut records = history(&a, item, password).into_iter();
     let record = records.find(|h| h.0 == "b").unwrap();
     a.remove_history_entry_by_rev(item, &record.2, 30_001)
@@ -352,12 +358,12 @@ fn a_new_use_of_a_deleted_value_is_swallowed_from_a_device_still_at_4() {
     for b_at_5 in [false, true] {
         let mut d = Fleet::new(2, 0).devices;
         let (mut a, mut b) = (d.remove(0), d.remove(0));
-        a.upgrade_format_to(V5, &pw(), 15_000).unwrap();
+        a.upgrade_format(&pw(), 15_000).unwrap();
         a.set_field(item, password, secret("z"), 20_000).unwrap();
         let of_b = Rev::for_value(password, "b");
         a.remove_history_entry_by_rev(item, &of_b, 20_001).unwrap();
         if b_at_5 {
-            b.upgrade_format_to(V5, &pw(), 21_000).unwrap();
+            b.upgrade_format(&pw(), 21_000).unwrap();
         }
         for (value, now) in [("q", 30_000), ("b", 31_000), ("y", 32_000)] {
             b.set_field(item, password, secret(value), now).unwrap();
@@ -398,7 +404,12 @@ fn shown(v: &UnlockedVault) -> BTreeMap<Uuid, (Shown, Values)> {
 /// record at a stamp some input holds in the legacy `removed_history` (§6 transitional
 /// limit: a stamp-keyed deletion of format 4 removes whatever record sits at its stamp,
 /// another field's too, and whether the value then returns as a derived loser depends on
-/// the order; [`a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide`]).
+/// the order; [`a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide`]),
+/// and a value one input holds as the field's current one while another input holds its
+/// id in the field's `prior` and no record of the value (§8 "losing a conflict as text, is
+/// kept nowhere": the id is in the lineage as beaten, so the copy still in use is an
+/// ancestor to everything that descends from the text copy and a loser to the rest;
+/// [`a_value_beaten_as_text_on_one_device_lets_the_merge_order_decide_its_record`]).
 fn recorded(
     seen: &Observer,
     inputs: &[UnlockedVault],
@@ -459,6 +470,21 @@ fn recorded(
                 let mut entries = copies.iter().flat_map(|i| i.history.iter().filter(at));
                 entries.any(|h| text(h) == value)
             };
+            // In use on one input, beaten without a record on another.
+            let unrecorded = |value: &str| {
+                let in_use = |v: &UnlockedVault| {
+                    let held = g.and_then(|f| v.items[id].field_by_id(f));
+                    let held = held.filter(|f| f.value.expose_secret() == value);
+                    held.and_then(|f| f.rev.clone())
+                };
+                let beaten = |v: &UnlockedVault, rev: &Rev| {
+                    let field = g.and_then(|f| v.items[id].field_by_id(f));
+                    let known = field.is_some_and(|f| f.prior.iter().any(|p| p.0 == *rev));
+                    known && !group(&v.items[id], g).iter().any(|e| e.1 == value)
+                };
+                let mut revs = inputs.iter().filter_map(in_use);
+                revs.any(|rev| inputs.iter().any(|v| beaten(v, &rev)))
+            };
             for (r, out) in results.iter().zip(&mut out) {
                 let item = &r.items[id];
                 let current = g
@@ -467,6 +493,7 @@ fn recorded(
                 let values = group(item, g).into_iter().map(|e| e.1);
                 let mut values: Vec<String> = values
                     .filter(|value| !deleted(value) && !legacy(value) && current != Some(value))
+                    .filter(|value| !unrecorded(value))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
@@ -486,7 +513,12 @@ fn recorded(
 /// merge to themselves), which the restamp of a merged pair can lift past, two tombstones
 /// included now that a merged tombstone takes the later
 /// `deleted_at` (owner decision 2;
-/// [`two_tombstones_at_one_stamp_let_the_merge_order_decide_a_current_value`]).
+/// [`two_tombstones_at_one_stamp_let_the_merge_order_decide_a_current_value`]). A third,
+/// found in the final review of package 4 (W4): a live copy between two deletions, where
+/// the tombstone it beats (`deleted_at` below the live stamp) was restamped at or past the
+/// other tombstone's `deleted_at` (a strip), so the restamp of that merge lifts the item
+/// past the deletion that beats the live copy alone
+/// ([`a_live_copy_between_two_deletions_lets_the_merge_order_decide_whether_it_lives`]).
 fn whole_item_order(inputs: &[UnlockedVault], id: &Uuid) -> bool {
     let copies: Vec<&Item> = inputs.iter().filter_map(|v| v.items.get(id)).collect();
     let live: Vec<Millis> = copies
@@ -503,7 +535,15 @@ fn whole_item_order(inputs: &[UnlockedVault], id: &Uuid) -> bool {
     let pairs = copies
         .iter()
         .flat_map(|a| copies.iter().map(move |b| (a, b)));
-    between || pairs.into_iter().any(near)
+    let dead = || copies.iter().filter(|i| i.is_deleted());
+    let lifted = live.iter().any(|at| {
+        let beaten = |t: &&&Item| t.deleted_at.is_some_and(|d| d < *at);
+        let beats = |t: &&Item| t.deleted_at.filter(|d| d >= at);
+        dead()
+            .filter(beaten)
+            .any(|t| dead().filter_map(beats).any(|d| t.modified_at >= d))
+    });
+    between || lifted || pairs.into_iter().any(near)
 }
 
 const ORDERS: [[usize; 3]; 6] = [
@@ -571,13 +611,20 @@ proptest! {
         prop_assert!(seen.settle(&mut fleet), "laws 3 and 4: not equal after N + 1 rounds");
         for v in &fleet.devices {
             prop_assert!(seen.lost(&fleet, v).is_none(), "law 6: a replaced value was lost");
-            prop_assert!(!seen.returned(&fleet, v), "law 7: a deleted record is back");
+            prop_assert!(!seen.returned(&fleet, v, |_| false), "law 7: a deleted record is back");
         }
         for (d, device) in fleet.devices.iter().enumerate() {
             for file in &fleet.saved {
                 let mut probe = copy(device);
                 probe.merge_from(&file.vault).unwrap();
-                prop_assert!(!seen.returned(&fleet, &probe), "law 7: a saved file brought it back");
+                // The file holds the item as a tombstone, the device purged it since the
+                // file was saved, and the replay put that tombstone back whole.
+                let purged = |item: Uuid| {
+                    let dead = |v: &UnlockedVault| v.items.get(&item).is_some_and(Item::is_deleted);
+                    let since = fleet.since(d, file, What::Purged, item);
+                    since && dead(&file.vault) && dead(&probe)
+                };
+                prop_assert!(!seen.returned(&fleet, &probe, purged), "law 7: a saved file brought it back");
                 prop_assert!(sound(&probe), "law 8 after a replay");
                 // Law 17: the group of a field at the limit, replaying a file at 5 the device
                 // descends from: nothing in it changes, but for `laws5_tests::exempt` (the
@@ -687,7 +734,7 @@ fn a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide() {
     d[0].remove_history_entry(item, 10_001, 10_002).unwrap();
     d[2].set_field(item, password, secret("x"), 10_001).unwrap();
     for v in &mut d {
-        v.upgrade_format_to(V5, &pw(), 11_000).unwrap();
+        v.upgrade_format(&pw(), 11_000).unwrap();
     }
     let results = six(&d);
     let kept: Vec<bool> = results
@@ -697,4 +744,119 @@ fn a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide() {
     assert!(kept == ORDERS.map(|order| order[2] != 0));
     let values = recorded(&Observer::default(), &d, &results);
     assert!(values.iter().all(|v| *v == values[0]));
+}
+
+/// A limit law 16 leaves out, found by a random run of that law on 2026-12-19 (the seed
+/// fails on the tree before the bump as well; not a merge defect by the rules as approved,
+/// and §8 does not state it for merge orders). D1 sets the password to `x`. D2 takes D1's
+/// vault, turns the field into a text field and then takes D0's, where the password was
+/// set later: D2's copy of `x` loses as text, is recorded nowhere (§8 "losing a conflict
+/// as text"), and its id enters the lineage as beaten. From then on D1's own copy of `x`,
+/// still a password, is an ancestor to whatever descends from D2 and a concurrent loser
+/// to D0 alone: `x` is recorded exactly in the two orders where D0 and D1 meet first.
+#[test]
+fn a_value_beaten_as_text_on_one_device_lets_the_merge_order_decide_its_record() {
+    let (item, password) = (Uuid::from_u128(1), Uuid::from_u128(16));
+    let mut d = Fleet::new(3, 0).devices;
+    d[1].set_field(item, password, secret("x"), 10_001).unwrap();
+    d[0].set_field(item, password, secret("y"), 10_005).unwrap();
+    for v in &mut d {
+        v.upgrade_format(&pw(), 11_000).unwrap();
+    }
+    let peer = copy(&d[1]);
+    d[2].merge_from(&peer).unwrap();
+    d[2].update(item, 10_002, |i| i.fields[0].kind = FieldKind::Text)
+        .unwrap();
+    let peer = copy(&d[0]);
+    d[2].merge_from(&peer).unwrap();
+    let field = d[2].items[&item].field_by_id(password).unwrap();
+    assert!(field.kind == FieldKind::Password && field.value.expose_secret() == "y");
+    assert!(!values(&d[2], item, password).contains(&"x".to_owned()));
+
+    let results = six(&d);
+    let kept: Vec<bool> = results
+        .iter()
+        .map(|v| values(v, item, password).contains(&"x".to_owned()))
+        .collect();
+    assert!(kept == ORDERS.map(|order| order[2] == 2));
+    let values = recorded(&Observer::default(), &d, &results);
+    assert!(values.iter().all(|v| *v == values[0]));
+}
+
+/// FINDING of the final review of package 4 (W4, law 15; the whole-item rule of 03 §5,
+/// frozen; the seed fails on 576820d too). A live copy between two deletions: D2 trashes
+/// the item at 10,001 and strips it at 10,009 (`deleted_at` 10,001, stamp 10,009); D0 sets
+/// the password at 10,002; D1 trashes at 10,006. D0's live copy beats D2's shell
+/// (10,001 < 10,002) and loses to D1's tombstone (10,006 >= 10,002). Where D0 and D2 meet
+/// first, the merge is neither input and is restamped to 10,010, past D1's `deleted_at`, so
+/// the item lives (orders 0-2-1 and 2-0-1); in the four other orders it stays deleted. The
+/// same at format 4 rules (the devices upgrade after the walk) and at 5.
+#[test]
+fn a_live_copy_between_two_deletions_lets_the_merge_order_decide_whether_it_lives() {
+    let (item, password) = (Uuid::from_u128(1), Uuid::from_u128(16));
+    for upgraded_first in [false, true] {
+        let mut d = Fleet::new(3, 0).devices;
+        for v in d.iter_mut().filter(|_| upgraded_first) {
+            v.upgrade_format(&pw(), 10_000).unwrap();
+        }
+        d[2].delete(item, 10_001).unwrap();
+        d[2].delete_permanently(item, 10_009).unwrap();
+        d[0].set_field(item, password, secret("x"), 10_002).unwrap();
+        d[1].delete(item, 10_006).unwrap();
+        for v in d.iter_mut().filter(|_| !upgraded_first) {
+            v.upgrade_format(&pw(), 11_000).unwrap();
+        }
+        let mut first = copy(&d[0]);
+        first.merge_from(&d[2]).unwrap();
+        let met = &first.items[&item];
+        assert!(!met.is_deleted() && met.modified_at == 10_010);
+        let live: Vec<bool> = six(&d)
+            .iter()
+            .map(|v| !v.items[&item].is_deleted())
+            .collect();
+        assert!(live == [false, true, false, false, true, false]);
+        assert!(live == ORDERS.map(|o| o[0] + o[1] == 2 && o[2] == 1));
+        assert!(whole_item_order(&d, &item));
+    }
+}
+
+/// FINDING of the final review of package 4 (W4, law 7; the whole-item rule of 03 §5 with
+/// the purge, which has no production caller; the seed fails on 576820d too). D0 trashes
+/// the item at 10,003, saves file F, and purges the tombstone. D1, which never saw the
+/// deletion, deletes the record of `b` at 10,002. D0 takes D1 in (the live item comes back
+/// without the record, the purge forgot the tombstone), then F: F's tombstone
+/// (`deleted_at` 10,003 >= 10,002) wins whole and the item is back in the trash WITH the
+/// deleted record. With D1's deletion after the tombstone (10,004) the live copy wins and
+/// the record stays deleted.
+#[test]
+fn a_purged_tombstone_comes_back_whole_from_an_earlier_file_with_a_deleted_record() {
+    let (item, password) = (Uuid::from_u128(1), Uuid::from_u128(16));
+    for (deleted_at, back) in [(10_002, true), (10_004, false)] {
+        let mut d = Fleet::new(2, 0).devices;
+        for v in &mut d {
+            v.upgrade_format(&pw(), 10_000).unwrap();
+        }
+        d[0].set_field(item, password, secret("x"), 10_001).unwrap();
+        let peer = copy(&d[0]);
+        d[1].merge_from(&peer).unwrap();
+        let record = history(&d[1], item, password);
+        let record = record.into_iter().find(|h| h.0 == "b").unwrap().2;
+        let held = |v: &UnlockedVault| {
+            let of = |h: &HistoryEntry| h.rev.as_ref() == Some(&record);
+            v.items.get(&item).is_some_and(|i| i.history.iter().any(of))
+        };
+        d[0].delete(item, 10_003).unwrap();
+        let file = reopen(&d[0]);
+        d[0].purge_tombstones_older_than(10_004);
+        assert!(!d[0].items.contains_key(&item));
+        d[1].remove_history_entry_by_rev(item, &record, deleted_at)
+            .unwrap();
+        assert!(held(&file) && !held(&d[1]));
+        let peer = copy(&d[1]);
+        d[0].merge_from(&peer).unwrap();
+        assert!(!held(&d[0]) && !d[0].items[&item].is_deleted());
+        d[0].merge_from(&file).unwrap();
+        assert!(held(&d[0]) == back && d[0].items[&item].is_deleted() == back);
+        assert!(sound(&d[0]));
+    }
 }

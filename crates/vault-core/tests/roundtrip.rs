@@ -43,14 +43,40 @@ fn insert_stamps_modified_at_and_device_id() {
     assert_eq!(v.get(id).unwrap().modified_at, 1000);
     assert_eq!(v.get(id).unwrap().device_id, device());
 
-    item.modified_at = 2000;
-    v.insert(item, 1000);
+    // A stamp ahead of the clock is kept.
+    let mut ahead = sample_item(2, 500);
+    ahead.modified_at = 2000;
+    let ahead_id = v.insert(ahead, 1000);
     assert_eq!(
-        v.get(id).unwrap().modified_at,
+        v.get(ahead_id).unwrap().modified_at,
         2000,
         "keeps newer modified_at"
     );
-    assert_eq!(v.items_including_deleted().count(), 1, "same id replaces");
+
+    // The same id again is refused at format 5 (an insert never replaces an item; `update`
+    // changes one) and nothing moves.
+    item.modified_at = 2000;
+    let refused = v.try_insert(item.clone(), 1000).unwrap_err();
+    assert!(
+        matches!(&refused, VaultError::Malformed(m) if m.contains("is already in the vault")),
+        "{refused}"
+    );
+    assert_eq!(v.get(id).unwrap().modified_at, 1000);
+    assert_eq!(v.items_including_deleted().count(), 2);
+
+    // Below 5 it replaces, as it always did, and keeps the newer stamp.
+    let mut four = v4_vault();
+    item.modified_at = 500;
+    let id = four.insert(item.clone(), 1000);
+    assert_eq!(four.get(id).unwrap().modified_at, 1000);
+    item.modified_at = 2000;
+    four.insert(item, 1000);
+    assert_eq!(four.get(id).unwrap().modified_at, 2000);
+    assert_eq!(
+        four.items_including_deleted().count(),
+        1,
+        "same id replaces"
+    );
 }
 
 #[test]
@@ -214,9 +240,27 @@ fn canonical_cbor_item_plain() {
             "attachments"
         ]
     );
+    // That is the payload of every version below 5, and it reads back as the item.
+    let back = format::decode_item_plain(&plain, item.id, item.modified_at, 4).unwrap();
+    assert_item_eq(&item, &back);
+
+    // At 5 the item map has the same keys (no id marker, so no `removed_history_ids`) and
+    // every field and history entry carries its `rev`; this hand-built item has none in
+    // memory, so the writer's backstop derives them and the reader returns them.
+    let plain = format::encode_item_plain_for(FORMAT_VERSION, &item);
+    let value: Value = ciborium::from_reader(plain.as_slice()).unwrap();
+    assert!(format::is_canonical(&value));
+    let Value::Map(entries) = &value else {
+        panic!("ItemPlain is a map")
+    };
+    let keys_5: Vec<&str> = entries.iter().filter_map(|(k, _)| k.as_text()).collect();
+    assert_eq!(keys_5, keys);
     let back =
         format::decode_item_plain(&plain, item.id, item.modified_at, FORMAT_VERSION).unwrap();
-    assert_item_eq(&item, &back);
+    assert_item_content_eq(&item, &back);
+    assert!(back.fields.iter().all(|f| f.rev.is_some()));
+    assert!(back.history.iter().all(|h| h.rev.is_some()));
+    assert!(*format::encode_item_plain_for(FORMAT_VERSION, &back) == *plain);
 }
 
 #[test]

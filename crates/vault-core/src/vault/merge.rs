@@ -297,6 +297,11 @@ impl UnlockedVault {
     /// `Malformed("vault_id mismatch")` if the two vaults are not the same vault. (The spec
     /// signature returns a bare `MergeReport` but says "same `vault_id` (else error)"; a
     /// `Result` is the only way to report that.)
+    ///
+    /// [`VaultError::StaleKeyEpoch`] as soon as either vault is at format 5: the two
+    /// versions differ and the vault at the greater one carries the lesser `key_epoch`
+    /// (`merge_from_5`; a refusal in both directions, not a damaged file: the vault with
+    /// the greater epoch upgrades first). Nothing is changed on either error.
     pub fn merge_from(&mut self, other: &UnlockedVault) -> Result<MergeReport, VaultError> {
         // From format 5 on either side: the format 5 rules, and the result is format 5
         // (`five.rs`). Everything below is the merge of two vaults before it, frozen.

@@ -1,12 +1,11 @@
 //! `merge_from` as soon as either vault is at format 5 (`docs/format-5-design.md` §4
-//! "Restamp", §5 the upgrade laws, §6 "rules by version"). In-crate, because a vault at 5
-//! exists only here. An id is compared, never printed.
+//! "Restamp", §5 the upgrade laws, §6 "rules by version"). In-crate, because the tests
+//! read ids and lineages, which the public API never shows. An id is compared, never printed.
 
 use secrecy::ExposeSecret;
 
 use super::fleet5::copy;
 use super::format5_tests::{FIXTURES, open, pw, rich, secret, state, titled, upgraded};
-use super::merge::five::STALE_KEY_REFUSAL;
 use super::merge::item_eq;
 use super::write5_tests::five;
 use super::*;
@@ -27,7 +26,7 @@ fn device(bytes: &[u8], n: u128) -> UnlockedVault {
 }
 
 fn up(mut v: UnlockedVault, now: Millis) -> UnlockedVault {
-    v.upgrade_format_to(V5, &pw(), now).unwrap();
+    v.upgrade_format(&pw(), now).unwrap();
     v
 }
 
@@ -238,23 +237,23 @@ fn the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation() {
     let (mut a, mut b) = (device(&bytes, 0xA), device(&bytes, 0xB));
     let id = titled(&a, "login").id;
     a.rotate_vault_key(&pw(), 20_000).unwrap();
-    b.upgrade_format_to(V5, &pw(), 30_000).unwrap();
+    b.upgrade_format(&pw(), 30_000).unwrap();
     b.update(id, 31_000, |i| i.title = "theirs".into()).unwrap();
     let (rotated, old) = (a.local_state_tag(), b.local_state_tag());
     let refused = |ours: &mut UnlockedVault, peer: &UnlockedVault| {
         let before = (state(ours), ours.local_state_tag());
-        let text = ours.merge_from(peer).err().map(|e| match e {
-            VaultError::Malformed(text) => text,
-            _ => String::new(),
-        });
-        text.as_deref() == Some(STALE_KEY_REFUSAL)
+        ours.merge_from(peer).err() == Some(VaultError::StaleKeyEpoch)
             && (state(ours), ours.local_state_tag()) == before
     };
     assert!(refused(&mut a, &b) && a.key_epoch() == 1 && a.header.format_version == 4);
+    // Typed (2026-12-19), with a fixed text that holds nothing of either file.
+    let text = "merge refused: the vault at the newer format version holds the older key; \
+                upgrade the rotated vault first";
+    assert_eq!(VaultError::StaleKeyEpoch.to_string(), text);
     assert!(refused(&mut b, &a) && b.key_epoch() == 0 && rotated != old);
     // A upgrades itself, at an EARLIER stamp than B did: its epoch decides, not the stamp.
     // Its header, with the unknown keys it carries, and its key are B's afterwards.
-    a.upgrade_format_to(V5, &pw(), 25_000).unwrap();
+    a.upgrade_format(&pw(), 25_000).unwrap();
     (a.header.extras, a.header.kdf_extras) = (key("header"), key("kdf"));
     let report = a.merge_from(&b).unwrap();
     assert!(!report.header_updated && report.updated == 1 && a.local_state_tag() == rotated);

@@ -23,14 +23,23 @@ fn dev_b() -> Uuid {
     Uuid::from_u128(0xBBBB_BBBB_BBBB_BBBB_BBBB_BBBB_BBBB_BBBB)
 }
 
-/// The item stamp [`loaded_vault`] leaves behind: inserted at 1_000, two attachment adds
-/// (1_001, 1_002) and one removal (1_003).
-const BASE: u64 = 1_003;
+/// The item stamp [`loaded_vault`] leaves behind: inserted at 1_000, one history entry
+/// deleted (1_001), two attachment adds (1_002, 1_003) and one removal (1_004).
+const BASE: u64 = 1_004;
 
 /// A vault on device A with one item carrying every kind of content (fields, history, an
 /// attachment ref, all three removal-marker lists, extras), last stamped at [`BASE`].
+///
+/// The history marker is one by id (`removed_history_ids`), made by deleting an entry: a
+/// vault at format 5 writes nothing to the legacy stamp list `removed_history` and takes
+/// none from a caller's item (`docs/format-5-design.md` §3).
 fn loaded_vault() -> (UnlockedVault, Uuid) {
-    let mut v = new_vault();
+    loaded_on(new_vault())
+}
+
+/// [`loaded_vault`] on `v`, which may be a vault below format 5 ([`v4_vault`]): there the
+/// deletion leaves a stamp in `removed_history` instead of an id marker.
+fn loaded_on(mut v: UnlockedVault) -> (UnlockedVault, Uuid) {
     v.set_device_id(dev_a());
     let mut item = sample_item(7, 1_000);
     item.favorite = true;
@@ -40,7 +49,12 @@ fn loaded_vault() -> (UnlockedVault, Uuid) {
         field_id: None,
         rev: None,
     });
-    item.removed_history.push(800);
+    item.history.push(HistoryEntry {
+        value: secret("older-pw"),
+        replaced_at: 850,
+        field_id: None,
+        rev: None,
+    });
     item.removed_fields.push(FieldTombstone {
         id: Uuid::from_u128(0xF1E1D),
         removed_at: 950,
@@ -48,6 +62,7 @@ fn loaded_vault() -> (UnlockedVault, Uuid) {
     item.extras
         .push((Value::Text("x-plain".into()), Value::Integer(1.into())));
     let id = v.insert(item, 1_000);
+    v.remove_history_entry(id, 850, 1_000).unwrap();
     v.add_attachment_ref(id, new_ref("a.txt", 3, 1_000).unwrap(), 1_000)
         .unwrap();
     let r2 = new_ref("b.txt", 3, 1_000).unwrap();
@@ -60,7 +75,10 @@ fn loaded_vault() -> (UnlockedVault, Uuid) {
     assert_eq!(item.attachments.len(), 1);
     assert_eq!(item.removed_attachments.len(), 1);
     assert!(!item.removed_fields.is_empty());
-    assert!(!item.removed_history.is_empty());
+    let (by_id, by_stamp) = (item.removed_history_ids.len(), item.removed_history.len());
+    let at_5 = v.header().format_version >= 5;
+    assert_eq!((by_id, by_stamp), if at_5 { (1, 0) } else { (0, 1) });
+    assert_eq!(item.history.len(), 2, "the deleted entry is gone");
     assert!(!item.extras.is_empty());
     assert!(item.has_content());
     assert_eq!(item.modified_at, BASE);
@@ -107,6 +125,7 @@ fn assert_stripped(item: &Item) {
     assert!(item.removed_fields.is_empty());
     assert!(item.removed_attachments.is_empty());
     assert!(item.removed_history.is_empty());
+    assert!(item.removed_history_ids.is_empty());
     assert!(item.extras.is_empty());
 }
 
@@ -153,6 +172,13 @@ fn has_content_checks_each_of_the_seven_lists() {
 
     let mut i = empty.clone();
     i.removed_history.push(1);
+    assert!(i.has_content());
+
+    let mut i = empty.clone();
+    i.removed_history_ids.push(vault_core::HistoryTombstone {
+        rev: vault_core::Rev::random(),
+        removed_at: 1,
+    });
     assert!(i.has_content());
 
     let mut i = empty.clone();
@@ -434,15 +460,27 @@ fn merge_strip_beats_older_content_tombstone_both_directions() {
 
     // Expiry is the same strip: it propagates too, even against a *later* re-delete on the
     // peer, as long as the expiry stamp is newer.
-    let (mut a, id) = loaded_vault();
-    a.delete(id, 2_000).unwrap();
-    let mut b = peer(&a);
-    b.delete(id, 2_200).unwrap(); // B re-deletes the tombstone: deleted_at 2_200, content kept
-    assert_eq!(a.expire_deleted(2_001, 3_000), 1);
-    converge(&mut a, &mut b);
-    assert_stripped(a.get(id).unwrap());
-    assert_eq!(a.get(id).unwrap().modified_at, 3_000);
-    assert_eq!(a.get(id).unwrap().device_id, dev_a());
+    //
+    // Below format 5 the strip's record is taken whole. At 5 two tombstones also keep the
+    // later `deleted_at` of the two (owner decision 2026-12-18), here B's, which makes a
+    // record neither side wrote: stamped one past both, on both devices.
+    for (vault, stamp, deleted_at) in [(new_vault(), 3_001, 2_200), (v4_vault(), 3_000, 2_000)] {
+        let (mut a, id) = loaded_on(vault);
+        a.delete(id, 2_000).unwrap();
+        let mut b = peer(&a);
+        b.delete(id, 2_200).unwrap(); // B re-deletes the tombstone: deleted_at 2_200, content kept
+        assert_eq!(a.expire_deleted(2_001, 3_000), 1);
+        converge(&mut a, &mut b);
+        let shell = a.get(id).unwrap();
+        assert_stripped(shell);
+        assert_eq!(
+            (shell.modified_at, shell.deleted_at),
+            (stamp, Some(deleted_at))
+        );
+        if stamp == 3_000 {
+            assert_eq!(shell.device_id, dev_a());
+        }
+    }
 }
 
 #[test]
@@ -603,13 +641,12 @@ fn delete_on_stripped_tombstone_is_a_noop_so_a_peer_recovery_survives() {
     a.delete(id, 2_000).unwrap();
     a.delete_permanently(id, 2_100).unwrap();
     let mut b = peer(&a);
-    // A gets the content back (a device tie-break with a content tombstone, 03 §5, can do
-    // this): stand in for that by inserting the full item under the same id, which replaces
-    // the shell and restamps past it, then recover it.
-    let mut full = sample_item(7, 1_000);
-    full.id = id;
-    full.deleted_at = Some(2_300);
-    a.insert(full, 2_300);
+    // A gets the content back (a tie-break with a content tombstone, 03 §5, can do
+    // this): stand in for that by writing the fields back through `update` (an insert
+    // never replaces an item at format 5), which restamps past the shell, then recover it.
+    let full = sample_item(7, 1_000);
+    a.update(id, 2_300, |shell| shell.fields = full.fields.clone())
+        .unwrap();
     assert!(a.get(id).unwrap().is_deleted());
     assert!(a.get(id).unwrap().has_content());
     a.recover(id, 2_500).unwrap();

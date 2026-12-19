@@ -424,7 +424,8 @@ fn hg01_unstamped_peer_header_never_adopted() {
     let raw = split(&b);
     // 2026-11-30, format 4 (01 §1): core writes 4 now; the v3 peer header below is re-wrapped
     // to version 3 so the check keeps its v2-vs-v3 intent.
-    assert_eq!(raw.version, 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): core writes 5 now; nothing below depends on it.
+    assert_eq!(raw.version, 5);
     let recs: Vec<Rec> = records(&b, &s.key)
         .into_iter()
         .map(|(id, (ma, _, p))| Rec {

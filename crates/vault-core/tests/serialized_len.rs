@@ -249,17 +249,46 @@ fn an_item_ciphertext_across_every_byte_string_head() {
     };
     let mut seen = std::collections::BTreeSet::new();
 
-    // The smallest live item this crate stores is just under 256 bytes sealed, and only
-    // with one-byte stamps (a clock at 0): new ids, so that no stamp moves.
+    // A ciphertext under 256 bytes: at format 5 a field carries the id of its value, and
+    // the smallest live item with a field is past that sealed. So the one-byte head is
+    // crossed by an item without a field whose title grows, with one-byte stamps (a clock
+    // at 0) and new ids, so that no stamp moves.
     let mut v = new_vault();
+    for len in 0..=100 {
+        let mut item = Item::new("t".repeat(len), device(), 0);
+        item.created_at = None;
+        let files = check_prefixes(&mut v, std::slice::from_ref(&item), 0);
+        seen.insert(ct_len(&files[1], item.id));
+    }
+    assert!(seen.first().is_some_and(|shortest| *shortest < 200));
+    // At a real clock, one item at a time in a vault emptied in between (at format 5 an
+    // insert never replaces): the two-byte and four-byte heads.
+    for len in (0..=300).chain(65_200..=65_560) {
+        let item = one_field(Uuid::from_u128(0x2000 + len as u128), len, NOW);
+        let files = check_prefixes(&mut v, std::slice::from_ref(&item), NOW);
+        seen.insert(ct_len(&files[1], item.id));
+        v.delete(item.id, NOW).unwrap();
+        v.purge_tombstones_older_than(u64::MAX);
+        assert_eq!(v.items_including_deleted().count(), 101);
+    }
+    for edge in [255, 256, 65_535, 65_536] {
+        assert!(
+            seen.contains(&edge),
+            "a ciphertext of exactly {edge} bytes; shortest {:?}",
+            seen.first()
+        );
+    }
+
+    // Below format 5 the same item again and again: every step is a replacement, measured
+    // before it is made.
+    let mut seen = std::collections::BTreeSet::new();
+    let mut v = v4_vault();
     for len in 0..=40 {
         let item = one_field(Uuid::from_u128(0x1000 + len as u128), len, 0);
         let files = check_prefixes(&mut v, std::slice::from_ref(&item), 0);
         seen.insert(ct_len(&files[1], item.id));
     }
-    // The same item again and again at a real clock: every step is a replacement,
-    // measured before it is made.
-    let mut v = new_vault();
+    let mut v = v4_vault();
     let id = Uuid::from_u128(0x51);
     for len in (0..=300).chain(65_200..=65_560) {
         let item = one_field(id, len, NOW);
@@ -270,7 +299,7 @@ fn an_item_ciphertext_across_every_byte_string_head() {
     for edge in [255, 256, 65_535, 65_536] {
         assert!(
             seen.contains(&edge),
-            "a ciphertext of exactly {edge} bytes; shortest {:?}",
+            "version 4: a ciphertext of exactly {edge} bytes; shortest {:?}",
             seen.first()
         );
     }
@@ -323,8 +352,8 @@ fn the_length_depends_on_now_only_below_two_to_the_32() {
 }
 
 /// An id that is already in the vault, or twice in the list, is measured as the
-/// replacement `try_insert` makes of it, including the record-level unknown keys a
-/// replaced record loses (the `v4-meta` item carries some).
+/// replacement `try_insert` makes of it below format 5, including the record-level unknown
+/// keys a replaced record loses (the `v4-meta` item carries some).
 #[test]
 fn a_replacement_is_measured_as_a_replacement() {
     let mut v = unlock(include_bytes!("fixtures/v4-meta.vault")).unwrap();
@@ -371,7 +400,14 @@ fn a_replacement_is_measured_as_a_replacement() {
     early.fields[0].modified_at = 0;
     let mut late = early.clone();
     late.fields[0].modified_at = 1 << 32;
-    let mut w = new_vault();
+    // (From format 5 on there is no replacement to measure: the list is refused as
+    // `try_insert` refuses its second item, and nothing is measured.)
+    let refused = new_vault().serialized_len_with(&[late.clone(), early.clone()], 0);
+    assert!(
+        matches!(&refused, Err(VaultError::Malformed(m)) if m.contains("is already in the vault")),
+        "{refused:?}"
+    );
+    let mut w = v4_vault();
     let alone = w
         .serialized_len_with(std::slice::from_ref(&early), 0)
         .unwrap();

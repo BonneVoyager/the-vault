@@ -6,7 +6,7 @@ mod common;
 
 use common::*;
 use vault_core::attachment::{MAX_ATTACHMENT_SIZE, new_ref};
-use vault_core::format::encode_item_plain;
+use vault_core::format::encode_item_plain_for;
 use vault_core::{
     AttachmentRef, AttachmentTombstone, ExposeSecret, Item, ItemIcon, KdfParams, LockedVault,
     ResealRefusal, SecretString, SecretVec, SlotKind, TamperKind, UnlockedVault, Uuid, VaultError,
@@ -72,8 +72,15 @@ fn ref_ids(v: &UnlockedVault, item: Uuid) -> Vec<Uuid> {
 type Items = Vec<(Uuid, u64, Vec<u8>)>;
 
 fn items_of(v: &UnlockedVault) -> Items {
+    let version = v.header().format_version;
     v.items_including_deleted()
-        .map(|i| (i.id, i.modified_at, encode_item_plain(i).to_vec()))
+        .map(|i| {
+            (
+                i.id,
+                i.modified_at,
+                encode_item_plain_for(version, i).to_vec(),
+            )
+        })
         .collect()
 }
 
@@ -162,7 +169,7 @@ fn many_swaps_stamp_each_item_once_and_keep_the_canonical_order() {
     let yr = add_refs(&mut v, y, 1, T0 + 200);
     let z = v.insert(sample_item(3, T0), T0);
     add_refs(&mut v, z, 1, T0 + 300);
-    let z_before = encode_item_plain(v.get(z).unwrap()).to_vec();
+    let z_before = encode_item_plain_for(v.header().format_version, v.get(z).unwrap()).to_vec();
     let (x_stamp, y_stamp) = (v.get(x).unwrap().modified_at, v.get(y).unwrap().modified_at);
     assert_eq!((x_stamp, y_stamp), (T0 + 101, T0 + 200));
 
@@ -196,7 +203,10 @@ fn many_swaps_stamp_each_item_once_and_keep_the_canonical_order() {
     let iy = v.get(y).unwrap();
     assert_eq!(iy.modified_at, y_stamp + 1);
     assert_eq!(ref_ids(&v, y), [ny.id]);
-    assert_eq!(encode_item_plain(v.get(z).unwrap()).to_vec(), z_before);
+    assert_eq!(
+        encode_item_plain_for(v.header().format_version, v.get(z).unwrap()).to_vec(),
+        z_before
+    );
 
     // References sharing one `added_at` are ordered by id, whatever order the swaps came in.
     let w = v.insert(sample_item(4, T0), T0);

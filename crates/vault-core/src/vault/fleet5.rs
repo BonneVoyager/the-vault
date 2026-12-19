@@ -4,28 +4,27 @@
 //! another device's vault or a file one of them saved earlier (one direction only), saves,
 //! and at some point upgrades, so a fleet is mixed for a while. Clock steps of 0 to 2 and
 //! three values: ties, equal values and values used again are common. Test-only, and
-//! in-crate because a vault at 5 exists only here. An id is never printed.
+//! in-crate because its laws read ids and the normal form. An id is never printed.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
 
 use proptest::prelude::*;
 
-use super::format5_tests::{pw, secret};
+use super::format5_tests::{create_four, pw, secret};
 use super::merge5_tests::identical;
 use super::write5_tests::{Op, apply};
 use super::*;
 use crate::crypto::{Key32, Keys};
 use crate::format::VALUE_ID_VERSION as V5;
 use crate::item::{Field, FieldKind, Rev};
-use crate::kdf::KdfParams;
 
 /// The file every device starts from, at format 4, with its key (no Argon2 per device).
 /// Three items, few so that the devices keep meeting on one: each has a password `f`, a
 /// PIN and a text field under fixed ids and `n` records of each secret; the second lost
 /// one to a deletion (a legacy stamp), the third is in the trash with all it holds.
 static BASE: LazyLock<(Vec<u8>, Key32)> = LazyLock::new(|| {
-    let mut v = UnlockedVault::create(&pw(), KdfParams::for_tests(), Uuid::from_u128(0xD));
+    let mut v = create_four(Uuid::from_u128(0xD));
     let kinds = [FieldKind::Password, FieldKind::Pin, FieldKind::Text];
     for n in 1..=3u32 {
         let mut item = Item::new("item", Uuid::nil(), 1_000);
@@ -53,7 +52,7 @@ static BASE: LazyLock<(Vec<u8>, Key32)> = LazyLock::new(|| {
 });
 
 fn read(bytes: &[u8], key: &Key32, device: Uuid) -> UnlockedVault {
-    let file = VaultFile::parse_up_to(bytes, V5).unwrap();
+    let file = VaultFile::parse(bytes).unwrap();
     let unlocked = LockedVault { file }.unlock_with_vault_key(key.clone(), false, None);
     let mut v = unlocked.unwrap();
     v.set_device_id(device);
@@ -163,7 +162,7 @@ impl Fleet {
             }
             (11, _) => {
                 let now = self.clocks[d];
-                self.devices[d].upgrade_format_to(V5, &pw(), now).unwrap();
+                self.devices[d].upgrade_format(&pw(), now).unwrap();
             }
             (5, _) => {
                 let (v, (_, item, _, value, bits, tick)) = (&mut self.devices[d], step.3);

@@ -68,9 +68,15 @@ fn value(v: &UnlockedVault, id: Uuid, field_id: Uuid) -> String {
         .clone()
 }
 
-/// The decoded `ItemPlain` map of one item.
+/// The decoded `ItemPlain` map of one item, as the current version writes it.
 fn plain_map(item: &Item) -> Entries {
-    let plain = format::encode_item_plain(item);
+    plain_map_at(item, FORMAT_VERSION)
+}
+
+/// The decoded `ItemPlain` map of one item as a file at `version` holds it (from 5 on with
+/// the value ids, below without).
+fn plain_map_at(item: &Item, version: u16) -> Entries {
+    let plain = format::encode_item_plain_for(version, item);
     let v: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     assert!(format::is_canonical(&v));
     let Value::Map(entries) = v else {
@@ -125,7 +131,7 @@ fn reencode(
     version: u16,
     edit: impl FnOnce(&mut Entries),
 ) -> Result<Item, VaultError> {
-    let mut entries = plain_map(item);
+    let mut entries = plain_map_at(item, version);
     edit(&mut entries);
     let mut buf = Vec::new();
     ciborium::into_writer(&Value::Map(entries), &mut buf).unwrap();
@@ -217,8 +223,20 @@ fn field_map_has_id_first_and_item_keys_gain_removed_fields_only_when_present() 
     for (i, f) in fields.iter().enumerate() {
         assert_eq!(
             keys(f),
-            ["id", "kind", "name", "value", "section", "modified_at"],
-            "field {i}: canonical order, id first"
+            [
+                "id",
+                "rev",
+                "kind",
+                "name",
+                "value",
+                "section",
+                "modified_at"
+            ],
+            "field {i}: canonical order, id first, the value's id (format 5) next"
+        );
+        assert!(
+            matches!(key(f, "rev"), Some(Value::Bytes(b)) if b.len() == 16),
+            "rev is bytes(16)"
         );
         assert_eq!(
             key(f, "id"),
@@ -623,16 +641,16 @@ fn every_version_1_fixture_keeps_its_field_ids() {
 
 #[test]
 fn new_vaults_are_current_version_and_version_1_still_reads() {
-    assert_eq!(FORMAT_VERSION, 4);
+    assert_eq!(FORMAT_VERSION, 5);
     assert_eq!(MIN_FORMAT_VERSION, 1);
     let v = new_vault();
-    assert_eq!(v.header().format_version, 4);
+    assert_eq!(v.header().format_version, 5);
     let bytes = v.serialize();
-    assert_eq!(&bytes[4..6], &[0, 4], "prefix version 4");
-    assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 4);
+    assert_eq!(&bytes[4..6], &[0, 5], "prefix version 5");
+    assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 5);
     assert!(unlock(&bytes).is_ok());
 
-    // Version 1 still parses and unlocks; a save keeps it at 1; version 5 is refused.
+    // Version 1 still parses and unlocks; a save keeps it at 1; version 6 is refused.
     let mut v1 = unstamped_vault();
     assert_eq!(v1.header().format_version, 1);
     let id = v1.insert(sample_item(3, 10), 10);
@@ -642,11 +660,11 @@ fn new_vaults_are_current_version_and_version_1_still_reads() {
     assert_eq!(re.header().format_version, 1);
     assert_vaults_eq(&v1, &re);
     assert_eq!(re.get(id).unwrap().fields.len(), 5);
-    let mut v5 = again.clone();
-    v5[5] = 5;
+    let mut v6 = again.clone();
+    v6[5] = 6;
     assert_eq!(
-        LockedVault::parse(&v5).unwrap_err(),
-        VaultError::UnsupportedVersion(5)
+        LockedVault::parse(&v6).unwrap_err(),
+        VaultError::UnsupportedVersion(6)
     );
 }
 
@@ -1238,13 +1256,20 @@ fn history_carries_field_id_and_its_on_disk_shape() {
     let Some(Value::Array(hist)) = key(&entries, "history") else {
         panic!("history array")
     };
+    // Format 5: the entry's own id comes first (`rev`, bytes(16)). It is taken out before
+    // the comparison, so that a failure prints no id.
+    let Value::Map(mut first) = hist[0].clone() else {
+        panic!()
+    };
+    assert!(matches!(&first[0], (k, Value::Bytes(b)) if k == &t("rev") && b.len() == 16));
+    first.remove(0);
     assert_eq!(
-        hist[0],
-        Value::Map(vec![
+        first,
+        vec![
             (t("value"), t("p\u{e4}ss-7-hunter2")),
             (t("field_id"), Value::Bytes(password.as_bytes().to_vec())),
             (t("replaced_at"), Value::Integer(2_000.into())),
-        ]),
+        ],
         "field_id is bytes(16), canonical position"
     );
     let Value::Map(second) = &hist[1] else {
@@ -1282,16 +1307,55 @@ fn history_carries_field_id_and_its_on_disk_shape() {
         assert!(matches!(r, Err(VaultError::Malformed(_))));
     }
 
-    // Union: a v1-style twin (same value and stamp, no id) dedupes to the entry with the id.
-    v.update(id, 2_000, |i| {
-        i.history.push(HistoryEntry {
-            value: secret("p\u{e4}ss-7-hunter2"),
-            replaced_at: 2_000,
-            field_id: None,
-            rev: None,
-        });
-    })
-    .unwrap();
+    // Union at format 5 is by the entry's id: a twin pushed through `update` (same value
+    // and stamp, no field id) gets an id of its own from the write and stays an entry.
+    v.update(id, 2_000, twin).unwrap();
+    assert_eq!(v.get(id).unwrap().history.len(), 3);
+    let (mut a, mut b) = (
+        unlock(&v.serialize()).unwrap(),
+        unlock(&v.serialize()).unwrap(),
+    );
+    a.set_device_id(dev_a());
+    b.set_device_id(dev_b());
+    converge(&mut a, &mut b);
+    assert_eq!(a.get(id).unwrap().history.len(), 3, "two ids, two entries");
+
+    // A conflict loser records the field id too, at the stamp of the copy that beat it
+    // (design §4 "Ancestor or loser").
+    let (mut a, mut b, id) = two_devices();
+    let password = fid(&a, id, "password");
+    a.set_field(id, password, secret("from-A"), 5_000).unwrap();
+    b.set_field(id, password, secret("from-B"), 6_000).unwrap();
+    converge(&mut a, &mut b);
+    let lost = lost_entry(&a, id);
+    assert_eq!((lost.replaced_at, lost.field_id), (6_000, Some(password)));
+}
+
+fn twin(i: &mut Item) {
+    i.history.push(HistoryEntry {
+        value: secret("p\u{e4}ss-7-hunter2"),
+        replaced_at: 2_000,
+        field_id: None,
+        rev: None,
+    });
+}
+
+fn lost_entry(v: &UnlockedVault, id: Uuid) -> HistoryEntry {
+    let history = &v.get(id).unwrap().history;
+    let lost = history.iter().find(|h| h.value.expose_secret() == "from-A");
+    lost.unwrap().clone()
+}
+
+/// The same two cases between copies below format 5, by the frozen rules: history is
+/// unioned by `(value, replaced_at)`, so the twin without a field id folds into the entry
+/// that has one, and a conflict loser is recorded one past its own field stamp.
+#[test]
+fn below_format_5_a_history_twin_dedupes_and_a_loser_is_stamped_past_its_field() {
+    let mut v = v4_vault();
+    let id = v.insert(sample_item(7, 1_000), 1_000);
+    let password = fid(&v, id, "password");
+    v.set_field(id, password, secret("pw-2"), 2_000).unwrap();
+    v.update(id, 2_000, twin).unwrap();
     assert_eq!(
         v.get(id).unwrap().history.len(),
         3,
@@ -1312,21 +1376,17 @@ fn history_carries_field_id_and_its_on_disk_shape() {
         "the id-carrying twin survives"
     );
 
-    // A conflict loser records the field id too.
-    let (mut a, mut b, id) = two_devices();
+    let mut a = v4_vault();
+    a.set_device_id(dev_a());
+    let id = a.insert(sample_item(0, 1_000), 1_000);
+    let mut b = unlock(&a.serialize()).unwrap();
+    b.set_device_id(dev_b());
     let password = fid(&a, id, "password");
     a.set_field(id, password, secret("from-A"), 5_000).unwrap();
     b.set_field(id, password, secret("from-B"), 6_000).unwrap();
     converge(&mut a, &mut b);
-    let lost = a
-        .get(id)
-        .unwrap()
-        .history
-        .iter()
-        .find(|h| h.value.expose_secret() == "from-A")
-        .unwrap();
+    let lost = lost_entry(&a, id);
     // One past the loser's field stamp: 5_000 is used by the entry A's own change made
     // (03 §5, finding 46b: a recorded loser never shares a stamp).
-    assert_eq!(lost.replaced_at, 5_001);
-    assert_eq!(lost.field_id, Some(password));
+    assert_eq!((lost.replaced_at, lost.field_id), (5_001, Some(password)));
 }

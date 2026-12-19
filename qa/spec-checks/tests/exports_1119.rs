@@ -100,7 +100,8 @@ fn ex02_constants_match_other_spec_sentences() {
     eq(
         "format::FORMAT_VERSION",
         vault_core::format::FORMAT_VERSION as u64,
-        4,
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): current version 5.
+        5,
     );
     // 02 FieldKind: ALL has 10 entries; is_sensitive = Password | Pin | Totp | Other
     eq("FieldKind::ALL.len()", FieldKind::ALL.len() as u64, 10);

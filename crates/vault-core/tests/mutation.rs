@@ -189,9 +189,43 @@ fn set_field_password_pushes_history_newest_first_capped() {
 }
 
 #[test]
-fn set_field_pin_pushes_history_with_field_id_and_skips_removed_stamps() {
+fn set_field_pin_pushes_history_with_field_id() {
+    let (mut v, id, pin_id) = pin_set_once(new_vault());
+    // The entry is deleted by a marker on its id; nothing is keyed by its stamp, so the
+    // next change of the field is recorded at its own stamp, 2_000 or not.
+    v.remove_history_entry(id, 2_000, 3_000).unwrap();
+    let item = v.get(id).unwrap();
+    assert!(item.history.is_empty() && item.removed_history.is_empty());
+    assert_eq!(item.removed_history_ids.len(), 1);
+    v.update(id, 3_001, |item| {
+        let pin = item.fields.iter_mut().find(|f| f.id == pin_id).unwrap();
+        pin.modified_at = 1_999;
+    })
+    .unwrap();
+    v.set_field(id, pin_id, secret("9999"), 100).unwrap();
+    let item = v.get(id).unwrap();
+    assert_eq!(item.history.len(), 1);
+    assert_eq!(item.history[0].value.expose_secret(), "5678");
+    assert_eq!(item.history[0].field_id, Some(pin_id));
+    assert_eq!(
+        item.history[0].replaced_at,
+        item.field_by_id(pin_id).unwrap().modified_at
+    );
+    assert_eq!(item.removed_history_ids.len(), 1);
+
+    // A text field on the same item still writes no history.
+    v.set_field_named(id, "username", secret("u2"), 4_000)
+        .unwrap();
+    let item = v.get(id).unwrap();
+    assert_eq!(item.history.len(), 1);
+    assert_eq!(item.field("username").unwrap().modified_at, 4_000);
+}
+
+/// An item with a `pin` field set once at 2_000 (was `1234`, now `5678`), on `v`: the
+/// vault, the item and the field. Holds at every format version.
+fn pin_set_once(mut v: vault_core::UnlockedVault) -> (vault_core::UnlockedVault, Uuid, Uuid) {
     // 02 "write" (2026-11-15): a `pin` field keeps history exactly like `password`.
-    let (mut v, id) = vault_with_item(1_000);
+    let id = v.insert(sample_item(1, 1_000), 1_000);
     let pin = Field::new("pin", FieldKind::Pin, secret("1234"), 1_000);
     let pin_id = pin.id;
     v.update(id, 1_000, |item| item.fields.push(pin)).unwrap();
@@ -208,7 +242,13 @@ fn set_field_pin_pushes_history_with_field_id_and_skips_removed_stamps() {
     assert_eq!(item.history[0].value.expose_secret(), "1234");
     assert_eq!(item.history[0].replaced_at, 2_000);
     assert_eq!(item.history[0].field_id, Some(pin_id));
+    (v, id, pin_id)
+}
 
+/// Below format 5 a deletion is a stamp in `removed_history` and a write never reuses it.
+#[test]
+fn below_format_5_set_field_pin_skips_removed_stamps() {
+    let (mut v, id, pin_id) = pin_set_once(v4_vault());
     // Removed-stamp guard, crafted as for `password` in history.rs: delete the entry, move
     // the field's stamp back by hand, set again; the new stamp skips the removed 2_000.
     v.remove_history_entry(id, 2_000, 3_000).unwrap();
@@ -283,13 +323,61 @@ fn delete_tombstones_and_purge() {
     assert_vaults_eq(&v, &u);
 }
 
+/// From format 5 on an insert never replaces: an id the vault holds, live, in the trash or
+/// as a stripped shell, is refused by `try_insert` (the item is changed through `update`,
+/// which keeps the ids of its values), and nothing moves. A change through `update` is
+/// stamped `max(now, previous + 1)`, so the pair `(id, modified_at)` is never reused.
 #[test]
-fn try_insert_over_an_existing_id_stamps_one_past_the_item_it_replaces() {
+fn try_insert_over_an_existing_id_is_refused_and_update_stamps_one_past_the_item() {
+    let (mut v, id) = vault_with_item(5_000);
+    let replacement = |title: &str| {
+        let mut item = sample_item(0, 1_000);
+        item.id = id;
+        item.title = title.into();
+        item
+    };
+    let refuse = |v: &mut vault_core::UnlockedVault, what: &str| {
+        let before = v.serialize().len();
+        let stamp = v.get(id).unwrap().modified_at;
+        for now in [1_000, stamp, u64::MAX / 2] {
+            let err = v.try_insert(replacement("replaced"), now).unwrap_err();
+            let text = format!("item {id} is already in the vault; change it through update");
+            assert_eq!(err, VaultError::Malformed(text), "{what}");
+        }
+        let held = v.get(id).unwrap();
+        assert!(
+            held.title != "replaced" && held.modified_at == stamp,
+            "{what}"
+        );
+        assert_eq!(v.serialize().len(), before, "{what}");
+        assert_eq!(v.items_including_deleted().count(), 1, "{what}");
+    };
+    refuse(&mut v, "live");
+
+    // A clock behind the stored item, one equal to it, one ahead of it.
+    for (now, stamp) in [(1_000, 5_001), (5_001, 5_002), (9_000, 9_000)] {
+        v.update(id, now, |item| item.title = format!("at {now}"))
+            .unwrap();
+        let stored = v.get(id).unwrap();
+        assert_eq!(
+            (stored.modified_at, stored.title_modified_at),
+            (stamp, Some(stamp))
+        );
+    }
+    v.delete(id, 9_500).unwrap();
+    refuse(&mut v, "in the trash");
+    v.delete_permanently(id, 9_600).unwrap();
+    refuse(&mut v, "a stripped shell");
+}
+
+#[test]
+fn below_format_5_try_insert_over_an_existing_id_stamps_one_past_the_item_it_replaces() {
     // An item inserted under an id the vault already holds replaces that item, and its
     // record must not reuse the pair `(id, modified_at)` the replaced record carried (02
     // guarantee 6: the manifest binds that pair): it is stamped `max(now, previous + 1)`,
-    // whatever the caller's clock says.
-    let (mut v, id) = vault_with_item(5_000);
+    // whatever the caller's clock says. (A vault below format 5; from 5 on see above.)
+    let mut v = v4_vault();
+    let id = v.insert(sample_item(1, 5_000), 5_000);
     assert_eq!(v.get(id).unwrap().modified_at, 5_000);
     let replacement = |title: &str| {
         let mut item = sample_item(0, 1_000);

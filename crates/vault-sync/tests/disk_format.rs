@@ -69,9 +69,14 @@ fn answer_within(v: SyncedVault) -> (SyncedVault, DiskFormat) {
 fn current_and_older_versions_are_reported_as_read() {
     let (_d, path, v) = setup();
     assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
-    assert_eq!(FORMAT_VERSION, 4);
+    assert_eq!(FORMAT_VERSION, 5);
 
-    for (name, want) in [("v3-basic.vault", 3), ("v1-basic.vault", 1)] {
+    let older = [
+        ("v4-basic.vault", 4),
+        ("v3-basic.vault", 3),
+        ("v1-basic.vault", 1),
+    ];
+    for (name, want) in older {
         put(&path, &fs::read(fixture(name)).unwrap());
         assert_eq!(v.disk_format(), DiskFormat::Version(want), "{name}");
     }
@@ -169,7 +174,7 @@ fn every_handle_state_answers_without_side_effects() {
     v.edit(|vault| vault.insert(Item::new("bank", Uuid::nil(), NOW), NOW))
         .unwrap();
     let blocked = v.save_blocked();
-    assert_eq!(v.disk_format(), DiskFormat::Version(4));
+    assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
     assert!(v.is_dirty());
     assert_eq!(v.save_blocked(), blocked);
     v.save().unwrap();
@@ -177,9 +182,9 @@ fn every_handle_state_answers_without_side_effects() {
 
     // Locked.
     let _ = v.lock();
-    assert_eq!(v.disk_format(), DiskFormat::Version(4));
+    assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
     let _earlier: Vec<SyncEvent> = rx.try_iter().collect();
-    assert_eq!(v.disk_format(), DiskFormat::Version(4));
+    assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
     assert!(
         rx.try_iter().next().is_none(),
         "disk_format emitted an event"
@@ -216,5 +221,5 @@ fn every_handle_state_answers_without_side_effects() {
     assert!(v.is_dirty());
     v.save().unwrap();
     assert!(!v.is_dirty());
-    assert_eq!(v.disk_format(), DiskFormat::Version(4));
+    assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
 }

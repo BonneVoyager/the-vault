@@ -1,6 +1,6 @@
 //! The item payload codec at format 5 (`docs/format-5-design.md` §3): `rev` and `prior` on a
 //! field, `rev` on a history entry, `removed_history_ids` on the item. Payload level only:
-//! `FORMAT_VERSION` is still 4 and no file at 5 parses, so nothing here touches a vault.
+//! nothing here touches a vault (files at 5: `tests/fixtures.rs` and the in-crate tests).
 
 use ciborium::Value;
 use vault_core::format::{

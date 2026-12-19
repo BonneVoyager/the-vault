@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 
 use ciborium::Value;
 use rand::{RngCore, rngs::OsRng};
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::{Zeroize, Zeroizing};
@@ -749,6 +749,31 @@ impl Item {
         self.fields.iter().find(|f| f.id == id)
     }
 
+    /// Whether `entry` is the value its field holds NOW and not a past one: it names a live
+    /// field of this item (`field_id`) and carries both that field's value id
+    /// ([`Field::rev`]) and its value. A merge at format 5 can leave such an entry (design
+    /// §4 "Deletion", §9.2). A list of past values leaves it out, and it cannot be deleted
+    /// ([`crate::UnlockedVault::remove_history_entry_by_rev`] refuses exactly the entries
+    /// this is true for, and the stamp-keyed deletions skip them): a marker on it would
+    /// name the value in use.
+    ///
+    /// Both must match, so an entry that only borrows the id (planted or damaged) is an
+    /// old value like any other. An entry that merely holds the same VALUE under another
+    /// id is a record of an earlier use of it and is not current either. Always `false`
+    /// below [`crate::format::VALUE_ID_VERSION`], where nothing has an id: every entry
+    /// there is a past value, and stays one through the upgrade.
+    ///
+    /// This is the one question about a [`Rev`] a caller has to ask; rows of a history
+    /// list are told apart by [`HistoryEntry::rev`] itself (`Eq`, `Hash`), never shown.
+    pub fn is_current_value(&self, entry: &HistoryEntry) -> bool {
+        let field = entry.field_id.and_then(|id| self.field_by_id(id));
+        field.is_some_and(|f| {
+            entry.rev.is_some()
+                && f.rev == entry.rev
+                && f.value.expose_secret() == entry.value.expose_secret()
+        })
+    }
+
     /// The attachment reference with this id, if any.
     pub fn attachment(&self, id: Uuid) -> Option<&AttachmentRef> {
         self.attachments.iter().find(|a| a.id == id)
@@ -1000,6 +1025,69 @@ mod tests {
             assert!(rev.is_derived(), "vector {i}");
         }
         assert!(!Rev::random().is_derived());
+    }
+
+    /// Design §6 again, from a committed script: `tests/fixtures/derived_ids.py` computes
+    /// these with Python's `uuid.uuid5` from the design text alone (not from this code).
+    /// Inputs and outputs are copied from it; a change on either side must be explained,
+    /// never matched.
+    #[test]
+    fn derived_ids_match_the_python_script_vectors() {
+        let field = Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_f1e1);
+        let item = Uuid::from_u128(0x5eed_0000_0000_4000_8000_0000_0000_17e3);
+        let (value, at) = ("correct horse", 1_700_000_000_123);
+        let multi = "p\u{e4}ssw\u{f6}rd \u{9375} \u{1f510}";
+        assert_eq!(
+            multi.as_bytes(),
+            [
+                0x70, 0xc3, 0xa4, 0x73, 0x73, 0x77, 0xc3, 0xb6, 0x72, 0x64, 0x20, 0xe9, 0x8d, 0xb5,
+                0x20, 0xf0, 0x9f, 0x94, 0x90
+            ]
+        );
+        // `replaced_at` 0 and one at or above 2^56 (review N4): all eight bytes, in order.
+        let high = 0x0102_0304_0506_0708;
+        let vectors: [(Rev, u128); 9] = [
+            (
+                Rev::for_value(field, value),
+                0x5dab_d6d0_e3c0_53f6_b0be_eee1_1d3e_f7bd,
+            ),
+            (
+                Rev::for_entry(field, at, value),
+                0x86db_425d_5156_5603_b307_60d8_2f1b_f45e,
+            ),
+            (
+                Rev::for_entry(item, at, value),
+                0x6ce6_1e40_353f_5b8b_9349_ebce_fead_fe55,
+            ),
+            (
+                Rev::for_value(field, ""),
+                0xe75c_5a97_7298_5121_84f9_a1cd_bafe_6f12,
+            ),
+            (
+                Rev::for_entry(field, at, ""),
+                0x3997_703a_1fc5_5af7_8d26_16b1_df2a_6f98,
+            ),
+            (
+                Rev::for_value(field, multi),
+                0x3798_4e63_46ee_5f28_9357_dc14_f0bf_c9a9,
+            ),
+            (
+                Rev::for_entry(field, at, multi),
+                0x9199_5fe4_ce3d_51ee_971c_d0dd_25b9_4e85,
+            ),
+            (
+                Rev::for_entry(field, 0, value),
+                0x916c_0a26_8b86_5ff3_9223_dc93_ca56_eb91,
+            ),
+            (
+                Rev::for_entry(field, high, value),
+                0x6a88_02af_ffe2_52b9_8da0_379f_e867_d143,
+            ),
+        ];
+        for (i, (rev, want)) in vectors.into_iter().enumerate() {
+            // No `assert_eq!`: a failure names the vector and never shows an id.
+            assert!(rev == Rev::from_bytes(want.to_be_bytes()), "vector {i}");
+        }
     }
 
     #[test]

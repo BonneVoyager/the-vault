@@ -126,7 +126,7 @@ fn the_backup(s: &AppState) -> PathBuf {
 enum Form {
     /// One bit in the password slot's wrapped key.
     Slot,
-    /// The prefix version byte relabelled 4 -> 3.
+    /// The prefix version relabelled one version down (5 -> 4 since format 5).
     Relabel,
 }
 
@@ -135,8 +135,9 @@ fn tamper(pkg: &Path, form: Form) -> Vec<u8> {
     let mut bytes = std::fs::read(bin(pkg)).unwrap();
     match form {
         Form::Relabel => {
-            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), 4);
-            bytes[5] = 3;
+            let version = vault_core::FORMAT_VERSION;
+            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), version);
+            bytes[4..6].copy_from_slice(&(version - 1).to_be_bytes());
         }
         Form::Slot => {
             let parsed = VaultFile::parse(&bytes).unwrap();

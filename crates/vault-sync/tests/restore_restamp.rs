@@ -113,13 +113,10 @@ fn trashed(v: &SyncedVault) -> Vec<String> {
 
 fn rename(v: &mut SyncedVault, id: Uuid, title: &str) {
     let now = wall_ms();
-    v.edit(|vault| {
-        let mut item = vault.get(id).unwrap().clone();
-        item.title = title.to_owned();
-        item.title_modified_at = None;
-        vault.insert(item, now);
-    })
-    .unwrap();
+    // Through `update`: an insert under an id the vault holds is refused from format 5 on.
+    v.edit(|vault| vault.update(id, now, |item| item.title = title.to_owned()))
+        .unwrap()
+        .unwrap();
 }
 
 /// The owner's case. B's new item reached A before the restore; B's later edit of x and

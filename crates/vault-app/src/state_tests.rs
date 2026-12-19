@@ -2396,6 +2396,9 @@ fn a_snapshot_failing_on_a_linked_folder_is_silent(cx: &mut TestAppContext) {
 /// history entries (the old Vec freed, a new one allocated) and returned WITHOUT a
 /// `vault_changed`: after the thaw the stored revision is the new history's, so the reveal
 /// made before goes and an old key reveals and copies nothing.
+///
+/// On a vault at format 4: two entries of one stamp change places only there (format 5
+/// keeps a history in the order of its ids), and the swap is made by a replacing `insert`.
 #[gpui::test]
 fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestAppContext) {
     use vault_core::{ExposeSecret as _, HistoryEntry};
@@ -2408,7 +2411,15 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
         rev: None,
     };
     state.update(cx, |s, cx| {
-        let mut vault = create(dir.path());
+        let pkg = dir.path().join("t.vault");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let v4 = include_bytes!("../../vault-core/tests/fixtures/v4-empty.vault");
+        std::fs::write(pkg.join(VAULT_FILE_NAME), v4).unwrap();
+        let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        vault
+            .unlock(&SecretString::new("correct horse battery staple".into()))
+            .unwrap();
+        assert_eq!(vault.vault().unwrap().header().format_version, 4);
         let device = vault.device_id();
         let id = vault
             .edit(|v| {

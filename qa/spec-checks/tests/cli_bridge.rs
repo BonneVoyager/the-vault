@@ -102,7 +102,8 @@ fn b02_cli_upgrade() {
     assert_eq!(rc, 0, "{out}");
     let after = std::fs::read(p.join("vault.bin")).unwrap();
     // 2026-11-30, format 4 (01 §9 "Version 4"): `vault upgrade` moves a file to 4.
-    assert_eq!(version_of(&after), 4, "upgrade writes version 4: {out}");
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `vault upgrade` moves a file to 5.
+    assert_eq!(version_of(&after), 5, "upgrade writes version 5: {out}");
     let u = LockedVault::parse(&after)
         .unwrap()
         .unlock(&pw(FIXTURE_PW))
@@ -119,7 +120,8 @@ fn b02_cli_upgrade() {
     let (rc, out2) = cli(&p, FIXTURE_PW, &["upgrade", "--allow-weak"]);
     assert_eq!(rc, 0, "second upgrade is a no-op, not an error: {out2}");
     // 2026-11-30, format 4 (01 §9 "Version 4").
-    assert_eq!(version_of(&std::fs::read(p.join("vault.bin")).unwrap()), 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5").
+    assert_eq!(version_of(&std::fs::read(p.join("vault.bin")).unwrap()), 5);
     eprintln!("INFO upgrade output: {out:?} / second run: {out2:?}");
     let (rc, out) = cli(&p, FIXTURE_PW, &["list"]);
     assert_eq!(rc, 0, "{out}");
@@ -356,8 +358,9 @@ fn b08_cli_add_sets_created_at() {
     assert_eq!(
         version_of(&std::fs::read(p.join("vault.bin")).unwrap()),
         // 2026-11-30, format 4 (01 §1: new vaults are written as 4).
-        4,
-        "init writes version 4"
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): as 5 since 2026-12-19.
+        5,
+        "init writes version 5"
     );
 }
 
@@ -427,7 +430,8 @@ fn b09_concurrent_upgrade_and_adds() {
     assert_eq!(
         (n, version_of(&disk)),
         // 2026-11-30, format 4 (01 §9 "Version 4": `upgrade_format` goes to 4).
-        (6, 4),
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `upgrade_format` goes to 5.
+        (6, 5),
         "items kept and version 4; process errors {errs:?}"
     );
     assert!(errs.is_empty(), "{errs:?}");

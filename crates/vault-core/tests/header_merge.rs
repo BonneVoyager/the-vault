@@ -639,14 +639,30 @@ fn below_version_4_a_later_local_password_change_beats_remote_rotation() {
     assert_vaults_eq(&b, &opens_with(&bytes, &pw_a).unwrap());
 }
 
-/// The same script on a version 4 vault: the rotation raised `key_epoch`, which ranks
+/// The same script on a vault from version 4 on (here a new one): the rotation raised `key_epoch`, which ranks
 /// before the stamp (03 §5 "Key epoch"), so A's later password change loses. A takes B's
 /// header and key, its own password no longer opens anything it saves, and B adopts
 /// nothing.
 #[test]
 fn from_version_4_a_remote_rotation_beats_a_later_local_password_change() {
-    let (mut a, mut b) = two_devices();
-    assert_eq!(a.header().format_version, 4);
+    let (a, b) = two_devices();
+    assert_eq!(a.header().format_version, vault_core::FORMAT_VERSION);
+    remote_rotation_beats_a_later_local_password_change(a, b);
+}
+
+/// The twin at format 4 (review N3 of package 4): the frozen header rule "key epoch before
+/// stamp" between two vaults at 4, which the test above covered before the bump.
+#[test]
+fn at_version_4_a_remote_rotation_beats_a_later_local_password_change() {
+    let mut a = v4_vault();
+    populate(&mut a, 3);
+    let b = unlock(&a.serialize()).unwrap();
+    assert_vaults_eq(&a, &b);
+    remote_rotation_beats_a_later_local_password_change(a, b);
+}
+
+fn remote_rotation_beats_a_later_local_password_change(mut a: UnlockedVault, mut b: UnlockedVault) {
+    let version = a.header().format_version;
     b.rotate_vault_key(&pw(), T1 + 10).unwrap();
     let pw_a = secret("A's later password");
     a.change_password(&pw(), &pw_a, KdfParams::for_tests(), T1 + 20)
@@ -673,6 +689,10 @@ fn from_version_4_a_remote_rotation_beats_a_later_local_password_change() {
     );
     assert_vaults_eq(&a, &unlock(&bytes).unwrap());
     assert_vaults_eq(&a, &b);
+    assert_eq!(
+        (a.header().format_version, b.header().format_version),
+        (version, version)
+    );
 }
 
 /// 01 §4 `header_digest` (reviewer W1): once a header is stamped, its kdf + slots + stamp +

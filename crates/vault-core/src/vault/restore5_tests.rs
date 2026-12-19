@@ -1,6 +1,6 @@
 //! Restore at format 5 (design §4 "Restore"): one test per rule, each ending in `check`
 //! (every item in the normal form with its ids, and the saved file reads back equal).
-//! In-crate, because a vault at 5 exists only here. An id is compared, never printed.
+//! In-crate, because the tests read ids and lineages. An id is compared, never printed.
 
 use secrecy::ExposeSecret;
 

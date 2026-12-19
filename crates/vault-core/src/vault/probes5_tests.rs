@@ -2,7 +2,7 @@
 //! C1-C3, W1, W2; the second review's W1, W4; the prototype's additions): each a plain
 //! script of named devices on the `login` item of one base vault, run through the real
 //! calls and then merged in every order. Where the result is a limit of §8 the probe pins
-//! it under its sentence. In-crate, because a vault at 5 exists only here. An id is
+//! it under its sentence. In-crate, because the probes read ids, which the public API never shows. An id is
 //! compared, never printed; a message names devices and files only.
 
 use std::collections::BTreeMap;
@@ -14,7 +14,6 @@ use super::format5_tests::{pw, secret, state, titled};
 use super::laws5_tests::sound;
 use super::write5_tests::{five, four, history, marked, values};
 use super::*;
-use crate::format::VALUE_ID_VERSION as V5;
 use crate::item::{Field, FieldKind, Rev};
 
 const G: [&str; 11] = [
@@ -93,7 +92,7 @@ impl Script {
                 }
                 "clear" => v.clear_history(id, at),
                 "trash" => v.delete(id, at),
-                "upgrade" => v.upgrade_format_to(V5, &pw(), at),
+                "upgrade" => v.upgrade_format(&pw(), at),
                 "restore" => v
                     .restore_content_from(&peer.unwrap(), RestoreSource::SameKey, at)
                     .map(drop),

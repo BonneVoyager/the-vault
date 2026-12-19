@@ -4,6 +4,14 @@
 //!
 //! Ids are deterministic (derived from small slots) so a shrunk case is reproducible.
 //!
+//! **These are the laws of the format 4 merge**, with its stated residuals, and every
+//! device here holds a vault below format 5 ([`v4_vault`], the version 1 and 3 fixtures):
+//! `create` makes version 5 vaults since 2026-12-19, but two copies below 5 still merge by
+//! the format 4 rules, frozen, and this file is what keeps them under random scripts. The
+//! format 5 merge has its own laws, in-crate (`laws5_tests`, `history_laws5_tests`,
+//! `upgrade_laws5_tests`). Two laws that are not about items run at 5 as well: the
+//! two-merge law (law 6, 02 guarantee 6) and the header and key convergence (law 7).
+//!
 //! Set `VAULT_PROPTEST_CASES` (a u32) to override the cases per law for a deeper pass, e.g.
 //! `VAULT_PROPTEST_CASES=500 cargo test -p vault-core --test merge_props`. Unset or
 //! unparsable values fall back to the default of 24.
@@ -170,7 +178,7 @@ fn wide_steps(n: u8) -> impl Strategy<Value = Vec<Step>> {
 /// and a text field, every field stamped with the item's insert stamp (so any later write
 /// of a field is stamped above the item's attribute stamps).
 fn wide_devs(n: usize) -> Vec<UnlockedVault> {
-    let mut first = new_vault();
+    let mut first = v4_vault();
     first.set_device_id(dev_id(0));
     for i in 0..2u128 {
         let mut item = Item::new(format!("Wide {i}"), Uuid::nil(), 1_000);
@@ -894,16 +902,19 @@ fn dup_legacy(v: &UnlockedVault) -> UnlockedVault {
     c
 }
 
-/// The start of every device of the two-merge law: a saved vault of `version` (4: a fresh
-/// one; 3: the `v3-basic` fixture, for the test that shows the law has teeth) with an
+/// The start of every device of the two-merge law: a saved vault of `version` (5: a fresh
+/// one; 4: the `v4-empty` fixture; 3: the `v3-basic` fixture, for the test that shows the
+/// law has teeth) with an
 /// `enclave` slot under [`base_kek`], and that slot's id. Devices and every file of the
 /// law are opened through the slot, so a case runs no Argon2. Built once per version.
 fn hashed_base(version: u16) -> &'static (Vec<u8>, Uuid) {
+    static V5: OnceLock<(Vec<u8>, Uuid)> = OnceLock::new();
     static V4: OnceLock<(Vec<u8>, Uuid)> = OnceLock::new();
     static V3: OnceLock<(Vec<u8>, Uuid)> = OnceLock::new();
     let (cell, start): (_, fn() -> UnlockedVault) = match version {
         3 => (&V3, v3_vault),
-        _ => (&V4, new_vault),
+        4 => (&V4, v4_vault),
+        _ => (&V5, new_vault),
     };
     cell.get_or_init(|| {
         let mut v = start();
@@ -1070,7 +1081,11 @@ struct Sim {
 
 impl Sim {
     fn new(n: usize, skews: &[u64], base_items: u64) -> Self {
-        let mut first = new_vault();
+        Self::on(v4_vault(), n, skews, base_items)
+    }
+
+    /// `n` devices on `first` (an empty vault of the version wanted) with the base items.
+    fn on(mut first: UnlockedVault, n: usize, skews: &[u64], base_items: u64) -> Self {
         first.set_device_id(dev_id(0));
         for i in 0..base_items {
             first.insert(base_item(i), 1_000);
@@ -1564,7 +1579,7 @@ proptest! {
             f.id = Uuid::from_u128(0xF00 + i as u128);
             item.fields.push(f);
         }
-        let mut first = new_vault();
+        let mut first = v4_vault();
         first.set_device_id(dev_id(0));
         let id = first.insert(item, 10);
         let mut devs = vec![first];
@@ -1743,15 +1758,18 @@ proptest! {
     /// third device's. Every such splice is `Tampered(Manifest)`. The laws above look at
     /// one merge at a time and held with M-06 in place; this one fails on version 3 files
     /// (`the_two_merge_law_has_teeth_on_version_3` below).
+    ///
+    /// On files at version 4 (the frozen merge) and at the current version, 5.
     #[test]
-    fn no_record_of_another_file_opens_in_a_v4_file_saved_after_two_merges(
+    fn no_record_of_another_file_opens_in_a_file_from_v4_on_saved_after_two_merges(
         (n, skews, steps) in scenario(true),
         cut in 0usize..=30,
         stale in any::<[bool; 2]>(),
+        version in prop::sample::select(vec![4u16, vault_core::FORMAT_VERSION]),
     ) {
-        let files = two_merges(4, usize::from(n), &skews, &steps, cut, stale)?;
+        let files = two_merges(version, usize::from(n), &skews, &steps, cut, stale)?;
         for (target, donors) in &files {
-            for (id, verdict) in splices(4, target, donors) {
+            for (id, verdict) in splices(version, target, donors) {
                 prop_assert_eq!(
                     verdict,
                     Err(VaultError::Tampered(TamperKind::Manifest)),
@@ -1776,8 +1794,11 @@ proptest! {
         n in 2usize..=3,
         ops in prop::collection::vec((0usize..3, 0u8..4, 0u64..40), 0..9),
         keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 3),
+        at_5 in any::<bool>(),
     ) {
-        let mut sim = Sim::new(n, &[0, 7, 13], 1);
+        // A rotation keeps the version from 4 on, so the fleet stays at the one it starts at.
+        let first = if at_5 { new_vault() } else { v4_vault() };
+        let mut sim = Sim::on(first, n, &[0, 7, 13], 1);
         let item = sim.devs[0].items().next().unwrap().id;
         for (dev, op, dt) in ops {
             let d = dev % n;
@@ -1928,15 +1949,17 @@ fn the_two_merge_law_has_teeth_on_version_3() {
         open_with_other_content(3) > 0,
         "version 3: a record of the other device opens in the merged file (M-06)"
     );
-    assert_eq!(open_with_other_content(4), 0);
-    let files = two_merges(4, 2, &[0, 0, 0], &steps, 1, [false, true]).unwrap();
-    for (target, donors) in &files {
-        for (id, verdict) in splices(4, target, donors) {
-            assert_eq!(
-                verdict,
-                Err(VaultError::Tampered(TamperKind::Manifest)),
-                "{id}"
-            );
+    for version in [4, vault_core::FORMAT_VERSION] {
+        assert_eq!(open_with_other_content(version), 0, "version {version}");
+        let files = two_merges(version, 2, &[0, 0, 0], &steps, 1, [false, true]).unwrap();
+        for (target, donors) in &files {
+            for (id, verdict) in splices(version, target, donors) {
+                assert_eq!(
+                    verdict,
+                    Err(VaultError::Tampered(TamperKind::Manifest)),
+                    "{id}, version {version}"
+                );
+            }
         }
     }
 }
@@ -2135,7 +2158,7 @@ fn replay_marker_cap_three_devices_need_n_plus_two() {
         f.id = Uuid::from_u128(0xF00 + i as u128);
         item.fields.push(f);
     }
-    let mut first = new_vault();
+    let mut first = v4_vault();
     first.set_device_id(dev_id(0));
     let id = first.insert(item, 10);
     let mut devs = vec![first];

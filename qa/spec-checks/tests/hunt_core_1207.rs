@@ -23,6 +23,16 @@ const P: &str = "hunt 1207 core password";
 fn new_vault() -> UnlockedVault {
     UnlockedVault::create(&pw(P), KdfParams::for_tests(), Uuid::new_v4())
 }
+/// 2026-12-19, format 5 (01 §1, §9 "Version 5"): a new vault at version 4 under this file's password, for the checks of 03 §5
+/// "Conflict losers and deleted history" (hc7_11 to hc7_22), which is the rule of a vault below
+/// 5: the committed empty v4 file with its password changed (a password change keeps the version).
+fn new_vault_at_4() -> UnlockedVault {
+    let mut v = v4_vault(Uuid::new_v4());
+    v.change_password(&pw(FIXTURE_PW), &pw(P), KdfParams::for_tests(), 1)
+        .unwrap();
+    assert_eq!(version_of(&v.serialize()), 4);
+    v
+}
 fn reopen(b: &[u8], pass: &str) -> UnlockedVault {
     LockedVault::parse(b).unwrap().unlock(&pw(pass)).unwrap()
 }
@@ -937,7 +947,7 @@ const T0: u64 = 1_700_000_000_000;
 /// A vault with one item whose single password field holds `p0`, every attribute stamp and
 /// `created_at` present at `T0` (so B2's "all eight present" can hold).
 fn base_item() -> (UnlockedVault, Uuid, Uuid) {
-    let mut v = new_vault();
+    let mut v = new_vault_at_4();
     let dev = v.device_id();
     let mut it = Item::new("site", dev, T0);
     it.created_at = Some(T0);
@@ -1690,7 +1700,7 @@ fn hc7_21_merge_laws_three_devices_all_operations() {
 fn hc7_22_loser_with_no_free_stamp_is_not_a_spin() {
     let r = with_timeout(20, || {
         let max = u64::MAX;
-        let mut v = new_vault();
+        let mut v = new_vault_at_4();
         let dev = v.device_id();
         let mut it = Item::new("near max", dev, T0);
         let f = Field::new("password", FieldKind::Password, pw("p0"), T0);

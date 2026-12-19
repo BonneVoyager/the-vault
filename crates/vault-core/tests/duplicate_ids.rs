@@ -41,8 +41,9 @@ fn item(id: Uuid) -> VaultError {
 /// One file per format version, each with at least two item records; the version 1 file
 /// is never stamped (no header digest at all), the version 2 file is stamped.
 fn files() -> Vec<(&'static str, Vec<u8>)> {
-    let mut fresh = new_vault();
+    let (mut fresh, mut four) = (new_vault(), v4_vault());
     populate(&mut fresh, 3);
+    populate(&mut four, 3);
     let files = vec![
         (
             "v1-basic",
@@ -60,13 +61,18 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
             "v4-basic",
             include_bytes!("fixtures/v4-basic.vault").to_vec(),
         ),
-        ("v4 new", fresh.serialize()),
+        ("v4 new", four.serialize()),
+        ("v5 new", fresh.serialize()),
+        (
+            "v5-history",
+            include_bytes!("fixtures/v5-history.vault").to_vec(),
+        ),
     ];
     for (i, (name, bytes)) in files.iter().enumerate() {
         let file = VaultFile::parse(bytes).unwrap();
         assert_eq!(
-            file.header.format_version as usize,
-            (i + 1).min(4),
+            file.header.format_version,
+            [1, 2, 3, 4, 4, vault_core::FORMAT_VERSION, 5][i],
             "{name}"
         );
         assert!(

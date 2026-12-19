@@ -321,39 +321,42 @@ fn legacy_item_kind_round_trips_byte_identically_and_is_never_written() {
     let mut v = new_vault();
     populate(&mut v, 1);
     let item = v.items().next().unwrap();
-    let plain = format::encode_item_plain(item);
-    let decoded: Value = ciborium::from_reader(plain.as_slice()).unwrap();
-    let Value::Map(entries) = decoded else {
-        panic!()
-    };
-    assert!(
-        entries.iter().all(|(k, _)| k != &t("kind")),
-        "writer must not emit an item kind"
-    );
-
-    // Build the legacy layout: the same map plus `kind`, in canonical order (shortest encoded
-    // key first, then bytewise), exactly where the old writer put it.
-    for raw in ["login", "note", "card", "identity", "future-item-kind", ""] {
-        let mut legacy = entries.clone();
-        legacy.push((t("kind"), t(raw)));
-        legacy.sort_by_key(|(k, _)| {
-            let mut enc = Vec::new();
-            ciborium::into_writer(k, &mut enc).unwrap();
-            enc
-        });
-        let mut bytes = Vec::new();
-        ciborium::into_writer(&Value::Map(legacy), &mut bytes).unwrap();
-
-        let got =
-            format::decode_item_plain(&bytes, item.id, item.modified_at, FORMAT_VERSION).unwrap();
-        assert_eq!(got.extras, vec![(t("kind"), t(raw))], "{raw:?}");
-        assert_eq!(got.title, item.title);
-        assert_eq!(got.tags, item.tags, "{raw:?}: tags untouched");
-        assert_eq!(
-            format::encode_item_plain(&got).as_slice(),
-            bytes.as_slice(),
-            "{raw:?}: byte-identical re-encode"
+    // The payload of a file below 5 (where such a key was written) and of one at 5 (which
+    // an upgrade carries it into).
+    for version in [4, FORMAT_VERSION] {
+        let plain = format::encode_item_plain_for(version, item);
+        let decoded: Value = ciborium::from_reader(plain.as_slice()).unwrap();
+        let Value::Map(entries) = decoded else {
+            panic!()
+        };
+        assert!(
+            entries.iter().all(|(k, _)| k != &t("kind")),
+            "writer must not emit an item kind"
         );
+
+        // Build the legacy layout: the same map plus `kind`, in canonical order (shortest
+        // encoded key first, then bytewise), exactly where the old writer put it.
+        for raw in ["login", "note", "card", "identity", "future-item-kind", ""] {
+            let mut legacy = entries.clone();
+            legacy.push((t("kind"), t(raw)));
+            legacy.sort_by_key(|(k, _)| {
+                let mut enc = Vec::new();
+                ciborium::into_writer(k, &mut enc).unwrap();
+                enc
+            });
+            let mut bytes = Vec::new();
+            ciborium::into_writer(&Value::Map(legacy), &mut bytes).unwrap();
+
+            let got =
+                format::decode_item_plain(&bytes, item.id, item.modified_at, version).unwrap();
+            assert_eq!(got.extras, vec![(t("kind"), t(raw))], "{raw:?}");
+            assert_eq!(got.title, item.title);
+            assert_eq!(got.tags, item.tags, "{raw:?}: tags untouched");
+            assert!(
+                format::encode_item_plain_for(version, &got).as_slice() == bytes.as_slice(),
+                "{raw:?}, version {version}: byte-identical re-encode"
+            );
+        }
     }
 }
 
@@ -437,7 +440,7 @@ fn unknown_kind_strings_are_exact_matches_only() {
     })
     .unwrap();
     let item = v.items().next().unwrap();
-    let plain = format::encode_item_plain(item);
+    let plain = format::encode_item_plain_for(FORMAT_VERSION, item);
     let field = |raw: &str| -> Vec<u8> {
         let mut val: Value = ciborium::from_reader(plain.as_slice()).unwrap();
         let Value::Map(entries) = &mut val else {

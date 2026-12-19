@@ -209,22 +209,45 @@ fn a_record_level_key_difference_alone_is_a_change_stamped_by_the_symmetric_rule
     let (base, id, stamp) = base();
 
     // Equal stamps: the items tie completely, the greater canonical bytes of the keys win
-    // on both sides. The losing side takes theirs' record at a stamp its own record used,
-    // so it restamps; the winning side is unchanged, then adopts the restamp verbatim.
+    // on both sides. They are two different records at one stamp, so at format 5 BOTH
+    // sides stamp the result `max + 1` (design §4 "Restamp"): the two directions end on
+    // the same record and rest.
     let mut o = v3(&base, id, &[("x", 1)], dev_o());
     let mut t = v3(&base, id, &[("x", 2)], dev_t());
     let (o_before, t_before) = (on_disk(&o), on_disk(&t));
-    let report = t.merge_from(&o_before).unwrap();
-    assert_eq!(items_changed(&report), 0);
-    assert_eq!(t.get(id).unwrap().modified_at, stamp);
-    let report = o.merge_from(&t_before).unwrap();
-    assert_eq!((report.updated, report.unchanged), (1, 0));
-    assert_eq!(o.get(id).unwrap().modified_at, stamp + 1);
-    assert_eq!(record_keys(&o, id), keys(&[("x", 2)]));
-    let report = t.merge_from(&on_disk(&o)).unwrap();
-    assert_eq!(report.updated, 1);
+    for (ours, theirs) in [(&mut t, &o_before), (&mut o, &t_before)] {
+        let report = ours.merge_from(theirs).unwrap();
+        assert_eq!((report.updated, report.unchanged), (1, 0));
+        assert_eq!(ours.get(id).unwrap().modified_at, stamp + 1);
+        assert_eq!(record_keys(ours, id), keys(&[("x", 2)]));
+    }
     assert_converged(&o, &t, id);
     assert!(!o.merge_from(&on_disk(&t)).unwrap().changed());
+    assert!(!t.merge_from(&on_disk(&o)).unwrap().changed());
+
+    // The same between two copies below 5 (a genuine version 3 file), by the frozen rule:
+    // the losing side takes theirs' record at a stamp its own record used, so it
+    // restamps; the winning side is unchanged, then adopts the restamp verbatim.
+    {
+        let three = v3_vault();
+        let id = three.items().next().unwrap().id;
+        let stamp = three.get(id).unwrap().modified_at;
+        let mut o = with_record_keys(&three, id, &[("x", 1)], dev_o());
+        let mut t = with_record_keys(&three, id, &[("x", 2)], dev_t());
+        assert_eq!((version(&o), version(&t)), (3, 3));
+        let (o_before, t_before) = (on_disk(&o), on_disk(&t));
+        let report = t.merge_from(&o_before).unwrap();
+        assert_eq!(items_changed(&report), 0);
+        assert_eq!(t.get(id).unwrap().modified_at, stamp);
+        let report = o.merge_from(&t_before).unwrap();
+        assert_eq!((report.updated, items_changed(&report)), (1, 1));
+        assert_eq!(o.get(id).unwrap().modified_at, stamp + 1);
+        assert_eq!(record_keys(&o, id), keys(&[("x", 2)]));
+        let report = t.merge_from(&on_disk(&o)).unwrap();
+        assert_eq!(report.updated, 1);
+        assert_converged(&o, &t, id);
+        assert!(!o.merge_from(&on_disk(&t)).unwrap().changed());
+    }
 
     // Theirs at a strictly greater stamp (a content-free restamp): the stamp decides, not
     // the bytes, and theirs' record is adopted verbatim with its keys.

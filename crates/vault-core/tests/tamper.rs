@@ -85,10 +85,10 @@ fn guarantee_6_rollback_item_record() {
     let old = v.serialize();
     let id = VaultFile::parse(&old).unwrap().items[1].id;
 
-    let mut item = v.get(id).unwrap().clone();
-    item.title = "renamed".into();
-    item.modified_at += 5;
-    v.insert(item, 0);
+    let later = v.get(id).unwrap().modified_at + 5;
+    v.update(id, later, |item| item.title = "renamed".into())
+        .unwrap();
+    assert_eq!(v.get(id).unwrap().modified_at, later);
     let new = v.serialize();
 
     let old_file = VaultFile::parse(&old).unwrap();

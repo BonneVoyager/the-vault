@@ -10,6 +10,16 @@ struct Net {
 impl Net {
     fn new(n: usize) -> Net {
         let base = UnlockedVault::create(&pw("pw"), KdfParams::for_tests(), Uuid::new_v4());
+        Net::on(base, n)
+    }
+    /// 2026-12-19, format 5 (01 §1, §9 "Version 5"): devices on a vault at version 4, for the rules of 03 §5 that are version 4's own
+    /// (a tie falls to the device id; history deletion by stamp in `removed_history`), which
+    /// two copies below 5 still merge by. At 5 a tie falls to the value's id and a deletion
+    /// names the entry's id (`docs/format-5-design.md` §4).
+    fn at_4(n: usize) -> Net {
+        Net::on(v4_vault(Uuid::new_v4()), n)
+    }
+    fn on(base: UnlockedVault, n: usize) -> Net {
         let bytes = base.serialize();
         let l = LockedVault::parse(&bytes).unwrap();
         let k = base.export_vault_key();
@@ -179,7 +189,8 @@ fn m03_field_level_lww() {
         assert_eq!(val(d, id, "username").as_deref(), Some("newer"));
     }
     // same field, same stamp: tie -> greater device_id of the owning item
-    let mut n = Net::new(2);
+    // (2026-12-19, format 5 (01 §1, §9 "Version 5"): on version 4 vaults, see `Net::at_4`.)
+    let mut n = Net::at_4(2);
     let id = seeded(&mut n, 100);
     n.devs[0]
         .set_field_named(id, "username", pw("A"), 500)
@@ -245,7 +256,8 @@ fn m04_metadata_lww() {
 /// 02 set_field: password change pushes history, cap 10; 03 §5 history union + removed_history.
 #[test]
 fn m05_history_and_removed_history() {
-    let mut n = Net::new(2);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `removed_history` is the deletion list of a vault below 5; see `Net::at_4`.
+    let mut n = Net::at_4(2);
     let id = seeded(&mut n, 100);
     for i in 0..15u64 {
         n.devs[0]

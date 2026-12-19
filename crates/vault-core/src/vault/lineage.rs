@@ -244,21 +244,9 @@ pub(crate) fn has_ids(item: &Item) -> bool {
     item.fields.iter().all(|f| f.rev.is_some()) && item.history.iter().all(|h| h.rev.is_some())
 }
 
-/// Whether `entry` is the current value of its live field: the field's `rev` AND its value
-/// (design §4 "Deletion", §9.2). Such an entry cannot be deleted: a marker on it would name
-/// the value in use. Both must match, so a planted entry that only borrows the `rev` is
-/// not protected.
-pub(crate) fn is_current(item: &Item, entry: &HistoryEntry) -> bool {
-    let field = entry.field_id.and_then(|id| item.field_by_id(id));
-    field.is_some_and(|f| {
-        entry.rev.is_some()
-            && f.rev == entry.rev
-            && f.value.expose_secret() == entry.value.expose_secret()
-    })
-}
-
 /// The ids a deletion of every entry `pick` chooses must mark (design §4 "Deletion"); empty
-/// when it chooses nothing that may be deleted. An entry that [`is_current`] is left out.
+/// when it chooses nothing that may be deleted. An entry that is the current value of its
+/// live field ([`Item::is_current_value`]) is left out.
 /// For an entry with a DERIVED id (it was written before format 5) that names its field,
 /// the field-form id of its value is marked too (§6), so that the value does not come back
 /// as the loser of a merge with a pre-upgrade file, unless the field holds that value now
@@ -272,7 +260,7 @@ pub(crate) fn deletion_marks(item: &Item, pick: impl Fn(&HistoryEntry) -> bool) 
     for entry in item
         .history
         .iter()
-        .filter(|h| pick(h) && !is_current(item, h))
+        .filter(|h| pick(h) && !item.is_current_value(h))
     {
         let Some(rev) = entry.rev.clone() else {
             continue;

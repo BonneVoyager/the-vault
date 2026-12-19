@@ -53,7 +53,7 @@ fn converge(a: &mut UnlockedVault, b: &mut UnlockedVault) {
 }
 
 fn plain_map(item: &Item) -> Entries {
-    let plain = format::encode_item_plain(item);
+    let plain = format::encode_item_plain_for(FORMAT_VERSION, item);
     let v: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     assert!(format::is_canonical(&v));
     let Value::Map(entries) = v else {

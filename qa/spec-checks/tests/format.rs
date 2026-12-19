@@ -44,9 +44,10 @@ fn f01_layout_matches_spec() {
     // "Vault format 2 ... is written for new vaults". (01 §1 still says "currently 1"; see report.)
     // 2026-11-30, format 4 (01 §1 "new vaults are written as 4 since 2026-11-30"; security
     // review 2026-11-28 M-06 / owner decision).
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): "new vaults are written as 5 since 2026-12-19".
     assert_eq!(
-        raw.version, 4,
-        "01 §9 new vaults are format_version 4 (M-06, 2026-11-30)"
+        raw.version, 5,
+        "01 §9 new vaults are format_version 5 (2026-12-19)"
     );
     let h = &raw.header;
     assert_eq!(bytes_of(get(h, "vault_id").unwrap()).len(), 16);
@@ -178,7 +179,8 @@ fn f03_parser_rejections() {
     m[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
     assert!(matches!(
         LockedVault::parse(&m),
-        Err(VaultError::UnsupportedVersion(5))
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): 5 is current, so the newer build's file is 6.
+        Err(VaultError::UnsupportedVersion(6))
     ));
     let mut m = b.clone();
     m[6..10].copy_from_slice(&(b.len() as u32).to_be_bytes());
@@ -309,7 +311,8 @@ fn f06_drop_rollback_duplicate_reorder() {
     let mut body = rn.body.clone();
     let n = body.len();
     let rn2 = split(&v.serialize());
-    assert_eq!(rn.version, 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the manifest entry of 5 is the one of 4.
+    assert_eq!(rn.version, 5);
     body[n - 1] = rn2.body[n - 1].clone();
     let r = unlock(&join(rn.version, &rn.header, &body));
     assert!(
@@ -775,8 +778,9 @@ fn f15_slot_kinds() {
     assert!(get(&split(&stamped).header, "slots_modified_at").is_some());
     // 2026-11-30, format 4 (01 §1): `v` serializes as 4 now; the v3 side is kept on the
     // committed v3-basic fixture.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `v` serializes as 5 now; the label below is from when it was 4.
     let v4 = v.serialize();
-    assert_eq!(version_of(&v4), 4);
+    assert_eq!(version_of(&v4), 5);
     let v3 = fixture("v3-basic.vault");
     assert_eq!(version_of(&v3), 3);
     for (label, base) in [("stamped v1", stamped), ("v3", v3), ("v4", v4)] {

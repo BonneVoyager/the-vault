@@ -190,7 +190,11 @@ fn an_upgrade_keeps_the_tag() {
         v.set_device_id(device());
         let tag = v.local_state_tag();
         v.upgrade_format(&pw(), T_NOW).unwrap();
-        assert_eq!(v.header().format_version, 4, "{name}");
+        assert_eq!(
+            v.header().format_version,
+            vault_core::FORMAT_VERSION,
+            "{name}"
+        );
         assert_eq!(v.local_state_tag(), tag, "{name}");
         let saved = v.serialize();
         assert_eq!(unlock(&saved).unwrap().local_state_tag(), tag, "{name}");
@@ -204,7 +208,12 @@ fn an_upgrade_keeps_the_tag() {
 /// the epoch.
 #[test]
 fn every_kind_of_rotation_changes_the_tag() {
-    for (version, mut v) in [(4u16, new_vault()), (3, v3_vault())] {
+    let versions = [
+        (vault_core::FORMAT_VERSION, new_vault()),
+        (4, v4_vault()),
+        (3, v3_vault()),
+    ];
+    for (version, mut v) in versions {
         populate(&mut v, 2);
         assert_eq!(v.header().format_version, version);
         let mut tags = vec![v.local_state_tag()];

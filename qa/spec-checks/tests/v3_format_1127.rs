@@ -881,7 +881,8 @@ fn v3j_upgrade_noop_when_current_and_from_v2() {
     let s3 = snap_vault(&v3);
     v3.upgrade_format(&pw(FPW), 9_000).unwrap();
     let out3 = v3.serialize();
-    assert_eq!(version_of(&out3), 4, "v3 -> 4");
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a v3 file is upgraded to 5.
+    assert_eq!(version_of(&out3), 5, "v3 -> 5");
     let kinds3: Vec<Value> = get(&split(&out3).header, "slots")
         .unwrap()
         .as_array()
@@ -924,7 +925,8 @@ fn v3j_upgrade_noop_when_current_and_from_v2() {
     let mut u = unlock_pw(&f).expect("hand-built v2 opens");
     u.upgrade_format(&pw(FPW), 10_000).unwrap();
     let out = u.serialize();
-    assert_eq!(version_of(&out), 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): v2 goes to 5.
+    assert_eq!(version_of(&out), 5);
     let kinds: Vec<String> = match get(&split(&out).header, "slots") {
         Some(Value::Array(s)) => s
             .iter()

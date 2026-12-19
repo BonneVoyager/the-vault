@@ -19,7 +19,20 @@ fn dev_b() -> Uuid {
 
 /// Two "devices" holding the same vault with `n` items at t=1000 (A's device id stamped).
 fn two_devices(n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
-    let mut a = new_vault();
+    two_devices_on(new_vault(), n)
+}
+
+/// [`two_devices`] on a vault at format 4, for the rules that are format 4's own and that
+/// two copies below 5 still merge by (frozen): an exact tie falls to the device id, a
+/// conflict loser is recorded at the first free stamp past its own, the history is cut to
+/// ten per item. Format 5 breaks ties by the value's id, records a loser at the winner's
+/// stamp and keeps ten per field (`docs/format-5-design.md` §4; the in-crate
+/// `merge5_tests`, `merge_from5_tests`, `probes5_tests`).
+fn two_devices_at_4(n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
+    two_devices_on(v4_vault(), n)
+}
+
+fn two_devices_on(mut a: UnlockedVault, n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
     a.set_device_id(dev_a());
     let ids: Vec<Uuid> = (0..n)
         .map(|i| a.insert(sample_item(i, 1_000), 1_000))
@@ -155,7 +168,7 @@ fn field_level_merge_is_commutative() {
 #[test]
 fn metadata_from_newer_side_tie_breaks_on_device_id() {
     // Same modified_at on both sides, different content: the greater device_id wins.
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     a.update(id, 5_000, |i| {
         i.title = "from A".into();
@@ -180,7 +193,7 @@ fn metadata_from_newer_side_tie_breaks_on_device_id() {
     assert_eq!(item.field("username").unwrap().modified_at, 5_000);
 
     // Newer modified_at beats a greater device_id.
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     a.update(id, 6_000, |i| i.title = "from A".into()).unwrap();
     b.update(id, 5_000, |i| i.title = "from B".into()).unwrap();
@@ -226,7 +239,7 @@ fn field_present_on_one_side_only_is_taken() {
 
 #[test]
 fn history_union_and_cap() {
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     for i in 0..7u64 {
         a.set_field_named(id, "password", secret(format!("a{i}")), 2_000 + i)
@@ -285,7 +298,7 @@ fn history_union_and_cap() {
     );
 
     // Smaller union: dedupe is exact on (value, replaced_at).
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     a.set_field_named(id, "password", secret("x"), 2_000)
         .unwrap();
@@ -577,7 +590,7 @@ fn update_on_tombstone_converges() {
 
 #[test]
 fn password_conflict_loser_lands_in_history_on_both_sides() {
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     a.set_field_named(id, "password", secret("from-A"), 5_000)
         .unwrap();
@@ -622,7 +635,7 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
     }
 
     // Equal values on both sides are not a conflict and leave no history entry.
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     a.set_field_named(id, "password", secret("same"), 5_000)
         .unwrap();
@@ -641,7 +654,7 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
 #[test]
 fn pin_conflict_loser_lands_in_history_on_both_sides() {
     // 03 §5 (2026-11-15): a `pin` true-conflict loser is kept like a `password` one.
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     let pin = Field::new("pin", FieldKind::Pin, secret("0000"), 1_000);
     let pin_id = pin.id;
@@ -678,7 +691,7 @@ fn pin_conflict_loser_lands_in_history_on_both_sides() {
     }
 
     // Equal values on both sides are not a conflict and leave no history entry.
-    let (mut a, mut b, ids) = two_devices(1);
+    let (mut a, mut b, ids) = two_devices_at_4(1);
     let id = ids[0];
     let pin = Field::new("pin", FieldKind::Pin, secret("0000"), 1_000);
     let pin_id = pin.id;

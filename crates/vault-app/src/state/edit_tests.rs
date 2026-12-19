@@ -666,7 +666,10 @@ fn removed_history_entry_is_gone_after_save(cx: &mut TestAppContext) {
         assert!(!s.is_editing());
         let after = stored(s, gh);
         assert_eq!(stamps(&after), vec![kept]);
-        assert!(after.removed_history.contains(&gone));
+        // The deletion is recorded: at format 5 as a marker on the entry's id (no stamp
+        // is written to the legacy list any more).
+        assert!(after.removed_history.is_empty());
+        assert_eq!(after.removed_history_ids.len(), 1);
         assert_eq!(
             after.field("password").unwrap().value.expose_secret(),
             "new"
@@ -709,9 +712,9 @@ fn clear_history_empties_it_on_save(cx: &mut TestAppContext) {
         s.save_edit(cx);
         let after = stored(s, gh);
         assert!(after.history.is_empty());
-        for stamp in before {
-            assert!(after.removed_history.contains(&stamp));
-        }
+        // One marker per deleted entry, by id (format 5), none by stamp.
+        assert!(after.removed_history.is_empty());
+        assert_eq!(after.removed_history_ids.len(), before.len());
     });
 }
 

@@ -40,8 +40,10 @@ fn v01_same_size_forged_mtime_detected() {
         a.s.start_watching().unwrap();
         std::thread::sleep(Duration::from_millis(700));
         // B writes a same-length value; the file length stays the same
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a field value written at version 5 lengthens the item by one `prior` pair
+        // (design §3), so the same-length write is the title ("x" -> "y"), which has no lineage.
         let mut b = Dev::open(&pkg);
-        b.s.edit(|v| v.set_field_named(id, "username", pw("BBBB"), now_ms() + 5))
+        b.s.edit(|v| v.update(id, now_ms() + 5, |it| it.title = "y".into()))
             .unwrap()
             .unwrap();
         let bytes = b.v().serialize();
@@ -57,8 +59,11 @@ fn v01_same_size_forged_mtime_detected() {
         set_mtime(&primary(&pkg), mtime);
         a.wait_for(6, |e| e.iter().any(|x| x.starts_with("Merged")));
         assert_eq!(
-            val(a.v(), id, "username").as_deref(),
-            Some("BBBB"),
+            (
+                a.v().get(id).map(|it| it.title.as_str()),
+                val(a.v(), id, "username").as_deref()
+            ),
+            (Some("y"), Some("AAAA")),
             "in_place={in_place}: external same-size write ignored; events {:?}",
             a.seen
         );

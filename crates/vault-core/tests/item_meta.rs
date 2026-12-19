@@ -25,7 +25,7 @@ fn t(s: &str) -> Value {
 
 /// The decoded `ItemPlain` map of one item.
 fn plain_map(item: &Item) -> Entries {
-    let plain = format::encode_item_plain(item);
+    let plain = format::encode_item_plain_for(FORMAT_VERSION, item);
     let v: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     assert!(format::is_canonical(&v));
     let Value::Map(entries) = v else {
@@ -281,22 +281,15 @@ fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
     item.created_at = Some(900);
     let id = va.insert(item, 1_000);
     // The peer's copy: identical content and stamp, older created_at (as if it had learnt
-    // the earlier value from a third device). `update` would restamp, so the copy is
-    // re-inserted into an emptied twin of A at the exact same stamp instead.
+    // the earlier value from a third device). `update` would restamp and a fresh `insert`
+    // gives every value a new id (format 5), so A's own file is sealed again by hand with
+    // that one member changed: the same record, value ids and device id included.
     let mut spliced = va.get(id).unwrap().clone();
     spliced.created_at = Some(100);
-    let mut peer = emptied_twin(&va);
-    // `insert` stamps `device_id = self.device_id`; a real peer's copy carries the id of
-    // the device that made the last change (A), so insert under A's id, then become B.
-    peer.set_device_id(Uuid::from_u128(0xAAAA));
     let stamp = spliced.modified_at;
-    peer.insert(spliced, stamp);
+    let mut peer = unlock(&reseal_item(&va.serialize(), &spliced)).unwrap();
     peer.set_device_id(Uuid::from_u128(0xBBBB));
-    assert_eq!(
-        peer.get(id).unwrap().modified_at,
-        stamp,
-        "no restamp on a fresh id"
-    );
+    assert_eq!(peer.get(id).unwrap().modified_at, stamp, "no restamp");
     assert_eq!(peer.get(id).unwrap().created_at, Some(100));
     assert!(
         item_eq(va.get(id).unwrap(), peer.get(id).unwrap()),
@@ -337,9 +330,7 @@ fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
     let id2 = va2.insert(item2, 1_000);
     let mut copy2 = va2.get(id2).unwrap().clone();
     copy2.created_at = Some(100);
-    let mut peer2 = emptied_twin(&va2);
-    peer2.set_device_id(Uuid::from_u128(0xAAAA));
-    peer2.insert(copy2, 1_000);
+    let mut peer2 = unlock(&reseal_item(&va2.serialize(), &copy2)).unwrap();
     peer2.set_device_id(Uuid::from_u128(0xBBBB));
     va2.update(id2, 2_000, |_| {}).unwrap();
     assert_eq!(va2.get(id2).unwrap().modified_at, 2_000);
@@ -360,20 +351,6 @@ fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
     assert_eq!(r.updated, 1);
     assert_eq!(va.get(id).unwrap().created_at, Some(100));
     assert_eq!(va.get(id).unwrap().modified_at, 5_000);
-}
-
-/// A second, empty vault with the same `vault_id` and keys as `like` (so `merge_from`
-/// accepts it): unlock `like`'s bytes, delete every item and purge the tombstones, so a
-/// later `insert` of a known id has no floor and keeps the given stamp.
-fn emptied_twin(like: &vault_core::UnlockedVault) -> vault_core::UnlockedVault {
-    let mut v = unlock(&like.serialize()).unwrap();
-    let ids: Vec<Uuid> = v.items_including_deleted().map(|i| i.id).collect();
-    for id in ids {
-        v.delete(id, 1).unwrap();
-    }
-    v.purge_tombstones_older_than(u64::MAX);
-    assert_eq!(v.items_including_deleted().count(), 0);
-    v
 }
 
 #[test]

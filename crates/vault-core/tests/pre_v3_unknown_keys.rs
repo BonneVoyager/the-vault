@@ -415,7 +415,7 @@ fn an_unknown_key_that_does_not_read_back_as_written_is_malformed_at_parse() {
     let mut v = new_vault();
     let id = v.insert(sample_item(1, 10), 10);
     let item = v.get(id).unwrap();
-    let plain = format::encode_item_plain(item);
+    let plain = format::encode_item_plain_for(vault_core::FORMAT_VERSION, item);
     let Ok(Value::Map(entries)) = ciborium::from_reader::<Value, _>(plain.as_slice()) else {
         panic!("item map");
     };
@@ -1084,8 +1084,9 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
             v.change_password(&pw(), &pw(), KdfParams::for_tests(), T_EDIT + 1)
                 .unwrap();
             assert_vaults_eq(&unlock(&v.serialize()).unwrap(), &clean);
+            // The rotation is also the upgrade below 4, to 5: the same items, now with ids.
             v.rotate_vault_key(&pw(), T_EDIT + 2).unwrap();
-            assert_vaults_eq(&unlock(&v.serialize()).unwrap(), &clean);
+            assert_vault_content_eq(&unlock(&v.serialize()).unwrap(), &clean);
             v.upgrade_format(&pw(), T_EDIT + 3).unwrap();
             let upgraded = v.serialize();
             assert_eq!(
@@ -1094,7 +1095,8 @@ fn an_opaque_slot_in_an_unstamped_pre_v3_header_is_dropped_at_unlock() {
                 "{what}"
             );
             assert_eq!(VaultFile::parse(&upgraded).unwrap().header.slots.len(), 1);
-            assert_vaults_eq(&unlock(&upgraded).unwrap(), &clean);
+            assert_vault_content_eq(&unlock(&upgraded).unwrap(), &clean);
+            assert_vaults_eq(&unlock(&upgraded).unwrap(), &v);
         }
 
         // Header merge. The planted file's header is unstamped, so it is never adopted;

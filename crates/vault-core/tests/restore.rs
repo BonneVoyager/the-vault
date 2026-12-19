@@ -12,7 +12,7 @@ use ciborium::Value;
 use common::*;
 use proptest::prelude::*;
 use vault_core::attachment::new_ref;
-use vault_core::format::encode_item_plain;
+use vault_core::format::encode_item_plain_for;
 use vault_core::vault::FIELD_TOMBSTONE_CAP;
 use vault_core::{
     AttachmentRef, ExposeSecret, Field, FieldKind, Item, ItemIcon, KdfParams, LockedVault,
@@ -47,6 +47,17 @@ fn vault_a(n: u64) -> (UnlockedVault, Vec<Uuid>) {
     (v, ids)
 }
 
+/// An empty vault on device A at format 4, for the history stamp rules of a restore into
+/// a vault below 5 (one free stamp per replaced value, removal by stamp, entries stamped
+/// ahead of their item). They are frozen and still what such a vault does; at 5 a
+/// replaced value is recorded at the restore stamp under its id and no entry is ahead of
+/// its item (`docs/format-5-design.md` §4 "Restore"; the in-crate `restore5_tests`).
+fn vault_a_at_4() -> UnlockedVault {
+    let mut v = v4_vault();
+    v.set_device_id(dev_a());
+    v
+}
+
 fn value(v: &UnlockedVault, item: Uuid, field: &str) -> String {
     let item = v.get(item).expect("item");
     let field = item.field(field).expect("field");
@@ -65,8 +76,15 @@ type Records = Vec<(Uuid, u64, Vec<u8>)>;
 
 /// Every record as `(id, modified_at, canonical plaintext)`: the whole item state.
 fn records(v: &UnlockedVault) -> Records {
+    let version = v.header().format_version;
     v.items_including_deleted()
-        .map(|i| (i.id, i.modified_at, encode_item_plain(i).to_vec()))
+        .map(|i| {
+            (
+                i.id,
+                i.modified_at,
+                encode_item_plain_for(version, i).to_vec(),
+            )
+        })
         .collect()
 }
 
@@ -540,10 +558,10 @@ fn an_item_created_after_the_backup_moves_to_the_trash_and_can_be_recovered() {
     // Exactly what `delete` at the restore stamp leaves.
     let mut by_hand = reopen(&b, dev_a());
     by_hand.delete(created, now).unwrap();
-    assert_eq!(
-        encode_item_plain(a.get(created).unwrap()).to_vec(),
-        encode_item_plain(by_hand.get(created).unwrap()).to_vec()
-    );
+    let payload = |v: &UnlockedVault| {
+        encode_item_plain_for(v.header().format_version, v.get(created).unwrap()).to_vec()
+    };
+    assert_eq!(payload(&a), payload(&by_hand));
     assert!(a.get(created).unwrap().is_trashed());
     assert_wins_over(&a, &b);
 
@@ -718,8 +736,7 @@ fn a_restore_restarts_the_trash_window_and_beats_a_peers_unseen_permanent_delete
 
 #[test]
 fn password_history_keeps_the_replaced_values_and_loses_nothing() {
-    let mut a = new_vault();
-    a.set_device_id(dev_a());
+    let mut a = vault_a_at_4();
     let mut item = sample_item(1, T0);
     item.fields
         .push(Field::new("pin", FieldKind::Pin, secret("1111"), T0));
@@ -780,8 +797,8 @@ fn password_history_keeps_the_replaced_values_and_loses_nothing() {
 
 #[test]
 fn a_history_entry_deleted_on_either_side_stays_deleted() {
-    let (mut a, ids) = vault_a(1);
-    let id = ids[0];
+    let mut a = vault_a_at_4();
+    let id = a.insert(sample_item(0, T0), T0);
     a.set_field_named(id, "password", secret("second"), T0 + 1)
         .unwrap();
     a.set_field_named(id, "password", secret("third"), T0 + 2)
@@ -1685,7 +1702,14 @@ fn other_key_on_a_backup_under_the_same_key_is_the_same_as_same_key() {
         .restore_content_from(&backup, RestoreSource::OtherKey, T0 + HOUR)
         .unwrap();
     assert_eq!(same, vouched);
-    assert_eq!(records(&a), records(&other));
+    // Each restore gives the values it brings back ids of its own (format 5), so the two
+    // vaults are compared by everything else: the payload as written below 5.
+    let content = |v: &UnlockedVault| -> Records {
+        let payload = |i: &Item| vault_core::format::encode_item_plain(i).to_vec();
+        let items = v.items_including_deleted();
+        items.map(|i| (i.id, i.modified_at, payload(i))).collect()
+    };
+    assert_eq!(content(&a), content(&other));
     assert_eq!(
         a.attachment_ids().count(),
         1,
@@ -1924,11 +1948,13 @@ fn one_far_future_item_does_not_lift_the_others() {
     assert_eq!((report.restored, report.trashed), (2, 1));
     assert_eq!(report.stamp, u64::MAX, "the caller can see it ran ahead");
     // The poisoned item alone sits at the ceiling; its two replaced values share the
-    // last stamp there.
+    // last stamp there (in the order of their ids at format 5, so sorted here).
     let item = a.get(poisoned).unwrap();
     assert_eq!(item.modified_at, u64::MAX);
+    let mut newest = history_values(&a, poisoned)[..2].to_vec();
+    newest.sort();
     assert_eq!(
-        history_values(&a, poisoned)[..2],
+        newest,
         [("2".to_owned(), u64::MAX), ("x".to_owned(), u64::MAX)]
     );
     // Everything else is stamped by the clock.
@@ -1951,9 +1977,11 @@ fn one_far_future_item_does_not_lift_the_others() {
 /// A vault on device A with one sample item that carries a history entry stamped
 /// `u64::MAX`, as an import by a build from before 2026-12-06 could leave one, and a second
 /// plain item. Returns the vault, the poisoned item's id and the other's.
+///
+/// At format 4: from 5 on no entry is stamped ahead of its item (clamped by every write
+/// and on read), so the state exists only below 5.
 fn vault_with_a_history_stamp_at_the_ceiling() -> (UnlockedVault, Uuid, Uuid) {
-    let mut a = new_vault();
-    a.set_device_id(dev_a());
+    let mut a = vault_a_at_4();
     let mut item = sample_item(1, T0);
     item.history.push(vault_core::HistoryEntry {
         value: secret("imported long ago"),
@@ -2101,8 +2129,7 @@ fn an_item_with_a_history_stamp_at_the_ceiling_is_trashed_at_the_clocks_stamp() 
 #[test]
 fn a_replaced_value_is_recorded_past_a_used_or_removed_history_stamp() {
     let now = T0 + HOUR;
-    let mut a = new_vault();
-    a.set_device_id(dev_a());
+    let mut a = vault_a_at_4();
     let mut item = sample_item(1, T0);
     item.fields
         .push(Field::new("pin", FieldKind::Pin, secret("1111"), T0));

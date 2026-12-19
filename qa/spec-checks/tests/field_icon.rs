@@ -478,7 +478,8 @@ fn fi08_v1_file_and_upgrade() {
     v.upgrade_format(&pw(FIXTURE_PW), 2000).unwrap();
     let out = v.serialize();
     // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision).
-    assert_eq!(version_of(&out), 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the upgrade leads to 5.
+    assert_eq!(version_of(&out), 5);
     assert_eq!(
         icons(&unlock(&out).unwrap()),
         vec![Some("key".to_string()), None],
@@ -831,7 +832,8 @@ fn fi14_cli_upgrade_and_sync() {
     assert_eq!(rc, 0, "{o}");
     let nb = std::fs::read(pkg.join("vault.bin")).unwrap();
     // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision).
-    assert_eq!(version_of(&nb), 4);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the upgrade leads to 5.
+    assert_eq!(version_of(&nb), 5);
     let v = unlock(&nb).unwrap();
     let item = Uuid::from_bytes(id);
     assert_eq!(

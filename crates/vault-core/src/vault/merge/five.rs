@@ -80,11 +80,6 @@ use crate::vault::{
 /// markers and attachment markers are those of format 4.
 const MARKER_CAP: usize = 256;
 
-/// The text of the refusal of [`UnlockedVault::merge_from_5`] when the side at the newer
-/// format version holds the older key.
-pub(crate) const STALE_KEY_REFUSAL: &str =
-    "the vault at the newer format version holds the older key; upgrade the rotated vault first";
-
 impl UnlockedVault {
     /// [`UnlockedVault::merge_from`] as soon as either vault is at format 5 (design §6
     /// "rules by version"): the items merge by [`merge_items`] and the result is a format
@@ -113,7 +108,7 @@ impl UnlockedVault {
     /// (L-02), and without it our slots, wrapped for our version, would open nothing under
     /// the new one. No writer makes that header.
     ///
-    /// `Malformed` with [`STALE_KEY_REFUSAL`] when the two versions differ and the side
+    /// [`VaultError::StaleKeyEpoch`] when the two versions differ and the side
     /// at the greater one carries the lesser `key_epoch`, in either direction (owner
     /// decision 2026-12-18, security review W1). The version ranks before the epoch in
     /// the header tuple, and 5 is the first version a device can reach without the key
@@ -135,7 +130,7 @@ impl UnlockedVault {
         let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
         let (ours_epoch, peer_epoch) = (self.header.key_epoch, other.header.key_epoch);
         if ours_at != peer_at && ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch) {
-            return Err(VaultError::Malformed(STALE_KEY_REFUSAL.into()));
+            return Err(VaultError::StaleKeyEpoch);
         }
         let adopt = peer_header_wins(&self.header, &other.header);
         if ours_at < VALUE_ID_VERSION && !adopt {

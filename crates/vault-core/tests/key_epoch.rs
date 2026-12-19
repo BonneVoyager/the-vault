@@ -88,7 +88,7 @@ fn assert_refused(bytes: &[u8], holder: &UnlockedVault, expected: VaultError, wh
 fn a_new_vault_is_at_epoch_0_and_writes_no_key() {
     let mut v = new_vault();
     populate(&mut v, 1);
-    assert_eq!(v.header().format_version, 4);
+    assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
     assert_eq!(v.key_epoch(), 0);
     let bytes = v.serialize();
     assert_eq!(raw_epoch(&bytes), None, "0 is written as absent");
@@ -216,7 +216,7 @@ fn below_version_4_there_is_no_epoch_an_upgrade_starts_at_0_and_a_rotation_at_1(
         upgraded.upgrade_format(&other_pw(), T_NOW + 3).unwrap();
         assert_eq!(
             (upgraded.header().format_version, upgraded.key_epoch()),
-            (4, 0)
+            (vault_core::FORMAT_VERSION, 0)
         );
         assert_eq!(raw_epoch(&upgraded.serialize()), None, "version {version}");
         upgraded.rotate_vault_key(&other_pw(), T_NOW + 4).unwrap();
@@ -242,9 +242,10 @@ fn below_version_4_there_is_no_epoch_an_upgrade_starts_at_0_and_a_rotation_at_1(
         for rotate in rotations {
             let mut v = open();
             let password = rotate(&mut v);
-            assert_eq!((v.header().format_version, v.key_epoch()), (4, 1));
+            let current = vault_core::FORMAT_VERSION;
+            assert_eq!((v.header().format_version, v.key_epoch()), (current, 1));
             let saved = v.serialize();
-            assert_eq!(&saved[4..6], &[0, 4], "version {version}");
+            assert_eq!(&saved[4..6], &current.to_be_bytes(), "version {version}");
             assert_eq!(raw_epoch(&saved), Some(int(1)), "version {version}");
             assert_eq!(unlock_with(&saved, &password).unwrap().key_epoch(), 1);
             rotate_again(&mut v, &password);
@@ -402,21 +403,25 @@ fn a_key_epoch_key_in_a_v3_file_is_preserved_and_never_interpreted() {
         assert_eq!(raw_epoch(&saved), Some(value.clone()), "{what}: untouched");
         assert_eq!(unlock(&saved).unwrap().header().extras, vec![entry.clone()]);
 
-        // A rotation moves the vault to version 4, where the name is the known key's: the
+        // A rotation moves the vault past version 4, where the name is the known key's: the
         // unknown entry goes and the epoch is the count of that one rotation, whatever
         // the entry said.
         let mut rotated = unlock(&saved).unwrap();
         rotated.rotate_vault_key(&pw(), T_NOW + 1).unwrap();
         assert_eq!(
             (rotated.header().format_version, rotated.key_epoch()),
-            (4, 1)
+            (vault_core::FORMAT_VERSION, 1)
         );
         assert!(rotated.header().extras.is_empty(), "{what}");
         assert_eq!(raw_epoch(&rotated.serialize()), Some(int(1)), "{what}");
 
-        // The upgrade: version 4, epoch 0, the unknown key gone; rotations count from here.
+        // The upgrade: past version 4, epoch 0, the unknown key gone; rotations count
+        // from here.
         v.upgrade_format(&pw(), T_NOW + 1).unwrap();
-        assert_eq!((v.header().format_version, v.key_epoch()), (4, 0));
+        assert_eq!(
+            (v.header().format_version, v.key_epoch()),
+            (vault_core::FORMAT_VERSION, 0)
+        );
         assert!(v.header().extras.is_empty(), "{what}");
         let upgraded = v.serialize();
         assert_eq!(raw_epoch(&upgraded), None, "{what}");

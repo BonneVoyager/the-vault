@@ -33,7 +33,7 @@ fn item_with(fields: Vec<Field>, now: u64) -> Item {
 
 /// The decoded `ItemPlain` map of one item.
 fn plain_map(item: &Item) -> Entries {
-    let plain = format::encode_item_plain(item);
+    let plain = format::encode_item_plain_for(vault_core::FORMAT_VERSION, item);
     let v: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     assert!(format::is_canonical(&v));
     let Value::Map(entries) = v else {
@@ -156,6 +156,7 @@ fn icon_key_is_written_only_when_non_empty_and_sorts_after_id() {
         keys(&maps[0]),
         [
             "id",
+            "rev",
             "icon",
             "kind",
             "name",
@@ -163,7 +164,7 @@ fn icon_key_is_written_only_when_non_empty_and_sorts_after_id() {
             "section",
             "modified_at"
         ],
-        "canonical (length, bytes) order: icon between id and kind"
+        "canonical (length, bytes) order: icon after id and rev, before kind"
     );
     assert_eq!(
         maps[0]
@@ -175,7 +176,15 @@ fn icon_key_is_written_only_when_non_empty_and_sorts_after_id() {
     for (i, m) in maps.iter().enumerate().skip(1) {
         assert_eq!(
             keys(m),
-            ["id", "kind", "name", "value", "section", "modified_at"],
+            [
+                "id",
+                "rev",
+                "kind",
+                "name",
+                "value",
+                "section",
+                "modified_at"
+            ],
             "field {i}: no icon, no key"
         );
     }
@@ -431,10 +440,18 @@ fn merge_newer_field_without_icon_beats_older_with() {
     assert_eq!(f.icon, None, "the whole newer field wins, icon included");
     assert_eq!(f.value.expose_secret(), "newer");
     assert_eq!(f.modified_at, 3_000);
-    // The other direction: B merging A's older icon-only edit changes nothing.
+    // The other direction: B merging A's older icon-only edit changes nothing a user
+    // sees. At format 5 the record does change once: the icon edit was a later write of
+    // the value B replaced, and the lineage keeps the greatest stamp seen for a value
+    // (design §4 "Field merge"), so both sides end on the joined record and then rest.
     let report = b.merge_from(&a).unwrap();
-    assert!(!report.changed(), "{report:?}");
+    assert_eq!((report.updated, report.added), (1, 0), "{report:?}");
+    let f = b.get(id).unwrap().field_by_id(fid).unwrap();
+    assert_eq!((f.icon.as_deref(), f.modified_at), (None, 3_000));
+    assert_eq!(f.value.expose_secret(), "newer");
     assert_vaults_eq(&a, &b);
+    assert!(!a.merge_from(&b).unwrap().changed());
+    assert!(!b.merge_from(&a).unwrap().changed());
 }
 
 #[test]

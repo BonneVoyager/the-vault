@@ -1,6 +1,6 @@
 ---
 name: format-5-decisions
-description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION stays 4 until the format 5 merge and write rules exist, gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved; write-rule slice W1 (2026-12-18: lineage::settle_write behind insert / update / set_field / set_field_named, ids stripped below 5, the no-ids assertion in serialize) with what slice W2 must know; the review fix batch (insert over a held id refused at 5, taken-rev rule, field form for entries without field_id, indexed settle_write) and a STATE OF THE TREE AT THE END OF THE WRITE RULES paragraph for the merge; write-rule slice W2 (2026-12-18: history deletion by id markers, remove_history_entry_by_rev, no local marker cap, strip/has_content/purge learn removed_history_ids) and what package 2 must know; package 3 (merge and restore, 2026-12-18): the accepted 11-slice plan, the 16 accepted readings with the six that are stated limits, slices 1 to 3 as built (item_eq clause, field_tie_bytes, merge/five.rs: winners by bytes, field rule and lineage union, ancestor or loser, marker cap), the accepted restamp rule slice 4 implements, the over-cap self-merge finding (reading 16), the two extra replay exemptions, the derived-id lesson for ancestor tests; the review fix batch (attachments follow the item winner, attribute stamps pinned by `five::raise`, ids assigned in release, six rules pinned) with the limits recorded for §8; slice 4 as built (`merge_from` dispatch and `merge_from_5`, adoption through `enter_version`, public `merged_item`); slice 5 as built (fleet generator `vault/fleet5.rs`, laws 1-5, 8, 12 in `vault/laws5_tests.rs` with their §8 exemptions and THREE that §8 does not state: purge, closure rewrite, a restamped older tombstone beating a later deletion; the marker-cap measurements); slice 6 as built (`vault/merge/model5_tests.rs`: agreement with the reference model, the one attribute-stamp disagreement, bounded 10,000-field test); the fix batch after the second merge review (2026-12-18 owner decisions: key-epoch refusal, later deleted_at of two tombstones, id-marker cap 256, with the model edits; W4, record-key gate, recorded-not-built list); slice 8 as built (restore at 5: dispatch by our version, `settle_restore` and the shared `settle_fields`, six decisions where the design was silent, the property walk measured and left to slice 9); what slices 7 and 9-11 need; slices 9, 7, 10 as built; the last fix batch of package 3 (2026-12-19: rule 1, a field-form marker also removes derived entries of that field and value, with what held means in the marker cap; law 16 legacy-stamp exemption), STATE OF THE TREE AT THE END OF PACKAGE 3 and the pre-bump checklist in eight groups
+description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION = 5 since the bump of 2026-12-19 (package 4 slice 4, last entry, with STATE OF THE TREE AFTER THE BUMP; it stayed 4 until the merge and write rules existed), gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved; write-rule slice W1 (2026-12-18: lineage::settle_write behind insert / update / set_field / set_field_named, ids stripped below 5, the no-ids assertion in serialize) with what slice W2 must know; the review fix batch (insert over a held id refused at 5, taken-rev rule, field form for entries without field_id, indexed settle_write) and a STATE OF THE TREE AT THE END OF THE WRITE RULES paragraph for the merge; write-rule slice W2 (2026-12-18: history deletion by id markers, remove_history_entry_by_rev, no local marker cap, strip/has_content/purge learn removed_history_ids) and what package 2 must know; package 3 (merge and restore, 2026-12-18): the accepted 11-slice plan, the 16 accepted readings with the six that are stated limits, slices 1 to 3 as built (item_eq clause, field_tie_bytes, merge/five.rs: winners by bytes, field rule and lineage union, ancestor or loser, marker cap), the accepted restamp rule slice 4 implements, the over-cap self-merge finding (reading 16), the two extra replay exemptions, the derived-id lesson for ancestor tests; the review fix batch (attachments follow the item winner, attribute stamps pinned by `five::raise`, ids assigned in release, six rules pinned) with the limits recorded for §8; slice 4 as built (`merge_from` dispatch and `merge_from_5`, adoption through `enter_version`, public `merged_item`); slice 5 as built (fleet generator `vault/fleet5.rs`, laws 1-5, 8, 12 in `vault/laws5_tests.rs` with their §8 exemptions and THREE that §8 does not state: purge, closure rewrite, a restamped older tombstone beating a later deletion; the marker-cap measurements); slice 6 as built (`vault/merge/model5_tests.rs`: agreement with the reference model, the one attribute-stamp disagreement, bounded 10,000-field test); the fix batch after the second merge review (2026-12-18 owner decisions: key-epoch refusal, later deleted_at of two tombstones, id-marker cap 256, with the model edits; W4, record-key gate, recorded-not-built list); slice 8 as built (restore at 5: dispatch by our version, `settle_restore` and the shared `settle_fields`, six decisions where the design was silent, the property walk measured and left to slice 9); what slices 7 and 9-11 need; slices 9, 7, 10 as built; the last fix batch of package 3 (2026-12-19: rule 1, a field-form marker also removes derived entries of that field and value, with what held means in the marker cap; law 16 legacy-stamp exemption), STATE OF THE TREE AT THE END OF PACKAGE 3 and the pre-bump checklist in eight groups; package 4 slice 1 (2026-12-19: typed `VaultError::StaleKeyEpoch`, the last nine mutators open at 5 with no rule of their own, `mutators5_tests`, the equal-epoch limit a rotation at 5 makes reachable, the one guard left in restore); package 4 slice 2 (2026-12-19: importers and copies at 5 enter only through `insert` and needed no change, `import5_tests`, the CSV cutoff and the 21 bytes per id measured, the purge reachable but without any caller, public `Item::is_current_value` in place of `lineage::is_current`, the sites outside vault-core for packages 5/6); package 4 slice 4, THE BUMP (2026-12-19: upgrade trigger, scaffolding kept and removed, where tests get a vault at 4, the retarget rule and the format 5 facts it pinned, the law 16 text-kind finding, fixtures v5-basic / v5-history / v5-meta, fuzz numbers, what packages 5 and 6 must do before this build ships)
 metadata:
   type: project
 ---
@@ -1578,3 +1578,385 @@ reviewer's report (PROGRESS.md, final review of package 3) before relying on it.
    `bug-hunter` run before the owner commits; fuzz on its triggers; one soak at 3,000
    cases per batch (law file alone twice when an exemption changed); `cargo clean` when
    `target/debug/deps` passes ~100k files; never a Rev or a value in a message.
+
+## PACKAGE 4, SLICE 1 AS BUILT (2026-12-19, on 576820d): +280/-90, ten files
+
+Owner decisions of 2026-12-19 that came with the brief: RULE 1 (the `RULE 2026-12-19`
+block in `lineage::normalize_history`) is CONFIRMED and stays; a typed stale-key error
+was wanted. `FORMAT_VERSION` is still 4; the public parser still refuses 5.
+
+**A. `VaultError::StaleKeyEpoch`** (unit variant, no payload; `error.rs`). Display text,
+pinned in `merge_from5_tests::the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation`:
+"merge refused: the vault at the newer format version holds the older key; upgrade the
+rotated vault first". Returned by `merge_from_5` exactly where the `Malformed` text was;
+`STALE_KEY_REFUSAL` is gone. `# Errors` of `merge_from` and one line in 02 (under the
+`merge_from` signature) name it. NOT in the 01 §7 listing yet (text owed; the module doc
+of `error.rs` says so). No `match` on `VaultError` anywhere in the workspace, the ledger
+or the fuzz crate is exhaustive (all end in a catch-all or are `if let` / `matches!`), so
+no downstream arm was added and nothing downstream changed behaviour: the variant reaches
+the user as `SyncEvent::Error` text / `sync::error_text` today.
+
+**B. The nine guards are gone; none of the calls needed a rule at 5** (design §3: header,
+key slots, attachments unchanged). Reasons, also in the doc of `format_4_rules_only`:
+- `add_attachment_ref`, `remove_attachment_ref`, `replace_attachment_refs`: they write
+  references, their markers, the icon and stamps only, like `delete` / `recover`. DECISION
+  (simplest reading): no `settle_write` and no `lineage::normalize` call. The item stamp
+  only rises and the normal form bounds its members from above by that stamp, so a
+  normal-form item stays one. `settle_write` would be a no-op costing a clone.
+- `change_password`, `try_add_enclave_slot*` (+ the panicking twins), `remove_slot`: header
+  only; `new_slot` / `slot_aad` take the header's version, so a slot is wrapped for 5.
+- the three rotations: `stage_rotation` keeps the version from 4 up, so 5 stays 5 and
+  `commit_rotation` never calls `enter_version`; items are untouched in memory and
+  `serialize` seals them with `encode_item_plain_for(5, ..)`. When `FORMAT_VERSION`
+  becomes 5, a rotation from BELOW 4 lands on 5 through `enter_version` (conversion
+  included); a vault at 4 stays at 4 when it rotates.
+- `format_4_rules_only` stays for ONE caller: `restore.rs`, a backup at 5 into a vault
+  below 5 (a real rule; `restore5_tests::a_vault_below_5_refuses_a_backup_at_5_..`).
+
+**Tests** (`vault/mutators5_tests.rs`, three; helpers `check` = `settled` + `reopen` by
+key + second save, `rest` = each item's format 5 payload without references, attachment
+markers, record stamp and device, so it holds every value, `rev`, `prior`, entry and id
+marker): `attachment_references_are_added_swapped_and_removed_at_5_and_no_id_moves`,
+`the_slot_calls_and_a_password_change_at_5_write_the_header_only`,
+`a_rotation_at_5_keeps_the_version_and_every_id_and_wins_the_header_merge` (all three
+entry points in one loop). The guard table in `format5_tests` became
+`upgrade_format_leaves_a_vault_at_5_as_it_is`. `write5_tests::settled` is `pub(super)`.
+In-crate tests: 191 (was 188).
+
+**Pinned, for the owner (no rule changed):** with rotations open at 5 a pair at
+DIFFERENT versions and EQUAL epochs is reachable: A rotates at 4 -> (4, 1); B, still on
+the old key, upgrades -> (5, 0): refused; B then rotates once at 5 -> (5, 1): NOT refused,
+the version decides, A takes B's header, key and password slots, whatever the stamps. So
+one rotation on the stale upgraded device gets past the refusal (at one version it needs
+two rotations or a later stamp). Same family as "the epoch is a count, not revocation";
+the refusal compares the counts strictly. Pinned in the rotation test (`level`). A
+stricter rule (refuse unless the newer version has the strictly greater epoch, or equal
+epochs and the same key) would be a new rule: not built.
+
+**Not covered at 5** (same code as at 4, tested there in `tests/attachment_swap.rs`): the
+icon repoint of `replace_attachment_refs`, `ResealRefused`, the salt and argument
+refusals of the rotations, a new password WITH the re-seal entry point, the slot cap.
+
+**Sites that need real handling of `StaleKeyEpoch` (packages 5/6; nothing built):**
+vault-sync `synced/reconcile.rs` `merge_in` (both merges, ~:544 and :553: today
+`emit_error`, repeated on every external change), `merge_conflict` (:918: the conflict
+copy stays forever), `adopt_reverified` (:1269: the session keeps the old vault, the
+DEADLOCK of checklist group 4), `synced.rs` `adopt_password_filtered` (:730, `?`), and
+the three "does it cover" probes that read a refusal as "not covered" (`synced.rs:874`,
+`backup.rs:832`, `reconcile.rs:992`: check that "not covered" is the safe answer there).
+vault-app `state.rs` `error_message` (~:2630, falls to `sync::error_text`) and
+`state/sync.rs:814` `SyncEvent::Error`; vault-cli prints the Display text. Line numbers
+as of 576820d.
+
+**Checks:** fmt; clippy; non-UI workspace 1,587 / 18 skipped; vault-core with `sync` 899 /
+16 skipped; vault-app tests compile; ledger 560/560; `cargo check` in `fuzz/`. No
+mutation testing, no fuzz run (no decoder or merge rule changed), no 3,000-case soak.
+
+## PACKAGE 4, SLICE 2 AS BUILT (2026-12-19, on slice 1, uncommitted): about +285/-16, six files + one new
+
+`FORMAT_VERSION` is still 4; the public parser still refuses 5. No importer parsing code
+was touched (no fuzz owed), no struct grew (`Item` 480, `Field` 216, `HistoryEntry` 72).
+
+**A. Items from outside: nothing was wrong, nothing in production changed.** The
+importers (`import_csv`, `import_1pux`; there is no other importer in the tree) build plain
+`Item`s with `Item::new` / `Field::new` / a `HistoryEntry` with `rev: None` and
+`field_id: None`, and know no vault. The ONLY way such an item enters a vault is
+`insert` / `try_insert` (measured first by `serialized_len_with`), so at 5 `settle_write`
+with `before = None` gives every field a random `rev` and an empty `prior` and every
+entry a random id; nothing is derived (`Rev::for_*` is for data that was in a pre-5 file).
+Importers always make new item ids (`Item::new`), so a second import of the same file
+adds the items again at 5 as at 4 and never meets the "already in the vault" refusal;
+handing the SAME `Item`s in twice replaces at 4 and is refused at 5, by the measurement
+too (so the app's import says "Import failed" before it inserts anything). `export_csv`
+reads values only: its bytes at 5 are its bytes at 4 for the same content.
+Tests, `vault/import5_tests.rs` (two; helpers `pux()` builds a zip with the `zip` and
+`serde_json` dependencies the crate already has, `imported`, `revs`, `distinct`, `held`):
+`an_import_at_5_gets_every_id_from_the_insert_and_a_second_one_adds_as_at_4`,
+`an_export_holds_no_id_and_its_import_or_a_copy_of_an_item_starts_new_lineages` (the
+second also pins the app's two copy paths: a clone of a stored item under a new id keeps
+values and entries under ids it does not share with its source, and leaves the source's
+markers and legacy stamps behind).
+LESSON: 1PUX `passwordHistory.time` is unix SECONDS (x1000 in `model.rs`); a time past
+`now` is rewritten to `now`, `now - 1`, .. so use small times in a test.
+
+**CSV cutoff, measured (not guessed):** the cutoff is the importer's in-memory budget and
+does not know the vault's version. Rows `a,b,c,,,` (title + two one-byte fields): 57,456
+accepted, one more refused (the 57,220 recorded for package 1 was another row shape; "near
+57,000" stands). That import serialises to 30,969,190 bytes into an empty vault at 4 and
+33,382,342 at 5: exactly 21 bytes per id (`"rev"` key 4 + byte-string head 1 + 16), 42 per
+row, both under half of the 64 MiB file cap, so the importer's budget still ends an
+import before the file cap does. The 21 bytes per id are pinned in the first import test
+(`21 * (11 + 3)`); the 57k measurement was a throw-away test (7 s in debug), not kept.
+
+**B. The purge: reachable, tested, no caller, nothing built.** ONE public call,
+`purge_tombstones_older_than`; it already drops `removed_history_ids` by `removed_at`
+at 5 (W2; `write5_tests::the_purge_drops_markers_older_than_the_cutoff_by_removed_at`,
+and the law generator calls it). No production code calls it at ANY version: not
+vault-sync, not the CLI, not the app (`vault-app/src/state.rs:436` says so and why: the
+rollback anchor counts item records, so a purge would read as a rollback). The checklist
+item "no caller for the purge" therefore means "nobody calls it", not "5 is unreachable".
+It stays that way until a fleet-wide rule exists (owner).
+
+**C. `Item::is_current_value(&self, entry: &HistoryEntry) -> bool`** (public, `item.rs`):
+the body of the former crate-private `lineage::is_current`, which is gone (one
+implementation; `deletion_marks` calls the method). True when the entry names a live
+field of the item and carries that field's `rev` AND its value. Always false below 5
+(nothing has an id), and the same data stays false through the upgrade: the entry format
+4 leaves when the same value is set again has a history-form id, the field a field-form
+one. On `Item`, not `UnlockedVault`, because the app also shows frozen copies and backup
+items. Nothing else of `Rev` was exposed: rows are keyed by `HistoryEntry::rev` itself
+(`Eq` + `Hash` + `Clone`, already public). 02 has the sentence under
+`purge_tombstones_older_than`.
+Tests: `write5_tests::the_public_query_is_true_for_exactly_the_entries_a_deletion_refuses`
+(six near misses; for every held entry the query equals "`remove_history_entry_by_rev`
+refuses with `is the current value`"), `tests/history.rs::
+below_format_5_every_history_entry_is_a_past_value`.
+READINGS (simplest, pinned, the owner can overrule): an entry that only borrows the id
+with another value is NOT current (shown, deletable); an entry with the same value under
+another id is NOT current (a record of an earlier use, shown as at 4).
+
+**Outside vault-core, for packages 5/6 (nothing built; lines as of 576820d):**
+- `vault-app/src/state/edit.rs:1238` new-item Save uses the PANICKING `insert`
+  (`vault.edit(|v| Ok(v.insert(item, now)))`); the id is a fresh `Item::new` id so the
+  format 5 refusal is not reachable today, but `try_insert` (as `:1241` already does)
+  would make it an error message instead of a crash. One line.
+- `vault-cli/src/main.rs:1587` (`vault import`) and `:1363` (`vault add`) also use the
+  panicking `insert`; fresh ids, same remark.
+- `vault-app/src/state/transfer.rs:581` (import) and `state/viewer.rs:158` (copy to
+  current vault) are behind `import_over_cap` = `serialized_len_with`, which returns the
+  refusal first: fine as they are. `state/deleted_edit.rs:60` `as_new_item` carries the
+  fields' old `rev` / `prior` into the new item; the insert drops them (pinned).
+- History list (package 6): hide entries with `item.is_current_value(h)`, key rows by
+  `h.rev`, delete through `remove_history_entry_by_rev` (`state/edit.rs:723` today
+  deletes by stamp; `screens/main/detail.rs:1537` selects by `(replaced_at, field_id)`).
+- At the bump every test OUTSIDE the crate that replaces by `insert` on a fresh vault
+  breaks (`create` then makes a vault at 5): checklist group 7; 02 line 167 still says
+  `try_insert` REPLACES (true at 4) and the ledger may hold a check for it.
+- A purge caller would have to change `state.rs:436` (`is_newer_than` item count).
+
+**Checks:** fmt; clippy; non-UI workspace 1,591 / 18 skipped; vault-core with `sync` 903 /
+16 skipped; vault-app tests compile; ledger 560/560. In-crate tests 194 (was 191). No
+mutation testing, no fuzz, no soak; `cargo check` in `fuzz/` not rerun (no signature a
+fuzz target uses changed).
+
+## PACKAGE 4, SLICE 3 AS BUILT (2026-12-19, on slice 2, uncommitted): about +290/-13, tests, fixtures and fuzz only
+
+`FORMAT_VERSION` still 4; no production rule touched (item.rs and format5_tests changes are
+in `#[cfg(test)]` modules).
+
+**A. `v4-empty.vault`** (created at 4 by `new_vault()`, nothing inserted, empty manifest,
+stamped header, epoch 0). `tests/fixtures.rs`: `regenerate_v4_empty_fixture` (ignored),
+`v4_empty_opens_with_no_items_and_a_save_keeps_version_4` (also a first insert at 4); the
+walk now expects >= 17 and lists it as post-removal/stamped. New
+`v4_regenerators_are_historical()` guard, called by all four v4 regenerators (no-op at 4;
+panics once `FORMAT_VERSION` moves). In-crate: added to `format5_tests::FIXTURES` (now 10,
+so the upgrade test and `merge_from5_tests::every_older_vault_takes_..` cover it) and
+`the_empty_format_4_fixture_upgrades_to_an_empty_5_and_takes_a_first_insert`.
+GAPS (listed, not built): no committed pre-5 FILE holds a history entry WITHOUT
+`field_id`, a legacy `removed_history` stamp, a stripped shell, or attachment tombstones
+(only the in-memory `rich()` does); `v2-basic` (history with `field_id`,
+`removed_fields`), `v1-empty`, `v1-forward`, `v1-icon`, `v1-stamped`, `v2-field-icon`,
+`v3-basic` open in the walk but are not in the in-crate upgrade set `FIXTURES`.
+
+**B. Outside vector.** `tests/fixtures/derived_ids.py` (stdlib `uuid.uuid5`, bytes name,
+written from design §6 text). Pinned in `item::tests::derived_ids_match_the_python_script_vectors`
+(7 vectors: field form, history form under field id and under item id, empty value in both
+forms, a 2/3/4-byte UTF-8 value in both forms). Rust and Python AGREE on all seven.
+
+**C. Fuzz.** No public path reaches `five::merge_items` while `FORMAT_VERSION` is 4
+(`parse` refuses 5, `upgrade_format` goes to 4, `merge_from`/`merged_item` dispatch on the
+vaults' versions). `merge_pair` extended, not a new target: the high bit of each device
+byte opens that side from `upgraded_base()` (password unlock + `upgrade_format` once per
+process, saved); snapshots use `encode_item_plain_for(vault version, ..)`; op 8 deletes by
+`remove_history_entry_by_rev` when the entry has a `rev` and `a2 >= 0x80`; `laws_at_5`
+(skipped below 5): `a <- b` equals `b <- a` on copies, and re-merging either input changes
+at most once. Seeds `seeds/merge_pair/v5-*.bin` (8). Run now (format 4 only): 17,457 runs
+in 121 s, no crash. THE BUMP SLICE: nothing to flip in the target; rerun `seed.sh` and
+`merge_pair` (and `vault_parse`, `inner_payload`), confirm with a one-off print or a
+temporary assert that a `v5-*` seed opens a side at 5; add v5 fixtures (the walk demands a
+`v5-` file); the v4 regenerators then refuse to run.
+
+## PACKAGE 4, SLICE 4 AS BUILT (2026-12-19, on slices 1-3, uncommitted): THE BUMP, `FORMAT_VERSION` = 5
+
+Sizes (no snapshot of the tree before the slice existed, so part (a) is the tracked diff
+minus the recorded sizes of slices 1-3; (b) to (d) are measured between snapshots):
+(a) constant, parser, creation, scaffolding, vault-core green: about +990/-380, 45 files
+(src about +233/-83, tests about +758/-296); (b) fixtures: +777/-5 and three files
+(6,562 bytes); (c) other crates, ledger, specs: +307/-116 (vault-sync +24/-20, vault-app
++123/-31, ledger +143/-51, specs +6/-4, late core +11/-10); (d) fuzz: +21/-10.
+
+**The upgrade trigger (design §6, nothing left open).** `upgrade_format` moves a vault to
+`FORMAT_VERSION`, now 5, exactly as it moved vaults to 3 and 4: an explicit call (the app on
+the next PASSWORD unlock, `vault upgrade` in the CLI, both through their existing
+`version < FORMAT_VERSION` condition, so no line outside vault-core changed). No unlock of
+any kind upgrades, read-only or not; a plain save keeps the version; a vault at 4 keeps
+the format 4 rules until that call or a merge with a copy at 5 (adoption, `merge_from_5`).
+A rotation of a vault BELOW 4 lands on 5 (`stage_rotation`: `FORMAT_VERSION` below
+`KEY_EPOCH_VERSION`); a vault at 4 or 5 keeps its version through a rotation. A build
+from before the bump sees `UnsupportedVersion(5)` ("unsupported vault format version 5"):
+CONFIRMED by running the committed tree 576820d against the three v5 fixtures.
+
+**Scaffolding.** GONE: `VaultFile::parse_up_to` (inlined into `parse`), every "under
+construction" doc. KEPT, each for a stated reason:
+- `VALUE_ID_VERSION` (= 5): the gate between the format 4 rules and the format 5 rules;
+  equal to `FORMAT_VERSION` today, a later bump moves only the latter.
+- private `upgrade_format_to(target, ..)`: production passes `FORMAT_VERSION` only. In-crate
+  tests pass 4 to get "the vault an older build's upgrade left": the ONLY way this build
+  can put a version 3 copy beside a version 4 copy of one vault, a pair the frozen merge
+  still handles (`vault::tests::the_guards_behind_..` now loops `[4, FORMAT_VERSION]`;
+  `format5_tests::a_version_3_copy_merging_one_upgraded_to_4_becomes_4_by_the_format_4_rules`).
+  OWNER DECISION to confirm (alternative: delete it and lose that coverage).
+- `format_4_rules_only` (restore guard, backup at 5 into a vault below 5): untouched.
+- The frozen merge in `merge.rs`: code untouched; ONE doc sentence removed ("No build can
+  meet it while `FORMAT_VERSION` is 4").
+
+**Where a test gets a vault at 4 now (reuse, do not rebuild):**
+- integration tests: `common::v4_vault()` = the committed `v4-empty.vault` unlocked as
+  `device()` (same password, KDF, `created_at`, header stamp as `new_vault()` had). Every
+  such vault shares one `vault_id` and key.
+- in-crate: `format5_tests::create_four(device)` = `create` at 5, then the version set to 4
+  and the password slot wrapped again under the AAD of 4 (fresh nonce); empty, so nothing
+  else differs. Random vault id, stamp 1, as `create` gave.
+- ledger: `spec_checks::v4_vault(device)` (fixture); `hunt_core_1207::new_vault_at_4`
+  changes its password (keeps the version). App: `synced_at_4(dir)` in three test modules
+  (fixture as the package file, `SyncedVault::unlock`, which never upgrades).
+- `common::assert_item_eq` / `assert_vaults_eq` NOW COMPARE `rev`, `prior`, entry ids and
+  id markers (`assert!`, nothing printed). Across an upgrade use
+  `assert_vault_content_eq` / `assert_item_content_eq` (no ids, history in one fixed order).
+- `common::reseal_item` and `rotated_by_an_older_build` seal with the FILE'S version.
+
+**Retarget rule applied (report it as the reading taken):** a test that pins a rule which
+is format 4's own keeps its assertions and moves to a vault at 4 (the rule is frozen and
+still what such a vault does); a test of anything else runs at 5 and was changed only
+where format 5 says otherwise. Consequence to know: `merge.rs`, `merge_hunt.rs`,
+`header_merge.rs`, `attr_stamps.rs`, `card_rule.rs` and friends now exercise the FORMAT 5
+merge; the frozen merge keeps `merge_props.rs` (every law, now on `v4_vault()`; laws 6 and
+7 also at 5), `history_ancestor.rs` (36), `history.rs`, four tests of `merge.rs`, eight of
+`restore.rs`, the in-crate oracle, and the ledger's hc7 family / m03 tie / m05 / fo04.
+Format 5 facts the retargets pinned:
+- a field tie at one stamp falls to the greater `rev`, which is RANDOM for values written
+  at 5: a test that expects a tie winner by device id fails about every second run (found
+  in the ledger: `m03` passed once and failed once). Never pin a tie winner at 5.
+- history entries of one stamp are ordered by `rev`: sort before comparing.
+- a conflict loser is recorded at the WINNER's stamp; two different records at one stamp
+  restamp `max + 1` on BOTH sides (record-level keys included); two tombstones keep the
+  later `deleted_at` and so restamp (`recently_deleted` strip test: 3,001 at 5, 3,000 at 4).
+- an older write of the value that was replaced (an icon-only edit) raises the stamp in
+  `prior`, so the merged record differs once from both inputs (`field_icon` merge test).
+- `insert` at 5 takes no legacy `removed_history` stamp from the caller and clamps history
+  stamps to the item's: test data with entries "ahead of the item" is format 4 data.
+- a field with a value costs 21 bytes more sealed; the smallest live item WITH a field is
+  274 bytes sealed at 5, so the 255/256 ciphertext head is crossed with a field-less item.
+- a value write lengthens the file by one `prior` pair (ledger `v01`: the same-size write
+  is the title now).
+
+**FINDING, law 16 (not caused by the bump: the seed fails on 576820d too).** Seed
+`cc 67de566dffa9b2bab4f6f593f41ce2a7f42be0dfa990c5427ddb27b2031590a9` (count 4). Shape: D1
+sets a password value; D2 takes it, turns the field into TEXT, then loses to D0's later
+value: the copy is dropped as text, recorded nowhere (§8 "losing a conflict as text"), and
+its id enters `prior` as beaten. D1's own password-kind copy is then an ANCESTOR to
+everything descending from D2 and a concurrent LOSER to D0 alone, so the value is recorded
+only in the two of six orders where D0 and D1 meet first. By the rules as approved; §8
+does not state it for merge orders. Built: pin
+`history_laws5_tests::a_value_beaten_as_text_on_one_device_lets_the_merge_order_decide_its_record`
+and ONE narrow exemption in `recorded` (`unrecorded`: a value in use on one input whose id
+is in another input's `prior` for that field while that input holds no record of the value
+in the group). Checked: without the filter the pin and the seed both fail; 2,000 cases
+pass with it. OWNER: confirm the exemption and the §8 sentence, or change the rule (e.g.
+no `prior` entry for a copy dropped as text). The auto-written
+`crates/vault-core/proptest-regressions/` was removed, as before.
+
+**Fixtures (regenerators `regenerate_v5_*`, guard `v5_regenerators_are_historical`).**
+- `v5-basic` (2,056 bytes): created at 5; login whose password changed once (`prior` of
+  one pair, entry under the replaced value's id), note with one attachment reference and
+  one `removed_attachments` marker. Random ids only.
+- `v5-history` (3,093): `v4-empty` filled at 4, upgraded at `T0 + 220`, written at 5.
+  Derived ids (field form and history form, one under the ITEM id for an entry without
+  `field_id`), a random id whose `prior` names a derived one, two `removed_history_ids`
+  (entry id + field form), legacy stamp `T0 + 211`, trashed item, stripped shell, an item
+  inserted at 5 with a carried record. Shares `vault_id` and key with `v4-empty`.
+- `v5-meta` (1,413): the eight unknown-key sites of `v4-meta` at 5; the field of unknown
+  kind rewritten once (unknown keys beside `rev` and `prior`).
+- Tests: three in `tests/fixtures.rs` (content, a save keeps everything at 5 with ids, a
+  further deletion); the walk expects >= 20 files and checks "ids iff version 5";
+  in-crate `the_committed_v5_fixtures_hold_the_ids_their_history_gives_them` (which ids).
+- `format5_tests::FIXTURES` holds ALL 17 pre-5 files; every one upgrades. No finding.
+- Also added as inputs: `rotate_with_password` (v5-basic, v5-history keep 5),
+  `v4_binding::v4_files` (v5-history, v5-meta), `duplicate_ids`, fuzz `vault_unlock_key`
+  (third base `v5-history`, items compared as payloads of the vault's version).
+
+**Outside vault-core: tests only, no production line.** vault-sync 4 files (version
+literals; relabel 5 -> 4; `restore_restamp::rename` through `update`). vault-app 17 tests:
+5 simple (constants, relabel, `removed_history_ids` after a history deletion in the
+editor, the backup viewer reading the entry's stamp); 12 history-list tests moved to a
+vault at 4 (`synced_at_4`), because the list is keyed by stamp, field and rank and the
+tests stage swaps and shifts among equal stamps, which only format 4 has. NO TEST IGNORED.
+Ledger 36 checks: version literals with a dated comment, the format 4 rule checks on
+`v4_vault`, `sv01` writes `rev`, `v01` same-size write is the title. Specs: 01 §1 range,
+§9 one "Version 5" paragraph and the rotation target; 02 `upgrade_format`, the two
+"not released" notes, `try_insert` at line 168.
+
+**Fuzz.** One-off assert (removed): `v5-setfield-tie` opens (5, 5), `v5-a-only-setfield-tie`
+(5, 4), `setfield-tie` (4, 4). After `seed.sh` (copies the v5 fixtures into
+`seeds/vault_parse`): merge_pair 13,675 runs / 121 s, vault_parse 746,836, inner_payload
+78,400, vault_unlock_key 186,302; no crash.
+
+**Checks.** build; fmt (workspace, ledger, fuzz); clippy; non-UI workspace 1,603 / 22
+skipped; vault-core with `sync` 915 / 20 skipped (six more runs green); vault-app 1,110 /
+2 ignored (twice; the intermittent passphrase test passed); vault-macos all binaries
+green; ledger 560/560 (five runs); `cargo check` in fuzz; in-crate 199 at 1,000 cases.
+`target/debug/deps` was at 111,777 files: `cargo clean --profile dev` done.
+
+## STATE OF THE TREE AFTER THE BUMP (2026-12-19; start here for packages 5 and 6)
+
+- `FORMAT_VERSION` = 5 = `VALUE_ID_VERSION`. `create` makes vaults at 5, `parse` reads 1
+  to 5, `upgrade_format` goes to 5 (derived ids, nothing restamped, non-password slots
+  dropped). Everything of the pre-bump checklist group 2 is done except: `merged_item`
+  still answers for a pair `merge_from` refuses; public `merge::merge_items` / `item_eq`
+  take no version (the app's history tests still call `merge_items`, on vaults at 4).
+- NOT BUILT, by scope: every production line of vault-sync, vault-cli, vault-app.
+  `StaleKeyEpoch` in the reconcile paths (group 4 of the checklist, the deadlock
+  included), `try_insert` for the three panicking `insert` callers, the history list keyed
+  by `rev` with `is_current_value` hidden and deletion through
+  `remove_history_entry_by_rev`, Touch ID re-enrolment after an adoption by merge, the
+  release note. The app DOES upgrade a version 4 vault on the next password unlock already
+  (its condition reads the constant; test `password_unlock_upgrades_v1_to_v4_..`), so from
+  the first password unlock with this build a real vault is at 5 and an older build on
+  another Mac shows "created by a newer version". THAT MAKES PACKAGES 5 AND 6 A
+  PRECONDITION OF SHIPPING THIS BUILD, not a follow-up.
+- Text owed: design §4 cap, §6 rule 1, the §8 sentences (now also the text-kind order
+  limit above); 03 §5 and 05 for format 5; 01 §4 shapes and §7 `StaleKeyEpoch`; README
+  release note; traceability.
+- Open with the owner: `upgrade_format_to` kept for tests; the law 16 exemption; the
+  retarget rule (format 4 rule tests on vaults at 4); and the earlier list (two-tombstone
+  restamp, tombstone between live copies, restore decisions, equal-epoch limit).
+- Not run in this slice: mutation testing, the 3,000-case soak, the bug hunt, fuzz targets
+  other than the four named, `cargo deny` / `cargo audit` (no dependency changed).
+
+## FIX BATCH AFTER THE PACKAGE 4 REVIEW (2026-12-19, `f5-p4fix`): tests, fuzz, one spec line; NO production line
+
+- W4 seeds: the in-crate laws use proptest's default persistence and the auto-written
+  `crates/vault-core/proptest-regressions/` is removed by convention, so the seeds were
+  replayed through a temporary file there (both reproduced) and NOT kept; the pins stand in.
+  Law 15 (`c93e54ba..`): pin `a_live_copy_between_two_deletions_lets_the_merge_order_decide_whether_it_lives`
+  (live only in orders 0-2-1 and 2-0-1: the D0+D2 merge is restamped to 10,010, past D1's
+  `deleted_at` 10,006; same with the upgrade before or after the walk). Exemption `lifted`
+  in `whole_item_order`: one live stamp L, a tombstone with `deleted_at < L` whose
+  `modified_at` >= another tombstone's `deleted_at >= L`. Law 7 (`1cf4b1fb..`): pin
+  `a_purged_tombstone_comes_back_whole_from_an_earlier_file_with_a_deleted_record` (with
+  the deletion after the tombstone, 10,004, the record stays deleted). Exemption: only in
+  the final replay, `returned` gets `purged(item)` = the file holds the item as a tombstone,
+  `fleet.since(d, file, Purged, item)`, and the probe holds a tombstone. 20,000 cases
+  green (760 s, dev profile), no further seed.
+- N1: `format5_tests::ids_planted_in_items_below_5_are_forgotten_by_the_upgrade`,
+  `.._by_an_adoption_by_merge`, `the_rev_keyed_delete_below_5_refuses_an_entry_with_a_planted_id`
+  (helper `planted_at_4`). Mutation-checked in a scratch copy: M06 (`vault.rs:2020`) killed
+  by both planted tests, M33 (`below_5 ||`, `vault.rs:1346`) killed by the delete test.
+- N3: twins at 4 by shared bodies: `header_merge::at_version_4_a_remote_rotation_beats_..`,
+  `rotate_with_password::at_version_4_a_pre_rotation_header_with_a_later_stamp_loses_..`
+  (`v4_vault()`; assertions as at 576820d plus the version kept).
+- N4: two history-form vectors (`replaced_at` 0, `0x0102030405060708`); Python and Rust
+  agree. N5: `laws_at_5` asserts no change on the FIRST repeat merge; 120 s, 12,961 runs,
+  no crash, so no restamp tolerance was needed. N6: one line in 01 §7.
+- Left: `error.rs` module doc still says `StaleKeyEpoch` is "not in that listing yet"
+  (production doc, not touched); §8 sentences for both W4 limits still owed.

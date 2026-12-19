@@ -131,6 +131,43 @@
 //! 0, which is written as absent). Same password; the KDF costs are the test ones and the
 //! salt is the second rotation's. Built by `regenerate_v4_epoch_fixture`; the rules are
 //! tested in `tests/key_epoch.rs`.
+//!
+//! `v4-empty.vault`: a vault created at version 4 and saved with no item ever inserted
+//! (empty manifest), stamped header at epoch 0. Same password and KDF. Built by
+//! `regenerate_v4_empty_fixture`. It is also where the tests get a version 4 vault from
+//! (`common::v4_vault`) now that `create` makes version 5 ones.
+//!
+//! # Format version 5 (every value and history entry has an id, 2026-12-19)
+//!
+//! `FORMAT_VERSION` is 5 (`docs/format-5-design.md`): inside the encrypted item a field
+//! carries `rev` and may carry `prior`, a history entry carries `rev`, an item may carry
+//! `removed_history_ids`. Nothing plaintext changes shape. **Every `v4-*.vault` above is
+//! frozen**: a plain save keeps them at version 4 (no id anywhere), `upgrade_format` moves
+//! them to 5 with derived ids, and their regenerators are historical
+//! (`v4_regenerators_are_historical`). The upgrade of every older fixture is tested
+//! in-crate (`vault::format5_tests`), where the ids can be read; so are the ids of the
+//! three files below (`the_committed_v5_fixtures_hold_the_ids_their_history_gives_them`).
+//!
+//! `v5-basic.vault`: a vault created at 5. A login whose password was changed once (so
+//! the field has a one-pair `prior` and the history one entry under the replaced value's
+//! id) and a note with two attachment references, one removed again (a reference and a
+//! `removed_attachments` marker; no blob files, the references are metadata here). Every
+//! id is a random one. Stamped header. Built by `regenerate_v5_basic_fixture`.
+//!
+//! `v5-history.vault`: `v4-empty.vault` filled at version 4, upgraded and then written at
+//! 5, so it holds what only a vault with a past holds. One login: a password set three
+//! times and a PIN set once at 4, one record deleted at 4 (a legacy `removed_history`
+//! stamp), an imported record without `field_id`; then at 5 the password set again (a
+//! random id whose `prior` names the derived one), one pre-upgrade record deleted by id
+//! (two `removed_history_ids` markers: the record's id and the field form of its value)
+//! and the PIN renamed (the value keeps its derived id). An item in the trash and a
+//! stripped shell from before the upgrade, and an item inserted at 5 with a carried
+//! record. Header stamped by the upgrade. Built by `regenerate_v5_history_fixture`.
+//!
+//! `v5-meta.vault`: the eight unknown-key sites of `v4-meta.vault` in a file at 5, bound
+//! by the manifest, built the same way; the field of unknown kind was rewritten once, so
+//! a field with unknown keys and an unknown kind also carries `rev` and `prior`. Built by
+//! `regenerate_v5_meta_fixture`.
 
 mod common;
 
@@ -140,8 +177,9 @@ use ciborium::Value;
 use vault_core::attachment::{CHUNK_SIZE, blob_file_name, new_ref, open, seal};
 use vault_core::format::VaultFile;
 use vault_core::{
-    ExposeSecret, FORMAT_VERSION, Field, FieldKind, Item, ItemIcon, KdfParams, LockedVault,
-    OpaqueSlot, SecretString, Slot, SlotKind, TamperKind, UnlockedVault, Uuid, VaultError,
+    AttachmentTombstone, ExposeSecret, FORMAT_VERSION, Field, FieldKind, HistoryEntry, Item,
+    ItemIcon, KdfParams, LockedVault, OpaqueSlot, SecretString, Slot, SlotKind, TamperKind,
+    UnlockedVault, Uuid, VaultError,
 };
 
 /// Parse, edit the structure, re-encode (same as `common::rewrite`, kept local because this
@@ -248,6 +286,57 @@ const V4E_FIELD: [u8; 16] = [0x37; 16];
 const V4E_AT: u64 = T0 + 160;
 const V4E_ROTATED_AT: [u64; 2] = [T0 + 170, T0 + 180];
 const V4E_SALT: [u8; 32] = [0xE4; 32];
+/// `v4-empty.vault` holds no stamp of its own; the first insert of its test is at this one.
+const V4X_AT: u64 = T0 + 190;
+
+// v5-basic.vault
+const V5_LOGIN_ID: [u8; 16] = [0x1B; 16];
+const V5_NOTE_ID: [u8; 16] = [0x1C; 16];
+const V5_USERNAME: [u8; 16] = [0x38; 16];
+const V5_PASSWORD: [u8; 16] = [0x39; 16];
+const V5_TOTP: [u8; 16] = [0x3A; 16];
+const V5_NOTES: [u8; 16] = [0x3B; 16];
+const V5_ATT_KEPT: [u8; 16] = [0x51; 16];
+const V5_ATT_GONE: [u8; 16] = [0x52; 16];
+const V5_AT: u64 = T0 + 200;
+// v5-history.vault
+const V5H_LOGIN_ID: [u8; 16] = [0x1D; 16];
+const V5H_TRASHED_ID: [u8; 16] = [0x1E; 16];
+const V5H_STRIPPED_ID: [u8; 16] = [0x1F; 16];
+const V5H_NEW_ID: [u8; 16] = [0x20; 16];
+const V5H_USERNAME: [u8; 16] = [0x3C; 16];
+const V5H_PASSWORD: [u8; 16] = [0x3D; 16];
+const V5H_PIN: [u8; 16] = [0x3E; 16];
+const V5H_TRASHED_PIN: [u8; 16] = [0x3F; 16];
+const V5H_NEW_PASSWORD: [u8; 16] = [0x42; 16];
+/// The insert at version 4; the upgrade is at `V5H_AT + 10`, the last write at `+ 14`.
+const V5H_AT: u64 = T0 + 210;
+// v5-meta.vault
+const V5M_ITEM_ID: [u8; 16] = [0x40; 16];
+const V5M_FUTURE: [u8; 16] = [0x43; 16];
+const V5M_USERNAME: [u8; 16] = [0x44; 16];
+const V5M_AT: u64 = T0 + 230;
+
+/// Every `v5-*.vault` is written at version 5. When `FORMAT_VERSION` moves past 5 they
+/// freeze like the older ones; each regenerator calls this first.
+fn v5_regenerators_are_historical() {
+    if FORMAT_VERSION != 5 {
+        panic!(
+            "historical: this regenerator built a v5 fixture; FORMAT_VERSION is now {FORMAT_VERSION} and the v5 fixtures are frozen (01 §9)"
+        );
+    }
+}
+
+/// Every `v4-*.vault` is written by `new_vault()` at version 4. Since `FORMAT_VERSION`
+/// moved past 4 (2026-12-19) they are frozen like the older ones and each regenerator
+/// calls this first, so it can never replace a v4 fixture with a file of the new version.
+fn v4_regenerators_are_historical() {
+    if FORMAT_VERSION != 4 {
+        panic!(
+            "historical: this regenerator built a v4 fixture; FORMAT_VERSION is now {FORMAT_VERSION} and the v4 fixtures are frozen (01 §9)"
+        );
+    }
+}
 
 /// `v3-basic.vault` is frozen (see the module docs): `new_vault()` creates a version 4
 /// vault now, so its regenerator must never run again.
@@ -1310,6 +1399,7 @@ fn v3_meta_opens_with_every_unknown_key_intact_and_bound() {
 #[test]
 #[ignore]
 fn regenerate_v4_basic_fixture() {
+    v4_regenerators_are_historical();
     let mut vault = new_vault();
     assert_eq!(vault.header().format_version, 4);
     let with_id = |id: [u8; 16], name: &str, kind: FieldKind, value: &str| -> Field {
@@ -1442,6 +1532,7 @@ fn v4_basic_opens_and_a_save_keeps_everything_at_version_4() {
 #[test]
 #[ignore]
 fn regenerate_v4_meta_fixture() {
+    v4_regenerators_are_historical();
     let mut vault = new_vault();
     assert_eq!(vault.header().format_version, 4);
     vault.header_extras_mut().push(header_extra());
@@ -1478,8 +1569,13 @@ fn regenerate_v4_meta_fixture() {
 /// The six plaintext unknown-key sites of `v4-meta.vault` (the other two are inside the
 /// encrypted item), as the parser hands them back.
 fn assert_v4_meta_plaintext(file: &VaultFile) {
+    assert_meta_plaintext(file, 4);
+}
+
+/// The same six sites in a file at `version` (`v4-meta.vault`, `v5-meta.vault`).
+fn assert_meta_plaintext(file: &VaultFile, version: u16) {
     let header = &file.header;
-    assert_eq!(header.format_version, 4);
+    assert_eq!(header.format_version, version);
     assert_eq!(header.extras, vec![header_extra()], "header");
     assert_eq!(header.kdf_extras, vec![kdf_extra()], "kdf");
     assert_eq!(header.slots.len(), 2);
@@ -1546,6 +1642,7 @@ fn v4_meta_opens_with_every_unknown_key_intact_and_bound() {
 #[test]
 #[ignore]
 fn regenerate_v4_epoch_fixture() {
+    v4_regenerators_are_historical();
     let mut vault = new_vault();
     assert_eq!(vault.header().format_version, 4);
     let mut note = Item::new("After two rotations", device(), V4E_AT);
@@ -1617,6 +1714,564 @@ fn v4_epoch_opens_at_epoch_2_and_a_save_keeps_it() {
             VaultError::Tampered(TamperKind::Manifest)
         );
     }
+}
+
+/// Builds `v4-empty.vault` (see the module docs): a vault created at version 4 and saved
+/// with no item ever inserted.
+#[test]
+#[ignore]
+fn regenerate_v4_empty_fixture() {
+    v4_regenerators_are_historical();
+    let vault = new_vault();
+    assert_eq!(vault.header().format_version, 4);
+    assert_eq!(vault.items_including_deleted().count(), 0);
+    std::fs::write(format!("{FIXTURE_DIR}/v4-empty.vault"), vault.serialize()).unwrap();
+}
+
+#[test]
+fn v4_empty_opens_with_no_items_and_a_save_keeps_version_4() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v4-empty.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 4], "prefix version 4");
+    let file = VaultFile::parse(&bytes).unwrap();
+    assert!(file.items.is_empty(), "no item record");
+    assert_eq!(assert_v4_manifest_entries(&bytes), 0, "an empty manifest");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let header = locked.header();
+    assert_eq!(header.format_version, 4);
+    assert_eq!(header.key_epoch, 0);
+    assert_eq!(header.created_at, 1_700_000_000);
+    assert_eq!(header.slots_modified_at, Some(1_700_000_000_000));
+    assert_eq!(header.slots_device_id, Some(device()));
+    assert_eq!(header.slots.len(), 1);
+    assert!(header.extras.is_empty());
+
+    let mut vault = locked.unlock(&pw()).unwrap();
+    assert_eq!(vault.items_including_deleted().count(), 0);
+    let again = vault.serialize();
+    assert_eq!(&again[4..6], &[0, 4], "a plain save keeps version 4");
+    assert!(VaultFile::parse(&again).unwrap().items.is_empty());
+    // A first insert into it works and reads back.
+    let mut note = Item::new("First", device(), V4X_AT);
+    note.fields = vec![field("notes", FieldKind::Notes, "hello", V4X_AT)];
+    let id = note.id;
+    vault.try_insert(note, V4X_AT).unwrap();
+    let saved = vault.serialize();
+    assert_eq!(&saved[4..6], &[0, 4]);
+    let reopened = LockedVault::parse(&saved).unwrap().unlock(&pw()).unwrap();
+    assert_eq!(reopened.items().count(), 1);
+    let first = reopened.get(id).unwrap();
+    assert_eq!(first.fields[0].value.expose_secret(), "hello");
+}
+
+// -------------------------------------------------------------------------------------------
+// Format version 5
+// -------------------------------------------------------------------------------------------
+
+fn with_id(id: [u8; 16], name: &str, kind: FieldKind, value: &str, now: u64) -> Field {
+    let mut f = field(name, kind, value, now);
+    f.id = Uuid::from_bytes(id);
+    f
+}
+
+/// `(value, replaced_at, field_id)` of every history entry, newest first as held; entries
+/// of one stamp are in the order of their ids, so callers sort when they compare.
+fn entries(item: &Item) -> Vec<(String, u64, Option<Uuid>)> {
+    let entry = |h: &HistoryEntry| (h.value.expose_secret().clone(), h.replaced_at, h.field_id);
+    let mut all: Vec<_> = item.history.iter().map(entry).collect();
+    all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    all
+}
+
+/// Every field and every history entry of every item carries an id (format 5).
+fn assert_every_value_has_an_id(vault: &UnlockedVault) {
+    for item in vault.items_including_deleted() {
+        assert!(
+            item.fields.iter().all(|f| f.rev.is_some()),
+            "{}",
+            item.title
+        );
+        assert!(
+            item.history.iter().all(|h| h.rev.is_some()),
+            "{}",
+            item.title
+        );
+    }
+}
+
+/// A plain save keeps a version 5 file at 5 with everything it holds, ids included, and
+/// with the manifest entries of version 4 (a hash per record).
+fn assert_a_save_keeps_everything_at_5(vault: &UnlockedVault, keyed_records: usize) {
+    let again = vault.serialize();
+    assert_eq!(&again[4..6], &[0, 5], "a plain save keeps version 5");
+    assert_eq!(assert_v4_manifest_entries(&again), keyed_records);
+    let reopened = LockedVault::parse(&again).unwrap().unlock(&pw()).unwrap();
+    assert_eq!(reopened.header(), vault.header());
+    common::assert_vaults_eq(vault, &reopened);
+    assert_every_value_has_an_id(&reopened);
+}
+
+/// Builds `v5-basic.vault` (see the module docs). The first version 5 fixture.
+#[test]
+#[ignore]
+fn regenerate_v5_basic_fixture() {
+    v5_regenerators_are_historical();
+    let mut vault = new_vault();
+    assert_eq!(vault.header().format_version, 5);
+    let mut login = Item::new("Login with TOTP", device(), V5_AT);
+    login.id = Uuid::from_bytes(V5_LOGIN_ID);
+    login.tags = vec!["login".into()];
+    let totp = "otpauth://totp/Example:chris?secret=JBSWY3DPEHPK3PXP&issuer=Example";
+    login.fields = vec![
+        with_id(
+            V5_USERNAME,
+            "username",
+            FieldKind::Text,
+            "chris@example.com",
+            V5_AT,
+        ),
+        with_id(
+            V5_PASSWORD,
+            "password",
+            FieldKind::Password,
+            "hunter2",
+            V5_AT,
+        ),
+        with_id(V5_TOTP, "totp", FieldKind::Totp, totp, V5_AT),
+    ];
+    let login = vault.insert(login, V5_AT);
+    let mut note = Item::new("Plain note", device(), V5_AT);
+    note.id = Uuid::from_bytes(V5_NOTE_ID);
+    note.tags = vec!["note".into()];
+    note.fields = vec![with_id(
+        V5_NOTES,
+        "notes",
+        FieldKind::Notes,
+        "nothing special",
+        V5_AT,
+    )];
+    let note = vault.insert(note, V5_AT);
+
+    vault
+        .set_field(
+            login,
+            Uuid::from_bytes(V5_PASSWORD),
+            secret("hunter3"),
+            V5_AT + 1,
+        )
+        .unwrap();
+    let mut kept = new_ref("kept.txt", 5, V5_AT + 2).unwrap();
+    kept.id = Uuid::from_bytes(V5_ATT_KEPT);
+    let mut gone = new_ref("gone.bin", CHUNK_SIZE as u64 + 1, V5_AT + 3).unwrap();
+    gone.id = Uuid::from_bytes(V5_ATT_GONE);
+    vault.add_attachment_ref(note, kept, V5_AT + 2).unwrap();
+    vault.add_attachment_ref(note, gone, V5_AT + 3).unwrap();
+    vault
+        .remove_attachment_ref(note, Uuid::from_bytes(V5_ATT_GONE), V5_AT + 4)
+        .unwrap();
+    std::fs::write(format!("{FIXTURE_DIR}/v5-basic.vault"), vault.serialize()).unwrap();
+}
+
+#[test]
+fn v5_basic_opens_with_ids_a_lineage_and_an_attachment_marker() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v5-basic.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 5], "prefix version 5");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let header = locked.header();
+    assert_eq!((header.format_version, header.key_epoch), (5, 0));
+    assert_eq!(header.created_at, 1_700_000_000);
+    assert_eq!(header.slots_modified_at, Some(1_700_000_000_000));
+    assert_eq!(header.slots_device_id, Some(device()));
+    assert!(header.extras.is_empty() && header.digest().is_some());
+    let file = VaultFile::parse(&bytes).unwrap();
+    assert_eq!(file.items.len(), 2);
+    assert!(file.items.iter().all(|r| r.extras.is_empty()));
+    assert!(file.manifest.extras.is_empty());
+    // The plaintext is version 4's: a hash per record, three elements each.
+    assert_eq!(assert_v4_manifest_entries(&bytes), 0);
+
+    let vault = locked.unlock(&pw()).unwrap();
+    assert_eq!(vault.items().count(), 2);
+    assert_every_value_has_an_id(&vault);
+    let login = vault.get(Uuid::from_bytes(V5_LOGIN_ID)).unwrap();
+    assert_eq!(
+        (login.title.as_str(), login.modified_at),
+        ("Login with TOTP", V5_AT + 1)
+    );
+    assert_eq!(
+        login.fields.iter().map(|f| f.id).collect::<Vec<_>>(),
+        [V5_USERNAME, V5_PASSWORD, V5_TOTP].map(Uuid::from_bytes)
+    );
+    assert_fields(
+        login,
+        &[
+            ("username", FieldKind::Text, "chris@example.com"),
+            ("password", FieldKind::Password, "hunter3"),
+            (
+                "totp",
+                FieldKind::Totp,
+                "otpauth://totp/Example:chris?secret=JBSWY3DPEHPK3PXP&issuer=Example",
+            ),
+        ],
+    );
+    // The password was changed once: its lineage names the value it replaced, stamped as
+    // that value was, and the history holds that value under the same id.
+    let password = login.field("password").unwrap();
+    assert_eq!(password.modified_at, V5_AT + 1);
+    assert_eq!(password.prior.len(), 1);
+    assert_eq!(password.prior[0].1, V5_AT);
+    assert!(Some(&password.prior[0].0) != password.rev.as_ref());
+    let others = login.fields.iter().filter(|f| f.name != "password");
+    assert!(others.clone().all(|f| f.prior.is_empty()));
+    assert_eq!(
+        entries(login),
+        [(
+            "hunter2".to_owned(),
+            V5_AT + 1,
+            Some(Uuid::from_bytes(V5_PASSWORD))
+        )]
+    );
+    assert!(login.history[0].rev.as_ref() == Some(&password.prior[0].0));
+    assert!(!login.is_current_value(&login.history[0]));
+    assert!(login.removed_history.is_empty() && login.removed_history_ids.is_empty());
+    // No two values share an id.
+    let mut ids: Vec<_> = login.fields.iter().filter_map(|f| f.rev.clone()).collect();
+    ids.push(password.prior[0].0.clone());
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 4);
+
+    let note = vault.get(Uuid::from_bytes(V5_NOTE_ID)).unwrap();
+    assert_eq!(note.modified_at, V5_AT + 4);
+    assert_eq!(note.fields[0].value.expose_secret(), "nothing special");
+    assert_eq!(note.attachments.len(), 1);
+    let kept = &note.attachments[0];
+    assert_eq!(
+        (kept.id, kept.name.as_str(), kept.size, kept.added_at),
+        (Uuid::from_bytes(V5_ATT_KEPT), "kept.txt", 5, V5_AT + 2)
+    );
+    assert_eq!(
+        note.removed_attachments,
+        [AttachmentTombstone {
+            id: Uuid::from_bytes(V5_ATT_GONE),
+            removed_at: V5_AT + 4
+        }]
+    );
+    assert_a_save_keeps_everything_at_5(&vault, 0);
+}
+
+/// Builds `v5-history.vault` (see the module docs): filled at version 4, upgraded, then
+/// written at 5, everything through the API.
+#[test]
+#[ignore]
+fn regenerate_v5_history_fixture() {
+    v5_regenerators_are_historical();
+    let empty = std::fs::read(format!("{FIXTURE_DIR}/v4-empty.vault")).unwrap();
+    let mut vault = LockedVault::parse(&empty).unwrap().unlock(&pw()).unwrap();
+    vault.set_device_id(device());
+    assert_eq!(vault.header().format_version, 4);
+    let (at, id) = (V5H_AT, Uuid::from_bytes);
+
+    let mut login = Item::new("Rotated login", device(), at);
+    login.id = id(V5H_LOGIN_ID);
+    login.fields = vec![
+        with_id(
+            V5H_USERNAME,
+            "username",
+            FieldKind::Text,
+            "chris@example.com",
+            at,
+        ),
+        with_id(V5H_PASSWORD, "password", FieldKind::Password, "p0", at),
+        with_id(V5H_PIN, "pin", FieldKind::Pin, "1111", at),
+    ];
+    login.history = vec![HistoryEntry::new(
+        secret("imported long ago"),
+        at - 10,
+        None,
+    )];
+    let login = vault.insert(login, at);
+    for (n, value) in ["p1", "p2", "p3"].into_iter().enumerate() {
+        let now = at + 1 + n as u64;
+        vault
+            .set_field(login, id(V5H_PASSWORD), secret(value), now)
+            .unwrap();
+    }
+    vault
+        .set_field(login, id(V5H_PIN), secret("2222"), at + 4)
+        .unwrap();
+    // The record of `p0`, deleted at version 4: a stamp in `removed_history`.
+    vault.remove_history_entry(login, at + 1, at + 5).unwrap();
+    for (item, title) in [
+        (V5H_TRASHED_ID, "In the trash"),
+        (V5H_STRIPPED_ID, "Stripped"),
+    ] {
+        let mut gone = Item::new(title, device(), at);
+        gone.id = id(item);
+        gone.fields = vec![with_id(V5H_TRASHED_PIN, "pin", FieldKind::Pin, "0000", at)];
+        let gone = vault.insert(gone, at);
+        vault.delete(gone, at + 6).unwrap();
+    }
+    vault
+        .delete_permanently(id(V5H_STRIPPED_ID), at + 7)
+        .unwrap();
+
+    vault.upgrade_format(&pw(), at + 10).unwrap();
+    assert_eq!(vault.header().format_version, 5);
+
+    vault
+        .set_field(login, id(V5H_PASSWORD), secret("p4"), at + 11)
+        .unwrap();
+    let held = &vault.get(login).unwrap().history;
+    let p1 = held.iter().find(|h| h.value.expose_secret() == "p1");
+    let p1 = p1
+        .and_then(|h| h.rev.clone())
+        .expect("the record of p1 and its id");
+    vault
+        .remove_history_entry_by_rev(login, &p1, at + 12)
+        .unwrap();
+    vault
+        .update(login, at + 13, |item| {
+            let pin = item.fields.iter_mut().find(|f| f.id == id(V5H_PIN));
+            pin.expect("the pin").name = "PIN code".into();
+        })
+        .unwrap();
+    let mut made = Item::new("Made at 5", device(), at + 14);
+    made.id = id(V5H_NEW_ID);
+    made.fields = vec![with_id(
+        V5H_NEW_PASSWORD,
+        "password",
+        FieldKind::Password,
+        "fresh",
+        at + 14,
+    )];
+    made.history = vec![HistoryEntry::new(secret("carried in"), at + 13, None)];
+    vault.insert(made, at + 14);
+    std::fs::write(format!("{FIXTURE_DIR}/v5-history.vault"), vault.serialize()).unwrap();
+}
+
+#[test]
+fn v5_history_opens_with_its_records_markers_legacy_stamp_trash_and_shell() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v5-history.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 5], "prefix version 5");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let header = locked.header();
+    assert_eq!((header.format_version, header.key_epoch), (5, 0));
+    // The upgrade stamped the header; the vault is the one of `v4-empty.vault`.
+    assert_eq!(header.slots_modified_at, Some(V5H_AT + 10));
+    assert_eq!(header.slots_device_id, Some(device()));
+    let empty = std::fs::read(format!("{FIXTURE_DIR}/v4-empty.vault")).unwrap();
+    assert_eq!(
+        header.vault_id,
+        LockedVault::parse(&empty).unwrap().header().vault_id
+    );
+    assert_eq!(VaultFile::parse(&bytes).unwrap().items.len(), 4);
+    assert_eq!(assert_v4_manifest_entries(&bytes), 0);
+
+    let vault = locked.unlock(&pw()).unwrap();
+    assert_every_value_has_an_id(&vault);
+    let (at, id) = (V5H_AT, Uuid::from_bytes);
+    let (password, pin) = (Some(id(V5H_PASSWORD)), Some(id(V5H_PIN)));
+    let own = |value: &str, replaced_at: u64, field| (value.to_owned(), replaced_at, field);
+
+    let login = vault.get(id(V5H_LOGIN_ID)).unwrap();
+    assert_eq!(login.modified_at, at + 13);
+    assert_fields(
+        login,
+        &[
+            ("username", FieldKind::Text, "chris@example.com"),
+            ("password", FieldKind::Password, "p4"),
+            ("PIN code", FieldKind::Pin, "2222"),
+        ],
+    );
+    // What is left of five replaced values and one imported record: `p0` went by its
+    // stamp at version 4, `p1` by its id at 5. `p3` was replaced at 5.
+    assert_eq!(
+        entries(login),
+        [
+            own("p3", at + 11, password),
+            own("1111", at + 4, pin),
+            own("p2", at + 3, password),
+            own("imported long ago", at - 10, None),
+        ]
+    );
+    assert_eq!(login.removed_history, [at + 1], "the legacy stamp stays");
+    let marked: Vec<u64> = login
+        .removed_history_ids
+        .iter()
+        .map(|m| m.removed_at)
+        .collect();
+    assert_eq!(
+        marked,
+        [at + 12, at + 12],
+        "the record's id and its value's"
+    );
+    assert!(login.removed_history_ids[0].rev != login.removed_history_ids[1].rev);
+    // The password's lineage is the value replaced at 5, whose record carries that id.
+    let field = login.field_by_id(id(V5H_PASSWORD)).unwrap();
+    assert_eq!((field.modified_at, field.prior.len()), (at + 11, 1));
+    assert_eq!(field.prior[0].1, at + 3);
+    let p3 = login
+        .history
+        .iter()
+        .find(|h| h.value.expose_secret() == "p3");
+    assert!(p3.unwrap().rev.as_ref() == Some(&field.prior[0].0));
+    // The rename left the PIN's value, stamp aside, as it was: no lineage.
+    let renamed = login.field_by_id(id(V5H_PIN)).unwrap();
+    assert_eq!((renamed.modified_at, renamed.prior.len()), (at + 13, 0));
+    assert!(login.history.iter().all(|h| !login.is_current_value(h)));
+
+    let trashed = vault.get(id(V5H_TRASHED_ID)).unwrap();
+    assert!(trashed.is_trashed() && trashed.has_content());
+    assert_eq!(
+        (trashed.deleted_at, trashed.modified_at),
+        (Some(at + 6), at + 6)
+    );
+    assert_eq!(trashed.fields[0].value.expose_secret(), "0000");
+    let shell = vault.get(id(V5H_STRIPPED_ID)).unwrap();
+    assert!(shell.is_deleted() && !shell.has_content() && !shell.is_trashed());
+    assert_eq!(
+        (shell.title.as_str(), shell.modified_at),
+        ("Stripped", at + 7)
+    );
+    assert!(shell.fields.is_empty() && shell.history.is_empty());
+    assert_eq!(vault.items().count(), 2);
+    assert_eq!(vault.deleted_items().count(), 1);
+
+    let made = vault.get(id(V5H_NEW_ID)).unwrap();
+    assert_eq!(made.modified_at, at + 14);
+    assert_eq!(made.fields[0].value.expose_secret(), "fresh");
+    assert!(made.fields[0].prior.is_empty());
+    assert_eq!(entries(made), [own("carried in", at + 13, None)]);
+
+    assert_a_save_keeps_everything_at_5(&vault, 0);
+    // The vault is still written to as any other: the record of `p2` goes by its stamp,
+    // through the call that takes one, and leaves markers by id, not a stamp.
+    let mut vault = vault;
+    vault
+        .remove_history_entry(id(V5H_LOGIN_ID), at + 3, at + 20)
+        .unwrap();
+    let login = vault.get(id(V5H_LOGIN_ID)).unwrap();
+    assert_eq!(login.removed_history, [at + 1]);
+    assert_eq!(login.removed_history_ids.len(), 4);
+    assert!(entries(login).iter().all(|e| e.0 != "p2"));
+    assert_a_save_keeps_everything_at_5(&vault, 0);
+}
+
+/// Builds `v5-meta.vault` (see the module docs): the item through the API, then the
+/// plaintext unknown keys and the opaque slot by a writer that holds the vault key.
+#[test]
+#[ignore]
+fn regenerate_v5_meta_fixture() {
+    v5_regenerators_are_historical();
+    let mut vault = new_vault();
+    assert_eq!(vault.header().format_version, 5);
+    vault.header_extras_mut().push(header_extra());
+
+    let mut future = Item::new("Future thing", device(), V5M_AT);
+    future.id = Uuid::from_bytes(V5M_ITEM_ID);
+    future.tags = vec!["future".into()];
+    let mut f = with_id(
+        V5M_FUTURE,
+        "future",
+        FieldKind::Other,
+        "future-value",
+        V5M_AT,
+    );
+    f.kind_raw = Some(FUTURE_FIELD_KIND.to_owned());
+    f.extras.push(field_extra());
+    let username = with_id(
+        V5M_USERNAME,
+        "username",
+        FieldKind::Text,
+        "chris@example.com",
+        V5M_AT,
+    );
+    future.fields = vec![f, username];
+    future.extras.push(item_extra());
+    let item = vault.insert(future, V5M_AT);
+    // One rewrite of the field of unknown kind: a lineage beside its unknown keys.
+    vault
+        .set_field(
+            item,
+            Uuid::from_bytes(V5M_FUTURE),
+            secret("future-value-2"),
+            V5M_AT + 1,
+        )
+        .unwrap();
+
+    // The opaque slot goes FIRST so its position is part of what the fixture pins.
+    let bytes = common::rewrite_with_key(&vault.serialize(), |file| {
+        file.header.kdf_extras.push(kdf_extra());
+        file.header.slots[0]
+            .as_key_mut()
+            .expect("the password slot")
+            .extras
+            .push(key_slot_extra());
+        file.header.slots.insert(0, Slot::Opaque(future_slot()));
+        assert_eq!(file.items.len(), 1);
+        file.items[0].extras.push(record_extra());
+        file.manifest.extras.push(manifest_extra());
+    });
+    std::fs::write(format!("{FIXTURE_DIR}/v5-meta.vault"), bytes).unwrap();
+}
+
+#[test]
+fn v5_meta_opens_with_every_unknown_key_intact_and_bound() {
+    let bytes = std::fs::read(format!("{FIXTURE_DIR}/v5-meta.vault")).unwrap();
+    assert_eq!(&bytes[4..6], &[0, 5]);
+    let file = VaultFile::parse(&bytes).unwrap();
+    assert_meta_plaintext(&file, 5);
+    assert_eq!(assert_v4_manifest_entries(&bytes), 1, "four elements");
+    let locked = LockedVault::parse(&bytes).unwrap();
+    check_kdf(&locked);
+    let vault = locked.unlock(&pw()).unwrap();
+    assert_every_value_has_an_id(&vault);
+    let check_item = |vault: &UnlockedVault| {
+        let items: Vec<_> = vault.items_including_deleted().collect();
+        assert_eq!(items.len(), 1);
+        let item = items[0];
+        assert_eq!(item.id, Uuid::from_bytes(V5M_ITEM_ID));
+        assert_eq!(item.modified_at, V5M_AT + 1);
+        assert_eq!(item.extras, vec![item_extra()], "no legacy kind");
+        assert_eq!(
+            item.fields.iter().map(|f| f.id).collect::<Vec<_>>(),
+            [V5M_FUTURE, V5M_USERNAME].map(Uuid::from_bytes)
+        );
+        let f = item.field("future").unwrap();
+        assert_eq!(f.kind, FieldKind::Other);
+        assert_eq!(f.kind_raw.as_deref(), Some(FUTURE_FIELD_KIND));
+        assert_eq!(f.value.expose_secret(), "future-value-2");
+        assert_eq!(f.extras, vec![field_extra()]);
+        // A value of any kind has a lineage; only a password or a PIN leaves a record.
+        assert_eq!((f.prior.len(), f.prior[0].1), (1, V5M_AT));
+        assert!(item.history.is_empty());
+        assert_eq!(item.field("username").unwrap().kind, FieldKind::Text);
+    };
+    check_item(&vault);
+
+    // A save keeps all eight sites, the opaque slot and the version; the reopened file is
+    // identical in every plaintext respect but the nonces and ciphertexts.
+    let again = vault.serialize();
+    let file2 = VaultFile::parse(&again).unwrap();
+    assert_meta_plaintext(&file2, 5);
+    assert_eq!(file2.header, file.header, "header unchanged by a save");
+    let reopened = LockedVault::parse(&again).unwrap().unlock(&pw()).unwrap();
+    check_item(&reopened);
+    assert_a_save_keeps_everything_at_5(&vault, 1);
+    // By hand, any of the plaintext sites is the manifest's or the item's (version 3 rule,
+    // unchanged at 5).
+    let edited = rewrite(&bytes, |f| f.items[0].extras.clear());
+    let id = Uuid::from_bytes(V5M_ITEM_ID);
+    assert_eq!(
+        LockedVault::parse(&edited)
+            .unwrap()
+            .unlock(&pw())
+            .unwrap_err(),
+        VaultError::Tampered(TamperKind::Item(id))
+    );
 }
 
 fn check_kdf(locked: &LockedVault) {
@@ -1914,8 +2569,8 @@ fn every_fixture_in_the_directory_opens() {
         .collect();
     names.sort();
     assert!(
-        names.len() >= 16,
-        "expected at least v1-attach, v1-basic, v1-empty, v1-forward, v1-icon, v1-meta, v1-stamped, v2-basic, v2-meta, v2-trash-legacy, v2-field-icon, v3-basic, v3-meta, v4-basic, v4-epoch, v4-meta; found {names:?}"
+        names.len() >= 20,
+        "expected at least v1-attach, v1-basic, v1-empty, v1-forward, v1-icon, v1-meta, v1-stamped, v2-basic, v2-meta, v2-trash-legacy, v2-field-icon, v3-basic, v3-meta, v4-basic, v4-empty, v4-epoch, v4-meta, v5-basic, v5-history, v5-meta; found {names:?}"
     );
     for version in 1..=FORMAT_VERSION {
         let prefix = format!("v{version}-");
@@ -1939,8 +2594,12 @@ fn every_fixture_in_the_directory_opens() {
                 | "v2-field-icon.vault"
                 | "v3-basic.vault"
                 | "v4-basic.vault"
+                | "v4-empty.vault"
                 | "v4-epoch.vault"
                 | "v4-meta.vault"
+                | "v5-basic.vault"
+                | "v5-history.vault"
+                | "v5-meta.vault"
         )
     };
     let stamped = |name: &str| post_removal(name) || name == "v3-meta.vault";
@@ -1986,6 +2645,23 @@ fn every_fixture_in_the_directory_opens() {
                     );
                 }
             }
+        }
+        // Value ids (format 5): every field and history entry of a file at 5 carries one,
+        // and nothing read from a file below 5 carries any (nor a lineage or an id marker).
+        for item in vault.items_including_deleted() {
+            let fields = item.fields.iter().map(|f| f.rev.is_some());
+            let mut ids = fields.chain(item.history.iter().map(|h| h.rev.is_some()));
+            assert!(
+                ids.all(|held| held == (named_version >= 5)),
+                "{name}: value ids of {}",
+                item.title
+            );
+            let lineage = item.fields.iter().any(|f| !f.prior.is_empty());
+            assert!(
+                named_version >= 5 || (!lineage && item.removed_history_ids.is_empty()),
+                "{name}: {} below 5",
+                item.title
+            );
         }
         // Every pre-2026-10-30 item carries a legacy `kind` entry, now an unknown key: it is
         // never dropped and never resurfaces as anything else. (`v1-stamped` and `v1-icon`

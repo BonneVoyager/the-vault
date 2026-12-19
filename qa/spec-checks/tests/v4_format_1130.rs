@@ -79,7 +79,8 @@ fn v4a_entry_shapes_and_record_hash() {
     use sha2::Digest;
     let (v, ids) = fresh(3);
     let b = v.serialize();
-    assert_eq!(version_of(&b), 4, "01 §1: new vaults are written as 4");
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): new vaults are written as 5; the entry shapes below are unchanged from 4.
+    assert_eq!(version_of(&b), 5, "01 §1: new vaults are written as 5");
     let raw = split(&b);
     let key = indep::open_file(&b, FPW).vault_key;
     let entries = w1130::entries(&b, &key);
@@ -116,7 +117,8 @@ fn v4a_entry_shapes_and_record_hash() {
         })
         .collect();
     recs[0].extras = vec![(t("zz_future"), t("x"))];
-    let f = w1127::seal_file(4, &raw_h, &key, &recs, &[]);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the file is at the current version, 5, whose manifest entries are version 4's.
+    let f = w1127::seal_file(raw.version, &raw_h, &key, &recs, &[]);
     let lens: Vec<usize> = w1130::entries(&f, &key)
         .iter()
         .map(|e| e.as_array().unwrap().len())
@@ -401,14 +403,15 @@ fn v4e_fixture_relabels_3_and_4() {
         }
         let mut f = b.clone();
         f[4..6].copy_from_slice(&(FORMAT_VERSION + 1).to_be_bytes());
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): above `FORMAT_VERSION` is 6 now.
         if !matches!(
             LockedVault::parse(&f),
-            Err(VaultError::UnsupportedVersion(5))
+            Err(VaultError::UnsupportedVersion(6))
         ) {
-            bad.push(format!("{name} → 5: {:?}", LockedVault::parse(&f).err()));
+            bad.push(format!("{name} → 6: {:?}", LockedVault::parse(&f).err()));
         }
     }
-    assert_eq!(FORMAT_VERSION, 4, "01 §1: format_version 1 to 4");
+    assert_eq!(FORMAT_VERSION, 5, "01 §1: format_version 1 to 5");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -477,7 +480,8 @@ fn v4f_upgrade_1_2_3_to_4_and_what_each_drops() {
         let s0 = snap_vault(&v);
         v.upgrade_format(&pw(FPW), 1_900_000_000_000).unwrap();
         let out = v.serialize();
-        if version_of(&out) != 4 {
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `upgrade_format` moves a file to 5 with the same contract.
+        if version_of(&out) != 5 {
             bad.push(format!("{name}: upgraded to {}", version_of(&out)));
         }
         if slot_kinds(&out) != vec!["password"] {
@@ -620,7 +624,8 @@ fn v4h_key_epoch_counts_rotations() {
     let mut v3 = unlock_pw(&as_v3_file(&fresh(1).0), FPW).unwrap();
     v3.rotate_vault_key(&pw(FPW), 2_000).unwrap();
     let o3 = v3.serialize();
-    assert_eq!(version_of(&o3), 4, "W1: rotation below 4 upgrades");
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): to the current version, 5.
+    assert_eq!(version_of(&o3), 5, "W1: rotation below 4 upgrades");
     assert_eq!(
         (header_epoch(&o3), v3.key_epoch()),
         (Some(1), 1),
@@ -930,7 +935,8 @@ fn v4l_rotation_below_4_upgrades_and_beats_a_stale_copy() {
             b.add_enclave_slot(&secrecy::SecretVec::new(vec![7u8; 32]), 4_000);
             let pb = rotate_by(&mut b, e, 5_000).unwrap();
             let fb = b.serialize();
-            if (version_of(&fb), header_epoch(&fb), b.key_epoch()) != (4, Some(1), 1) {
+            // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the rotation below 4 moves the vault to the current version, 5.
+            if (version_of(&fb), header_epoch(&fb), b.key_epoch()) != (5, Some(1), 1) {
                 bad.push(format!(
                     "{label}: rotated file version {} epoch {:?}/{}",
                     version_of(&fb),
@@ -955,7 +961,8 @@ fn v4l_rotation_below_4_upgrades_and_beats_a_stale_copy() {
                 let ok_pb = unlock_pw(&out, pb).is_ok();
                 let ok_stale = unlock_pw(&out, "stale pw").is_ok();
                 let ok_old = unlock_pw(&out, FPW).is_ok();
-                if version_of(&out) != 4
+                // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the rotation below 4 lands on 5, as the stale upgrade does.
+                if version_of(&out) != 5
                     || header_epoch(&out) != Some(1)
                     || !ok_pb
                     || ok_stale
@@ -1021,7 +1028,8 @@ fn v4m_failed_rotation_below_4_changes_nothing() {
     let mut u = unlock_pw(&v3, FPW).unwrap();
     u.rotate_vault_key(&pw(FPW), 5_000).unwrap();
     let out = u.serialize();
-    if (version_of(&out), header_epoch(&out), u.key_epoch()) != (4, Some(1), 1) {
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): version 5.
+    if (version_of(&out), header_epoch(&out), u.key_epoch()) != (5, Some(1), 1) {
         bad.push(format!(
             "v3 with key_epoch 5 rotated: version {} epoch {:?}/{}",
             version_of(&out),

@@ -274,8 +274,8 @@ fn cancelled_rotation_in_a_key_slot_session_saves_only_verified_slots() {
     assert!(has_item(&v, "edit") && has_item(&v, "after"));
 }
 
-/// A completed rotation from such a session ends as before: version 4, epoch 1, one
-/// password slot.
+/// A completed rotation from such a session ends as before: the current version (the
+/// rotation of a vault below 4 is also its upgrade), epoch 1, one password slot.
 #[test]
 fn completed_rotation_in_a_key_slot_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,7 +294,7 @@ fn completed_rotation_in_a_key_slot_session() {
         "{outcome:?}"
     );
     let header = on_disk(&path);
-    assert_eq!(header.format_version, 4);
+    assert_eq!(header.format_version, vault_core::FORMAT_VERSION);
     assert_eq!(header.key_epoch, 1);
     assert_eq!(kinds(&header), [SlotKind::Password]);
     let _ = v.lock();

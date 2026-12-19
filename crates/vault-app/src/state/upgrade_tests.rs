@@ -16,6 +16,7 @@ use crate::biometric::fake::{Call, FakeBiometrics};
 const V1_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v1-basic.vault");
 const V2_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v2-basic.vault");
 const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
+const V4_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-basic.vault");
 /// The password of core's version 1 fixtures (vault-core/tests/fixtures.rs).
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -111,14 +112,15 @@ fn password_unlock_upgrades_a_v1_file_once(cx: &mut TestAppContext) {
 }
 
 /// Versions 1, 2 and 3 all go to the current format in one password unlock, with the toast
-/// naming it (pinned once as 4), and the key (so the local state tag) stays the same.
+/// naming it (pinned once as 5), and the key (so the local state tag) stays the same. A
+/// version 4 file goes the same way.
 #[gpui::test]
-fn password_unlock_upgrades_v1_v2_and_v3_to_4(cx: &mut TestAppContext) {
+fn password_unlock_upgrades_v1_to_v4_to_the_current_format(cx: &mut TestAppContext) {
     assert_eq!(
         upgraded_message(),
-        "Vault upgraded to format 4. Touch ID needs to be enabled again."
+        "Vault upgraded to format 5. Touch ID needs to be enabled again."
     );
-    for (version, bytes) in [(1, V1_BASIC), (2, V2_BASIC), (3, V3_BASIC)] {
+    for (version, bytes) in [(1, V1_BASIC), (2, V2_BASIC), (3, V3_BASIC), (4, V4_BASIC)] {
         let dir = tempfile::tempdir().unwrap();
         let pkg = package(dir.path(), bytes);
         assert_eq!(version_on_disk(&pkg), version, "fixture");

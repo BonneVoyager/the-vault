@@ -29,6 +29,8 @@ const V3_BASIC: &[u8] = include_bytes!("fixtures/v3-basic.vault");
 const V3_META: &[u8] = include_bytes!("fixtures/v3-meta.vault");
 const V4_BASIC: &[u8] = include_bytes!("fixtures/v4-basic.vault");
 const V4_META: &[u8] = include_bytes!("fixtures/v4-meta.vault");
+const V5_HISTORY: &[u8] = include_bytes!("fixtures/v5-history.vault");
+const V5_META: &[u8] = include_bytes!("fixtures/v5-meta.vault");
 
 fn dev_a() -> Uuid {
     Uuid::from_u128(0x0A)
@@ -258,7 +260,11 @@ fn saturated(base: UnlockedVault) -> Collision {
 /// Run `script` on a fresh version 4 vault and on a version 3 one, check that it produced
 /// what it promises (one pair, two contents), and then splice in both directions.
 fn check_collision(name: &str, script: fn(UnlockedVault) -> Collision) {
-    for (version, base) in [(FORMAT_VERSION, new_vault()), (3, v3_vault())] {
+    for (version, base) in [
+        (FORMAT_VERSION, new_vault()),
+        (4, v4_vault()),
+        (3, v3_vault()),
+    ] {
         let what = format!("{name}, version {version}");
         let c = script(base);
         assert_eq!(&c.ours[4..6], &version.to_be_bytes(), "{what}");
@@ -331,7 +337,11 @@ fn u64_max_saturation_v4_refuses_the_devices_own_earlier_record() {
 /// nonces, so other hashes). On version 3 the two files' records are interchangeable.
 #[test]
 fn a_record_of_a_second_save_of_the_same_vault_does_not_fit_the_first_under_v4() {
-    for (version, mut v) in [(FORMAT_VERSION, new_vault()), (3, v3_vault())] {
+    for (version, mut v) in [
+        (FORMAT_VERSION, new_vault()),
+        (4, v4_vault()),
+        (3, v3_vault()),
+    ] {
         populate(&mut v, 2);
         let (first, second) = (v.serialize(), v.serialize());
         for id in v.items().map(|i| i.id) {
@@ -349,21 +359,39 @@ fn a_record_of_a_second_save_of_the_same_vault_does_not_fit_the_first_under_v4()
 // The tamper map of 02 (guarantees 4 to 7) and 01 §4, on version 4 files, on every path
 // ---------------------------------------------------------------------------------------
 
-/// A fresh version 4 vault with three items, saved, and the vault that wrote it.
+/// A fresh vault with three items, saved, and the vault that wrote it. It is at the
+/// current version, 5, which binds exactly what version 4 binds (format 5 changes the
+/// encrypted item payload only); [`fresh_at_4`] is the same at version 4 itself.
 fn fresh() -> (Vec<u8>, UnlockedVault) {
     let mut v = new_vault();
+    populate(&mut v, 3);
+    let bytes = v.serialize();
+    assert_eq!(&bytes[4..6], &FORMAT_VERSION.to_be_bytes());
+    (bytes, v)
+}
+
+fn fresh_at_4() -> (Vec<u8>, UnlockedVault) {
+    let mut v = v4_vault();
     populate(&mut v, 3);
     let bytes = v.serialize();
     assert_eq!(&bytes[4..6], &[0, 4]);
     (bytes, v)
 }
 
+/// Files from version 4 on: saved by this build at 5 and at 4, and the committed ones.
 fn v4_files() -> Vec<(&'static str, Vec<u8>, UnlockedVault)> {
-    let (bytes, v) = fresh();
+    let ((bytes, v), (bytes_4, v_4)) = (fresh(), fresh_at_4());
     vec![
         ("fresh", bytes, v),
+        ("fresh at 4", bytes_4, v_4),
         ("v4-basic", V4_BASIC.to_vec(), unlock(V4_BASIC).unwrap()),
         ("v4-meta", V4_META.to_vec(), unlock(V4_META).unwrap()),
+        (
+            "v5-history",
+            V5_HISTORY.to_vec(),
+            unlock(V5_HISTORY).unwrap(),
+        ),
+        ("v5-meta", V5_META.to_vec(), unlock(V5_META).unwrap()),
     ]
 }
 
@@ -613,7 +641,8 @@ fn a_relabelled_file_opens_nothing_on_any_path() {
     let (fresh_bytes, fresh_vault) = fresh();
     let mut files = v4_files();
     files.push(("fresh", fresh_bytes, fresh_vault));
-    files.push(("empty v4", new_vault().serialize(), new_vault()));
+    files.push(("empty", new_vault().serialize(), new_vault()));
+    files.push(("empty v4", v4_vault().serialize(), v4_vault()));
     files.push(("v3-basic", V3_BASIC.to_vec(), unlock(V3_BASIC).unwrap()));
     files.push(("v3-meta", V3_META.to_vec(), unlock(V3_META).unwrap()));
     let mut saved_v3 = v3_vault();
@@ -689,7 +718,7 @@ fn a_plain_save_keeps_the_entry_shape_of_the_files_version() {
 /// else is dropped. The saved file hashes every record and opens on every path, the old
 /// file's records do not fit it, and a second call is a no-op.
 #[test]
-fn upgrade_format_moves_every_older_version_to_4() {
+fn upgrade_format_moves_every_older_version_to_the_current_one() {
     let kek = vault_core::SecretVec::new(vec![7u8; 32]);
     for (name, bytes) in [
         ("v1-basic", &include_bytes!("fixtures/v1-basic.vault")[..]),
@@ -697,6 +726,8 @@ fn upgrade_format_moves_every_older_version_to_4() {
         ("v2-basic", include_bytes!("fixtures/v2-basic.vault")),
         ("v3-basic", V3_BASIC),
         ("v3-meta", V3_META),
+        ("v4-basic", V4_BASIC),
+        ("v4-meta", V4_META),
     ] {
         let before = VaultFile::parse(bytes).unwrap();
         let from = before.header.format_version;
@@ -706,7 +737,7 @@ fn upgrade_format_moves_every_older_version_to_4() {
         let old = unlock(&old_file).unwrap();
 
         v.upgrade_format(&pw(), 1_900_000_000_100).unwrap();
-        assert_eq!(v.header().format_version, 4, "{name}");
+        assert_eq!(v.header().format_version, FORMAT_VERSION, "{name}");
         assert_eq!(v.header().slots_modified_at, Some(1_900_000_000_100));
         assert_eq!(v.header().slots_device_id, Some(device()));
         assert!(
@@ -716,10 +747,12 @@ fn upgrade_format_moves_every_older_version_to_4() {
         );
         let saved = v.serialize();
         let after = VaultFile::parse(&saved).unwrap();
-        assert_eq!(&saved[4..6], &[0, 4], "{name}");
+        assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{name}");
         assert!(hashes(&saved).iter().all(|h| *h), "{name}");
         assert_opens(&saved, &v, name);
-        assert_vaults_eq(&old, &unlock(&saved).unwrap());
+        // To 5 every value and entry gets its id; nothing else of an item changes.
+        assert_vault_content_eq(&old, &unlock(&saved).unwrap());
+        assert_vaults_eq(&v, &unlock(&saved).unwrap());
         assert_eq!(after.header.vault_id, before.header.vault_id);
         assert_eq!(after.header.created_at, before.header.created_at);
 
@@ -759,12 +792,15 @@ fn upgrade_format_moves_every_older_version_to_4() {
     }
 }
 
-/// No merge rule changed. Between versions the header with the greater version wins as
-/// before (03 §5), so a version 3 vault that merges a version 4 peer becomes version 4 and
-/// its next save hashes every record; the version 4 side keeps its header. The restamp of
-/// 03 §5 is untouched by the version: the same script gives the same stamps on 3 and on 4.
+/// Between versions the header with the greater version wins as before (03 §5), so a
+/// version 3 vault that merges an upgraded peer takes the peer's version and its next save
+/// hashes every record; the upgraded side keeps its header. Since 2026-12-19 the upgrade
+/// lands on 5, so this pair is merged by the format 5 rules and ends at 5; the same script
+/// against a peer at 4 (the upgrade of the previous build, merged by the frozen rules) is
+/// the in-crate `format5_tests::a_version_3_copy_merging_one_upgraded_to_4_...`. The
+/// restamp is the same in both: a record neither side wrote is stamped `max + 1`.
 #[test]
-fn a_v3_vault_merging_a_v4_peer_becomes_v4_and_writes_hashes() {
+fn a_v3_vault_merging_an_upgraded_peer_takes_its_version_and_writes_hashes() {
     let mut ours = v3_vault();
     let id = ours.items().next().unwrap().id;
     let mut peer = open_as(&ours.serialize(), dev_b());
@@ -783,7 +819,7 @@ fn a_v3_vault_merging_a_v4_peer_becomes_v4_and_writes_hashes() {
     let peer_file = peer.serialize();
     let report = ours.merge_from(&unlock(&peer_file).unwrap()).unwrap();
     assert!(report.header_updated);
-    assert_eq!(ours.header().format_version, 4);
+    assert_eq!(ours.header().format_version, FORMAT_VERSION);
     assert_eq!(ours.header().slots, peer.header().slots);
     let merged = ours.get(id).unwrap();
     assert_eq!(
@@ -792,7 +828,7 @@ fn a_v3_vault_merging_a_v4_peer_becomes_v4_and_writes_hashes() {
     );
     assert!(merged.favorite);
     let saved = ours.serialize();
-    assert_eq!(&saved[4..6], &[0, 4]);
+    assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes());
     assert!(hashes(&saved).iter().all(|h| *h));
     assert_opens(&saved, &ours, "merged");
     assert_refused(&splice(&saved, &peer_file, id), &ours, manifest(), "peer");
@@ -805,7 +841,7 @@ fn a_v3_vault_merging_a_v4_peer_becomes_v4_and_writes_hashes() {
         .unwrap();
     let report = v4_side.merge_from(&v3_side).unwrap();
     assert!(!report.header_updated);
-    assert_eq!(v4_side.header().format_version, 4);
+    assert_eq!(v4_side.header().format_version, FORMAT_VERSION);
     assert_eq!(v4_side.get(id).unwrap().modified_at, 1_900_000_000_601);
     assert!(hashes(&v4_side.serialize()).iter().all(|h| *h));
 }
@@ -824,8 +860,9 @@ fn the_restamp_rule_is_the_same_on_version_3_and_4() {
             (ib.modified_at, ib.favorite, fields(ib)),
         )
     };
-    let v4 = stamps(new_vault());
+    let v4 = stamps(v4_vault());
     assert_eq!(v4, stamps(v3_vault()));
+    assert_eq!(v4, stamps(new_vault()), "and on 5");
     assert_eq!(v4.0, (10_001, true, vec![8_000, 9_000]));
     assert_eq!(v4.1, (10_001, true, vec![8_000, 1]));
 }
@@ -848,7 +885,11 @@ fn a_whole_body_swap_opens_only_under_an_equal_header_and_is_then_the_other_file
             f.manifest = donor.manifest.clone();
         })
     };
-    for (version, mut v) in [(FORMAT_VERSION, new_vault()), (3, v3_vault())] {
+    for (version, mut v) in [
+        (FORMAT_VERSION, new_vault()),
+        (4, v4_vault()),
+        (3, v3_vault()),
+    ] {
         populate(&mut v, 3);
         let first_id = v.items_including_deleted().next().unwrap().id;
         let a_file = v.serialize();

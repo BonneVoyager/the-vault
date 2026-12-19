@@ -60,7 +60,7 @@ fn saved_v3_bytes() -> Vec<u8> {
 
 #[test]
 fn version_constants() {
-    assert_eq!(FORMAT_VERSION, 4);
+    assert_eq!(FORMAT_VERSION, 5);
     assert_eq!(PLAINTEXT_BINDING_VERSION, 3);
     assert_eq!(new_vault().header().format_version, FORMAT_VERSION);
 }
@@ -401,7 +401,9 @@ fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
     assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes());
     let re = unlock(&v3).unwrap();
     assert_eq!(re.header().format_version, FORMAT_VERSION);
-    assert_vaults_eq(&v2, &re);
+    // The same items; to 5 each value and entry also gets its id, which the file keeps.
+    assert_vault_content_eq(&v2, &re);
+    assert_vaults_eq(&up, &re);
     assert_eq!(re.header().created_at, v2.header().created_at);
     let closed_created = rewrite(&v3, |f| f.header.created_at += 1);
     assert_eq!(
@@ -542,7 +544,7 @@ fn v1_forward_stays_v1_on_a_plain_save_and_no_unknown_plaintext_key_survives_the
         assert_eq!(f3.header.slots.len(), 1, "{name}: opaque slot dropped too");
         assert_eq!(f3.header.vault_id, file.header.vault_id);
         assert_eq!(f3.header.created_at, file.header.created_at, "known key");
-        assert_vaults_eq(&v1, &unlock(&v3).unwrap());
+        assert_vault_content_eq(&v1, &unlock(&v3).unwrap());
         assert_opens_on_both_paths(&v3, &up);
         // Version 3 binds what is left: none of the dropped keys can be put back by hand.
         let id = f3.items[0].id;
@@ -832,11 +834,12 @@ fn a_v3_vault_keeps_every_unknown_key_through_a_no_op_upgrade_and_a_self_merge()
         (slot_a.id, &slot_a.kind, slot_a.created_at, &slot_a.extras),
         (slot_b.id, &slot_b.kind, slot_b.created_at, &slot_b.extras)
     );
-    assert_ne!(slot_a.wrapped_key, slot_b.wrapped_key, "re-wrapped for 4");
+    assert_ne!(slot_a.wrapped_key, slot_b.wrapped_key, "re-wrapped for 5");
     assert_eq!(after.header.slots_modified_at, Some(9_000_000_000_000));
     assert_eq!(after.manifest.extras, before.manifest.extras);
     assert_eq!(after.items[0].extras, before.items[0].extras);
-    assert_vaults_eq(&unlock(&saved).unwrap(), &unlock(V3_META).unwrap());
+    assert_vault_content_eq(&unlock(&saved).unwrap(), &unlock(V3_META).unwrap());
+    assert_vaults_eq(&unlock(&saved).unwrap(), &v);
 
     // The no-op: a second call on the upgraded vault, with any password.
     let header = v.header().clone();

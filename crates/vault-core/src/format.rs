@@ -69,6 +69,15 @@
 //! of the record's unknown plaintext keys, when there are any, moves to a fourth. Everything
 //! version 3 binds is bound the same way. See [`ManifestEntry`] for why the three-element
 //! entries of versions 3 and 4 cannot be taken for one another.
+//!
+//! # Format version 5 (every value and history entry has an id)
+//!
+//! Only the encrypted item payload changes ([`VALUE_ID_VERSION`],
+//! `docs/format-5-design.md` §3): a field carries `rev` and may carry `prior`, a history
+//! entry carries `rev`, an item may carry `removed_history_ids`. Every plaintext shape is
+//! the version 4 one, and the version number 5 is in every AAD as for each earlier bump.
+//! The payload of a file below 5 is written without any of the three
+//! ([`encode_item_plain_for`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
@@ -117,8 +126,17 @@ pub const MAGIC: [u8; 4] = *b"RVLT";
 /// **Version 4 (security review 2026-11-28 M-06, 2026-11-30):** every manifest entry also
 /// carries a hash of its record's stored bytes, see [`RECORD_HASH_VERSION`]. A version 1, 2
 /// or 3 file reads exactly as before and a plain save keeps its version and its entry
-/// shape. New vaults start at version 4; `upgrade_format` moves an older file up.
-pub const FORMAT_VERSION: u16 = 4;
+/// shape. New vaults started at version 4 until 2026-12-19.
+///
+/// **Version 5 (`docs/format-5-design.md`, 2026-12-19):** every value a field holds and
+/// every history entry carries an id of its own, see [`VALUE_ID_VERSION`]. The change is
+/// inside the encrypted item payload only; header, slots, manifest and records keep their
+/// version 4 shapes, with 5 in every AAD. A version 1 to 4 file reads exactly as before, a
+/// plain save keeps its version, its payload shape and its merge rules, and
+/// `upgrade_format` moves it up (ids of existing data are derived, nothing is restamped).
+/// New vaults start at version 5. A build from before this version refuses such a file
+/// with `UnsupportedVersion(5)`.
+pub const FORMAT_VERSION: u16 = 5;
 /// From this format version on, every plaintext byte of the file is bound into an AEAD tag
 /// (security review 2026-11-26 I-04):
 ///
@@ -150,10 +168,11 @@ pub const KEY_EPOCH_VERSION: u16 = 4;
 /// The format version from which every field value and every history entry carries an id
 /// of its own (`rev`, `prior`, `removed_history_ids`; `docs/format-5-design.md` §3).
 ///
-/// **This is not the version this build reads or writes: that is [`FORMAT_VERSION`], which
-/// stays below this constant until the format 5 rules are complete.** Until then nothing
-/// creates, upgrades to, parses or merges a file at this version; the constant only names
-/// the gate the format 5 code is written against.
+/// Named apart from [`FORMAT_VERSION`] (equal to it since 2026-12-19) because it is a
+/// gate, not "the newest": a vault below it is still read, written and merged by the
+/// format 4 rules, with no id anywhere, and every `>= VALUE_ID_VERSION` in this crate
+/// chooses between those rules and the rules of the design. A later bump moves
+/// `FORMAT_VERSION` and leaves this where it is.
 pub const VALUE_ID_VERSION: u16 = 5;
 /// `magic(4) || format_version(2) || header_len(4)`.
 pub const PREFIX_LEN: usize = 10;
@@ -2154,14 +2173,6 @@ impl VaultFile {
     /// record at a time, so the transient value tree never spans more than a record and
     /// the peak stays near the size of the file.
     pub fn parse(bytes: &[u8]) -> Result<Self, VaultError> {
-        Self::parse_up_to(bytes, FORMAT_VERSION)
-    }
-
-    /// [`VaultFile::parse`] with `newest` as the newest version read. Only in-crate tests
-    /// pass anything but [`FORMAT_VERSION`]: format 5 has a codec and an upgrade before
-    /// its merge and write rules exist, and until they do no file at 5 may be opened by
-    /// a build that would then write to it.
-    pub(crate) fn parse_up_to(bytes: &[u8], newest: u16) -> Result<Self, VaultError> {
         if bytes.len() < MAGIC.len() {
             return Err(VaultError::Truncated);
         }
@@ -2172,7 +2183,7 @@ impl VaultFile {
             return Err(VaultError::Truncated);
         }
         let version = u16::from_be_bytes([bytes[4], bytes[5]]);
-        if !(MIN_FORMAT_VERSION..=newest).contains(&version) {
+        if !(MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&version) {
             return Err(VaultError::UnsupportedVersion(version));
         }
         let header_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]) as usize;
@@ -4382,8 +4393,9 @@ mod tests {
         let aad = slot_aad(FORMAT_VERSION, vid, sid, &SlotKind::Password);
         assert_eq!(aad.len(), 4 + 2 + 16 + 16 + 8);
         assert_eq!(&aad[..4], b"RVLT");
-        assert_eq!(FORMAT_VERSION, 4);
-        assert_eq!(&aad[4..6], &[0, 4]);
+        assert_eq!(FORMAT_VERSION, 5);
+        assert_eq!(&aad[4..6], &[0, 5]);
+        assert_eq!(&slot_aad(4, vid, sid, &SlotKind::Password)[4..6], &[0, 4]);
         assert_eq!(&slot_aad(1, vid, sid, &SlotKind::Password)[4..6], &[0, 1]);
         assert_eq!(&aad[6..22], vid.as_bytes());
         assert_eq!(&aad[22..38], sid.as_bytes());
@@ -4392,7 +4404,8 @@ mod tests {
         let aad = item_aad(FORMAT_VERSION, vid, sid, 0x0102);
         assert_eq!(aad.len(), 16 + 16 + 8 + 2);
         assert_eq!(&aad[32..40], &[0, 0, 0, 0, 0, 0, 1, 2]);
-        assert_eq!(&aad[40..], &[0, 4]);
+        assert_eq!(&aad[40..], &[0, 5]);
+        assert_eq!(&item_aad(4, vid, sid, 0x0102)[40..], &[0, 4]);
         assert_eq!(&item_aad(1, vid, sid, 0x0102)[40..], &[0, 1]);
 
         // Versions 1 and 2: vault_id || item_count_be32 || version_be16 (22 bytes), plus
@@ -4407,10 +4420,10 @@ mod tests {
         assert_eq!(with.len(), 16 + 4 + 2 + 32);
         assert_eq!(&with[..22], &aad[..]);
         assert_eq!(&with[22..], &digest);
-        // Versions 3 and 4: vault_id || item_count_be32 || version_be16 ||
+        // Versions 3, 4 and 5: vault_id || item_count_be32 || version_be16 ||
         // header_digest(32) || manifest_record_digest(32), always 86 bytes.
         let record = [0xCD; DIGEST_LEN];
-        for version in [3, FORMAT_VERSION] {
+        for version in [3, 4, FORMAT_VERSION] {
             let aad = manifest_aad(version, vid, 3, Some(&digest), Some(&record));
             assert_eq!(aad.len(), 16 + 4 + 2 + 32 + 32);
             assert_eq!(&aad[..16], vid.as_bytes());

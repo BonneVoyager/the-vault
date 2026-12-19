@@ -30,14 +30,21 @@ fn plus_item(b: &[u8], key: &[u8], title: &str, extras: Vec<(Value, Value)>) -> 
         .collect();
     let id = Uuid::new_v4();
     let ma = now_ms();
+    let mut field = field_v(Some([5; 16]), "n", "text", "v", ma);
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): in a version 5 file every field carries the id of its value (`rev`, bytes(16),
+    // required; design §3). A writer of that version makes a random one.
+    if version_of(b) >= 5 {
+        set(
+            &mut field,
+            "rev",
+            Value::Bytes(Uuid::new_v4().as_bytes().to_vec()),
+        );
+        field = canon(field);
+    }
     recs.push(Rec {
         id: id.as_bytes().to_vec(),
         ma,
-        plain: item_plain(
-            title,
-            [9; 16],
-            vec![field_v(Some([5; 16]), "n", "text", "v", ma)],
-        ),
+        plain: item_plain(title, [9; 16], vec![field]),
         extras,
     });
     (recs, id)

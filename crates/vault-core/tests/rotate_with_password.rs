@@ -7,7 +7,8 @@ mod common;
 use common::*;
 use rand::RngCore;
 use rand::rngs::OsRng;
-use vault_core::format::{VaultFile, encode_item_plain};
+use vault_core::FORMAT_VERSION;
+use vault_core::format::{VaultFile, encode_item_plain_for};
 use vault_core::{
     Header, KdfParams, LockedVault, OpaqueSlot, SecretString, SecretVec, Slot, SlotKind,
     TamperKind, UnlockedVault, Uuid, VaultError,
@@ -49,9 +50,16 @@ fn kinds(v: &UnlockedVault) -> Vec<SlotKind> {
 /// Everything a failed call must leave alone, independent of `serialize`'s fresh nonces: the
 /// header and each item's `(id, modified_at, canonical plaintext)`.
 fn snapshot(v: &UnlockedVault) -> (Header, Vec<(Uuid, u64, Vec<u8>)>) {
+    let version = v.header().format_version;
     let items = v
         .items_including_deleted()
-        .map(|i| (i.id, i.modified_at, encode_item_plain(i).to_vec()))
+        .map(|i| {
+            (
+                i.id,
+                i.modified_at,
+                encode_item_plain_for(version, i).to_vec(),
+            )
+        })
         .collect();
     (v.header().clone(), items)
 }
@@ -308,50 +316,58 @@ fn same_password_is_a_rotation_with_a_fresh_salt() {
     );
 }
 
-/// A vault below format version 4 is moved to version 4 by a rotation, in the same step
-/// (security review of format 4, W1: the rotation must be counted, and `key_epoch` exists
-/// from version 4 on); a version 4 vault keeps its version. Until 2026-11-30 this test was
+/// A vault below format version 4 is moved to the current version (5 since 2026-12-19; it
+/// was 4) by a rotation, in the same step (security review of format 4, W1: the rotation
+/// must be counted, and `key_epoch` exists from version 4 on); a version 4 vault keeps its
+/// version, and so does one at 5 (the in-crate `mutators5_tests`). The move to 5 gives
+/// every value its id and changes no content, so the items are compared without ids. Until 2026-11-30 this test was
 /// `keeps_the_format_version_of_v1_v2_and_v3_files` and expected the version to stay,
 /// which is what left a rotated vault at epoch 0. Everything else it checked still holds:
 /// one password slot, one header bump, the items untouched, the new password alone opens
 /// the file, and the old header does not fit the new body.
 #[test]
-fn moves_v1_v2_and_v3_files_to_version_4_and_keeps_the_version_of_a_v4_file() {
-    let fixtures: [(&[u8], u16); 5] = [
+fn moves_v1_v2_and_v3_files_to_the_current_version_and_keeps_the_version_of_a_v4_file() {
+    let fixtures: [(&[u8], u16); 7] = [
         (include_bytes!("fixtures/v1-basic.vault"), 1),
         (include_bytes!("fixtures/v1-stamped.vault"), 1),
         (include_bytes!("fixtures/v2-basic.vault"), 2),
         (include_bytes!("fixtures/v3-basic.vault"), 3),
         (include_bytes!("fixtures/v4-basic.vault"), 4),
+        (include_bytes!("fixtures/v5-basic.vault"), 5),
+        (include_bytes!("fixtures/v5-history.vault"), 5),
     ];
     for (bytes, version) in fixtures {
         let original = unlock(bytes).unwrap();
         assert_eq!(original.header().format_version, version);
+        let after = if version < 4 { FORMAT_VERSION } else { version };
+        assert_eq!(FORMAT_VERSION, 5);
 
         let mut rotated = unlock(bytes).unwrap();
         rotated.rotate_vault_key(&pw(), T_NOW).unwrap();
-        assert_eq!(rotated.header().format_version, 4, "v{version}");
+        assert_eq!(rotated.header().format_version, after, "v{version}");
         assert_eq!(rotated.key_epoch(), 1, "v{version}");
-        assert_eq!(rotated.serialize()[4..6], [0, 4]);
-        assert_vaults_eq(&unlock(&rotated.serialize()).unwrap(), &original);
+        assert_eq!(rotated.serialize()[4..6], after.to_be_bytes());
+        assert_vault_content_eq(&unlock(&rotated.serialize()).unwrap(), &original);
 
         let mut v = unlock(bytes).unwrap();
         v.set_device_id(device());
         v.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(8), T_NOW)
             .unwrap();
-        assert_eq!(v.header().format_version, 4, "v{version}");
+        assert_eq!(v.header().format_version, after, "v{version}");
         assert_eq!(v.key_epoch(), 1, "v{version}");
         assert_eq!(kinds(&v), [SlotKind::Password], "v{version}");
         // One bump, `max(now, previous + 1)` (the stamped fixtures sit past `T_NOW`), for
         // the upgrade and the rotation together.
         let bumped = T_NOW.max(original.header().slots_stamp() + 1);
         assert_eq!(v.header().slots_modified_at, Some(bumped), "v{version}");
-        assert_vaults_eq(&v, &original);
+        assert_vault_content_eq(&v, &original);
 
         let out = v.serialize();
-        assert_eq!(out[4..6], [0, 4], "v{version}");
+        assert_eq!(out[4..6], after.to_be_bytes(), "v{version}");
         let reopened = unlock_with(&out, &new_pw()).unwrap();
-        assert_vaults_eq(&original, &reopened);
+        assert_vault_content_eq(&original, &reopened);
+        // The file holds exactly what the session holds, ids included.
+        assert_vaults_eq(&v, &reopened);
         assert_eq!(reopened.header(), v.header(), "v{version}");
         assert_eq!(
             unlock_with(&out, &pw()).unwrap_err(),
@@ -433,7 +449,7 @@ fn vault_with_slot_key() -> UnlockedVault {
     });
     let mut v = unlock(&bytes).unwrap();
     v.set_device_id(device());
-    assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+    assert_eq!(v.header().format_version, FORMAT_VERSION);
     assert_eq!(
         v.header().slots[0].as_key().unwrap().extras,
         unknown_slot_key()
@@ -629,7 +645,7 @@ fn opaque_and_enclave_slots_are_dropped_by_both_new_entry_points() {
         v.set_device_id(device());
         let kek = random_kek();
         let enclave = v.add_enclave_slot(&kek, T_NOW);
-        assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+        assert_eq!(v.header().format_version, FORMAT_VERSION);
         assert_eq!(
             v.header().slots[0],
             Slot::Opaque(opaque()),
@@ -720,7 +736,11 @@ fn a_rotation_below_version_4_upgrades_and_beats_a_stale_copy_upgraded_later() {
 
         a.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(0x51), T_NOW)
             .unwrap();
-        assert_eq!((a.header().format_version, a.key_epoch()), (4, 1), "{ctx}");
+        assert_eq!(
+            (a.header().format_version, a.key_epoch()),
+            (FORMAT_VERSION, 1),
+            "{ctx}"
+        );
         if a_upgrades_too {
             let before = a.header().clone();
             a.upgrade_format(&new_pw(), T_NOW + 1).unwrap();
@@ -730,7 +750,11 @@ fn a_rotation_below_version_4_upgrades_and_beats_a_stale_copy_upgraded_later() {
         b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
         b.update(item, T_NOW + 1_001, |i| i.title = "edited on B".into())
             .unwrap();
-        assert_eq!((b.header().format_version, b.key_epoch()), (4, 0), "{ctx}");
+        assert_eq!(
+            (b.header().format_version, b.key_epoch()),
+            (FORMAT_VERSION, 0),
+            "{ctx}"
+        );
         assert!(b.header().slots_stamp() > a.header().slots_stamp(), "{ctx}");
 
         let rotated = a.header().clone();
@@ -779,7 +803,10 @@ fn residual_a_rotation_by_an_older_build_at_version_3_loses_to_a_stale_copy_upgr
     let mut a = unlock_with(&rotated, &new_pw()).unwrap();
     a.set_device_id(device());
     a.upgrade_format(&new_pw(), T_NOW + 1).unwrap();
-    assert_eq!((a.header().format_version, a.key_epoch()), (4, 0));
+    assert_eq!(
+        (a.header().format_version, a.key_epoch()),
+        (FORMAT_VERSION, 0)
+    );
     assert_eq!(
         unlock_with(&a.serialize(), &pw()).unwrap_err(),
         VaultError::WrongPassword
@@ -789,7 +816,10 @@ fn residual_a_rotation_by_an_older_build_at_version_3_loses_to_a_stale_copy_upgr
         let mut b = unlock(&base).unwrap();
         b.set_device_id(Uuid::from_u128(0xB));
         b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
-        assert_eq!((b.header().format_version, b.key_epoch()), (4, 0));
+        assert_eq!(
+            (b.header().format_version, b.key_epoch()),
+            (FORMAT_VERSION, 0)
+        );
         b
     };
     let report = a.merge_from(&stale()).unwrap();
@@ -879,7 +909,10 @@ fn a_failed_rotation_below_version_4_leaves_the_vault_at_its_old_version() {
         // And the same call with the right arguments does both at once.
         v.replace_attachment_refs_and_rotate(&[], &pw(), None, None, T_NOW)
             .unwrap();
-        assert_eq!((v.header().format_version, v.key_epoch()), (4, 1));
+        assert_eq!(
+            (v.header().format_version, v.key_epoch()),
+            (FORMAT_VERSION, 1)
+        );
     }
 }
 
@@ -956,8 +989,18 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
             rotate(&mut two_step, T_NOW + 10);
 
             let (d, t2) = (direct.header(), two_step.header());
-            assert_eq!((d.format_version, d.key_epoch), (4, 1), "{ctx}");
-            assert_eq!((t2.format_version, t2.key_epoch), (4, 1), "{ctx}");
+            assert_eq!(
+                (d.format_version, d.key_epoch),
+                (FORMAT_VERSION, 1),
+                "{ctx}"
+            );
+            assert_eq!(
+                (t2.format_version, t2.key_epoch),
+                (FORMAT_VERSION, 1),
+                "{ctx}"
+            );
+            // The ids both ways are the derived ones: the same items to the last member.
+            assert_vaults_eq(&direct, &two_step);
             assert_eq!(d.extras, t2.extras, "{ctx}: header keys");
             assert_eq!(d.kdf_extras, t2.kdf_extras, "{ctx}: kdf keys");
             assert_eq!(kinds(&direct), [SlotKind::Password], "{ctx}");
@@ -976,7 +1019,7 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
                 |f: &VaultFile| f.items.iter().map(|r| r.extras.clone()).collect::<Vec<_>>();
             assert_eq!(record_keys(&f), record_keys(&f2), "{ctx}: record keys");
             assert_eq!(f.manifest.extras, f2.manifest.extras, "{ctx}");
-            assert_eq!(&saved[4..6], &[0, 4], "{ctx}");
+            assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{ctx}");
 
             // What that common result is.
             let has =
@@ -996,7 +1039,7 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
                 assert!(record_keys(&f).iter().all(Vec::is_empty), "{ctx}");
             }
             let reopened = unlock_with(&saved, &password).unwrap();
-            assert_vaults_eq(&reopened, &unlock(bytes).unwrap());
+            assert_vault_content_eq(&reopened, &unlock(bytes).unwrap());
             assert_eq!(reopened.header(), d, "{ctx}");
             #[cfg(feature = "sync")]
             assert!(
@@ -1020,15 +1063,27 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
 /// made on the stale device are merged as ever.
 #[test]
 fn from_version_4_a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
+    pre_rotation_header_with_a_later_stamp_loses(new_vault, FORMAT_VERSION);
+}
+
+/// The twin at format 4 (review N3 of package 4): the frozen header rule "key epoch before
+/// stamp" between two vaults at 4, which the test above covered before the bump.
+#[test]
+fn at_version_4_a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
+    pre_rotation_header_with_a_later_stamp_loses(v4_vault, 4);
+}
+
+fn pre_rotation_header_with_a_later_stamp_loses(start: fn() -> UnlockedVault, version: u16) {
     for stale_change in ["touch id", "password"] {
-        let mut a = new_vault();
+        let mut a = start();
         populate(&mut a, 2);
         let item = a.items().next().unwrap().id;
         let mut b = unlock(&a.serialize()).unwrap();
         b.set_device_id(Uuid::from_u128(0xB));
         a.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(0x51), T_NOW)
             .unwrap();
-        assert_eq!((a.header().format_version, a.key_epoch()), (4, 1));
+        assert_eq!((a.header().format_version, a.key_epoch()), (version, 1));
+        assert_eq!(b.header().format_version, version);
 
         // B never saw the rotation, changes its own slot set later and edits an item.
         let kek = random_kek();

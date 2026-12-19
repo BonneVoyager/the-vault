@@ -23,7 +23,7 @@ const ITEM: Uuid = Uuid::from_u128(1);
 const PASSWORD: Uuid = Uuid::from_u128(16);
 
 fn up(mut v: UnlockedVault, now: Millis) -> UnlockedVault {
-    v.upgrade_format_to(V5, &pw(), now).unwrap();
+    v.upgrade_format(&pw(), now).unwrap();
     v
 }
 

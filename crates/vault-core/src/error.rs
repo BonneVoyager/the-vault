@@ -2,8 +2,10 @@
 //! the later additions included: [`VaultError::NoUsableSlot`] (forward compatibility, 01
 //! §9), the field-identity pair [`VaultError::FieldNotFound`] /
 //! [`VaultError::AmbiguousField`] (02 `set_field`, `set_field_named`, `remove_field`),
-//! [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02) and
-//! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35).
+//! [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02),
+//! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35) and
+//! [`VaultError::StaleKeyEpoch`] (02 "merge", 2026-12-19), which only a merge with a
+//! format 5 vault returns.
 
 use uuid::Uuid;
 
@@ -57,6 +59,17 @@ pub enum VaultError {
     /// apart from a damaged file by type instead of by message text.
     #[error("re-seal refused: {0}")]
     ResealRefused(ResealRefusal),
+    /// `UnlockedVault::merge_from` refused the pair; nothing was changed. The two vaults
+    /// are at different format versions and the one at the newer version carries the
+    /// lesser `key_epoch`: it was upgraded on a device that has not seen a key rotation
+    /// the other vault holds, and merging in either direction would let the version put
+    /// the replaced key back (owner decision 2026-12-18, typed 2026-12-19). Not a damaged
+    /// file: the vault with the greater epoch is upgraded first, then the merge goes
+    /// through. No payload; the text holds nothing read from either file.
+    #[error(
+        "merge refused: the vault at the newer format version holds the older key; upgrade the rotated vault first"
+    )]
+    StaleKeyEpoch,
 }
 
 /// Why `UnlockedVault::replace_attachment_refs_and_rotate` refused its swap set. Each

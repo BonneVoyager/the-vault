@@ -170,7 +170,8 @@ fn sy01_rotate_key_reseals_and_deletes_old_blobs() {
         bad.push("vault key unchanged".into());
     }
     let file = std::fs::read(primary(&s.pkg)).unwrap();
-    if version_of(&file) != 4 || epoch_of(&file) != Some(1) {
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a vault created by this build is at 5 and a rotation keeps its version.
+    if version_of(&file) != 5 || epoch_of(&file) != Some(1) {
         bad.push(format!(
             "file version {} epoch {:?}",
             version_of(&file),
@@ -429,7 +430,8 @@ fn sy04_rotate_key_quarantine_password_and_v3() {
             a.s.rotate_key(&pw(PW), None, None, now_ms(), &mut logger(&mut log, None));
         let f = std::fs::read(primary(&pkg)).unwrap();
         if !matches!(r, Ok(RotateOutcome::Rotated { resealed: 1, .. }))
-            || version_of(&f) != 4
+            // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a rotation below 4 moves the vault to the current version, 5.
+            || version_of(&f) != 5
             || epoch_of(&f) != Some(1)
         {
             bad.push(format!(

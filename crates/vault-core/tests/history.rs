@@ -1,5 +1,10 @@
 //! Removable history entries: `remove_history_entry`, `clear_history`, the `removed_history`
 //! stamp list (01 §4) and its merge rule (03 §5).
+//!
+//! Every vault here is at format 4 ([`v4_vault`]): deletion by stamp, the "next free
+//! stamp" of a write and the stamp list are the rules of a vault below 5, which such a
+//! vault keeps until it is upgraded. From 5 on a deletion names an entry by its id and a
+//! stamp is never a key (`docs/format-5-design.md` §4; the in-crate `write5_tests`).
 
 mod common;
 
@@ -7,14 +12,12 @@ use ciborium::Value;
 use common::*;
 use vault_core::vault::HISTORY_CAP;
 use vault_core::vault::merge::item_eq;
-use vault_core::{
-    ExposeSecret, FORMAT_VERSION, HistoryEntry, UnlockedVault, Uuid, VaultError, format,
-};
+use vault_core::{ExposeSecret, HistoryEntry, UnlockedVault, Uuid, VaultError, format};
 
 /// A vault with one item whose password was changed `n` times at 2_001..=2_000+n, so history
 /// holds `n` entries stamped 2_001..=2_000+n (newest first) plus none from the sample.
 fn vault_with_history(n: u64) -> (UnlockedVault, Uuid) {
-    let mut v = new_vault();
+    let mut v = v4_vault();
     let id = v.insert(sample_item(1, 1_000), 1_000);
     for i in 1..=n {
         v.set_field_named(id, "password", secret(format!("pw-{i}")), 2_000 + i)
@@ -30,6 +33,35 @@ fn stamps(v: &UnlockedVault, id: Uuid) -> Vec<u64> {
         .iter()
         .map(|h| h.replaced_at)
         .collect()
+}
+
+/// Below format 5 nothing has a value id, so no history entry is "the current value"
+/// (`Item::is_current_value`): not after the same value was set again, and not for an entry
+/// a caller hands in with an id, since a vault below 5 stores none.
+#[test]
+fn below_format_5_every_history_entry_is_a_past_value() {
+    let (mut v, id) = vault_with_history(2);
+    let pass = v.get(id).unwrap().field("password").unwrap().id;
+    v.set_field(id, pass, secret("pw-2"), 3_000).unwrap();
+    let rev = Some(vault_core::Rev::random());
+    v.update(id, 4_000, |item| {
+        item.fields.iter_mut().for_each(|f| f.rev = rev.clone());
+        let mut entry = HistoryEntry::new(secret("pw-2"), 3_500, Some(pass));
+        entry.rev = rev.clone();
+        item.history.push(entry);
+    })
+    .unwrap();
+    let item = unlock(&v.serialize()).unwrap().get(id).unwrap().clone();
+    // Two of the four entries hold the value the field holds now, one of them the caller's.
+    let in_use = |h: &&HistoryEntry| h.value.expose_secret() == "pw-2";
+    assert_eq!(
+        item.field_by_id(pass).unwrap().value.expose_secret(),
+        "pw-2"
+    );
+    assert!(item.history.len() == 4 && item.history.iter().filter(in_use).count() == 2);
+    for held in [&item, v.get(id).unwrap()] {
+        assert!(!held.history.iter().any(|h| held.is_current_value(h)));
+    }
 }
 
 fn two_copies(v: &UnlockedVault) -> (UnlockedVault, UnlockedVault) {
@@ -243,7 +275,7 @@ fn removed_history_cbor_shape_and_absent_when_empty() {
         edit(&mut entries);
         let mut buf = Vec::new();
         ciborium::into_writer(&Value::Map(entries), &mut buf).unwrap();
-        format::decode_item_plain(&buf, item.id, item.modified_at, FORMAT_VERSION)
+        format::decode_item_plain(&buf, item.id, item.modified_at, v.header().format_version)
     };
     let null = reencode(&|e| {
         for (k, val) in e.iter_mut() {

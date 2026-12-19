@@ -29,12 +29,15 @@ fn imported() -> Vec<HistoryEntry> {
     ]
 }
 
-/// One login with [`imported`] history, selected, history open, a fake pasteboard.
+/// One login with [`imported`] history, selected, history open, a fake pasteboard. The
+/// vault is at format 4 (see `synced_at_4`): that is where a history is kept in this order
+/// (ties by value) with entries stamped ahead of their item, and where a merge can swap or
+/// shift entries of one stamp, which is what the keys of this list are built against.
 fn open_history(
     dir: &std::path::Path,
     cx: &mut TestAppContext,
 ) -> (Entity<AppState>, Uuid, FakePasteboard, VisualTestContext) {
-    let (state, ids, mut vcx) = open_items(
+    let (state, ids, mut vcx) = open_items_at_4(
         dir,
         |device| {
             let mut item = login("GitHub", STRONG, device);
@@ -432,7 +435,7 @@ fn history_revision_is_not_hashed_per_frame(cx: &mut TestAppContext) {
 fn peer_adds_same_stamp_entry(dir: &std::path::Path) {
     let mut peer =
         SyncedVault::open(&dir.join("t.vault"), Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
-    peer.unlock(&SecretString::new("pw".into())).unwrap();
+    peer.unlock(&SecretString::new(V4_PW.into())).unwrap();
     let id = peer
         .vault()
         .unwrap()

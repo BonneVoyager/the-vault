@@ -30,8 +30,12 @@ const PIN0: &str = "0000";
 
 /// One item with a password field (V0) and a pin field (PIN0), both stamped 999, and no
 /// history. Returns the saved vault, the item id, the password field id and the pin field id.
+///
+/// The vault is at format 4: everything in this file is the rule of the format 4 merge,
+/// which two copies below 5 still merge by (frozen; `docs/format-5-design.md` §6). Format
+/// 5 replaces it with a lookup in `prior` (the in-crate `merge5_tests`, `probes5_tests`).
 fn base() -> (UnlockedVault, Uuid, Uuid, Uuid) {
-    let mut v = new_vault();
+    let mut v = v4_vault();
     let mut item = Item::new("Login", Uuid::nil(), 1_000);
     let password = Field::new("password", FieldKind::Password, secret(V0), 999);
     let pin = Field::new("pin", FieldKind::Pin, secret(PIN0), 999);

@@ -63,6 +63,21 @@ pub fn v3_vault() -> UnlockedVault {
     v
 }
 
+/// A **version 4** vault that holds nothing: the committed `v4-empty.vault` (made by
+/// [`new_vault`] while that created version 4, so the same password, KDF, `created_at`
+/// and header stamp) unlocked as `device()`. `create` makes version 5 vaults since
+/// 2026-12-19 and nothing moves a vault down, so this is where a test of the format 4
+/// rules gets its vault from: two copies at 4 still merge, write and restore by those
+/// rules (frozen), and a plain save keeps the file at 4. Every vault from here has the
+/// same `vault_id` and key.
+pub fn v4_vault() -> UnlockedVault {
+    let mut v = unlock(include_bytes!("../fixtures/v4-empty.vault")).expect("v4-empty opens");
+    assert_eq!(v.header().format_version, 4);
+    assert_eq!(v.items().count(), 0);
+    v.set_device_id(device());
+    v
+}
+
 /// `bytes` with the prefix version replaced by `version`, nothing else touched.
 pub fn relabel(bytes: &[u8], version: u16) -> Vec<u8> {
     let mut out = bytes.to_vec();
@@ -143,6 +158,14 @@ pub fn unlock(bytes: &[u8]) -> Result<UnlockedVault, vault_core::VaultError> {
 }
 
 pub fn assert_field_eq(a: &Field, b: &Field) {
+    assert_field_content_eq(a, b);
+    // Format 5: the value's id and lineage. Compared, never printed.
+    assert!(a.rev == b.rev, "value id of field {}", a.name);
+    assert!(a.prior == b.prior, "lineage of field {}", a.name);
+}
+
+/// [`assert_field_eq`] without the value id and lineage.
+pub fn assert_field_content_eq(a: &Field, b: &Field) {
     assert_eq!(a.id, b.id, "field {}", a.name);
     assert_eq!(a.name, b.name);
     assert_eq!(a.kind, b.kind);
@@ -158,7 +181,27 @@ pub fn assert_field_eq(a: &Field, b: &Field) {
     assert_eq!(a.extras, b.extras);
 }
 
+/// Every member of the two items, the format 5 ids included (value ids, lineages, entry
+/// ids, id markers; all absent below 5).
 pub fn assert_item_eq(a: &Item, b: &Item) {
+    assert_item_content_eq(a, b);
+    for (x, y) in a.fields.iter().zip(&b.fields) {
+        assert_field_eq(x, y);
+    }
+    for (x, y) in a.history.iter().zip(&b.history) {
+        assert!(x.rev == y.rev, "id of a history entry of {}", a.title);
+    }
+    assert!(
+        a.removed_history_ids == b.removed_history_ids,
+        "id markers of {}",
+        a.title
+    );
+}
+
+/// [`assert_item_eq`] without the format 5 ids: what an item holds at any version. For a
+/// vault against its own upgrade to 5 (the upgrade gives every value and entry an id and
+/// changes nothing else) or against a copy whose ids were made independently.
+pub fn assert_item_content_eq(a: &Item, b: &Item) {
     assert_eq!(a.id, b.id);
     assert_eq!(a.title, b.title);
     assert_eq!(a.deleted_at, b.deleted_at);
@@ -179,7 +222,7 @@ pub fn assert_item_eq(a: &Item, b: &Item) {
     assert_eq!(a.extras, b.extras);
     assert_eq!(a.fields.len(), b.fields.len());
     for (x, y) in a.fields.iter().zip(&b.fields) {
-        assert_field_eq(x, y);
+        assert_field_content_eq(x, y);
     }
     assert_eq!(a.history.len(), b.history.len());
     for (x, y) in a.history.iter().zip(&b.history) {
@@ -205,6 +248,30 @@ pub fn assert_vaults_eq(a: &UnlockedVault, b: &UnlockedVault) {
     assert_eq!(xs.len(), ys.len());
     for (x, y) in xs.iter().zip(&ys) {
         assert_item_eq(x, y);
+    }
+}
+
+/// [`assert_vaults_eq`] by [`assert_item_content_eq`]: the two vaults hold the same items
+/// apart from the format 5 ids. For a vault against its upgrade to 5.
+///
+/// The history of an item is compared in one fixed order: format 5 keeps it by
+/// `(replaced_at, id)`, a vault below 5 in the order it was written.
+pub fn assert_vault_content_eq(a: &UnlockedVault, b: &UnlockedVault) {
+    assert_eq!(a.vault_id(), b.vault_id());
+    let fixed = |v: &UnlockedVault| -> Vec<Item> {
+        let mut items: Vec<Item> = v.items_including_deleted().cloned().collect();
+        for item in &mut items {
+            let key = |h: &vault_core::HistoryEntry| {
+                (h.replaced_at, h.value.expose_secret().clone(), h.field_id)
+            };
+            item.history.sort_by_key(key);
+        }
+        items
+    };
+    let (xs, ys) = (fixed(a), fixed(b));
+    assert_eq!(xs.len(), ys.len());
+    for (x, y) in xs.iter().zip(&ys) {
+        assert_item_content_eq(x, y);
     }
 }
 
@@ -888,7 +955,7 @@ pub fn rotated_by_an_older_build(
     reseal(&manifest_key, bytes, |file| {
         for record in &mut file.items {
             let item = open.get(record.id).expect("every record is an item");
-            let plain = format::encode_item_plain(item);
+            let plain = format::encode_item_plain_for(version, item);
             let aad = format::item_aad(version, vault_id, record.id, record.modified_at);
             (record.nonce, record.ct) = seal(&item_key, &aad, &plain);
         }
@@ -900,7 +967,7 @@ pub fn rotated_by_an_older_build(
 }
 
 /// `bytes` with the record of `item` sealed again by a key holder from `item` as given
-/// (01 §4: `encode_item_plain`, the item AAD, a fresh nonce, the item key) and the manifest
+/// (01 §4: `encode_item_plain_for` the file's version, the item AAD, a fresh nonce, the item key) and the manifest
 /// sealed over the result. The record keeps its plaintext `id` and `modified_at`, so
 /// `item.modified_at` must be the record's. This is how the tests put an item into a file
 /// that no call of the crate would write (the writer-side checks of `try_insert` and
@@ -930,7 +997,7 @@ pub fn reseal_item(bytes: &[u8], item: &Item) -> Vec<u8> {
             .encrypt(
                 chacha20poly1305::XNonce::from_slice(&nonce),
                 Payload {
-                    msg: &format::encode_item_plain(item),
+                    msg: &format::encode_item_plain_for(header.format_version, item),
                     aad: &aad,
                 },
             )
