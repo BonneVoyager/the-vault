@@ -1,6 +1,6 @@
 ---
 name: format-5-decisions
-description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION stays 4 until the format 5 merge and write rules exist, gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved; write-rule slice W1 (2026-12-18: lineage::settle_write behind insert / update / set_field / set_field_named, ids stripped below 5, the no-ids assertion in serialize) with what slice W2 must know; the review fix batch (insert over a held id refused at 5, taken-rev rule, field form for entries without field_id, indexed settle_write) and a STATE OF THE TREE AT THE END OF THE WRITE RULES paragraph for the merge; write-rule slice W2 (2026-12-18: history deletion by id markers, remove_history_entry_by_rev, no local marker cap, strip/has_content/purge learn removed_history_ids) and what package 2 must know; package 3 (merge and restore, 2026-12-18): the accepted 11-slice plan, the 16 accepted readings with the six that are stated limits, slices 1 to 3 as built (item_eq clause, field_tie_bytes, merge/five.rs: winners by bytes, field rule and lineage union, ancestor or loser, marker cap), the accepted restamp rule slice 4 implements, the over-cap self-merge finding (reading 16), the two extra replay exemptions, the derived-id lesson for ancestor tests; the review fix batch (attachments follow the item winner, attribute stamps pinned by `five::raise`, ids assigned in release, six rules pinned) with the limits recorded for §8; slice 4 as built (`merge_from` dispatch and `merge_from_5`, adoption through `enter_version`, public `merged_item`); slice 5 as built (fleet generator `vault/fleet5.rs`, laws 1-5, 8, 12 in `vault/laws5_tests.rs` with their §8 exemptions and two that §8 does not state, the marker-cap measurements, nine mutants), over the limit with a 5a/5b cut proposed; what slice 6 needs
+description: Format 5 build (owner go 2026-12-15) — FORMAT_VERSION stays 4 until the format 5 merge and write rules exist, gate constant VALUE_ID_VERSION = 5, slice plan and order, opaque Rev newtype, the readings accepted for codec / derivation / clamp / legacy markers, independent UUIDv5 vectors, slices 1 (types), 2 (payload codec: encode_item_plain_for, total write order, reserved names) 3 (lineage::normalize on read: clamps, one per rev, ten per field, entries under a marker dropped) 4 (Rev::for_value / for_entry, enter_format_5, legacy stamp match, encoder backstop) and 5 (upgrade_format_to, parse_up_to, the interim guard format_4_rules_only) as built, a STATE OF THE TREE paragraph for whoever starts the write-rule slices, the settled None-rev rule, the W5 must-do list before any file exists at 5, the size_of-based import budget that the new members moved; write-rule slice W1 (2026-12-18: lineage::settle_write behind insert / update / set_field / set_field_named, ids stripped below 5, the no-ids assertion in serialize) with what slice W2 must know; the review fix batch (insert over a held id refused at 5, taken-rev rule, field form for entries without field_id, indexed settle_write) and a STATE OF THE TREE AT THE END OF THE WRITE RULES paragraph for the merge; write-rule slice W2 (2026-12-18: history deletion by id markers, remove_history_entry_by_rev, no local marker cap, strip/has_content/purge learn removed_history_ids) and what package 2 must know; package 3 (merge and restore, 2026-12-18): the accepted 11-slice plan, the 16 accepted readings with the six that are stated limits, slices 1 to 3 as built (item_eq clause, field_tie_bytes, merge/five.rs: winners by bytes, field rule and lineage union, ancestor or loser, marker cap), the accepted restamp rule slice 4 implements, the over-cap self-merge finding (reading 16), the two extra replay exemptions, the derived-id lesson for ancestor tests; the review fix batch (attachments follow the item winner, attribute stamps pinned by `five::raise`, ids assigned in release, six rules pinned) with the limits recorded for §8; slice 4 as built (`merge_from` dispatch and `merge_from_5`, adoption through `enter_version`, public `merged_item`); slice 5 as built (fleet generator `vault/fleet5.rs`, laws 1-5, 8, 12 in `vault/laws5_tests.rs` with their §8 exemptions and THREE that §8 does not state: purge, closure rewrite, a restamped older tombstone beating a later deletion; the marker-cap measurements); slice 6 as built (`vault/merge/model5_tests.rs`: agreement with the reference model, the one attribute-stamp disagreement, bounded 10,000-field test); the fix batch after the second merge review (2026-12-18 owner decisions: key-epoch refusal, later deleted_at of two tombstones, id-marker cap 256, with the model edits; W4, record-key gate, recorded-not-built list); slice 8 as built (restore at 5: dispatch by our version, `settle_restore` and the shared `settle_fields`, six decisions where the design was silent, the property walk measured and left to slice 9); what slices 7 and 9-11 need; slices 9, 7, 10 as built; the last fix batch of package 3 (2026-12-19: rule 1, a field-form marker also removes derived entries of that field and value, with what held means in the marker cap; law 16 legacy-stamp exemption), STATE OF THE TREE AT THE END OF PACKAGE 3 and the pre-bump checklist in eight groups
 metadata:
   type: project
 ---
@@ -798,7 +798,8 @@ reviewer is asked about it.
 - **No explicit "rev under a marker" test:** the pushed entry is dropped by the second
   `normalize` (an entry under a marker never stays), which is §4's "unless that rev is in
   `removed_history_ids`"; an explicit check would be an unkillable mutant.
-- `cap_markers`: private `MARKER_CAP = 64`; cap = max(64, `HISTORY_CAP` x (password and PIN
+- `cap_markers`: private `MARKER_CAP = 64` (**256 since the fix batch of 2026-12-18,
+  see below**); cap = max(`MARKER_CAP`, `HISTORY_CAP` x (password and PIN
   fields of the MERGED item + 1)); drops oldest first (the end of the newest-first list)
   only markers whose rev neither INPUT holds as an entry's or a field's rev; one linear
   pass with a keep mask, not the parent's `cap_tombstones` (its `Vec::remove` is quadratic
@@ -928,15 +929,15 @@ Proposed review boundary if wanted: 4a dispatch, adoption, refusal, restamp (abo
   entries of it after conversion (the history-form id holds the stamp), as format 4 did.
 - Eleven mutants in a scratch copy, all killed.
 
-## SLICE 5 AS BUILT (2026-12-18): +619/-7, OVER the limit; cut proposed as 5a / 5b, STOPPED before slice 6
+## SLICE 5 AS BUILT (2026-12-18): +619/-7, OVER the limit; cut 5a / 5b ACCEPTED by the orchestrator as a review boundary
 
 Tests only; no production line changed. Snapshot `/private/tmp/f5-pkg3-snap/s5`.
 Proposed cut (a review boundary, marked by a comment line in both files; 5a alone does not
 compile, its `step` calls the bookkeeping): **5a** about 408 = `vault/fleet5.rs` up to
 "What follows is the bookkeeping of the replay law alone" + `vault/laws5_tests.rs` up to
 "From here: the replay law and the marker cap" + the edits below; **5b** about 211 = the
-rest (events, `exempt`, law 5, the cap measurement). The orchestrator had not answered the
-cut when this was written; slice 6 was NOT started and `model5.rs` was NOT opened.
+rest (events, `exempt`, law 5, the cap measurement). I stopped before slice 6 and proposed
+the cut; the orchestrator accepted it and sent slice 6 in the same conversation.
 Edits to existing tests: `write5_tests::apply` works below 5 (an entry's rev is an
 `Option`; the "insert over a held id is refused" assertion only at 5);
 `merge5_tests::{identical, cases}` are `pub(super)`; two `mod` lines in `vault.rs`.
@@ -1022,14 +1023,558 @@ not added -> 5; no normal form after losers -> 8; theirs adopted at an equal sta
 its own assertion on the merged result); a surviving mutant was twice the GENERATOR's
 gap, not the law's; rustfmt does not format inside `proptest!`.
 
-## WHAT SLICE 6 NEEDS (not started; `model5.rs` still unread)
+## ADDITIONS TO SLICE 5 AFTER ACCEPTANCE (2026-12-18): +36/-1, then +46/-4
 
-`#[cfg(test)] mod model5;` ABOVE `#[cfg(test)] mod oracle;` in `merge.rs`. Pairs from
-fleet states (`Fleet` devices and saved files at 5, one id) and planted pairs through the
-version 5 decoder; `five::merge_items` vs `model5::merge_items` and `merged_item` + the
-`merge_from` stamp vs `model5::merge_record`, by `encode_item_plain_for(5, ..)` and
-`modified_at`; keep one rev under two history groups OUT of the planted pairs (hand-made
-only); report disagreements by member. Linear-work test at 10,000 fields. Three mutants
-left. Then slices 7-11: history laws 6, 7, 15-17 (the fleet's events are the base for "no
-value lost unless"); restore at 5; upgrade laws; probes (one pin per §8 limit: the
-field-removal replay limit and the window exemption have no pin yet).
+- Two named pins for the unstated exemptions (helper
+  `an_earlier_file_brings_the_records_back_once`): after `clear_history` + purge, and after
+  an `update` closure that clears the history, an earlier file brings both records of the
+  item back, the item is stamped one past both (20,001), the same file again is quiet.
+- **Law 12 and the purge: NO spec sentence allows the purge to change a record under its
+  stamp** (02 names only the signature and "unchanged and still unused by the app"; 01 §4
+  says the markers are "purged with item tombstones"; 02 guarantee 6 speaks of `merge_from`;
+  only the doc comment of `purge_tombstones_older_than` says the item is not restamped).
+  Reported as a finding. By reading, not run: below format 4 the pre-purge record can be
+  put back under the same pair unnoticed; from 4 the record hash catches it.
+- **SUPERSEDED 2026-12-18 by owner decision 2 (the later `deleted_at` stands; exemption
+  and `What::Undeleted` removed again, see the fix batch below). As found:** a THIRD
+  exemption §8 does not state, found by chance at the default case count AFTER
+  three clean 3,000-case soaks (`What::Undeleted`): two tombstones meet and the one with
+  the EARLIER `deleted_at` stays because it was stamped later (a strip, a 30-day expiry or
+  any `update` of the tombstone restamps without moving `deleted_at`; 03 §5 "both
+  tombstones" is whole-item by `modified_at`). The other device's later deletion is
+  dropped, and its file from between its edit and its delete then holds an "edit after the
+  delete": the item comes back LIVE with all its content, after a permanent deletion on
+  one device and a deletion on the other. Identical under the frozen format 4 merge (run),
+  so inherited, not a format 5 defect; pinned in
+  `a_tombstone_restamped_after_a_later_deletion_lets_an_earlier_file_bring_the_item_back`.
+  With the exemption law 5 passes 20,000 cases. Smallest schedule: A delete(20,000); B
+  set_field(20,001), file saved, B delete(20,002); A delete_permanently(20,003); A takes B
+  (unchanged); A takes B's file: item live.
+- **Commit 2fa8096 was made at 21:20 (not by this agent) while this was being found**: it holds
+  slices 5, 6 and the two pins but NOT the third exemption, so law 5 at HEAD fails about
+  once in a few thousand cases until `fleet5.rs` and `laws5_tests.rs` are committed again.
+- Lesson: with random revs a rare class survives several soaks; the persisted seed did
+  reproduce (base ids are fixed). Delete `crates/vault-core/proptest-regressions/` after
+  every failing run (in-crate tests keep no regression file).
+
+## SLICE 6 AS BUILT (2026-12-18): +273/-1; the model comparison
+
+- `merge.rs`: `#[cfg(test)] mod model5;` above `mod oracle;` as instructed, and
+  `#[cfg(test)] mod model5_tests;` between them: the tests live in
+  `vault/merge/model5_tests.rs`, NOT `vault/model5_tests.rs`, because `mod model5` is
+  private to `merge` (a sibling of `merge` cannot name it). `model5.rs` not edited.
+  `laws5_tests::ALL` is `pub(super)`.
+- `differing(real, model) -> &'static str`: "modified_at", or the one member whose
+  take-over from the model closes the byte difference (history, removed_history_ids,
+  removed_history, removed_fields, fields, attribute stamps), else "more than one member".
+- `agree(ours, peer)`: per shared item `five::merge_items` vs `model5::merge_items`, and
+  the record of `copy(ours).merge_from(peer)` vs `model5::merge_record`; an item of a vault
+  below 5 goes to the model through `forget_ids` + `enter_format_5`.
+- Fleet pairs (every merge step of a walk with either side at 5) and planted pairs
+  (`planted(stamped)`, read back through the version 5 decoder, in two copies of a static
+  format 5 vault `FIVE`). Kept out of the planted pairs, with comments: one rev under two
+  history groups (rev `n` belongs to field `n % 4`), and an attribute stamp only one copy
+  stores (both copies stamped or neither).
+- **Result at 3,000 cases: full agreement**, item merge and record: about 62,000 item pairs
+  from fleets (31,600 with two different copies), 3,000 planted pairs (1,700 both live).
+- **One disagreement found, by member "attribute stamps"**, pinned in
+  `an_unstamped_attribute_that_wins_is_written_with_its_stamp_and_the_model_leaves_it_out`:
+  when the copy that wins an attribute stores no stamp for it, sits at the greater
+  `modified_at`, and the losing copy stores one, `five::pick` writes the effective stamp
+  out (the frozen 03 §5 behaviour, pinned by
+  `what_format_5_leaves_alone_merges_as_the_frozen_rules_do`), the model leaves it
+  unwritten. Same meaning (01 §4), other bytes, hence other record: the merge stamps the
+  result one later where the model adopts the newer record as it is. My reading: the merge
+  is right by design §4 ("unchanged" outside the tie rule); 03 §5 states only who wins, so
+  the recorded stamp wants a spec sentence. Reachable only from an item never written
+  since before 2026-10-31 on one side. Neither side was changed.
+- Linear work: `ten_thousand_conflicting_fields_merge_in_bounded_time`, a bounded smoke
+  test (85 ms in a debug build, limit 5 s), NOT an operation count: stops quadratic work
+  of 50 ns a step or more, a tighter loop passes.
+- Mutants (the last three of the dozen): derived copy recorded although held -> fleet
+  pairs, "history"; lesser field bytes win a one-rev tie -> planted and fleet, "fields";
+  loser at its own stamp -> both, "history".
+- Checks on the final tree: vault-core 833 / 16 skipped, 854 with `sync`; non-UI workspace
+  1,542 / 18 skipped; vault-app tests compile; ledger 560/560; clippy; fmt. The new tests
+  add nothing measurable to the suite's wall time (slowest 3.0 s, the suite is bounded by
+  one 43 s test).
+
+## FIX BATCH AFTER THE SECOND REVIEW OF THE MERGE (2026-12-18): +304/-89, seven files
+
+Three OWNER DECISIONS of 2026-12-18 that change rules at 5 (the frozen path is untouched,
+`merge.rs` not edited at all), then the review's fixes. Snapshot for the numstat:
+`/private/tmp/f5-fix2-snap/src`.
+
+**Decision 1, key rotation (review W1).** `merge_from_5` refuses, right after the vault id
+check and before anything else, a pair whose versions differ while the side at the GREATER
+version carries the LESSER `key_epoch`, in both directions:
+`ours_at != peer_at && ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch)`.
+`VaultError::Malformed(five::STALE_KEY_REFUSAL)` (a `pub(crate)` const, text "the vault at
+the newer format version holds the older key; upgrade the rotated vault first"); NO new
+public variant. Why: version ranks before the epoch in the header tuple, and 5 is the first
+bump a device can make without the rotated key. Stricter reading chosen: the check asks
+for no header stamp and precedes the reading-11 refusal. The rotated device upgrades
+itself, then wins by the epoch whatever the stamps. The state is reachable in tests with
+no guarded call: `rotate_vault_key` at 4, the stale device `upgrade_format_to(5)`.
+**Open, for the owner / vault-sync:** the refusal is recognisable only by its text; a
+caller that must react ("upgrade first") wants a variant. The public doc of `merge_from`
+(`merge.rs`, frozen file) does not mention it: bump list.
+
+**Decision 2, tombstones (review W2).** In `five::merge_items`, after the whole-item
+choice: when BOTH inputs are tombstones `result.deleted_at = max` of the two. The winner
+is still chosen by `item_winner` (stamp, then payload bytes); a result that is neither
+side's record is restamped like any other (stripped 20,003 against deleted 20,002 ends at
+20,004 on both sides, same bytes). Tombstone against live is unchanged and reads
+`deleted_at >= other.modified_at` (03 §5). `What::Undeleted` and its law 5 exemption are
+gone; the pin is now
+`a_tombstone_restamped_after_a_later_deletion_keeps_that_deletion_and_the_item_stays_deleted`
+(no restamp / `delete_permanently` / `expire_deleted`; a saved file and a stale third
+device both leave the item deleted). Law 5 without the exemption passed 3,000 cases once;
+by the argument (a file saved before its device's delete has `modified_at` at or below
+that `deleted_at`, and the merged tombstone carries at least that) the class is closed,
+but a rare class survived three soaks before, so 3,000 is not the proof.
+Side effects to state in 03 §5: the trash retention of a tombstone taken whole runs from
+the later deletion; `merged_item` (unstamped) of two differing tombstones at ONE stamp can
+show a stripped shell with `modified_at == deleted_at`, which `is_trashed` reads as in the
+trash, while the saved record is one later and is not (hand-made or exact-tie only).
+
+**Decision 3, marker cap.** `five::MARKER_CAP = 256` (was 64); formula unchanged
+max(256, 10 x (password and PIN fields + 1)); field and attachment marker caps stay 64.
+The second arm of the formula now needs 26 secret fields (270). Test revs past one byte:
+`Rev::from_bytes(u128::from(n).to_be_bytes())`. The over-cap measurement keeps its shape
+with 262 values instead of 70 (the excess is 17 as before: 273 against 256), 0.7 s.
+`fleet5::over_the_cap` reads 256 (a 64-step walk never gets there now).
+
+**Decision 4, the model (`merge/model5.rs`, the one sanctioned edit):** constants at
+lines 28-31 (`SIXTY_FOUR` keeps the field and attachment caps, new `ID_MARKER_FLOOR =
+256`), the two-tombstone arm at 99-108 (`deleted_at: Some(a.max(b))` over the winner),
+the cap line 280, and its own cap test at 735-746 (264 markers, `wide(n)` revs), which
+could not pass otherwise. The quoted design sentence still says 64. Comparison at 3,000
+cases: full agreement.
+
+**Review fixes.**
+- W4: "unchanged" is decided AFTER `raise`, on the record as saved: `kept = !tie &&
+  same_record(ours, merged)`, `verbatim` as before, raise iff `!(kept || verbatim)`, then
+  `same_record(ours, merged)` -> unchanged. Same decisions below `u64::MAX`; at it the side
+  whose record wins a tie reports nothing.
+- The record-key gate for a peer-only item is `peer_keys_bound` alone: the frozen
+  `|| !our_keys_bound` is UNREACHABLE at 5 (ours below 5 has adopted a format 5 header by
+  then; ours at 5 binds) and was an equivalent mutant. Behaviour unchanged; reported.
+- N1: `merged_item` doc names the pinned attribute stamps.
+- W3 tests (all pass, not mutation-tested by me): `merge_from5_tests`
+  `the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation` (refusal both ways,
+  then epoch outranks a LATER stamp, `key_epoch`, key, header extras, `kdf_extras`
+  adopted), `record_keys_and_the_report_follow_the_rules_of_the_frozen_path` (v2-meta
+  peer with planted keys: never taken, no difference, ours kept; tie to key bytes; strip
+  removes keys and counts `deleted`; peer-only item brings keys; only-ours `unchanged`),
+  `at_the_last_stamp_the_side_whose_record_wins_a_tie_reports_no_change`;
+  `merge5_tests` `field_and_attachment_markers_keep_the_stamp_rule_and_the_caps_of_format_4`
+  (A must be the item winner by `modified_at += 1` so that the holder is the LOSER).
+- Planted-pair exclusion pinned: `model5_tests::agree` asserts on every pair (fleet and
+  planted) that a value id names one field, as an entry's id and as a current one.
+- Fuzz `merge_pair`, 120 s: 17,026 runs, no crash. It reaches ONLY the frozen format 4
+  merge (through the dispatch's version test): `upgrade_format_to` and `parse_up_to` are
+  private, so no outside crate can hold a vault at 5. Covering `five::merge_items` needs a
+  `#[doc(hidden)]` entry behind a cargo feature (or the bump); not built.
+- Checks: vault-core 837 / 16 skipped, 858 with `sync`; non-UI workspace 1,546 / 18
+  skipped; vault-app tests compile; ledger 560/560; clippy; fmt; 44 law, walk and model
+  tests at 3,000 cases (164 s).
+
+**RECORDED, NOT BUILT (bump list and spec sentences owed):**
+- vault-sync `synced/attachments.rs:634` must take the REFERENCE, not only the id, from
+  `merged_item` (at 5 the item winner's copy of a reference both sides hold is kept).
+- Adoption of 5 by merge drops a Touch ID slot even when it was enrolled after the peer's
+  upgrade: the app must offer re-enrolment.
+- The purge must get NO caller before a fleet-wide rule exists: each purge is undone by
+  the next merge with an unpurged copy (markers back, restamp), on every cycle.
+- vault-sync must handle the key-epoch refusal (upgrade the rotated vault, then merge).
+- Spec sentences: 03 §5 the key-epoch refusal, the later `deleted_at` of two tombstones,
+  the unstamped attribute whose stamp is written out, the item winner's attachment copy;
+  02 the purge (changes a record under its stamp); design §8 the cap at 256 and what
+  follows from it (one restamp against an equal copy, an old file undoes deletions once
+  the cap has fired); `merge_from`'s public `# Errors`.
+- Generator gaps for later slices: attachments, icon, record keys, header epoch and
+  keys (no rotation in a fleet, so no refusal either: every `merge_from(..).unwrap()` of
+  `fleet5` relies on that), a full lineage window, same-id field re-add.
+
+## SLICE 8 AS BUILT (2026-12-18): RESTORE AT 5; +423/-34, over the limit, cut 8a / 8b proposed
+
+Built on the uncommitted fix batch above; slice 7 (history laws) was NOT in the tree.
+Snapshot for the numstat was `/tmp/slice8-snap.*/vault-core` (gone after a reboot). Cut
+proposed as a review boundary: 8a rules +148/-34 (six files), 8b tests +275
+(`vault/restore5_tests.rs`).
+
+**Dispatch (`restore.rs`).** `at_5 = self.header.format_version >= VALUE_ID_VERSION`; OUR
+version alone decides. Ours below 5: `backup.format_4_rules_only()?` first (so a backup at 5
+is `UnsupportedVersion(5)`, nothing changed, reading 12), then the frozen path. Ours at 5:
+each backup item goes through `merge::five::entering(backup version, item)` (now
+`pub(crate)`; forget_ids + enter_format_5 for a pre-5 backup, borrowed at 5) BEFORE
+`newest_stamp` and every arm, the shell-copy arm included. `restored_item` got a seventh
+parameter `at_5` and was split WITHOUT touching a line of the frozen text: the history block
+is now `restored_history(item, ours, t) -> Millis`, the attachment block
+`restored_attachments(..)`; at 5 `lineage::settle_restore(&mut item, ours)` replaces the
+history block and `written = t`. Vault id / key checks, `take_keys`, `current_refs`, the
+`delete`-at-`t` arm, the untouched shell and `same_content` are the frozen code at every
+version (`delete` touches no id, pair, entry or marker, so that arm needs nothing).
+
+**Rule (`lineage.rs`).** The field loop of `settle_write` is now `settle_fields(fields,
+history, before, marked, value_of)`, shared by the write and the restore (the design says
+"a restore that replaces such a value does the same"). `settle_restore(item, ours)`:
+union ours' entries, id markers and legacy stamps into the stamped backup item,
+`normalize`, then `settle_fields` against `ours` with `marked` / `value_of` read from the
+UNION, new entries appended, `normalize`. Consequences, each pinned by a named test:
+- changed value: fresh random rev (neither ours nor the backup's), `prior` = ours' prior +
+  (our rev, our FIELD stamp); replaced value recorded at `t` (= the field's new stamp) under
+  our rev when OUR copy's kind keeps history;
+- unchanged value: OUR rev and prior (the backup's are ignored even when its rev differs);
+- field ours does not hold: fresh rev, empty prior (reading 13);
+- marker on the replaced rev in EITHER copy (the union), or the rev names another value in
+  the union history: entry under a fresh rev;
+- entries keep their ids; markers keep `removed_at`; no stamp walk; no marker cap (as in a
+  write; the cap is the merge's, so a restore can leave up to the sum of both lists).
+
+**Decisions where the design was silent (reported; the owner can overrule).**
+1. A copy of ours IN THE TRASH counts as held: the per-field rule applies, as the frozen
+   restore records a trashed copy's replaced values. The orchestrator's proposed reading
+   was "not held live -> all fresh revs, entries under fresh ids"; NOT taken, because a
+   third device that still holds the item live with a rev ours descends from would be
+   recorded as a concurrent loser at `t` instead of being an ancestor.
+2. Ours a stripped shell or absent: every field is "not held" (fresh rev, empty prior);
+   the backup's entries and markers come AS THEY ARE, ids included. Entries are never
+   re-keyed: §4 says "entries and markers are unioned", an entry's id is its identity on
+   every device, and a fresh id would let a peer's marker miss it (a deleted record back)
+   and double every entry a peer still holds.
+3. Backup in its trash: same field rule, `deleted_at = modified_at = t`. Backup shell or
+   absent: frozen arms, lineage untouched. Ours absent + backup shell: the converted copy.
+4. Second restore of one backup: no value changes, so every rev, pair, entry and marker
+   stays (the first restore's record keeps its `replaced_at`); item, field, attribute and
+   field-marker stamps move to the next `t`; `unchanged` counts it.
+5. `prior` gains the pair at our field's OLD stamp (as a write does), not at `t`.
+6. The other-key gates are unchanged at 5; reachable by `rotate_vault_key` at 4, then
+   `upgrade_format_to(5)`, backup = the pre-rotation file read at 4.
+
+**Tests** `vault/restore5_tests.rs`, 11, each ending in `write5_tests::check`.
+`write5_tests` now exports `four()` (the format 4 file `five()` was upgraded from, static
+`RICH`; `rich()` makes a NEW vault id on every call, so two calls are two vaults) and
+`field / rev / fresh / history / values / check / marked`. The guard table in
+`format5_tests.rs` holds ten calls (three attachment-ref calls, `change_password`, two
+`try_add_enclave_slot*`, `remove_slot`, three rotations) plus the panicking
+`add_enclave_slot`, and no restore; its "format 4 vault refuses a backup at 5" lines moved
+to `restore5_tests`. Not mutation-tested (the reviewer does it at the end of the package).
+
+**The property walk was written, measured and TAKEN OUT for size (slice 9 owns it).**
+Shape: `Fleet::new(3, skew)`, `steps(ALL, 48)`, skip when `over_the_cap()`; for every
+device at 5 and every `fleet.saved` file with that `device_id` (files at 4 and at 5):
+`copy(device)`, restore with `SameKey` at 30,000, assert `settled`, the current values
+(state, field id, kind, value) of every item the file holds live or in its trash equal
+the file's, then `merge_from(device)` and the current values are unchanged. Measured at
+1,500 cases, 12 s: 2,208 restores (964 from a format 4 file), 1,700 restored / 255 revived
+/ 582 trashed / 2,597 unchanged items, no failure, and the merge reported `!changed()` in
+all 2,208: the STRONGER law ("merging the pre-restore state changes nothing at all") held
+everywhere measured and is the one slice 9 should assert, with `over_the_cap` as its only
+exemption until something shows otherwise. Needs `settled` exported from `write5_tests`.
+Its text was left at `/tmp/slice8-snap.oHYjC9/restore5_tests.with-walk.rs` (outside the
+repository, lost at a reboot; the description above is enough to write it again).
+
+**Checks:** vault-core 848 / 16 skipped, 869 with `sync`; non-UI workspace 1,557 / 18
+skipped; vault-app tests compile; ledger 560/560; clippy; fmt. `tests/restore.rs` (the
+frozen restore's 55) passes unchanged.
+
+## WHAT SLICES 7, 9-11 NEED (not started)
+
+Restore laws for slice 9, beyond the walk above: a restore by a device that is NOT the
+file's writer (non-ancestor backup); the restored state against a THIRD device's state
+stamped before `t` (values of restored items stay, history only gains); a deleted entry
+never returns through a restore, under any rev, on the fleet (the events of `fleet5`);
+restore then replay of any earlier file; two restores in a row = one plus stamps; the
+other-key restore needs a rotation in the fleet, which the generator does not have.
+
+History laws 6, 7, 15-17 on the fleet (the events of `fleet5` are the base for "no value
+lost unless ..." and "a deleted entry never returns"; both must carry the purge and the
+closure rewrite; `Undeleted` no longer exists). Upgrade
+laws on fleets (two upgrades equal; `up(S1) + up(S2)`; adoption = upgrade). Probes: one
+pin per §8 limit; the field-removal replay limit and the window exemption have no pin
+yet. Open for the owner: the two unstated replay exemptions (purge, closure rewrite), the
+purge without a stamp, the attribute-stamp sentence, the marker-cap text.
+
+## SLICE 9 AS BUILT (2026-12-18): upgrade + restore laws; tests only, +364/-1
+
+Snapshot `/private/tmp/f5-s9-snap`. New `vault/upgrade_laws5_tests.rs` (356 lines, 3
+proptests + 3 pins); `fleet5::Fleet::descends(d, file)` (+5); `laws5_tests::sound` made
+`pub(super)`; `mod` line in `vault.rs`. No production line changed.
+- **Laws 9-11, one walk** (`ALL` minus op 11, 2-4 devices at 4, then S1 = device 0, S2 =
+  device 1). Law 9: `up(copy(S))` and `up(reopen(S))` at one stamp equal to the byte once
+  the slot nonces + wrapped keys are copied over (`same_header_but_the_wrapping`), items
+  equal at another stamp too. Law 11: `S + up(S)` has `state ==` the peer (header adopted
+  WITH its wrapping), report `header_updated`, 0 added/updated/deleted; reverse quiet.
+  Law 10: `up(S1)+up(S2)` items == `up(S1)+S2` items, whole state == `S1+up(S2)` (up(S2)
+  at the later stamp, so its header wins both); same from S2's side. No exemption.
+  Coverage at 300 cases: legacy stamps beyond the base's one in 163, tombstones beyond
+  base 65, field markers 113, S1 != S2 in 257.
+- **Law 13 (the slice 8 draft, extended)**: every device at 5 x every saved file (ANY
+  writer, 4 or 5): sound; backup's current values (state, title, favorite, tags, fields)
+  for items live/trashed in it; every replaced value of a history-keeping field of OURS is
+  its field's newest entry at the item's stamp; `!merge_from(pre).changed()`; every device
+  and file merged both ways keeps each item stamped >= T. Exemptions (restore doc "What
+  the stamp guarantees", §8 says nothing on restore): items not written by the restore
+  (purged shells), `traceable` (fields only; no attachments in the fleet), `over_the_cap`.
+  300 cases: 1,370 restores (627 from 4), 587 with a record at t, 11,723 judged pairs whose
+  copy differed. Never failed.
+- **Law 14**: phase 1 at 4 (op 11 dropped), device 0 upgrades, phase 2 `steps(ALL, 48)`;
+  1-8 files at 4 THAT d DESCENDS FROM; genuine (non-derived) entries all kept, second pass
+  quiet + sound. Taking every file at 4 fails at once (concurrent edit after a delete,
+  whole-item rule; not a replay). **FINDING (soak, 1 in 3,000):** an `update` closure that
+  re-keys entries makes derived entries genuine at old stamps; the file brings the derived
+  copies back (two per value) and a full group cuts the lowest re-keyed ones. Not in §8;
+  same class as law 5's `Rewritten` exemption; exempted narrowly (`since(Rewritten)`) and
+  pinned `an_update_closure_that_re_keys_entries_lets_a_pre_upgrade_file_push_them_out`
+  (5 sets at 4, re-key at 5: six values twice, both `a` cut, +1 restamp, then quiet).
+- Pins of §6: deleted at 4 + not-synced device -> `b` returns once (field form not marked
+  by a legacy stamp), quiet after, stays gone after a delete at 5; deleted at 5 -> never.
+  Own pre-upgrade file -> `prior == [(Rv(b), 2000)]`, updated 1, stamp +1, then quiet.
+- Wall time added to `cargo nextest run -p vault-core`: ~0.3 s (49.1 -> 49.4). Soak 3,000:
+  all six pass, 69 s. Laws 9-11 case default 48, restore 32, law 14 48.
+
+## SLICE 7 AS BUILT (2026-12-18/19): history laws 6, 7, 15, 16, 17; tests only, +619/-1, OVER
+
+Snapshot `/private/tmp/f5-s7-snap`. New `vault/history_laws5_tests.rs` (589 lines: one
+proptest judging all five laws + 3 finding pins); `fleet5.rs` +30 (`when(what, item)`,
+`knows(d, event)`, `set(d, op, value)` = op 1 with a caller value + `note`);
+`laws5_tests::exempt` pub(super); `mod` line in `vault.rs`. No production line changed.
+**Cut proposed (review boundary, marker comment at line 305):** 7a = laws 6-7 + observer +
+law 7 pin (~337); 7b = laws 15-17 + two law 15 pins + fill prefix (~282). The proptest is
+shared (its law 6/7 lines belong to 7a); 7a alone does not compile, as with 5a.
+**Observer design (keep):** every write of ops 1/2 gets a UNIQUE text `w{n}` (the walk's
+three values make "was it kept" unanswerable); judged values = written at 5 to a
+password/PIN. Deletions recorded per vanished entry (field, value, rev, event, step);
+`update` closures (op 3) that drop entries count as deletions WITHOUT a marker (never
+judged by law 7, but excluded from law 16). `again` = a deleted value current again on a
+device that `knows` the deletion event. `whole` = a merge step that changed an item where
+either side was a tombstone. CALLS exclude op 0 (insert over a held id at 4 replaces the
+item, no event) and op 4. `fill` (half the cases): device 0 upgrades, writes 11 values,
+saves, before the walk; without it law 17 judged 0 (full groups ~1 in 100 walks).
+**Exemptions, each with its sentence:** law 6: `crowded` (some state held ten OTHER
+entries of the field stamped >= the write stamp; "ten other entries ... rank above it";
+item-level `Full` judged only 75 of 3,800, do not use it), Returned/Purged/final tombstone
+(whole-item), field removed or kind changed anywhere (reading 14, §8 removal + text
+sentences), deleted by value (§8 "deleted on one device and replaced on another"),
+window, Rewritten. Law 7: again, Rewritten ever, `whole` after the deletion (§4 whole-item
+"markers included", reading 15: found at once, a device at 4 trashed at the deleter's
+stamp), Returned/Purged after, `pre_upgrade_record` (FINDING below). Law 15:
+`whole_item_order` (FINDINGS below). Law 16: §8's items-without-tombstone-or-removal,
+deleted values (+ the base's item 2 `a`), current value, kind differs between inputs, and
+the group's distinct revs over inputs + results + LOSING INPUT CURRENT VALUES > 10 (the
+soak found an intermediate loser that no input or result holds, so count those too).
+Law 17: `laws5_tests::exempt`, files at 5 that the device descends from (law 14 owns
+pre-upgrade files).
+**FINDINGS for the owner (pinned, not in §8):**
+1. Law 15, tombstone BETWEEN two live copies (no tie): A sets x 20,000, B trashes 20,002,
+   C edits title 20,005: orders where B meets A first drop x. §8 states only the exact-tie
+   variant. Frozen whole-item rule, so format 4 the same (not run).
+2. Law 15, two tombstones at one stamp: the merged tombstone takes the later `deleted_at`
+   (owner decision 2) so it is a new record, restamped +1, and beats the third copy whole;
+   the A + B tie goes by payload bytes (random ids: the pin loops until the tie goes to A).
+3. Law 7, contradicts §6 "so a value deleted after the upgrade does not return from a
+   pre-upgrade file": B at 4 replaces `b` (history-form id, stamp-derived), A at 5
+   replaces `b` (field-form id) and deletes it; only the field form is marked; B brings
+   `b` back. If B upgraded first, it stays deleted.
+Classified as §8 limits (no finding): law 16 cut by the limit in an intermediate merge
+(twice: union count, then intermediate losers); closure drops; law 7 whole-item.
+**Counters at 300 cases:** law 6 4,053 replaced value x device checks, 1,021 with no
+exemption; law 7 990 judged deletions, 8,465 judged device checks (+ file replays); law
+15 280 six-order triples; law 16 793 judged values; law 17 79 full groups. Soak 3,000:
+4/4 pass, 93 s (the first soak failed law 16, the intermediate-loser case, fixed in the
+exemption). Default 64 cases, 2.4 s; suite wall 49.5 s (49.4 after slice 9). Checks:
+vault-core 858 / 16 skipped, 879 with `sync`; clippy; fmt. Not mutation-tested.
+**Lesson:** a counter per law is mandatory: the first version of law 6 judged 0, the
+second 75 (item-level Full); only the rank-based `crowded` gave ~1,000.
+
+## SLICE 10 AS BUILT (2026-12-19): the probes; tests only, +455/-0, OVER (cut applied)
+
+Snapshot `/private/tmp/f5-s10-snap`. New `vault/probes5_tests.rs` (453 lines, 13 tests) +
+`mod` line in `vault.rs`. No production line changed. NOTE: the "probes I can reconstruct"
+section the brief named does not exist in this file; probes were taken from design §5 and
+the PROGRESS review bullets.
+**Script helper (reuse it, do not rebuild):** `Script::new(names, at_5)` = named copies of
+`write5_tests::five().0` (at 5) or `four()` (at 4), device ids 0xA0+n; `run("a@20000 set P
+p4; b take a; a save f1")` parses `who[@clock] verb args` (verbs set/rename/kind/title/
+delete (by rev at 5, by stamp at 4)/clear/trash/upgrade/save/restore/take; field P|U);
+`&'static str` steps because file names become map keys. `writes(who, n, &G[..k], from)`;
+`every_order(names, |order, merged|)` folds on fresh copies, all permutations up to 6
+names, rotations both ways past that (11 devices = 22 orders), asserts `sound` first;
+`quiet(m, names)` takes in EVERY named vault (no short-circuit: `all` stopped after the
+first change and hid a real effect). rustfmt's 60-char array/call heuristics blow line
+counts up: one string of steps per line is what keeps a probe at ~12 lines.
+**Results:** rows 1, 2 (C1), 4 (C2), 5, 7 (W1 + both-directions bytes), 8, 9, C3, first W2
+(both the field-form current value and the field-form marker of a history-form entry),
+second W1 + §8 "two entries" pin: pass as designed. Row 6: ten kept in 22 orders, quiet,
+and WHICH ten differs (pinned, §8). Row 3: passes for the L-58 schedules + stale device;
+a device that took B's first value in between FAILS the literal expectation: `x` recorded
+at 20,001 in the intermediate merge, then cut by B's ten later entries -> pinned as §8
+"ten other entries of its own field rank above it" (cut iff b after both a and between).
+Second W4 (720 orders): genuine kept; derived p2/p1 pushed out with four genuine (§8 pin);
+re-taking the files is NOT quiet where q files met at format 4 first (the 4-merge drops
+a value without a `prior` entry): history unchanged, `prior` +1, item restamped once per
+file; second pass quiet -> pinned as §6 "A pre-upgrade file can also restamp an item
+once, through `prior` alone". No new finding.
+**Left out for size (built, all passed, saved at `/private/tmp/f5-s10-snap/probes5_10b.rs`,
+needs the `remove` and `recover` verbs re-added to `run`):** row 10 every-order, probe 15
+(prototype additions: `prior` on a text field = ancestor + §8 "kept nowhere" pin; current
+entry refused + left by clear_history after a stale-rename win), and the §8 pins test
+(clocks far apart, deleted-then-replaced-before-sync, cut entry returns after room,
+field-removal replay via re-add of the same field id through `update` -> b1 recorded +
+stamp+1, edit after delete / delete-sync-recover). Already pinned elsewhere, not repeated:
+exact three-way tie (history_laws5), window (merge5), removed-field shared group (write5),
+transitional limit (upgrade_laws5), greater id wins (merge5).
+Checks: vault-core 871 / 16 skipped, 892 with `sync`; non-UI workspace 1,580 / 18; ledger
+560/560; vault-app compiles; clippy; fmt. Probe file wall time ~2.7 s.
+
+## LAST FIX BATCH OF PACKAGE 3 (2026-12-19, after the final review: ship with warnings, no critical, 24 of 25 mutants killed)
+
+Snapshot `/private/tmp/f5-fix4-snap` (sources + this file before the batch). Six files,
++293/-73 (numstat against the snapshot); `merge.rs`, `restore.rs`, `fleet5.rs` and every format 4 path
+untouched. The reviewer's prototype was at `/private/tmp/f5-final-review/proto/` (four
+files; it changed 6 + 10 + 4 lines of production/model code and two test lines).
+
+**RULE 1 AS BUILT (reviewer's recommendation; OWNER CONFIRMATION PENDING; one marked block
+"RULE 2026-12-19" in `lineage::normalize_history` plus `named` in `five::cap_markers`, so it
+can be reverted by deleting those two blocks, `model5::value_form` and its two uses):**
+in step 1 of `normalize_history` an entry `h` is ALSO dropped when
+`h.rev` is derived (`Rev::is_derived`) AND `h.field_id == Some(f)` AND
+`Rev::for_value(f, h.value)` is the `rev` of a marker in the item's `removed_history_ids`.
+The hash is computed only when the item holds at least one marker with a derived `rev`
+(`by_value`), so an item without derived markers pays nothing. Never touched: an entry
+with a random id, an entry without `field_id`, an entry without a `rev`.
+- Why: `deletion_marks` marks the entry's own id + the field form of its value; a device
+  that replaced the same value BEFORE its own upgrade holds that value under a history-form
+  id of its own stamp, which no marker named, so the value returned (finding 3 of slice 7,
+  against §6). Now it stays deleted in every order, through a third device, and through a
+  restore of the stale device's file (`settle_restore` ends in `normalize`).
+- **"Held" in `five::cap_markers` now means:** the marker's `rev` is (a) a field's current
+  `rev` on either INPUT, or (b) the `rev` of a history entry on either input, or (c) NEW:
+  `Rev::for_value(field_id, value)` of a history entry on either input that has a DERIVED
+  `rev` and a `field_id`. (c) is the case the rule relies on: the input that still holds
+  such an entry holds no marker for it (or it would not hold it), the other input holds
+  the marker, and without (c) a merge over the cap dropped the marker in the very merge
+  that used it. Computed only past the early return (item over the cap). The residual is
+  the old one: once no input holds such an entry the marker is droppable, and a later
+  stale file brings the value back.
+- Model (`merge/model5.rs`), lines changed: the cap comment (now quotes 256 and states
+  the rule; the DESIGN FILE §4 still prints 64, outside this crate), `in_use.extend(..
+  value_form ..)` in the cap, new `fn value_form(item_id, entry) -> Option<Rev>`, and
+  `by_value` in `history_normal_form`. Nothing else.
+- Consequences to state in §6/§8 (not pinned beyond the unit test
+  `lineage::tests::a_field_form_marker_removes_the_derived_entries_of_that_field_and_value`):
+  deleting ONE pre-upgrade record of a value at 5 removes EVERY derived record of that
+  value in that field on the same device at once (two uses before the upgrade = both go);
+  deleting a derived entry WITHOUT `field_id` marks the field form under every live
+  password/PIN field not holding the value, so derived records of that value under those
+  fields go too.
+- Two residuals, pinned in `history_laws5_tests`:
+  `a_record_deleted_while_its_value_is_in_use_returns_from_a_pre_upgrade_record` (no
+  field-form marker is written while the value is current; N6 of the write-rule batch is
+  the same family) and `a_new_use_of_a_deleted_value_is_swallowed_from_a_device_still_at_4`
+  (a new use at 4 after the deletion is a derived record; at 5 it has a random id and stays).
+- Tests: the finding pin became
+  `a_value_deleted_after_the_upgrade_stays_deleted_on_a_device_that_replaced_it_before_it`
+  (three shapes: B at 4; B upgraded first; BOTH replaced at 4 at different stamps with no
+  write at 5), `pre_upgrade_record` and the law 7 exemption are gone (`Deletion.rev` too),
+  cap case added to `merge5_tests::id_markers_are_capped_..` (derived entry holds the
+  field form, a random-id entry does not).
+
+**Law 16 (flaky, ~1 default run in 50-100):** `recorded` now also leaves out a value that
+has an entry of the group at a stamp some INPUT holds in legacy `removed_history`. Pin
+`a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide`: D0 sets the PIN at
+10,001 and deletes that record at 4; D2 sets the password at 10,001; all upgrade; `b` is
+recorded exactly in the four orders where D0 is not merged last (`order[2] != 0`): where
+D1 met D2 first, `b` was held (nothing recorded) and became an ancestor through `prior`,
+then D0's stamp removes the record. §6 transitional, not a merge defect. The reviewer's
+seed (`/private/tmp/f5-final-review/regressions-repo2/`) was replayed once from a
+temporary `proptest-regressions` directory and passes; no regression file is kept.
+
+**Other items:** `settle_restore`'s `value_of` survivor killed by a third case in
+`restore5_tests::a_value_replaced_under_a_marker_of_either_copy_..` (our current rev names
+ANOTHER value through a planted entry; checked once by hand that emptying `value_of` fails
+it). Law 15 `near` now excludes only DIFFERING copies (`!identical`). Laws 6 and 7:
+`Rewritten` counts only SINCE THE WRITE of the value (`Observer.rewrites` = number of
+`Rewritten` events of the item when the value was written). DECISION: law 7 is NOT
+narrowed to "since the deletion" as asked: a closure that re-keys the record on one device
+BEFORE another device deletes it (the deleter's own past included) still lets the stale
+copy return, so that reading would be flaky; no closure before the write can touch the
+value's record, and a closure can never clear a marker (`settle_write` takes markers from
+`before`). Section comment and the "(not run)" pin comment reworded (the reviewer ran the
+tombstone-between-live-copies shape at format 4: identical six-order pattern).
+
+**Checks:** vault-core 875 / 16 skipped, 896 with `sync`; non-UI workspace 1,584 / 18
+skipped; vault-app tests compile; ledger 560/560; clippy; fmt; all 188 in-crate tests at
+3,000 cases (251 s, the commutativity law alone 250 s), the history-law proptest a second
+time at 3,000 (100 s); fuzz targets build, `inner_payload` 120 s: 108,839 runs, no crash
+(the target decodes at version 5 too, so it covers the changed normal form). Not
+mutation-tested, but for the one `value_of` survivor.
+
+## STATE OF THE TREE AT THE END OF PACKAGE 3 (2026-12-19; start here for package 4 and the bump)
+
+- `FORMAT_VERSION` = 4. A vault at 5 exists only in in-crate tests (`upgrade_format_to`,
+  `parse_up_to` private). The frozen format 4 merge and restore are byte-for-byte what
+  they were before package 3.
+- At 5 everything is built in vault-core: codec, read normal form (`lineage::normalize`,
+  now with rule 1), derivation, upgrade, write rules (`settle_write`), deletion by id
+  markers, item merge (`merge/five.rs`) and `merge_from_5` (adoption of a 4 peer, key-epoch
+  refusal `STALE_KEY_REFUSAL`, `MARKER_CAP` 256), restore (`settle_restore`), reference
+  model (`merge/model5.rs`, another agent's; edit only what a rule needs).
+- In-crate test files: `format5_tests`, `write5_tests`, `merge5_tests`,
+  `merge_from5_tests`, `fleet5` (generator), `laws5_tests` (1-5, 8, 12),
+  `merge/model5_tests`, `restore5_tests`, `upgrade_laws5_tests` (9-11, 13, 14),
+  `history_laws5_tests` (6, 7, 15-17 + pins), `probes5_tests`. 188 in-crate tests.
+- OPEN WITH THE OWNER: rule 1 (confirm or revert); the two-tombstone later `deleted_at`
+  restamp consequence; the tombstone between two live copies (frozen rule, same at 4); the
+  restore decisions of slice 8; the unstated replay exemptions (purge, closure rewrite).
+- Not built, by decision: everything in the checklist below.
+
+## PRE-BUMP CHECKLIST (eight groups)
+
+NOTE: the reviewer's own checklist text was not among the files this agent was given
+(only its group names and the items the orchestrator listed); what follows is assembled
+from that brief and from the lists recorded earlier in this file. Check it against the
+reviewer's report (PROGRESS.md, final review of package 3) before relying on it.
+
+1. **Rules that freeze at the bump** (each needs the owner's yes, because a file at 5 in
+   the wild fixes them): rule 1 above; hashed names and the UUIDv5 vectors; the None-rev
+   rule; later `deleted_at` of two tombstones; whole-item rule with a tombstone between
+   live copies; `MARKER_CAP` 256 and no cap on write; key-epoch refusal; the six restore
+   decisions (slice 8); `prior` cap and the "beyond the window" rule; clamp rules (N3).
+2. **vault-core:** a TYPED error for the stale-key refusal (today a `Malformed` text,
+   `STALE_KEY_REFUSAL`) and the `merge_from` `# Errors` text; `merged_item` still answers
+   for a pair `merge_from` refuses; public `merge::merge_items` / `item_eq` take no version
+   (precondition 2 above); the 12 calls still guarded at 5 (attachments etc.); the W5 list;
+   public `upgrade_format` to 5 and `parse` accepting 5; the purge gets no caller until a
+   fleet-wide rule exists; then `FORMAT_VERSION` = 5.
+3. **Fixtures and fuzz:** v5 fixtures under `tests/fixtures/` (+ the v4-empty one); a
+   fixture-level derivation vector computed OUTSIDE the crate; `tests/common` and the fuzz
+   targets seal with the file's version; `merge_pair` must reach `five::merge_items`
+   (today only the format 4 merge); rerun `vault_parse`, `inner_payload`, `merge_pair`.
+4. **vault-sync:** the refusal must be handled in `merge_in`, `merge_conflict` and
+   `adopt_reverified` (`reconcile.rs:1269` DEADLOCKS on the refusal when ours is the stale
+   upgrade); way forward confirmed by the reviewer: upgrade the rotated copy with the
+   password, then fold the stale one in. `synced/attachments.rs:634` must take the
+   reference from `merged_item`; version-aware `merge_items` / `item_eq` calls.
+5. **App and CLI:** history deletion through `remove_history_entry_by_rev`
+   (`state/edit.rs:723`, `:1251`; the current-value refusal must not abort a Save); Touch
+   ID re-enrolment after an upgrade or an adoption by merge; `vault upgrade`; release note
+   "created by a newer version"; no purge caller.
+6. **Text owed:** design §4 cap 64 -> 256; §6 rule 1 with its two residuals and the two
+   consequences above; §8: the two-tombstone restamp lifting a merged tombstone past a
+   third copy (widen the three-way-tie sentence), "current values agree only for items
+   with no tombstone in any input", restore into a stripped or absent copy re-recording a
+   stale device's ancestor value at `t` once, the cap consequences, the legacy-stamp
+   order limit of law 16, purge and closure rewrite as replay exemptions; 03 §5 (refusal,
+   two tombstones, unstamped attribute stamp, winner's attachment copy); 02 (purge).
+7. **Tests:** helpers that replace by insert move to `update` or a version 4 vault (list
+   in the write-rule fix batch); generator gaps (attachments, icon, record keys, rotation,
+   full window, same-id re-add); the probes left out of slice 10 (saved by the
+   orchestrator as `f5-keep/probes5_10b.rs` in the chat scratch directory); a pin for the
+   refusal paths once typed.
+8. **Process:** owner decisions first, then the bump as its own slice with fixtures; the
+   `bug-hunter` run before the owner commits; fuzz on its triggers; one soak at 3,000
+   cases per batch (law file alone twice when an exemption changed); `cargo clean` when
+   `target/debug/deps` passes ~100k files; never a Rev or a value in a message.

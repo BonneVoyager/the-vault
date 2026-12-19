@@ -82,6 +82,8 @@ mod fleet5;
 #[cfg(test)]
 mod format5_tests;
 #[cfg(test)]
+mod history_laws5_tests;
+#[cfg(test)]
 mod laws5_tests;
 pub(crate) mod lineage;
 pub mod merge;
@@ -90,9 +92,15 @@ mod merge5_tests;
 #[cfg(test)]
 mod merge_from5_tests;
 #[cfg(test)]
+mod probes5_tests;
+#[cfg(test)]
 mod write5_tests;
 pub use merge::MergeReport;
 mod restore;
+#[cfg(test)]
+mod restore5_tests;
+#[cfg(test)]
+mod upgrade_laws5_tests;
 pub use restore::{RestoreReport, RestoreSource};
 
 /// Maximum number of `history` entries kept per item (01 §4, 02 "set_field").
@@ -2008,8 +2016,9 @@ impl UnlockedVault {
     /// (2026-12-18): `insert` / `try_insert`, `update`, `set_field`, `set_field_named`,
     /// `remove_field`, the history deletions, `delete`, `recover`, `delete_permanently`,
     /// `expire_deleted`, `purge_tombstones_older_than`. Still closed: attachments, slots,
-    /// password change, rotation. Each of those and
-    /// [`UnlockedVault::restore_content_from`] call this first and change nothing when it
+    /// password change, rotation. Each of those calls this first, as does
+    /// [`UnlockedVault::restore_content_from`] of a vault below 5 on its backup, and
+    /// changes nothing when it
     /// fails, so no rule of format 4 (a history entry without an id, a value changed
     /// under its old id, a strip that leaves id markers) is ever applied to such a vault.
     /// The one that cannot return an error panics like on any other refusal

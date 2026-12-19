@@ -134,7 +134,33 @@ pub(crate) fn settle_write(version: u16, item: &mut Item, before: Option<&Item>)
             entry.rev = None;
         }
     }
-    for field in &mut item.fields {
+    settle_fields(
+        &mut item.fields,
+        &mut item.history,
+        before,
+        &marked,
+        &value_of,
+    );
+    normalize(item);
+    for entry in item.history.iter_mut().filter(|h| h.rev.is_none()) {
+        entry.rev = Some(Rev::random());
+    }
+    normalize(item);
+}
+
+/// The field rule a write and a restore share (design §4 "Writes", "Restore"; see
+/// [`settle_write`]): `rev` and `prior` of every field of `fields`, each already at its
+/// final stamp, from the copy `before` holds, and into `history` the entry of each value
+/// replaced. `marked` and `value_of` are the marked revs and the one value each rev names
+/// in the history the entries will join.
+fn settle_fields(
+    fields: &mut [Field],
+    history: &mut Vec<HistoryEntry>,
+    before: Option<&Item>,
+    marked: &BTreeSet<&Rev>,
+    value_of: &BTreeMap<&Rev, &str>,
+) {
+    for field in fields {
         let prev = before.and_then(|b| b.field_by_id(field.id));
         let Some((prev, old)) = prev.and_then(|p| Some((p, p.rev.clone()?))) else {
             (field.rev, field.prior) = (Some(Rev::random()), Vec::new());
@@ -154,13 +180,47 @@ pub(crate) fn settle_write(version: u16, item: &mut Item, before: Option<&Item>)
             let taken = marked.contains(&old) || value_of.get(&old).is_some_and(|v| *v != value);
             let mut entry = HistoryEntry::new(prev.value.clone(), field.modified_at, Some(prev.id));
             entry.rev = Some(if taken { Rev::random() } else { old });
-            item.history.push(entry);
+            history.push(entry);
         }
     }
-    normalize(item);
-    for entry in item.history.iter_mut().filter(|h| h.rev.is_none()) {
-        entry.rev = Some(Rev::random());
+}
+
+/// The last step of a restore at format 5 (design §4 "Restore"). `item` is the backup's
+/// item, already in format 5 and with every stamp at the restore stamp `t`, which is past
+/// every stamp either copy held; `ours` is the item as the vault holds it, live, in the
+/// trash or stripped, or `None`. A restore is a write of the backup's values made now:
+///
+/// - markers, legacy stamps and entries are the union of both copies, in the normal form:
+///   an entry keeps its id (it is the same entry on every device, and a marker either
+///   copy holds keeps removing it), a marker its `removed_at`;
+/// - the fields follow the rule of a write ([`settle_fields`]) against `ours`, a copy in
+///   the trash included: an unchanged value keeps OUR `rev` and `prior`; a changed one
+///   gets a fresh `rev`, `prior` gains our `(rev, stamp)`, and when our copy's kind keeps
+///   history our value is recorded at `t`, under a fresh id when its own is under a
+///   marker of the union or names another value there; a field we do not hold gets a
+///   fresh `rev` and an empty `prior`. Nothing of the backup's `rev` or `prior` stays.
+///
+/// No stamp walk: an entry is named by its id, and every other entry is below `t`
+/// (`replaced_at <= modified_at` on both copies), so the value replaced is the newest of
+/// its field. No marker cap either, as in a write: the cap is the merge's.
+pub(crate) fn settle_restore(item: &mut Item, ours: Option<&Item>) {
+    if let Some(held) = ours {
+        item.history.extend(held.history.iter().cloned());
+        let markers = held.removed_history_ids.iter().cloned();
+        item.removed_history_ids.extend(markers);
+        item.removed_history
+            .extend_from_slice(&held.removed_history);
     }
+    normalize(item);
+    let markers = item.removed_history_ids.iter();
+    let marked: BTreeSet<&Rev> = markers.map(|m| &m.rev).collect();
+    let entries = item.history.iter();
+    let value_of: BTreeMap<&Rev, &str> = entries
+        .filter_map(|h| Some((h.rev.as_ref()?, h.value.expose_secret().as_str())))
+        .collect();
+    let mut replaced = Vec::new();
+    settle_fields(&mut item.fields, &mut replaced, ours, &marked, &value_of);
+    item.history.append(&mut replaced);
     normalize(item);
 }
 
@@ -205,7 +265,8 @@ pub(crate) fn is_current(item: &Item, entry: &HistoryEntry) -> bool {
 /// (compared by value): the marker would then name the value in use. A derived entry
 /// without `field_id` (written before field ids existed, or imported) could have been the
 /// value of any field, so the field form is marked under every live password or PIN field
-/// that does not hold the value now.
+/// that does not hold the value now. What a field-form marker removes on every read: the
+/// block marked RULE in [`normalize_history`].
 pub(crate) fn deletion_marks(item: &Item, pick: impl Fn(&HistoryEntry) -> bool) -> Vec<Rev> {
     let mut marks = Vec::new();
     for entry in item
@@ -305,7 +366,8 @@ fn normalize_markers(markers: &mut Vec<HistoryTombstone>, item_at: Millis) {
 /// `history`, given normalised markers. In this order:
 ///
 /// 1. an entry whose `rev` is under a marker of this item, or that a legacy stamp removes
-///    ([`legacy_removes`]), is dropped. §4 states that under "History merge"; it is applied
+///    ([`legacy_removes`]), or whose value a field-form marker names (the block marked
+///    RULE below), is dropped. §4 states that under "History merge"; it is applied
 ///    on read as well because no write or merge leaves such an entry, and a file that holds
 ///    one would otherwise not be a fixpoint of a merge with itself and would let a deleted
 ///    value keep one of the ten places;
@@ -323,8 +385,25 @@ fn normalize_history(item: &mut Item) {
     let live: BTreeSet<Uuid> = item.fields.iter().map(|f| f.id).collect();
     let (item_id, legacy) = (item.id, &item.removed_history);
     let history: &mut Vec<HistoryEntry> = &mut item.history;
+    // RULE 2026-12-19 (final review of package 3, to be confirmed by the owner; this block
+    // and `named` in `five::cap_markers` are all of it, the reference model apart): an
+    // entry with a DERIVED id that names its field is also dropped when the field-form id
+    // of (its field, its value) is under a marker. A deletion at 5 marks that id
+    // ([`deletion_marks`]), and a device that replaced the same value before its own
+    // upgrade holds it under a history-form id of its own stamp, which no marker names:
+    // without this the value returned from that device, against §6 "a value deleted after
+    // the upgrade does not return from a pre-upgrade file". An entry with a random id
+    // (written at 5) is never touched, nor one without `field_id`. Cost: one SHA-1 per
+    // such entry, and none unless the item holds a derived marker.
+    let by_value = marked.iter().any(|rev| rev.is_derived());
+    let named = |h: &HistoryEntry, rev: &Rev| {
+        let form = |f| Rev::for_value(f, h.value.expose_secret());
+        by_value && rev.is_derived() && h.field_id.is_some_and(|f| marked.contains(&form(f)))
+    };
+    // End of the rule but for `|| named(h, rev)` below.
     history.retain(|h| {
-        let removed = |rev| marked.contains(rev) || legacy_removes(item_id, h, rev, legacy);
+        let removed =
+            |rev| marked.contains(rev) || legacy_removes(item_id, h, rev, legacy) || named(h, rev);
         !h.rev.as_ref().is_some_and(removed)
     });
     for entry in history.iter_mut().filter(|h| h.rev.is_some()) {
@@ -609,6 +688,38 @@ pub(super) mod tests {
         enter_format_5(&mut it);
         assert!(it.history.len() == 1 && it.history[0].replaced_at == 31);
         assert_eq!(it.removed_history, [30, 7]);
+    }
+
+    /// The rule of 2026-12-19 in `normalize_history`.
+    #[test]
+    fn a_field_form_marker_removes_the_derived_entries_of_that_field_and_value() {
+        let (one, two) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut it = item(30);
+        let with = |rev: Rev, at: Millis, field: u128, value: &str| HistoryEntry {
+            rev: Some(rev),
+            ..entry(0, at, field, value)
+        };
+        it.history = vec![
+            with(Rev::for_entry(one, 20, "gone"), 20, 1, "gone"), // a record from before 5
+            with(Rev::for_entry(one, 7, "gone"), 21, 1, "gone"),  // from another stamp
+            with(Rev::random(), 22, 1, "gone"),                   // written at 5
+            with(Rev::for_entry(one, 23, "kept"), 23, 1, "kept"), // another value
+            with(Rev::for_entry(two, 24, "gone"), 24, 2, "gone"), // another field
+            with(Rev::for_entry(it.id, 25, "gone"), 25, 0, "gone"), // no field
+        ];
+        let stamps =
+            |it: &Item| -> Vec<Millis> { it.history.iter().map(|h| h.replaced_at).collect() };
+        // No marker, or only one that is not a field form of these: nothing goes.
+        let (rev, removed_at) = (Rev::for_value(two, "kept"), 9);
+        it.removed_history_ids = vec![HistoryTombstone { rev, removed_at }];
+        normalize(&mut it);
+        assert_eq!(stamps(&it), [25, 24, 23, 22, 21, 20]);
+        let (rev, removed_at) = (Rev::for_value(one, "gone"), 9);
+        it.removed_history_ids
+            .push(HistoryTombstone { rev, removed_at });
+        normalize(&mut it);
+        assert_eq!(stamps(&it), [25, 24, 23, 22]);
+        assert!(it.removed_history_ids.len() == 2);
     }
 
     /// A pre-5 item: no ids, entries of live, dead and no field around its own stamp (and

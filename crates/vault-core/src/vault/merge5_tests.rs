@@ -13,7 +13,7 @@ use super::merge::item_eq;
 use super::write5_tests::{Op, apply, five, forged};
 use super::*;
 use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for, field_tie_bytes};
-use crate::item::{Field, FieldKind, HistoryTombstone, Rev};
+use crate::item::{AttachmentTombstone, Field, FieldKind, FieldTombstone, HistoryTombstone, Rev};
 
 #[test]
 fn item_eq_sees_every_member_format_5_adds_and_nothing_new_below_it() {
@@ -384,8 +384,9 @@ fn the_dropped_copys_kind_decides_and_a_removed_field_records_nothing() {
 #[test]
 fn id_markers_are_capped_oldest_first_and_only_where_neither_side_holds_the_rev() {
     let (mut a, mut b, id, pass) = two();
-    let plant = |v: &mut UnlockedVault, count: u8| {
-        let marker = |n: u8| (Rev::from_bytes([n; 16]), Millis::from(n));
+    let rev = |n: u16| Rev::from_bytes(u128::from(n).to_be_bytes());
+    let plant = |v: &mut UnlockedVault, count: u16| {
+        let marker = |n: u16| (rev(n), Millis::from(n));
         let markers = (1..=count).map(marker);
         let item = v.items.get_mut(&id).unwrap();
         item.removed_history_ids = markers
@@ -393,35 +394,87 @@ fn id_markers_are_capped_oldest_first_and_only_where_neither_side_holds_the_rev(
             .collect();
         lineage::normalize(item);
     };
-    plant(&mut a, 70);
+    plant(&mut a, 262);
     // B still holds the entry the oldest marker names.
     let mut entry = HistoryEntry::new(secret("held"), 500, Some(pass));
-    entry.rev = Some(Rev::from_bytes([1; 16]));
+    entry.rev = Some(rev(1));
     b.items.get_mut(&id).unwrap().history.push(entry);
     // And the second oldest names the value B's field holds now.
-    b.items.get_mut(&id).unwrap().fields[0].rev = Some(Rev::from_bytes([2; 16]));
-    // One password field: 64. The six oldest that neither side holds go; the two held
+    b.items.get_mut(&id).unwrap().fields[0].rev = Some(rev(2));
+    // One password field: 256. The six oldest that neither side holds go; the two held
     // ones stay, and the first removes its entry.
     let m = merged(&a, &b, id);
     let left: Vec<Millis> = m.removed_history_ids.iter().map(|t| t.removed_at).collect();
-    let want: Vec<Millis> = (9..=70).rev().chain([2, 1]).collect();
+    let want: Vec<Millis> = (9..=262).rev().chain([2, 1]).collect();
     assert!(left == want && stamps(&m, "held").is_empty() && settled(&m));
-    // Eight password fields: 10 x (8 + 1).
+    // The rule of 2026-12-19: a field-form marker is held while a side holds a DERIVED
+    // entry of that field and value, which it removes; a random-id entry does not hold it.
+    let form = Rev::for_value(pass, "old");
+    for (derived, kept) in [
+        (Rev::for_entry(pass, 400, "old"), true),
+        (Rev::random(), false),
+    ] {
+        let (mut x, mut y) = (a.items[&id].clone(), b.items[&id].clone());
+        let (rev, removed_at) = (form.clone(), 0);
+        x.removed_history_ids
+            .push(HistoryTombstone { rev, removed_at });
+        let mut entry = HistoryEntry::new(secret("old"), 400, Some(pass));
+        entry.rev = Some(derived);
+        y.history.push(entry);
+        let m = merge_items(&x, &y);
+        let last = m.removed_history_ids.last().map(|t| t.rev.clone());
+        assert!((last == Some(form.clone())) == kept && m.removed_history_ids.len() == 256);
+        assert!(stamps(&m, "old").is_empty() == kept && settled(&m));
+    }
+    // Twenty-six password fields: 10 x (26 + 1).
     a.update(id, 20_000, |i| {
-        let more = (0..7).map(|_| Field::new("p", FieldKind::Password, secret("x"), 0));
+        let more = (0..25).map(|_| Field::new("p", FieldKind::Password, secret("x"), 0));
         i.fields.extend(more);
     })
     .unwrap();
-    plant(&mut a, 95);
-    assert!(merged(&a, &b, id).removed_history_ids.len() == 90);
+    plant(&mut a, 275);
+    assert!(merged(&a, &b, id).removed_history_ids.len() == 270);
+}
+
+/// What format 5 leaves as it was, on states planted at 5 (the attachment calls are
+/// guarded there): a marker AT a reference's `added_at` or a field's stamp removes it, and
+/// the two caps drop, oldest first, only markers whose field or reference neither side
+/// holds, the item loser's copy counted.
+#[test]
+fn field_and_attachment_markers_keep_the_stamp_rule_and_the_caps_of_format_4() {
+    let (mut a, mut b, id, _) = two();
+    let (x, y) = (a.items.get_mut(&id).unwrap(), b.items.get_mut(&id).unwrap());
+    // A, the item winner, removed the text field and a reference under the same id, each
+    // at the stamp of the copy B still holds, and three markers more than either cap.
+    x.modified_at += 1;
+    let (user, at) = (x.fields.remove(1).id, y.fields[1].modified_at);
+    let mut file = crate::attachment::new_ref("one", 3, at).unwrap();
+    file.id = user;
+    y.attachments = vec![file];
+    let more = 1..=FIELD_TOMBSTONE_CAP.max(ATTACHMENT_TOMBSTONE_CAP) as u64 + 2;
+    let marks = more.map(|n| (Uuid::from_u128(n.into()), at + n));
+    for (id, removed_at) in [(user, at)].into_iter().chain(marks) {
+        x.removed_fields.push(FieldTombstone { id, removed_at });
+        x.removed_attachments
+            .push(AttachmentTombstone { id, removed_at });
+    }
+    let m = merged(&a, &b, id);
+    assert!(m.field_by_id(user).is_none() && m.attachments.is_empty() && settled(&m));
+    // The oldest marker of each list stays, for what B holds; the three after it go.
+    let (fields, files) = (&m.removed_fields, &m.removed_attachments);
+    assert!(fields.len() == FIELD_TOMBSTONE_CAP && files.len() == ATTACHMENT_TOMBSTONE_CAP);
+    let oldest = [Uuid::from_u128(4), user];
+    let ends = |ids: Vec<Uuid>| ids.ends_with(&oldest);
+    assert!(ends(fields.iter().map(|t| t.id).collect()));
+    assert!(ends(files.iter().map(|t| t.id).collect()));
 }
 
 #[test]
 fn an_item_the_write_rules_left_over_the_marker_cap_changes_when_merged_with_itself() {
-    // Seventy values set and the record of each deleted: seventy markers by the write
-    // rules alone. No read and no write caps them (one item cannot know what a peer holds).
+    // 262 values set and the record of each deleted: 262 markers by the write rules
+    // alone. No read and no write caps them (one item cannot know what a peer holds).
     let (mut v, id, pass, _) = five();
-    for n in 0..70 {
+    for n in 0..262 {
         let value = secret(&format!("v{n}"));
         v.set_field(id, pass, value, 20_000 + 2 * n).unwrap();
         let newest = v.items[&id].history[0].rev.clone().unwrap();
@@ -429,13 +482,13 @@ fn an_item_the_write_rules_left_over_the_marker_cap_changes_when_merged_with_its
             .unwrap();
     }
     let a = open(&v.serialize()).items[&id].clone();
-    assert!(a.removed_history_ids.len() == 70 && settled(&a));
+    assert!(a.removed_history_ids.len() == 262 && settled(&a));
     // The merge caps. Folding in an equal copy therefore takes the six oldest markers,
     // which is a record neither side held and gets a stamp of its own; after that the
     // same copy changes nothing.
     let m = merge_items(&a, &a);
     let oldest = |i: &Item| i.removed_history_ids.last().map(|t| t.removed_at);
-    assert!(m.removed_history_ids.len() == 64 && oldest(&m) > oldest(&a) && settled(&m));
+    assert!(m.removed_history_ids.len() == 256 && oldest(&m) > oldest(&a) && settled(&m));
     let r = folded(&a, &a);
     assert!(r.modified_at == a.modified_at + 1 && identical(&r, &folded(&r, &a)));
 }

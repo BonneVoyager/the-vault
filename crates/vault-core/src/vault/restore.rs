@@ -10,12 +10,13 @@
 //! ordinary items, field removal markers, attachment removal markers, history entries and
 //! tombstones.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use secrecy::ExposeSecret;
 use uuid::Uuid;
 
-use super::{UnlockedVault, check_attachment_refs, check_field_ids, merge, restamp};
+use super::{UnlockedVault, check_attachment_refs, check_field_ids, lineage, merge, restamp};
 use crate::error::{RestoreRefusal, VaultError};
 use crate::format;
 use crate::item::{
@@ -218,6 +219,20 @@ impl UnlockedVault {
     ///
     /// A change stamped after an item's `t` wins for what it touched, as always.
     ///
+    /// **At format 5** (`docs/format-5-design.md` §4 "Restore"; this vault's version
+    /// decides, and an item of a backup written below 5 is first read as a merge reads an
+    /// older peer's): all of the above but the history rules. Entries, id markers and
+    /// legacy `removed_history` stamps are the union of both copies, and an entry keeps
+    /// its id, so one deleted here stays deleted although the backup holds it. A field
+    /// whose value the restore changes gets a new value id that descends from the current
+    /// one, and the value replaced (the current copy is a password or PIN) is recorded at
+    /// `t` with no stamp to skip: no entry of the item is later than `t`, so it is the
+    /// newest of its field and ten later ones cannot cut it. A field whose value stays
+    /// keeps its id and lineage, so a second restore of one backup moves stamps and
+    /// nothing else. A field this vault does not hold (removed, never held, or the item
+    /// is stripped or absent here) starts a new lineage; a copy in the trash counts as
+    /// held. A purged shell only the backup holds is copied as it is read.
+    ///
     /// All or nothing. Calling it twice with the same backup yields the same content under
     /// later stamps. The vault must be saved afterwards whatever the counts say.
     ///
@@ -230,15 +245,21 @@ impl UnlockedVault {
     /// and [`RestoreRefusal::StampExhausted`] if an item the backup holds live or in its
     /// trash already carries the greatest stamp as an item, attribute, field, field-marker
     /// or attachment stamp (a history or `removed_history` stamp there refuses nothing).
+    /// `UnsupportedVersion`, the vault unchanged, when this vault is below format 5 and
+    /// the backup is at it: a restore never moves the header.
     pub fn restore_content_from(
         &mut self,
         backup: &UnlockedVault,
         source: RestoreSource,
         now: Millis,
     ) -> Result<RestoreReport, VaultError> {
-        // These are the format 4 rules; neither side may be past them (see the guard).
-        self.format_4_rules_only()?;
-        backup.format_4_rules_only()?;
+        // The header never moves here, so a vault below format 5 cannot take what a backup
+        // at 5 holds; it keeps the frozen rules with a backup of its own kind. At 5 an
+        // older backup's items are read as the merge reads a peer's (design §6).
+        let at_5 = self.header.format_version >= format::VALUE_ID_VERSION;
+        if !at_5 {
+            backup.format_4_rules_only()?;
+        }
         if self.header.vault_id != backup.header.vault_id {
             return Err(VaultError::RestoreRefused(RestoreRefusal::OtherVault));
         }
@@ -273,7 +294,14 @@ impl UnlockedVault {
             .collect();
         for id in ids {
             let ours = self.items.get(&id);
-            let theirs = backup.items.get(&id);
+            let theirs = backup.items.get(&id).map(|b| {
+                if at_5 {
+                    merge::five::entering(backup.header.format_version, b)
+                } else {
+                    Cow::Borrowed(b)
+                }
+            });
+            let theirs = theirs.as_deref();
             // Under another vault key the backup's record-level keys are vouched for only
             // by the earlier key's manifest: never taken, like its references.
             let take_keys = same_key && (backup_keys_bound || (ours.is_none() && !our_keys_bound));
@@ -284,8 +312,9 @@ impl UnlockedVault {
                 (_, Some(b)) if !b.is_deleted() || b.is_trashed() => {
                     // The backup's content must win strictly.
                     let t = now.max(newest.checked_add(1).ok_or_else(exhausted)?);
+                    let device = self.device_id;
                     let (item, written) =
-                        restored_item(ours, b, &current_refs, same_key, t, self.device_id);
+                        restored_item(ours, b, &current_refs, same_key, t, device, at_5);
                     let was_live = ours.is_some_and(|c| !c.is_deleted());
                     match (was_live, b.is_deleted()) {
                         (true, true) => report.trashed += 1,
@@ -345,6 +374,7 @@ impl UnlockedVault {
                 .values()
                 .all(|i| { check_attachment_refs(i).is_ok() && check_field_ids(i).is_ok() })
         );
+        debug_assert!(!at_5 || staged.values().all(lineage::has_ids));
         self.items.extend(staged);
         for (id, keys) in staged_keys {
             match keys {
@@ -395,6 +425,7 @@ fn restored_item(
     same_key: bool,
     t: Millis,
     device_id: Uuid,
+    at_5: bool,
 ) -> (Item, Millis) {
     let mut item = b.clone();
     item.device_id = device_id;
@@ -429,6 +460,19 @@ fn restored_item(
         .collect();
     merge::normalize_field_tombstones(&mut item.removed_fields);
 
+    let written = if at_5 {
+        lineage::settle_restore(&mut item, ours);
+        t
+    } else {
+        restored_history(&mut item, ours, t)
+    };
+    restored_attachments(&mut item, ours, b, current_refs, same_key, t);
+    (item, written)
+}
+
+/// The history of a restored item below format 5 (frozen): `item` gains our entries and
+/// the values the restore replaces. Returns the greatest stamp written.
+fn restored_history(item: &mut Item, ours: Option<&Item>, t: Millis) -> Millis {
     // History: the merge's union, then the values this restore replaces, one stamp each
     // from `t` on. `t` is past every item, field and attribute stamp of either side but not
     // necessarily past a history stamp (L-63), so, as in `set_field`, a stamp that is in
@@ -475,7 +519,18 @@ fn restored_item(
         }
     }
     merge::normalize_history(&mut item.history);
+    written
+}
 
+/// The references and removal markers of a restored item, the same at every version.
+fn restored_attachments(
+    item: &mut Item,
+    ours: Option<&Item>,
+    b: &Item,
+    current_refs: &BTreeMap<Uuid, &AttachmentRef>,
+    same_key: bool,
+    t: Millis,
+) {
     // Attachments: the backup's references, the current vault's copy of an id it still
     // holds, and never a reference beside a removal marker for its own id.
     let mut markers = b.removed_attachments.clone();
@@ -550,7 +605,6 @@ fn restored_item(
     }
     merge::normalize_attachment_tombstones(&mut markers);
     item.removed_attachments = markers;
-    (item, written)
 }
 
 /// `true` if `current` carries everything a re-seal carries over from `old` (03 §1.2):

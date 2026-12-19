@@ -4,11 +4,20 @@
 
 use secrecy::ExposeSecret;
 
+use super::fleet5::copy;
 use super::format5_tests::{FIXTURES, open, pw, rich, secret, state, titled, upgraded};
+use super::merge::five::STALE_KEY_REFUSAL;
 use super::merge::item_eq;
+use super::write5_tests::five;
 use super::*;
 use crate::format::VALUE_ID_VERSION as V5;
-use crate::item::{Field, FieldKind};
+use crate::item::{Extras, Field, FieldKind};
+
+/// One unknown key, for a header, a KDF map or a record.
+fn key(value: &str) -> Extras {
+    let text = |s: &str| ciborium::Value::Text(s.into());
+    vec![(text("k"), text(value))]
+}
 
 /// The vault in `bytes` as one device holds it.
 fn device(bytes: &[u8], n: u128) -> UnlockedVault {
@@ -216,4 +225,102 @@ fn merged_item_is_what_merge_from_leaves_whatever_the_two_versions() {
             assert!(same, "{ours_up} {peer_up}");
         }
     }
+}
+
+/// Owner decision 2026-12-18 (security review W1). The version ranks before `key_epoch`
+/// in the header tuple, so the upgrade of a device still on the old key would outrank a
+/// rotation made at format 4 and put the rotated device back on the replaced key. Such a
+/// pair is refused in both directions, before anything is touched; the rotated device
+/// upgrades itself and then wins by its epoch, whatever the stamps.
+#[test]
+fn the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation() {
+    let bytes = rich();
+    let (mut a, mut b) = (device(&bytes, 0xA), device(&bytes, 0xB));
+    let id = titled(&a, "login").id;
+    a.rotate_vault_key(&pw(), 20_000).unwrap();
+    b.upgrade_format_to(V5, &pw(), 30_000).unwrap();
+    b.update(id, 31_000, |i| i.title = "theirs".into()).unwrap();
+    let (rotated, old) = (a.local_state_tag(), b.local_state_tag());
+    let refused = |ours: &mut UnlockedVault, peer: &UnlockedVault| {
+        let before = (state(ours), ours.local_state_tag());
+        let text = ours.merge_from(peer).err().map(|e| match e {
+            VaultError::Malformed(text) => text,
+            _ => String::new(),
+        });
+        text.as_deref() == Some(STALE_KEY_REFUSAL)
+            && (state(ours), ours.local_state_tag()) == before
+    };
+    assert!(refused(&mut a, &b) && a.key_epoch() == 1 && a.header.format_version == 4);
+    assert!(refused(&mut b, &a) && b.key_epoch() == 0 && rotated != old);
+    // A upgrades itself, at an EARLIER stamp than B did: its epoch decides, not the stamp.
+    // Its header, with the unknown keys it carries, and its key are B's afterwards.
+    a.upgrade_format_to(V5, &pw(), 25_000).unwrap();
+    (a.header.extras, a.header.kdf_extras) = (key("header"), key("kdf"));
+    let report = a.merge_from(&b).unwrap();
+    assert!(!report.header_updated && report.updated == 1 && a.local_state_tag() == rotated);
+    let report = b.merge_from(&a).unwrap();
+    assert!(report.header_updated && b.key_epoch() == 1 && b.local_state_tag() == rotated);
+    assert!(b.header.extras == key("header") && b.header.kdf_extras == key("kdf"));
+    assert!(state(&b) == state(&a) && state(&open(&b.serialize())) == state(&b));
+}
+
+/// The plumbing `merge_from` at 5 shares with the frozen path (03 §5 "Record-level unknown
+/// keys", the report), one case per rule (security review 2026-12-18 W3).
+#[test]
+fn record_keys_and_the_report_follow_the_rules_of_the_frozen_path() {
+    const T: Millis = 9_100_000_000_000;
+    // Ours at 5 against a file from before version 3, whose plaintext keys nothing binds
+    // (no reader below 3 keeps one; these are planted): they are never taken, not with an
+    // item only the peer holds, not with its later record of an item, and they are no
+    // difference between two records.
+    let bytes = FIXTURES.iter().find(|f| f.0 == "v2-meta").unwrap().1;
+    let (mut ours, mut peer) = (upgraded(bytes, T), device(bytes, 0xB));
+    let x = *ours.items.iter().find(|i| !i.1.is_deleted()).unwrap().0;
+    let z = ours.insert(Item::new("ours alone", Uuid::nil(), T), T);
+    ours.record_extras.insert(x, key("ours"));
+    peer.update(x, T, |i| i.title = "theirs".into()).unwrap();
+    let y = peer.insert(Item::new("theirs alone", Uuid::nil(), T), T);
+    peer.record_extras
+        .extend([(x, key("unbound")), (y, key("unbound"))]);
+    let (held, report) = (ours.items.len(), ours.merge_from(&peer).unwrap());
+    // The item only we hold counts as unchanged; theirs' later record is taken as it is.
+    assert!((report.added, report.updated, report.deleted) == (1, 1, 0));
+    assert!(report.unchanged == held - 1 && ours.items[&x].modified_at == T);
+    assert!(ours.record_extras.len() == 1 && ours.record_extras[&x] == key("ours"));
+    // Between two vaults at 5 the keys go with the item winner: a tie of two equal items
+    // falls to the greater key bytes on both sides (two records at one stamp: one past
+    // it); a strip takes the keys away on the peer too and counts as deleted; an item
+    // only the peer holds brings its keys.
+    let (mut a, mut b) = (copy(&ours), copy(&ours));
+    a.record_extras.insert(z, key("a"));
+    b.record_extras.insert(z, key("b"));
+    b.delete(x, T + 1).unwrap();
+    b.delete_permanently(x, T + 2).unwrap();
+    let n = b.insert(Item::new("new", Uuid::nil(), T), T);
+    b.record_extras.insert(n, key("new"));
+    let (a_was, b_was) = (copy(&a), copy(&b));
+    let (to_a, to_b) = (a.merge_from(&b_was).unwrap(), b.merge_from(&a_was).unwrap());
+    assert!((to_a.added, to_a.updated, to_a.deleted) == (1, 1, 1));
+    assert!((to_b.added, to_b.updated, to_b.deleted) == (0, 1, 0));
+    assert!(state(&a) == state(&b) && a.record_extras == b.record_extras);
+    assert!(a.record_extras[&z] == key("b") && a.items[&z].modified_at == T + 1);
+    assert!(a.record_extras[&n] == key("new") && !a.record_extras.contains_key(&x));
+}
+
+/// Security review 2026-12-18 W4: past `u64::MAX` (a hand-made stamp) there is no later
+/// stamp for two records that differ. The side whose record wins the tie holds what it
+/// held and reports nothing, however often the other record comes in; the other side
+/// takes the winner once.
+#[test]
+fn at_the_last_stamp_the_side_whose_record_wins_a_tie_reports_no_change() {
+    let (mut a, id, ..) = five();
+    let mut b = copy(&a);
+    for (v, title) in [(&mut a, "a"), (&mut b, "b")] {
+        let item = v.items.get_mut(&id).unwrap();
+        (item.title, item.modified_at) = (title.into(), u64::MAX);
+    }
+    let (a_was, b_was) = (copy(&a), copy(&b));
+    let changed = |v: &mut UnlockedVault, peer| v.merge_from(peer).unwrap().changed();
+    assert!(changed(&mut a, &b_was) && !changed(&mut b, &a_was) && state(&a) == state(&b));
+    assert!(!changed(&mut a, &b_was) && !changed(&mut b, &a_was) && a.items[&id].title == "b");
 }

@@ -237,7 +237,6 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
     let id = titled(&five, "login").id;
     let kek = SecretVec::new(vec![7u8; 32]);
     let kdf = KdfParams::for_tests;
-    let peer = open(&bytes);
     #[rustfmt::skip]
     let calls = [
         call!(v => v.add_attachment_ref(id, crate::attachment::new_ref("a", 1, 1).unwrap(), 1)),
@@ -250,7 +249,6 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
         call!(v => v.rotate_vault_key(&pw(), 1)),
         call!(v => v.change_password_and_rotate(&pw(), &pw(), kdf(), 1)),
         call!(v => v.replace_attachment_refs_and_rotate(&[], &pw(), None, None, 1)),
-        call!(v => v.restore_content_from(&peer, RestoreSource::SameKey, 1)),
     ];
     let before = state(&five);
     for (name, call) in &calls {
@@ -270,16 +268,9 @@ fn a_vault_at_5_refuses_every_rule_of_format_4_and_stays_as_it_is() {
         assert_eq!(five.upgrade_format(&password, 1), Ok(()));
         assert!(state(&five) == before && five.header.format_version == V5);
     }
-    // A format 4 vault does not restore from a format 5 one by its own rules either.
-    // (`merge_from` has its format 5 rules: `merge_from5_tests`.)
+    // (`merge_from` and `restore_content_from` have their format 5 rules:
+    // `merge_from5_tests`, `restore5_tests`.)
     let before = state(&four);
-    let newer = Err(VaultError::UnsupportedVersion(V5));
-    assert_eq!(
-        four.restore_content_from(&five, RestoreSource::SameKey, 1)
-            .map(|_| ()),
-        newer
-    );
-    assert!(state(&four) == before);
     // The guards have teeth: the same calls do change a vault that is not at 5.
     assert!(four.expire_deleted(u64::MAX, 6_000) == 1 && four.delete(id, 7_000).is_ok());
     assert!(state(&four) != before);

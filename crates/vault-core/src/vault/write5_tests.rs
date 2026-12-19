@@ -17,7 +17,13 @@ use crate::item::{Field, FieldKind, HistoryTombstone, Rev};
 
 /// The built vault of `format5_tests`, saved at 5: `login` holds a password (`p3`, entries
 /// `p2` and `p1`, one legacy stamp) and a text field; two more items are tombstones.
-static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| upgraded(&rich(), 10_000).serialize());
+static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| upgraded(&RICH, 10_000).serialize());
+static RICH: LazyLock<Vec<u8>> = LazyLock::new(rich);
+
+/// The same vault as its format 4 file reads, before the upgrade.
+pub(super) fn four() -> UnlockedVault {
+    open(&RICH)
+}
 
 /// That vault with the ids of `login`, of its password and of its text field.
 pub(super) fn five() -> (UnlockedVault, Uuid, Uuid, Uuid) {
@@ -27,11 +33,11 @@ pub(super) fn five() -> (UnlockedVault, Uuid, Uuid, Uuid) {
     (v, ids.0, ids.1, ids.2)
 }
 
-fn field(v: &UnlockedVault, id: Uuid, field: Uuid) -> Field {
+pub(super) fn field(v: &UnlockedVault, id: Uuid, field: Uuid) -> Field {
     v.items[&id].field_by_id(field).unwrap().clone()
 }
 
-fn rev(f: &Field) -> Rev {
+pub(super) fn rev(f: &Field) -> Rev {
     f.rev.clone().unwrap()
 }
 
@@ -41,13 +47,13 @@ pub(super) fn forged() -> Rev {
 }
 
 /// Whether `rev` is one this vault made for a new value: random, and not the caller's.
-fn fresh(rev: &Option<Rev>) -> bool {
+pub(super) fn fresh(rev: &Option<Rev>) -> bool {
     rev.as_ref()
         .is_some_and(|r| *r != forged() && !r.is_derived())
 }
 
 /// The history of one field as held, newest first: `(value, replaced_at, rev)`.
-fn history(v: &UnlockedVault, id: Uuid, field: Uuid) -> Vec<(String, Millis, Rev)> {
+pub(super) fn history(v: &UnlockedVault, id: Uuid, field: Uuid) -> Vec<(String, Millis, Rev)> {
     let of = |h: &&HistoryEntry| h.field_id == Some(field);
     let entry = |h: &HistoryEntry| {
         let value = h.value.expose_secret().clone();
@@ -56,7 +62,7 @@ fn history(v: &UnlockedVault, id: Uuid, field: Uuid) -> Vec<(String, Millis, Rev
     v.items[&id].history.iter().filter(of).map(entry).collect()
 }
 
-fn values(v: &UnlockedVault, id: Uuid, field: Uuid) -> Vec<String> {
+pub(super) fn values(v: &UnlockedVault, id: Uuid, field: Uuid) -> Vec<String> {
     history(v, id, field).into_iter().map(|h| h.0).collect()
 }
 
@@ -73,7 +79,7 @@ fn settled(v: &UnlockedVault) -> bool {
 
 /// [`settled`], and the saved file (written under the debug assertions of `serialize`)
 /// reads back as the vault held in memory and is written again to the same payloads.
-fn check(v: &UnlockedVault) -> UnlockedVault {
+pub(super) fn check(v: &UnlockedVault) -> UnlockedVault {
     assert!(settled(v));
     let back = open(&v.serialize());
     assert!(
@@ -310,7 +316,7 @@ fn the_lineage_keeps_the_32_newest_and_the_history_ten_of_a_field() {
 }
 
 /// The deletion markers of an item as held: `(rev, removed_at)`.
-fn marked(v: &UnlockedVault, id: Uuid) -> Vec<(Rev, Millis)> {
+pub(super) fn marked(v: &UnlockedVault, id: Uuid) -> Vec<(Rev, Millis)> {
     let pair = |m: &HistoryTombstone| (m.rev.clone(), m.removed_at);
     v.items[&id].removed_history_ids.iter().map(pair).collect()
 }

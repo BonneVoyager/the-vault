@@ -1,6 +1,6 @@
 ---
 name: restore-decisions
-description: 2026-12-02 A1 "restore wins everywhere, by re-stamping" - UnlockedVault::restore_content_from(backup, RestoreSource, now) in src/vault/restore.rs; per-item restore stamp, key check via local_state_tag, other-key ref drop, re-sealed successors, per-state rules, what is lifted to t and what must NOT be (attachment added_at), format limits, RestoreReport counts, test technique (mutation list, traceable precondition)
+description: 2026-12-02 A1 "restore wins everywhere, by re-stamping" - UnlockedVault::restore_content_from(backup, RestoreSource, now) in src/vault/restore.rs; per-item restore stamp, key check via local_state_tag, other-key ref drop, re-sealed successors, per-state rules, what is lifted to t and what must NOT be (attachment added_at), format limits, RestoreReport counts, test technique (mutation list, traceable precondition); 2026-12-18 pointer to the format 5 rules
 metadata:
   type: project
 ---
@@ -132,6 +132,15 @@ the backup's item / our item / is `now` only, report ignores history / restored 
 stamps, history stamps not advancing; trash arm refuses at the ceiling, deleted item at the
 ceiling rewritten (needs a restore by ANOTHER device id to show), every deleted item left
 alone, restore arm saturates, other-key record keys taken, shell stamp not reported.
+
+**At format 5 (2026-12-18, slice 8 of package 3; see [[format-5-decisions]], "SLICE 8 AS
+BUILT").** Everything in this file still holds for a vault below 5 restoring a backup below
+5, byte for byte (the history and attachment blocks of `restored_item` were moved, not
+edited, into `restored_history` and `restored_attachments`). A vault at 5 replaces only the
+history block by `lineage::settle_restore`: union of entries by id, id markers and legacy
+stamps, a fresh value id for a changed value, the replaced value at `t` with no stamp walk.
+A vault below 5 refuses a backup at 5 (`UnsupportedVersion`). The public doc of
+`restore_content_from` has an "At format 5" paragraph; 02 and 03 §4 do not yet.
 
 **Specs:** 02 and 03 §4 text was handed to the orchestrator (outside allowed files); 03 §2
 "before-write hook" and §8 still say restore writes the backup bytes as they are.

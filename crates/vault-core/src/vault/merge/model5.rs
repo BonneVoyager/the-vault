@@ -25,8 +25,10 @@ use crate::item::{AttachmentTombstone, FieldTombstone, Rev};
 const TEN: usize = 10;
 /// "Cut to the 32 greatest by (stamp, rev)"; a `prior` of this length is "full" (reading 2).
 const WINDOW: usize = 32;
-/// The floor of the id marker cap, and the cap of field and attachment removal markers.
+/// The cap of field and attachment removal markers.
 const SIXTY_FOUR: usize = 64;
+/// The floor of the id marker cap (owner decision 2026-12-18; the design text said 64).
+const ID_MARKER_FLOOR: usize = 256;
 
 /// The whole payload as a version 5 writer emits it (reading 7).
 fn payload(item: &Item) -> Vec<u8> {
@@ -45,6 +47,15 @@ fn entry_rev(item_id: Uuid, entry: &HistoryEntry) -> Rev {
     let namespace = entry.field_id.unwrap_or(item_id);
     let derived = || Rev::for_entry(namespace, entry.replaced_at, entry.value.expose_secret());
     entry.rev.clone().unwrap_or_else(derived)
+}
+
+/// Rule of 2026-12-19 (closes design §6 "a value deleted after the upgrade does not return
+/// from a pre-upgrade file"): the field-form id of an entry's value, for an entry with a
+/// derived id that names its field. A marker on it removes the entry.
+fn value_form(item_id: Uuid, entry: &HistoryEntry) -> Option<Rev> {
+    let derived = entry_rev(item_id, entry).is_derived();
+    let field = entry.field_id.filter(|_| derived)?;
+    Some(Rev::for_value(field, entry.value.expose_secret()))
 }
 
 fn keeps_values(kind: FieldKind) -> bool {
@@ -94,9 +105,15 @@ pub(crate) fn merge_items(ours: &Item, theirs: &Item) -> Item {
         (Some(_), None) => theirs.clone(),
         (None, Some(deleted_at)) if deleted_at >= ours.modified_at => theirs.clone(),
         (None, Some(_)) => ours.clone(),
-        // 03 §5: "whole-item last-writer-wins by `modified_at`"; the tie by reading 7.
-        (Some(_), Some(_)) if first_wins(ours, theirs) => ours.clone(),
-        (Some(_), Some(_)) => theirs.clone(),
+        // 03 §5: "whole-item last-writer-wins by `modified_at`"; the tie by reading 7. Owner
+        // decision 2026-12-18: the merged tombstone's `deleted_at` is the later of the two.
+        (Some(a), Some(b)) => Item {
+            deleted_at: Some(a.max(b)),
+            ..match first_wins(ours, theirs) {
+                true => ours.clone(),
+                false => theirs.clone(),
+            }
+        },
         (None, None) if first_wins(ours, theirs) => merge_live(ours, theirs, top),
         (None, None) => merge_live(theirs, ours, top),
     };
@@ -257,10 +274,12 @@ fn merge_live(winner: &Item, loser: &Item, top: Millis) -> Item {
     union.extend(recorded);
     out.history = history_normal_form(out.id, &union, &deleted, &out.removed_history, &live);
 
-    // Design, Deletion: markers are "capped at max(64, 10 × (password and PIN fields + 1))
+    // Design, Deletion: markers are "capped at max(256, 10 × (password and PIN fields + 1))
     // by dropping, oldest first, only markers whose `rev` neither side holds as an entry or
-    // as a field's current value". Reading 8: the fields counted are the merged item's, the
-    // sides are the two inputs.
+    // as a field's current value" (256 by owner decision 2026-12-18; the design file still
+    // prints 64). Reading 8: the fields counted are the merged item's, the sides are the
+    // two inputs. Rule of 2026-12-19: a side also holds the field-form id of the value of
+    // each derived entry it has, which is what that marker removes.
     let secrets = fields.iter().filter(|f| keeps_values(f.kind)).count();
     let mut in_use: BTreeSet<Rev> = w.fields.iter().chain(&l.fields).map(rev_of).collect();
     in_use.extend(
@@ -269,7 +288,9 @@ fn merge_live(winner: &Item, loser: &Item, top: Millis) -> Item {
             .chain(&l.history)
             .map(|h| entry_rev(out.id, h)),
     );
-    let cap = SIXTY_FOUR.max(TEN * (secrets + 1));
+    let sides = w.history.iter().chain(&l.history);
+    in_use.extend(sides.filter_map(|h| value_form(out.id, h)));
+    let cap = ID_MARKER_FLOOR.max(TEN * (secrets + 1));
     out.removed_history_ids = cap_markers(deleted, cap, Ties::GreaterIdFirst, |rev| {
         in_use.contains(rev)
     })
@@ -452,7 +473,8 @@ fn history_normal_form(
         // the history-form id derived from (namespace, `s`, value)".
         let namespace = entry.field_id.unwrap_or(item_id);
         let legacy = |s: &Millis| Rev::for_entry(namespace, *s, entry.value.expose_secret()) == rev;
-        if deleted.contains_key(&rev) || legacy_stamps.iter().any(legacy) {
+        let by_value = value_form(item_id, &entry).is_some_and(|form| deleted.contains_key(&form));
+        if deleted.contains_key(&rev) || legacy_stamps.iter().any(legacy) || by_value {
             continue;
         }
         let group = entry.field_id.filter(|id| live_fields.contains(id));
@@ -724,18 +746,19 @@ mod tests {
         );
         assert!(out.removed_history_ids.len() == 2);
 
-        // 70 more markers, 72 in all: the cap is 64 with one password field. The eight
+        // 262 more markers, 264 in all: the cap is 256 with one password field. The eight
         // oldest go, but not the oldest of all, whose rev one side still holds as an entry.
-        for n in 100..170 {
+        let wide = |n: u16| Rev::from_bytes(u128::from(n).to_be_bytes());
+        for n in 100..362 {
             b.removed_history_ids.push(HistoryTombstone {
-                rev: rev(n),
+                rev: wide(n),
                 removed_at: Millis::from(n),
             });
         }
         let out = merged(&a, &b);
-        let kept = |n: u8| out.removed_history_ids.iter().any(|m| m.rev == rev(n));
-        assert!(out.removed_history_ids.len() == 64 && kept(1) && !kept(3));
-        assert!(!kept(100) && !kept(106) && kept(107) && kept(169));
+        let held = |r: Rev| out.removed_history_ids.iter().any(|m| m.rev == r);
+        assert!(out.removed_history_ids.len() == 256 && held(rev(1)) && !held(rev(3)));
+        assert!(!held(wide(100)) && !held(wide(106)) && held(wide(107)) && held(wide(361)));
     }
 
     #[test]

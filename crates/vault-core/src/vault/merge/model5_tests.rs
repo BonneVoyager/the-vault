@@ -4,6 +4,7 @@
 //! is reported by the member it is in, never by a value. In this module tree because the
 //! model is private to it.
 
+use std::collections::HashMap;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -78,6 +79,17 @@ fn agree(ours: &UnlockedVault, peer: &UnlockedVault) -> Result<(), TestCaseError
             continue;
         };
         let (x, y) = (read(ours, x), read(peer, y));
+        // The shape `planted` keeps out is no state of a fleet: on the two copies a value
+        // id names one field, as an entry's id and as a field's current one.
+        let mut home = HashMap::new();
+        for item in [&x, &y] {
+            let current = item.fields.iter().map(|f| (&f.rev, Some(f.id)));
+            let entries = item.history.iter().map(|h| (&h.rev, h.field_id));
+            let one = entries
+                .chain(current)
+                .all(|(rev, field)| *home.entry(rev).or_insert(field) == field);
+            prop_assert!(one, "one value id under two fields");
+        }
         let item = differing(&five::merge_items(&x, &y), &model5::merge_items(&x, &y));
         prop_assert!(
             item.is_empty(),
@@ -116,7 +128,8 @@ fn holding(x: Item, y: Item) -> (UnlockedVault, UnlockedVault) {
 ///
 /// Two shapes are kept out. One `rev` under two history groups: a `rev` numbered `n`
 /// always belongs to field `n % 4` (none for 0), as an entry's and as a field's current
-/// one. No write and no merge makes that shape (a value's id is made for one field); the
+/// one. No write and no merge makes that shape (a value's id is made for one field;
+/// `agree` asserts it on every pair a fleet brings together); the
 /// real merge applies the history limit twice once it records a loser, the model once,
 /// and only there can the two differ (security review 2026-12-18 N1). And an attribute
 /// stamp only one of the two copies stores: both copies of a pair are `stamped` or

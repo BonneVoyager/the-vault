@@ -9,6 +9,12 @@
 //!   `modified_at`, then to the greater canonical bytes of the whole payload at format 5;
 //!   title, favorite, tags and icon to the greater stamp, then to the greater canonical
 //!   bytes of the value. The merged item still shows the winner's `device_id`.
+//! - **Of two tombstones the later `deleted_at` stands**, whichever of them is taken
+//!   whole (owner decision 2026-12-18, security review W2). A strip or an expiry restamps
+//!   a tombstone without moving its `deleted_at`; taken as it is, such a tombstone dropped
+//!   a peer's later deletion, and a copy that peer had edited before deleting then counted
+//!   as an edit after the delete and brought the item back live. The frozen merge still
+//!   does that.
 //! - **A field** held by both sides is taken whole from the greater `modified_at`. At one
 //!   stamp the greater `rev` wins; two copies of one `rev` are the same value, and the
 //!   greater [`format::field_tie_bytes`] (the written field without `prior`) win. The kept
@@ -68,8 +74,16 @@ use crate::vault::{
     ATTACHMENT_TOMBSTONE_CAP, FIELD_TOMBSTONE_CAP, HISTORY_CAP, LINEAGE_CAP, UnlockedVault, lineage,
 };
 
-/// The least number of id markers an item keeps through a merge (design §4 "Deletion").
-const MARKER_CAP: usize = 64;
+/// The least number of id markers an item keeps through a merge (design §4 "Deletion";
+/// 256 by owner decision 2026-12-18, where the design said 64: two full `clear_history`
+/// calls on an item with three secret fields reached 64). The caps on field removal
+/// markers and attachment markers are those of format 4.
+const MARKER_CAP: usize = 256;
+
+/// The text of the refusal of [`UnlockedVault::merge_from_5`] when the side at the newer
+/// format version holds the older key.
+pub(crate) const STALE_KEY_REFUSAL: &str =
+    "the vault at the newer format version holds the older key; upgrade the rotated vault first";
 
 impl UnlockedVault {
     /// [`UnlockedVault::merge_from`] as soon as either vault is at format 5 (design §6
@@ -97,7 +111,19 @@ impl UnlockedVault {
     /// `Malformed("vault_id mismatch")` as before. `Malformed` also when ours is below 5
     /// and the peer's format 5 header carries no stamp: such a header is never adopted
     /// (L-02), and without it our slots, wrapped for our version, would open nothing under
-    /// the new one. No writer makes that header. Nothing is changed in either case.
+    /// the new one. No writer makes that header.
+    ///
+    /// `Malformed` with [`STALE_KEY_REFUSAL`] when the two versions differ and the side
+    /// at the greater one carries the lesser `key_epoch`, in either direction (owner
+    /// decision 2026-12-18, security review W1). The version ranks before the epoch in
+    /// the header tuple, and 5 is the first version a device can reach without the key
+    /// its fleet rotated to: the upgrade of a device still on the old key would outrank
+    /// the rotation and put the rotated device back on the key that was replaced. The
+    /// rotated vault upgrades itself first and then wins by the epoch as ever. Stricter
+    /// reading: the check asks for no header stamp and comes before every other rule but
+    /// the vault id.
+    ///
+    /// Nothing is changed in any of these cases.
     pub(super) fn merge_from_5(
         &mut self,
         other: &UnlockedVault,
@@ -107,6 +133,10 @@ impl UnlockedVault {
         }
         // Both versions as they came in: the header step below can raise ours.
         let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
+        let (ours_epoch, peer_epoch) = (self.header.key_epoch, other.header.key_epoch);
+        if ours_at != peer_at && ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch) {
+            return Err(VaultError::Malformed(STALE_KEY_REFUSAL.into()));
+        }
         let adopt = peer_header_wins(&self.header, &other.header);
         if ours_at < VALUE_ID_VERSION && !adopt {
             let refusal = "a format 5 peer without a header stamp cannot be merged in";
@@ -114,7 +144,6 @@ impl UnlockedVault {
         }
         let mut report = MergeReport::default();
         let peer_keys_bound = peer_at >= format::PLAINTEXT_BINDING_VERSION;
-        let our_keys_bound = ours_at >= format::PLAINTEXT_BINDING_VERSION;
         if adopt {
             // Our own items and unbound keys first, by the rules of every version we
             // cross; then the peer's header whole, with the key its slots wrap.
@@ -136,9 +165,11 @@ impl UnlockedVault {
             let theirs = entering(peer_at, theirs);
             let Some(ours) = self.items.get(id) else {
                 self.items.insert(*id, theirs.into_owned());
-                // Unbound keys must not become bound by our manifest.
+                // Unbound keys must not become bound by our manifest. (The frozen rule
+                // also takes them while ours are unbound too; here ours never are: a
+                // vault below 5 has adopted a header that binds them by now.)
                 let keys = other.record_extras.get(id);
-                if let Some(keys) = keys.filter(|_| peer_keys_bound || !our_keys_bound) {
+                if let Some(keys) = keys.filter(|_| peer_keys_bound) {
                     self.record_extras.insert(*id, keys.clone());
                 }
                 report.added += 1;
@@ -161,18 +192,22 @@ impl UnlockedVault {
             };
             let tie = ours.modified_at == theirs.modified_at
                 && !same_record(ours, ours_keys, &theirs, theirs_keys);
-            if same_record(ours, ours_keys, &merged, merged_keys) && !tie {
-                report.unchanged += 1;
-                continue;
-            }
-            // Theirs' record at a strictly greater stamp is adopted as it is. Any other
-            // result is a record no file holds under its pair `(id, modified_at)` yet, or
-            // one of two that share the pair: one past both (02 guarantee 6).
+            // Our record stays as it is, and theirs' record at a strictly greater stamp is
+            // adopted as it is. Any other result is a record no file holds under its pair
+            // `(id, modified_at)` yet, or one of two that share the pair: one past both
+            // (02 guarantee 6).
+            let kept = !tie && same_record(ours, ours_keys, &merged, merged_keys);
             let verbatim = theirs.modified_at > ours.modified_at
                 && same_record(&theirs, theirs_keys, &merged, merged_keys);
-            if !verbatim {
+            if !(kept || verbatim) {
                 let later = ours.modified_at.max(theirs.modified_at).saturating_add(1);
                 raise(&mut merged, later);
+            }
+            // Decided on the record as it is saved: past the last stamp there is none, and
+            // a tie there that our record wins has changed nothing (review W4).
+            if same_record(ours, ours_keys, &merged, merged_keys) {
+                report.unchanged += 1;
+                continue;
             }
             match merged.is_deleted() && !ours.is_deleted() {
                 true => report.deleted += 1,
@@ -195,10 +230,13 @@ impl UnlockedVault {
     /// computed without merging: the item only one side holds, or the two copies merged by
     /// the rules the two vaults' versions call for (03 §5 between two vaults below format
     /// 5, the format 5 rules otherwise, an older side's item read as format 5 holds it).
-    /// `modified_at` is the greater of the two copies'; `merge_from` saves a record that
-    /// is neither side's one past that. For callers that must know the merged content
-    /// beforehand, such as which attachment references survive (03 §6). `None` when
-    /// neither vault holds the id.
+    /// `modified_at` is the greater of the two copies'. `merge_from` saves a record that
+    /// is neither side's one past that, and the saved record then differs from this item
+    /// in a second way: each of title, favorite, tags and icon that has no stamp of its
+    /// own is saved with the stamp it implicitly had, this item's `modified_at`, where
+    /// this item leaves it unwritten (01 §4; the content means the same). For callers that
+    /// must know the merged content beforehand, such as which attachment references
+    /// survive (03 §6). `None` when neither vault holds the id.
     pub fn merged_item(&self, other: &UnlockedVault, id: Uuid) -> Option<Item> {
         let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
         let at_five = ours_at.max(peer_at) >= VALUE_ID_VERSION;
@@ -238,7 +276,7 @@ fn peer_header_wins(ours: &Header, peer: &Header) -> bool {
 /// on; from an older vault a copy converted as the upgrade converts it (design §6: "a
 /// reader derives the same ids when a format 4 peer file is merged into a format 5
 /// vault"). Ids such an item carries in memory are not its vault's state and go first.
-fn entering(version: u16, item: &Item) -> Cow<'_, Item> {
+pub(crate) fn entering(version: u16, item: &Item) -> Cow<'_, Item> {
     if version >= VALUE_ID_VERSION {
         return Cow::Borrowed(item);
     }
@@ -270,6 +308,11 @@ pub(crate) fn merge_items(ours: &Item, theirs: &Item) -> Item {
         _ if item_winner(ours, theirs) == Ordering::Less => theirs.clone(),
         _ => ours.clone(),
     };
+    // Of two tombstones the later deletion stands, whichever is taken (module docs). A
+    // result that is neither side's record is restamped by the vault like any other.
+    if let (Some(ours_at), Some(theirs_at)) = (ours.deleted_at, theirs.deleted_at) {
+        result.deleted_at = Some(ours_at.max(theirs_at));
+    }
     raise(&mut result, ours.modified_at.max(theirs.modified_at));
     result.created_at = merge_created_at(ours.created_at, theirs.created_at);
     result
@@ -423,9 +466,12 @@ fn losers(item: &Item, conflicts: &[(&Field, &Field)]) -> Vec<HistoryEntry> {
     conflicts.filter_map(record).collect()
 }
 
-/// The cap on `removed_history_ids` (design §4 "Deletion"): max(64, 10 x (password and PIN
+/// The cap on `removed_history_ids` (design §4 "Deletion"): max(256, 10 x (password and PIN
 /// fields of the merged item + 1)), brought about by dropping, oldest first, only markers
-/// whose `rev` neither INPUT holds as a history entry or as a field's current value. A
+/// whose `rev` neither INPUT holds as a history entry or as a field's current value, or,
+/// for a field-form id, as the value of a DERIVED entry of that field (the rule of
+/// 2026-12-19 in `lineage::normalize_history`: such an entry is what the marker removes,
+/// and the input that holds it holds no marker for it, or it would not hold it). A
 /// marker that still has something to remove on either side stays, however many there are;
 /// a later merge, when neither side holds the entry any more, drops it. No reader and no
 /// write applies this cap (one item cannot know what a peer holds), so an item can come in
@@ -441,8 +487,15 @@ fn cap_markers(item: &mut Item, ours: &Item, theirs: &Item) {
         held.extend(side.fields.iter().filter_map(|f| f.rev.as_ref()));
         held.extend(side.history.iter().filter_map(|h| h.rev.as_ref()));
     }
+    // RULE 2026-12-19, second half (see `lineage::normalize_history`).
+    let mut named: HashSet<Rev> = HashSet::new();
+    for h in [ours, theirs].into_iter().flat_map(|side| &side.history) {
+        if let (Some(f), true) = (h.field_id, h.rev.as_ref().is_some_and(Rev::is_derived)) {
+            named.insert(Rev::for_value(f, h.value.expose_secret()));
+        }
+    }
     cap_oldest(&mut item.removed_history_ids, cap, |m| {
-        !held.contains(&m.rev)
+        !held.contains(&m.rev) && !named.contains(&m.rev)
     });
 }
 

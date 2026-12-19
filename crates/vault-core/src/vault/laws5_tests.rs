@@ -30,7 +30,7 @@ const STAMPED: &[u8] = &[0, 1, 1, 1, 2, 2, 3, 3, 3, 5, 6, 6, 7, 7, 8, 9, 9, 10, 
 
 /// Law 8: the file reads back as the vault held; at 5 every item is in the normal form,
 /// with every id and no entry ahead of its item; below 5 no item carries an id.
-fn sound(v: &UnlockedVault) -> bool {
+pub(super) fn sound(v: &UnlockedVault) -> bool {
     let back = reopen(v);
     let pairs = || v.items.values().zip(back.items.values());
     let settled = |item: &Item| {
@@ -195,7 +195,7 @@ fn eleven_and_fifteen_losers_of_one_field_leave_the_same_ten_everywhere() {
 
 /// The replays of a saved file into device `d` that the law makes no promise for, per
 /// item, each with the sentence of design §8 it rests on.
-fn exempt(fleet: &Fleet, d: usize, file: &Saved, id: Uuid) -> bool {
+pub(super) fn exempt(fleet: &Fleet, d: usize, file: &Saved, id: Uuid) -> bool {
     let since = |what| fleet.since(d, file, what, id);
     // "An edit to a field made on a device that was offline while that field's value
     // changed more than 32 times elsewhere is not kept: it is beyond the lineage window".
@@ -211,9 +211,10 @@ fn exempt(fleet: &Fleet, d: usize, file: &Saved, id: Uuid) -> bool {
     // "An edit after a delete brings the item back and drops the deleter's unsynced
     // change"; "Delete, sync, then recover still loses the other device's change".
     let returned = since(What::Returned);
-    // No sentence of §8, for the owner: the purge takes markers and tombstones without
-    // a stamp (02), and an `update` closure that drops history entries or gives them
-    // other ids leaves no marker (write rules), so an earlier file brings both back.
+    // No sentence of §8, for the owner, each pinned below: the purge takes markers and
+    // tombstones without a stamp (02), and an `update` closure that drops history entries
+    // or gives them other ids leaves no marker (write rules), so an earlier file brings
+    // both back.
     beyond || room || removal || returned || since(What::Purged) || since(What::Rewritten)
 }
 
@@ -248,6 +249,56 @@ fn after_the_purge_took_its_markers_a_deleted_record_returns_from_an_earlier_fil
 #[test]
 fn a_record_an_update_closure_dropped_returns_from_an_earlier_file() {
     an_earlier_file_brings_the_records_back_once(false);
+}
+
+/// Of two tombstones the later `deleted_at` stands (owner decision 2026-12-18, security
+/// review W2). Both devices delete an item, the second after an edit of its own, and the
+/// first then deletes it permanently or its trash expires (`restamp` 1 and 2): its
+/// tombstone is restamped, `deleted_at` not moved, and beats the second whole. The merged
+/// tombstone still carries the second device's later deletion, so a copy from between
+/// that device's edit and its delete, a saved file or a third device that never saw a
+/// deletion, holds no edit after the delete: the item stays deleted. (Taken as it was,
+/// the restamped tombstone let either bring the item back live with all it held; the
+/// frozen format 4 merge still does.)
+#[test]
+fn a_tombstone_restamped_after_a_later_deletion_keeps_that_deletion_and_the_item_stays_deleted() {
+    for restamp in 0..3 {
+        let mut devices = upgraded(3).devices;
+        let (mut third, mut second) = (devices.remove(2), devices.remove(1));
+        let mut first = devices.remove(0);
+        first.delete(ITEM, 20_000).unwrap();
+        second
+            .set_field(ITEM, PASSWORD, secret("x"), 20_001)
+            .unwrap();
+        let file = copy(&second);
+        third.merge_from(&second).unwrap();
+        second.delete(ITEM, 20_002).unwrap();
+        match restamp {
+            1 => first.delete_permanently(ITEM, 20_003).unwrap(),
+            2 => assert!(first.expire_deleted(20_001, 20_003) > 0),
+            _ => {}
+        }
+        let (first_was, second_was) = (copy(&first), copy(&second));
+        let report = first.merge_from(&second_was).unwrap();
+        second.merge_from(&first_was).unwrap();
+        // The tombstone stamped later, whole, with the later deletion, in both directions
+        // to the byte: neither side's record where a strip came in between, so one past
+        // both. A tombstone that changes counts as updated, not as deleted.
+        let (item, stripped) = (&first.items[&ITEM], restamp > 0);
+        let stamp = if stripped { 20_004 } else { 20_002 };
+        assert!(
+            item.deleted_at == Some(20_002) && item.modified_at == stamp,
+            "{restamp}"
+        );
+        assert!(item.fields.is_empty() == stripped && state(&first) == state(&second));
+        assert!((report.updated, report.deleted) == (1, 0), "{restamp}");
+        for stale in [&file, &third] {
+            let quiet = !first.merge_from(stale).unwrap().changed();
+            assert!(quiet && first.items[&ITEM].is_deleted(), "{restamp}");
+        }
+        third.merge_from(&first).unwrap();
+        assert!(third.items[&ITEM].is_deleted() && state(&third).1 == state(&first).1);
+    }
 }
 
 proptest! {
@@ -285,8 +336,8 @@ proptest! {
 /// Reading 16, measured for design §8: what the cap on id markers does on states the
 /// write rules alone produce. Device 0 sets ten values and the stale device takes them
 /// in: nine of them are records now, the tenth is in use. Device 0 then deletes every
-/// record, and sets seventy more values and deletes the record of each: over eighty
-/// markers. Any other device is in step with device 0.
+/// record, and sets 262 more values and deletes the record of each: over 270 markers,
+/// against a cap of 256. Any other device is in step with device 0.
 #[test]
 fn over_the_marker_cap_an_equal_copy_changes_an_item_once_and_an_old_file_undoes_deletions() {
     let old = |v: &UnlockedVault| {
@@ -302,20 +353,20 @@ fn over_the_marker_cap_an_equal_copy_changes_an_item_once_and_an_old_file_undoes
         let stale = copy(&fleet.devices[0]);
         let v = &mut fleet.devices[0];
         v.clear_history(ITEM, 21_000).unwrap();
-        for n in 0..70 {
+        for n in 0..262 {
             set(v, format!("new{n}"), 22_000 + 2 * n);
             let newest = v.items[&ITEM].history[0].rev.clone().unwrap();
             let deleted = v.remove_history_entry_by_rev(ITEM, &newest, 22_001 + 2 * n);
             deleted.unwrap();
         }
         let (deleter, at) = (copy(v), v.items[&ITEM].modified_at);
-        assert!(deleter.items[&ITEM].removed_history_ids.len() > 80 && old(&stale) == 9);
-        // 1. Merged with an equal copy the item loses its oldest markers down to 64 and is
+        assert!(deleter.items[&ITEM].removed_history_ids.len() > 270 && old(&stale) == 9);
+        // 1. Merged with an equal copy the item loses its oldest markers down to 256 and is
         //    stamped one later; after that the same copy changes nothing.
         let mut capped = copy(&deleter);
         assert!(capped.merge_from(&deleter).unwrap().updated == 1);
         let item = &capped.items[&ITEM];
-        assert!(item.removed_history_ids.len() == 64 && item.modified_at == at + 1);
+        assert!(item.removed_history_ids.len() == 256 && item.modified_at == at + 1);
         assert!(!capped.merge_from(&deleter).unwrap().changed());
         // 2. A file from before the deletions, taken in first, brings nothing back, however
         //    often: a marker whose entry or value one side holds is not dropped. Once the

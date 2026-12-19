@@ -186,7 +186,7 @@ impl Fleet {
     }
 
     /// Whether the copies of some item, on every device and in every file together, hold
-    /// more id markers than the least cap of the merge (64, `five::MARKER_CAP`), so that
+    /// more id markers than the least cap of the merge (256, `five::MARKER_CAP`), so that
     /// some merge may apply it: from there the laws promise nothing (reading 16; measured
     /// in `laws5_tests`).
     pub(super) fn over_the_cap(&self) -> bool {
@@ -197,7 +197,7 @@ impl Fleet {
             let revs = item.removed_history_ids.iter().map(|marker| &marker.rev);
             marked.entry(item.id).or_default().extend(revs);
         }
-        marked.values().any(|revs| revs.len() > 64)
+        marked.values().any(|revs| revs.len() > 256)
     }
 }
 
@@ -288,9 +288,44 @@ impl Fleet {
         self.saved.iter().filter(descends)
     }
 
+    /// Whether device `d` descends from the saved file, at whatever version either is.
+    pub(super) fn descends(&self, d: usize, file: &Saved) -> bool {
+        self.seen[d].contains(&file.event)
+    }
+
     /// Whether `what` happened to `item` on the way from the saved file to device `d`.
     pub(super) fn since(&self, d: usize, file: &Saved, what: What, item: Uuid) -> bool {
         let mut later = self.seen[d].difference(&file.seen);
         later.any(|event| self.events[*event] == (what, item))
+    }
+
+    // For the history laws (`history_laws5_tests`).
+
+    /// Every event `what` of `item`, in the order the fleet ran them.
+    pub(super) fn when(&self, what: What, item: Uuid) -> impl Iterator<Item = usize> + '_ {
+        let of = move |n: &usize| self.events[*n] == (what, item);
+        (0..self.events.len()).filter(of)
+    }
+
+    /// Whether device `d` descends from `event`.
+    pub(super) fn knows(&self, d: usize, event: usize) -> bool {
+        self.seen[d].contains(&event)
+    }
+
+    /// Op 1 of `apply` with a value of the caller's (the walk's three values make "was it
+    /// kept" unanswerable): `value` written to the password or PIN `apply` would pick, with
+    /// the bookkeeping of any write. Where it wrote, if it did.
+    pub(super) fn set(&mut self, d: usize, op: Op, value: &str) -> Option<(Uuid, Uuid)> {
+        let (before, (_, item, field, _, _, tick)) = (self.devices[d].items.clone(), op);
+        self.clocks[d] += tick;
+        let v = &mut self.devices[d];
+        let id = v.items.keys().nth(item % v.items.len().max(1)).copied()?;
+        let fields = &v.items[&id].fields;
+        let f = fields.get(field % fields.len().max(1))?;
+        let secret_kind = matches!(f.kind, FieldKind::Password | FieldKind::Pin);
+        let f = f.id;
+        let wrote = secret_kind && v.set_field(id, f, secret(value), self.clocks[d]).is_ok();
+        self.note(d, &before, None, Some(op));
+        wrote.then_some((id, f))
     }
 }
