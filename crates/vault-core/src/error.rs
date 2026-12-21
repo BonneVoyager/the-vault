@@ -60,14 +60,17 @@ pub enum VaultError {
     #[error("re-seal refused: {0}")]
     ResealRefused(ResealRefusal),
     /// `UnlockedVault::merge_from` refused the pair; nothing was changed. The two vaults
-    /// are at different format versions and the one at the newer version carries the
-    /// lesser `key_epoch`: it was upgraded on a device that has not seen a key rotation
-    /// the other vault holds, and merging in either direction would let the version put
-    /// the replaced key back (owner decision 2026-12-18, typed 2026-12-19). Not a damaged
-    /// file: the vault with the greater epoch is upgraded first, then the merge goes
-    /// through. No payload; the text holds nothing read from either file.
+    /// are at different format versions and the one at the newer version does not hold a
+    /// key rotation the other vault made: either it carries the lesser `key_epoch` (it was
+    /// upgraded on a device that has not seen the rotation; owner decision 2026-12-18,
+    /// typed 2026-12-19), or the epochs are equal and the two vault keys differ (each side
+    /// rotated without the other; owner decision 2026-12-21). Merging in either direction
+    /// would let the version alone decide which key stays. Not a damaged file: the vault
+    /// at the OLDER format version is upgraded first, then the merge goes through (by the
+    /// epoch in the first case, by the later header stamp in the second). No payload; the
+    /// text holds nothing read from either file.
     #[error(
-        "merge refused: the vault at the newer format version holds the older key; upgrade the rotated vault first"
+        "merge refused: the vault at the newer format version does not hold the key the other vault rotated to; upgrade the vault at the older format version first"
     )]
     StaleKeyEpoch,
 }

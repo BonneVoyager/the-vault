@@ -178,7 +178,7 @@ pub struct SyncedVault {
     /// Last `ForeignVault` / `Error` reported per sibling, with the bytes' hash, so a file
     /// that keeps firing watcher events is reported once until it changes or disappears.
     /// Keyed by [`package::path_key`].
-    sibling_reports: HashMap<PathBuf, ([u8; 32], reconcile::SiblingReport)>,
+    sibling_reports: HashMap<PathBuf, (PathBuf, [u8; 32], reconcile::SiblingReport)>,
     /// Conflicted packages whose move is deferred until their blobs arrive and for which
     /// [`SyncEvent::WaitingForBlobs`] was emitted: [`package::path_key`] -> the package as
     /// received and the blob it waits on (re-checked when that blob of ours changes).
@@ -186,6 +186,17 @@ pub struct SyncedVault {
     /// `start_watching`, `stop_watching` and `lock` (whose entries are re-checked at the next
     /// unlock), so a package still waiting after any of those is reported once more.
     waiting_for_blobs: HashMap<PathBuf, reconcile::WaitingCopy>,
+    /// Conflicted packages whose merge was done but whose blobs could not be copied (review
+    /// N2): [`package::path_key`] -> the package as received. `lock` hands them to the next
+    /// unlock like `waiting_for_blobs`; an entry goes when the package is absorbed or
+    /// disappears. Capped at `MAX_PENDING_CANDIDATES` (past it, the next event retries).
+    copy_failed: HashMap<PathBuf, PathBuf>,
+    /// Conflict copies the password failed to open (review N3): [`package::path_key`] ->
+    /// (blake3 of the bytes tried, the primary's password slots then). The same bytes are not
+    /// given the password again while the primary's password slots are unchanged. Kept
+    /// across `lock` (that is its point); an entry goes when the copy disappears or is
+    /// absorbed. Capped at [`reconcile::MAX_UNREPORTED_MERGES`].
+    password_failed: HashMap<PathBuf, ([u8; 32], reconcile::PasswordSlots)>,
     /// What merging a conflicted copy changed in ours that no event has reported yet (the save
     /// or the delete failed, or the copy changed after its merge, so it stays and is retried):
     /// [`package::path_key`] -> accumulated report, only ever holding changed reports. Folded
@@ -321,6 +332,8 @@ impl SyncedVault {
             locked_fallback: None,
             sibling_reports: HashMap::new(),
             waiting_for_blobs: HashMap::new(),
+            copy_failed: HashMap::new(),
+            password_failed: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
@@ -450,6 +463,8 @@ impl SyncedVault {
             locked_fallback: None,
             sibling_reports: HashMap::new(),
             waiting_for_blobs: HashMap::new(),
+            copy_failed: HashMap::new(),
+            password_failed: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
@@ -482,7 +497,13 @@ impl SyncedVault {
     /// in-memory vault (with unsaved edits) is kept, except after [`SyncEvent::KeyMismatch`] or
     /// [`SyncEvent::KeyRotatedOnDisk`]: then the on-disk vault opened with this password
     /// becomes the in-memory vault, with the previous in-memory items merged into it
-    /// ([`SyncEvent::Merged`]), and saving is allowed again. If the on-disk vault instead fails
+    /// ([`SyncEvent::Merged`]), and saving is allowed again. Across format versions the older
+    /// of the two is upgraded with this password first (03 §5 "Key epoch"); when that merge
+    /// cannot be done this returns the error ([`SyncError::StaleKeyEpoch`]) and the session
+    /// stays as it was, key mismatch included. A password that does not open the file but
+    /// opens this session's vault at an older format version upgrades that vault instead
+    /// and returns [`SyncError::SessionUpgraded`] (mismatch kept): the file's password
+    /// entered next merges the two. If the on-disk vault instead fails
     /// its integrity check (e.g. tampering that changed the slots, so the cached key no longer
     /// opened it), the in-memory vault wins: [`SyncEvent::CorruptOnDisk`], dirty, rewritten on the
     /// next save.
@@ -499,7 +520,7 @@ impl SyncedVault {
     /// the same password and is adopted like a rotation. That is undetectable by design (no
     /// rollback protection in the format); the event lets the app tell the user.
     pub fn unlock(&mut self, password: &SecretString) -> Result<(), SyncError> {
-        self.open_with(true, |locked| locked.unlock(password), |_| true)
+        self.open_with(Some(password), |locked| locked.unlock(password), |_| true)
     }
 
     /// Unlock through the key slot `slot` with a caller-held KEK (Touch ID path). Same
@@ -530,38 +551,41 @@ impl SyncedVault {
         kek: &SecretVec<u8>,
         check: impl FnOnce(&UnlockedVault) -> bool,
     ) -> Result<(), SyncError> {
-        self.open_with(false, |locked| locked.unlock_with_kek(slot, kek), check)
+        self.open_with(None, |locked| locked.unlock_with_kek(slot, kek), check)
     }
 
     fn open_with(
         &mut self,
-        password_path: bool,
+        password: Option<&SecretString>,
         open: impl Fn(&LockedVault) -> Result<UnlockedVault, VaultError>,
         check: impl FnOnce(&UnlockedVault) -> bool,
     ) -> Result<(), SyncError> {
+        let password_path = password.is_some();
         if self.unlocked.is_some() {
             if !self.key_mismatch {
                 let verified = open(&self.locked)?;
                 if !check(&verified) {
                     return Err(SyncError::UnlockRefused);
                 }
-                if password_path && self.needs_password_unlock {
+                if let Some(password) = password
+                    && self.needs_password_unlock
+                {
                     // Finding 25 residual (owner decision 2026-12-12): the key-slot session
                     // holds the never-stamped header unfiltered; the password-opened copy
                     // holds only what the password verified. Take that one, so the save it
                     // unblocks never stamps an unverified slot.
-                    self.adopt_password_filtered(verified)?;
+                    self.adopt_password_filtered(verified, password)?;
                 }
                 if password_path {
                     self.needs_password_unlock = false;
                 }
                 return Ok(());
             }
-            if !password_path {
+            let Some(password) = password else {
                 return Err(SyncError::KeyMismatch);
-            }
+            };
             match open(&self.locked) {
-                Ok(theirs) => self.adopt_reverified(theirs),
+                Ok(theirs) => self.adopt_reverified(theirs, password)?,
                 Err(VaultError::Tampered(kind)) => {
                     tracing::warn!(
                         ?kind,
@@ -581,6 +605,11 @@ impl SyncedVault {
                         "the password opens the verified copy but not the file, whose password slots were altered; keeping ours"
                     );
                     self.keep_ours_over_tampered();
+                }
+                // Review C1: the password is this session's, not the file's, and only an
+                // upgrade of this session can make the two mergeable (03 §5 "Key epoch").
+                Err(VaultError::WrongPassword) if self.upgrade_session_for_merge(password) => {
+                    return Err(SyncError::SessionUpgraded);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -661,7 +690,7 @@ impl SyncedVault {
         }
         // Stale tmp cleanup runs only while unlocked (03 §1.1 "never while locked").
         self.prune_stale_tmp(SystemTime::now() + self.prune_clock_offset);
-        self.after_unlock();
+        self.after_unlock(password);
         // Unlocked over a primary that is gone: what we just opened is the only copy.
         if !disk_read
             && self.package_intact()
@@ -712,6 +741,38 @@ impl SyncedVault {
         self.mark_corrupt();
     }
 
+    /// Review C1 (format 5 package 5): while a key mismatch stands, `password` did not open
+    /// the vault file. If this session's vault is at an older format version than the file
+    /// and `password` opens it, upgrade it in memory: the file's password then merges the
+    /// two at one version, where the key epoch or the later stamp decides (03 §5 "Key
+    /// epoch"). Without this, a key rotated here together with a password change could never
+    /// meet a stale copy upgraded elsewhere: the file's password does not upgrade this vault
+    /// and this vault's password does not open the file.
+    ///
+    /// The upgrade stamps the header at its stamp + 1 (`now` = 0), never the wall clock, so
+    /// it does not outrank a later change made elsewhere (review W-a; same rule as
+    /// [`reconcile::merge_across_versions`]). Dirty (the upgraded vault must be written); the
+    /// key mismatch stays. `false` (nothing changed) when the versions do not call for it or
+    /// `password` does not open this vault.
+    fn upgrade_session_for_merge(&mut self, password: &SecretString) -> bool {
+        let file_version = self.locked.header().format_version;
+        let Some(ours) = self.unlocked.as_mut() else {
+            return false;
+        };
+        if ours.header().format_version >= file_version {
+            return false;
+        }
+        if let Err(e) = ours.upgrade_format(password, 0) {
+            tracing::debug!(error = %e, "the password opens neither the file nor this session");
+            return false;
+        }
+        self.dirty = true;
+        tracing::warn!(
+            "upgraded this session's vault to merge it with the file; the file's password is needed next"
+        );
+        true
+    }
+
     /// A session opened through a key slot over a never-stamped header (L-02) whose password
     /// was just verified: `theirs` is the file this session last read, opened with that
     /// password, so core dropped every slot of it the password does not verify (01 §2,
@@ -722,16 +783,19 @@ impl SyncedVault {
     pub(super) fn adopt_password_filtered(
         &mut self,
         mut theirs: UnlockedVault,
+        password: &SecretString,
     ) -> Result<(), SyncError> {
-        let Some(ours) = self.unlocked.as_ref() else {
+        let Some(ours) = self.unlocked.as_mut() else {
             return Err(SyncError::Locked);
         };
         theirs.set_device_id(self.device_id);
-        let report = theirs.merge_from(ours)?;
+        // One key on both sides here, so a refusal across versions is not expected; the
+        // helper upgrades the older one with the password just verified if it comes.
+        let merged = reconcile::merge_across_versions(&mut theirs, ours, Some(password))?;
         let dropped = ours.slots().count().saturating_sub(theirs.slots().count());
         // Dropping the session's vault zeroises it.
         self.unlocked = Some(theirs);
-        self.dirty = self.dirty || report.changed();
+        self.dirty = self.dirty || merged.report.changed() || merged.into_upgraded;
         tracing::warn!(
             dropped,
             "password verified on a key-slot session of a never-stamped vault; keeping only the slots it verifies"
@@ -810,16 +874,27 @@ impl SyncedVault {
         if std::mem::take(&mut self.dirty_from_corrupt) {
             self.rewrite_on_unlock = true;
         }
-        // Packages still waiting for blobs and unreadable candidates: re-check (and report
+        // Packages still waiting for blobs (or whose blob copy failed) and unreadable
+        // candidates: re-check (and report
         // again) after the next unlock, even if no watcher event arrives for them meanwhile.
         // Both maps and the pending list are capped, and the dedup is by key: linear.
         let recheck = std::mem::take(&mut self.waiting_for_blobs)
             .into_values()
             .map(|w| w.path)
+            .chain(std::mem::take(&mut self.copy_failed).into_values())
             .chain(
                 std::mem::take(&mut self.unreadable_conflicts)
                     .into_values()
                     .map(|(path, _)| path),
+            )
+            // Copies our key could not open or merge: a password unlock may (format 5
+            // package 5). Their reports are kept, so a copy failing again stays silent.
+            .chain(
+                self.sibling_reports
+                    .values()
+                    .filter(|(_, _, kind)| *kind == reconcile::SiblingReport::Unmergeable)
+                    .map(|(path, _, _)| path.clone())
+                    .collect::<Vec<_>>(),
             );
         let mut first = true;
         for path in recheck {
@@ -871,6 +946,7 @@ impl SyncedVault {
             let mut copy = locked.unlock_with_key(&key, self.device_id).ok()?;
             let covered = copy.slots().eq(vault.slots())
                 && holds_items(&copy, vault)
+                // A refused merge (versions differ, StaleKeyEpoch) reads as "not covered".
                 && copy.merge_from(vault).is_ok_and(|r| !r.changed());
             Some((Freshness::of(&locked), covered))
         };
@@ -2407,6 +2483,9 @@ pub fn lock_bookkeeping_for_tests() -> Vec<bool> {
 /// field, a title) and so would count a copy that lacks the live value as covering. Items
 /// only in `copy` do not matter. Only the Unsaved covering decision (`lock`, `restore_from`)
 /// uses this; retention's "holder displaces a snapshot" test stays merge-only (03 §4).
+/// Exact at every format version (format 5 package 5 audit): `item_eq` is equality, not a
+/// merge prediction, and from 5 on it compares value ids too, so a copy at another version
+/// than `live` never covers it (the safe answer: one more Unsaved copy).
 fn holds_items(copy: &UnlockedVault, live: &UnlockedVault) -> bool {
     live.items_including_deleted().all(|item| {
         copy.get(item.id)
@@ -2453,13 +2532,13 @@ mod tests {
 
     /// L-02: the key-slot (Touch ID) path over a never-stamped header refuses saves until a
     /// password unlock; `unlock_with_kek` itself needs an enclave slot this fixture lacks, so
-    /// the test drives the same `open_with(password_path = false, ..)`.
+    /// the test drives the same `open_with(None, ..)`.
     #[test]
     fn key_slot_open_of_an_unstamped_vault_blocks_saving() {
         let (_dir, mut v) = unstamped_package();
         let events = v.subscribe();
         let pw = fixture_pw();
-        v.open_with(false, |l| l.unlock(&pw), |_| true).unwrap();
+        v.open_with(None, |l| l.unlock(&pw), |_| true).unwrap();
         let blocked = SaveBlocked::PasswordUnlockRequired;
         assert!(
             events
@@ -2496,7 +2575,7 @@ mod tests {
     fn password_verify_while_unlocked_lifts_the_block() {
         let (_dir, mut v) = unstamped_package();
         let pw = fixture_pw();
-        v.open_with(false, |l| l.unlock(&pw), |_| true).unwrap();
+        v.open_with(None, |l| l.unlock(&pw), |_| true).unwrap();
         add_item(&mut v);
         assert!(v.save().is_err());
         v.unlock(&pw).unwrap();

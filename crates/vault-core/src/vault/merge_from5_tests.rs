@@ -2,7 +2,7 @@
 //! "Restamp", §5 the upgrade laws, §6 "rules by version"). In-crate, because the tests
 //! read ids and lineages, which the public API never shows. An id is compared, never printed.
 
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString, SecretVec};
 
 use super::fleet5::copy;
 use super::format5_tests::{FIXTURES, open, pw, rich, secret, state, titled, upgraded};
@@ -11,6 +11,7 @@ use super::write5_tests::five;
 use super::*;
 use crate::format::VALUE_ID_VERSION as V5;
 use crate::item::{Extras, Field, FieldKind};
+use crate::kdf::KdfParams;
 
 /// One unknown key, for a header, a KDF map or a record.
 fn key(value: &str) -> Extras {
@@ -240,15 +241,11 @@ fn the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation() {
     b.upgrade_format(&pw(), 30_000).unwrap();
     b.update(id, 31_000, |i| i.title = "theirs".into()).unwrap();
     let (rotated, old) = (a.local_state_tag(), b.local_state_tag());
-    let refused = |ours: &mut UnlockedVault, peer: &UnlockedVault| {
-        let before = (state(ours), ours.local_state_tag());
-        ours.merge_from(peer).err() == Some(VaultError::StaleKeyEpoch)
-            && (state(ours), ours.local_state_tag()) == before
-    };
     assert!(refused(&mut a, &b) && a.key_epoch() == 1 && a.header.format_version == 4);
-    // Typed (2026-12-19), with a fixed text that holds nothing of either file.
-    let text = "merge refused: the vault at the newer format version holds the older key; \
-                upgrade the rotated vault first";
+    // Typed (2026-12-19), with a fixed text that holds nothing of either file; reworded
+    // 2026-12-21 so that it is true of both refusals.
+    let text = "merge refused: the vault at the newer format version does not hold the key \
+                the other vault rotated to; upgrade the vault at the older format version first";
     assert_eq!(VaultError::StaleKeyEpoch.to_string(), text);
     assert!(refused(&mut b, &a) && b.key_epoch() == 0 && rotated != old);
     // A upgrades itself, at an EARLIER stamp than B did: its epoch decides, not the stamp.
@@ -261,6 +258,140 @@ fn the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation() {
     assert!(report.header_updated && b.key_epoch() == 1 && b.local_state_tag() == rotated);
     assert!(b.header.extras == key("header") && b.header.kdf_extras == key("kdf"));
     assert!(state(&b) == state(&a) && state(&open(&b.serialize())) == state(&b));
+}
+
+/// Whether `ours` refuses `peer` with the stale-key error and is left exactly as it was:
+/// the header bytes, every record and the key.
+fn refused(ours: &mut UnlockedVault, peer: &UnlockedVault) -> bool {
+    let before = (state(ours), ours.local_state_tag());
+    ours.merge_from(peer).err() == Some(VaultError::StaleKeyEpoch)
+        && (state(ours), ours.local_state_tag()) == before
+}
+
+/// Whether the file `v` saves opens with `password`.
+fn opens(v: &UnlockedVault, password: &SecretString) -> bool {
+    let file = VaultFile::parse(&v.serialize()).unwrap();
+    LockedVault { file }.unlock(password).is_ok()
+}
+
+fn change_and_rotate(v: &mut UnlockedVault, now: Millis) {
+    let (new, kdf) = (secret("new"), KdfParams::for_tests());
+    v.change_password_and_rotate(&pw(), &new, kdf, now).unwrap();
+}
+
+/// Owner decision 2026-12-21 (security review W2). At equal epochs and two versions the
+/// version alone decided, so a rotation made at 5 took the header of a device that had
+/// changed its password, with a rotation, at 4 and LATER: the new password no longer
+/// opened the file and the old one did. Two keys at one epoch and two versions are
+/// refused in both directions before anything is touched; the device at 4 upgrades itself,
+/// and the pair then merges as two vaults at one version do, by the later header stamp.
+#[test]
+fn a_rotation_at_5_cannot_undo_a_later_password_change_made_at_4() {
+    let bytes = rich();
+    let (mut a, mut b) = (device(&bytes, 0xA), device(&bytes, 0xB));
+    b.upgrade_format(&pw(), 10_000).unwrap();
+    b.rotate_vault_key(&pw(), 20_000).unwrap();
+    change_and_rotate(&mut a, 50_000);
+    assert!((a.header.format_version, a.key_epoch()) == (4, 1));
+    assert!((b.header.format_version, b.key_epoch()) == (V5, 1));
+    let (changed, earlier) = (a.local_state_tag(), b.local_state_tag());
+    assert!(refused(&mut a, &b) && refused(&mut b, &a) && changed != earlier);
+    let new = secret("new");
+    assert!(opens(&a, &new) && !opens(&a, &pw()) && opens(&b, &pw()));
+    // The way out: A upgrades itself, with its own password. Its header stamp moves past
+    // its last one even on a clock that is behind, and neither its key nor its epoch does.
+    a.upgrade_format(&new, 10).unwrap();
+    assert!(a.header.format_version == V5 && a.header.slots_modified_at == Some(50_001));
+    assert!(a.key_epoch() == 1 && a.local_state_tag() == changed);
+    // Now the later change wins, whoever merges first, and both hold one header and key.
+    let (mut a2, mut b2) = (copy(&a), copy(&b));
+    assert!(!a.merge_from(&b).unwrap().changed());
+    assert!(b.merge_from(&a).unwrap().header_updated);
+    assert!(b2.merge_from(&a2).unwrap().header_updated && !a2.merge_from(&b2).unwrap().changed());
+    for v in [&a, &b, &a2, &b2] {
+        assert!(state(v) == state(&a) && v.local_state_tag() == changed);
+    }
+    assert!(opens(&b, &new) && !opens(&b, &pw()) && state(&open_with(&b, &new)) == state(&a));
+}
+
+fn open_with(v: &UnlockedVault, password: &SecretString) -> UnlockedVault {
+    let file = VaultFile::parse(&v.serialize()).unwrap();
+    let mut back = LockedVault { file }.unlock(password).unwrap();
+    back.set_device_id(v.device_id);
+    back
+}
+
+/// The refusal of 2026-12-21 is for two versions only: two vaults at ONE version that
+/// each rotated once still merge, and the later header stamp decides, at 4 (the frozen
+/// merge) and at 5.
+#[test]
+fn at_one_version_two_keys_at_equal_epochs_still_fall_to_the_later_stamp() {
+    let bytes = rich();
+    for at_5 in [false, true] {
+        let (mut a, mut b) = (device(&bytes, 0xA), device(&bytes, 0xB));
+        if at_5 {
+            a.upgrade_format(&pw(), 10_000).unwrap();
+            b.upgrade_format(&pw(), 10_000).unwrap();
+        }
+        b.rotate_vault_key(&pw(), 20_000).unwrap();
+        change_and_rotate(&mut a, 50_000);
+        let changed = a.local_state_tag();
+        assert!(a.header.format_version == b.header.format_version, "{at_5}");
+        assert!((a.key_epoch(), b.key_epoch()) == (1, 1) && b.local_state_tag() != changed);
+        assert!(!a.merge_from(&b).unwrap().changed(), "{at_5}");
+        assert!(b.merge_from(&a).unwrap().header_updated, "{at_5}");
+        assert!(
+            state(&b) == state(&a) && b.local_state_tag() == changed,
+            "{at_5}"
+        );
+    }
+}
+
+/// What the refusal of 2026-12-21 must leave alone: two vaults on ONE key at versions 4
+/// and 5 and equal epochs merge as before, whatever became of their slot sets. The vault
+/// at 5 keeps its header; the one at 4 takes it whole, as its own upgrade, whatever the
+/// stamps (so a password changed at 4 without a rotation is still dropped for the header
+/// of the upgraded twin, as before).
+#[test]
+fn two_versions_on_one_key_merge_whatever_became_of_their_slot_sets() {
+    type Change = fn(&mut UnlockedVault);
+    let keep: Change = |_| {};
+    let password: Change = |v| {
+        let (new, kdf) = (secret("new"), KdfParams::for_tests());
+        v.change_password(&pw(), &new, kdf, 40_000).unwrap();
+    };
+    let enclave: Change = |v| {
+        v.add_enclave_slot(&SecretVec::new(vec![9u8; 32]), 40_000);
+    };
+    let cases: [(&str, bool, Change, Change); 6] = [
+        ("never rotated", false, keep, keep),
+        ("password changed at 4", false, password, keep),
+        ("password changed at 5", false, keep, password),
+        ("enclave slot added at 4", false, enclave, keep),
+        ("enclave slot added at 5", false, keep, enclave),
+        ("one rotation both have seen", true, keep, keep),
+    ];
+    for (name, rotated, at_4, at_5) in cases {
+        let mut base = open(&rich());
+        if rotated {
+            base.rotate_vault_key(&pw(), 6_000).unwrap();
+        }
+        let bytes = base.serialize();
+        let (mut low, mut high) = (device(&bytes, 0xA), device(&bytes, 0xB));
+        high.upgrade_format(&pw(), 30_000).unwrap();
+        at_4(&mut low);
+        at_5(&mut high);
+        let key = low.local_state_tag();
+        assert!(low.header.format_version == 4 && low.key_epoch() == u64::from(rotated));
+        assert!(high.key_epoch() == low.key_epoch() && high.local_state_tag() == key);
+        let was = state(&high);
+        assert!(
+            !high.merge_from(&low).unwrap().changed() && state(&high) == was,
+            "{name}"
+        );
+        assert!(low.merge_from(&high).unwrap().header_updated, "{name}");
+        assert!(state(&low) == was && low.local_state_tag() == key, "{name}");
+    }
 }
 
 /// The plumbing `merge_from` at 5 shares with the frozen path (03 §5 "Record-level unknown

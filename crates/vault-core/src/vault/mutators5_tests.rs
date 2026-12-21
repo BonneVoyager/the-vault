@@ -140,7 +140,7 @@ type Rotate = fn(&mut UnlockedVault) -> Result<(), VaultError>;
 /// opens with the password and not with the old key, and the header rule of the format 5
 /// merge treats the rotated vault as 03 §5 says: it wins over its copy from before, over a
 /// later slot change of that copy, and over a device still at format 4; the pair with a
-/// format 4 vault that rotated more often is refused until that vault upgrades.
+/// format 4 vault that rotated as often or more often is refused until that vault upgrades.
 #[test]
 fn a_rotation_at_5_keeps_the_version_and_every_id_and_wins_the_header_merge() {
     let rotations: [(Rotate, fn() -> SecretString); 3] = [
@@ -201,21 +201,20 @@ fn a_rotation_at_5_keeps_the_version_and_every_id_and_wins_the_header_merge() {
         let mut old = four();
         assert!(old.merge_from(&v).unwrap().header_updated && state(&old) == state(&v));
         assert!(old.local_state_tag() == v.local_state_tag());
-        // One that rotated twice at format 4 holds the newer key under the older version:
-        // refused in both directions, nothing touched, until it upgrades; then it wins.
-        let mut ahead = four();
-        ahead.rotate_vault_key(&pw(), 1).unwrap();
-        // (After ONE rotation the counts are equal: no refusal, the version decides as
-        // the header tuple says, and the key rotated to at format 4 is the one replaced.)
-        let mut level = copy(&ahead);
-        assert!(level.merge_from(&v).unwrap().header_updated, "{n}");
-        assert!(level.local_state_tag() == v.local_state_tag(), "{n}");
-        ahead.rotate_vault_key(&pw(), 2).unwrap();
+        // One that rotated at format 4 holds a key this vault never saw under the older
+        // version: refused in both directions, nothing touched, until it upgrades.
         let refused = |ours: &mut UnlockedVault, peer: &UnlockedVault| {
             let was = (state(ours), ours.local_state_tag());
             ours.merge_from(peer).err() == Some(VaultError::StaleKeyEpoch)
                 && (state(ours), ours.local_state_tag()) == was
         };
+        let mut ahead = four();
+        ahead.rotate_vault_key(&pw(), 1).unwrap();
+        // After ONE rotation the counts are equal and the keys are two (2026-12-21,
+        // security review W2; until then the version decided and the key rotated to at
+        // format 4 was the one replaced). After a second one the epoch is ahead.
+        assert!(refused(&mut v, &ahead) && refused(&mut ahead, &v), "{n}");
+        ahead.rotate_vault_key(&pw(), 2).unwrap();
         assert!(refused(&mut v, &ahead) && refused(&mut ahead, &v), "{n}");
         ahead.upgrade_format(&pw(), 3).unwrap();
         let report = v.merge_from(&ahead).unwrap();

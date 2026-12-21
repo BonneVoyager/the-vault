@@ -1960,3 +1960,57 @@ green; ledger 560/560 (five runs); `cargo check` in fuzz; in-crate 199 at 1,000 
   no crash, so no restamp tolerance was needed. N6: one line in 01 §7.
 - Left: `error.rs` module doc still says `StaleKeyEpoch` is "not in that listing yet"
   (production doc, not touched); §8 sentences for both W4 limits still owed.
+
+## W2 FIX: EQUAL EPOCHS, TWO VERSIONS, TWO KEYS ARE REFUSED (2026-12-21, on 813226c, uncommitted at the time of writing)
+
+Owner decision 2026-12-21 (security review W2; the "Pinned, for the owner" paragraph of
+package 4 slice 1 is hereby CLOSED). `merge_from_5` returns `VaultError::StaleKeyEpoch`,
+before anything but the vault-id check, when the versions differ AND
+(the newer version has the lesser `key_epoch` [rule of 2026-12-18, unchanged] OR
+the epochs are equal and `*self.keys.local_state_tag != *other.keys.local_state_tag`).
+
+- **What is compared: the in-memory `Keys.local_state_tag` of the two unlocked vaults,
+  not a header field.** Same vault id (checked first) = same HKDF salt, so equal tags =
+  equal vault keys; public by design, plain `==` as in `restore.rs` and
+  `password_slots_verified_by`. No header field can tell "same key": slots are the key
+  under a KEK and a random nonce; upgrade, `change_password`, enclave enrolment all
+  rewrite slots / ids / salt / stamp over ONE key. The key is also exactly what an
+  adoption replaces. Do not replace this by any slot-set or stamp comparison.
+- **Must still merge (pinned):** never rotated 4 vs 5; password changed without rotation
+  on either side; enclave slot added on either side; one rotation both have seen, then
+  one upgrades. Same key => the version decides as before (so a password changed at 4
+  without a rotation is STILL dropped for the upgraded twin's header; not part of W2).
+- **Same version is never refused** (4/4 is the frozen merge and never reaches
+  `merge_from_5`; 5/5 skips the block): later stamp wins at equal epochs.
+- **How it clears:** the vault at the LOWER version runs `upgrade_format` with its own
+  password; the header stamp becomes `max(now, stamp + 1)`; then the ordinary tuple
+  decides. Consequence to keep in mind (accepted with the decision, PROGRESS W2 line):
+  with a real clock the upgrading side's fresh stamp is the latest, so the side that was
+  at the lower version wins even when its rotation was the EARLIER one. The epoch is
+  still a count, not an order of events.
+- **Also refused now, not named in the brief:** an UNCOUNTED rotation by a build from
+  before format 4 (`common::rotated_by_an_older_build`: (3, 0, new key)) against a
+  pre-rotation copy upgraded to 5 ((5, 0, old key)). Before, the version brought the old
+  key back unconditionally; now refused, and after the rotated side upgrades it is a
+  stamp race (pinned with the later stamp winning). Same for epochs saturated at
+  `u64::MAX` (not tested). Pairs below 5 on both sides (3 vs 4) stay on the frozen path.
+- **Display text changed** (pinned in `the_upgrade_of_a_device_on_the_old_key_..`):
+  "merge refused: the vault at the newer format version does not hold the key the other
+  vault rotated to; upgrade the vault at the older format version first". The remedy is
+  the same in both cases: the vault at the OLDER version upgrades.
+- **Tests:** `merge_from5_tests`: `a_rotation_at_5_cannot_undo_a_later_password_change_made_at_4`
+  (scenario, both directions, nothing changed, clearing, both merge orders, one header,
+  only the new password opens), `at_one_version_two_keys_at_equal_epochs_still_fall_to_the_later_stamp`
+  (4/4 and 5/5), `two_versions_on_one_key_merge_whatever_became_of_their_slot_sets` (six
+  cases); module helpers `refused`, `opens`, `open_with`, `change_and_rotate`.
+  `mutators5_tests` rotation test: the `level` pin now asserts the refusal after ONE
+  rotation at 4. `tests/rotate_with_password.rs`:
+  `an_uncounted_rotation_below_4_meets_a_stale_copy_upgraded_to_5_only_after_its_own_upgrade`.
+- **Not affected, checked:** `fleet5` (no rotation step), `merge_props` law 7 (fleet at
+  one version), model5 (items only), fuzz `merge_pair` (one key throughout).
+- **Spec lines:** 02 (under `merge_from`; also its stale "01 §7 does not carry the
+  variant yet" clause), 01 §7 listing. 03 §5 text for format 5 is still owed and must
+  carry both refusals. vault-sync / app handling of `StaleKeyEpoch` (package 4 slice 1
+  site list) now has a second way in: a conflict copy or on-disk file from a device
+  that rotated separately; the remedy there is to upgrade OUR vault when ours is the
+  lower version, or to wait for the peer when it is.

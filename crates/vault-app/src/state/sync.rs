@@ -133,6 +133,7 @@ pub fn sync_event_label(event: &SyncEvent) -> &'static str {
         SyncEvent::Error(_) => "error",
         SyncEvent::BackupFailed { .. } => "backup failed",
         SyncEvent::PasswordChangedElsewhere => "password changed elsewhere",
+        SyncEvent::KeyChangedByConflictCopy => "key changed by conflict copy",
     }
 }
 
@@ -819,6 +820,22 @@ impl AppState {
             // events queued while a task holds the vault, so this runs once the vault is
             // back. Already locked (an auto-lock, sleep or a task that returned locked
             // before this was handled): the requirement is recorded all the same.
+            // A conflicted copy opened with the password handed the session its key (03 §6,
+            // review W-b). The session already holds that key and saves under it: no
+            // password prompt, no lock. The old Touch ID slot is gone with the old key, so
+            // re-derive the enrolment as after any merge; otherwise just say what happened.
+            // package 6: re-tag this vault's local state to the new key and run the Keychain
+            // cleanup and re-enrolment offer, as after the app's own key replacement; keep
+            // this notice from being replaced by the copy's "Vault updated" toast.
+            SyncEvent::KeyChangedByConflictCopy => {
+                if !self.locked {
+                    if self.recheck_touch_slot() {
+                        self.show_toast(super::touch_id::SLOT_GONE, cx);
+                    } else {
+                        self.show_toast("This vault's key was updated from another copy", cx);
+                    }
+                }
+            }
             SyncEvent::PasswordChangedElsewhere => {
                 if !self.locked {
                     self.lock(cx);

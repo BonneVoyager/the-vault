@@ -118,6 +118,34 @@ impl UnlockedVault {
     /// reading: the check asks for no header stamp and comes before every other rule but
     /// the vault id.
     ///
+    /// [`VaultError::StaleKeyEpoch`] also when the two versions differ, the two
+    /// `key_epoch`s are EQUAL and the two vaults run on different vault keys, in either
+    /// direction (owner decision 2026-12-21, security review W2). With equal epochs the
+    /// version alone decided, so a rotation made at 5 took the header of a device that
+    /// had changed its password with a rotation at 4, later: the new password no longer
+    /// opened the file and the old one did. Between two vaults at one version the later
+    /// stamp wins, and that is the rule this pair is sent back to: the vault at the lower
+    /// version upgrades itself ([`UnlockedVault::upgrade_format`], which stamps its header
+    /// past its own last stamp), then the merge goes through by the header tuple.
+    ///
+    /// What is compared is `local_state_tag` (01 §3) of the two UNLOCKED vaults, not a
+    /// header field: `HKDF(vault_key, salt = vault_id, ..)`, derived in memory from the key
+    /// each vault was opened with and seals its records under. The vault ids are equal by
+    /// the first check, so the tags are equal exactly when the vault keys are; the tag is
+    /// public by design, hence a plain `==` as in
+    /// [`UnlockedVault::restore_content_from`]. Nothing in the header itself can say it: a
+    /// slot is the key under a KEK and a random nonce, so a password change, an upgrade
+    /// and a Touch ID enrolment each rewrite the slot set over one unchanged key, and
+    /// slot ids, the KDF salt and the stamps move with them. The key is also exactly
+    /// what an adoption would replace (`self.keys` below). Equal epochs over different
+    /// keys mean two rotations no device has both seen: every rotation draws a fresh
+    /// random key and counts one, so two honest vaults that share their rotations hold one
+    /// key at one count. (A rotation by a build from before format 4 was not counted: its
+    /// vault and an upgraded copy from before it meet here at epoch 0 with two keys and
+    /// are refused too, where the version used to bring the replaced key back.) Vaults on
+    /// one key merge as before whatever their slot sets: the upgrade of a twin, a
+    /// password or slot change without a rotation, a rotation both have seen.
+    ///
     /// Nothing is changed in any of these cases.
     pub(super) fn merge_from_5(
         &mut self,
@@ -129,8 +157,13 @@ impl UnlockedVault {
         // Both versions as they came in: the header step below can raise ours.
         let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
         let (ours_epoch, peer_epoch) = (self.header.key_epoch, other.header.key_epoch);
-        if ours_at != peer_at && ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch) {
-            return Err(VaultError::StaleKeyEpoch);
+        if ours_at != peer_at {
+            let newer_is_behind = ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch);
+            // Not secrets, and one HKDF salt (the vault id): equal tags, equal keys.
+            let same_key = *self.keys.local_state_tag == *other.keys.local_state_tag;
+            if newer_is_behind || (ours_epoch == peer_epoch && !same_key) {
+                return Err(VaultError::StaleKeyEpoch);
+            }
         }
         let adopt = peer_header_wins(&self.header, &other.header);
         if ours_at < VALUE_ID_VERSION && !adopt {

@@ -716,6 +716,48 @@ fn below_version_4_a_pre_rotation_header_with_a_later_stamp_undoes_the_rotation_
     );
 }
 
+/// The same older build's rotation against a pre-rotation copy that has been UPGRADED
+/// since (security review W2, owner decision 2026-12-21): versions 3 and 5, both at epoch
+/// 0 because the older build counted nothing, and two keys. Until then the version
+/// decided and the old key and password came back whatever the stamps. The pair is now
+/// refused in both directions with nothing touched; the rotated vault upgrades itself and
+/// the two merge as vaults at one version do. Its header stamp is the later one here, so
+/// its key stays on both devices (with the earlier stamp it would still lose: an
+/// uncounted rotation is last-writer-wins, as in the test above).
+#[test]
+fn an_uncounted_rotation_below_4_meets_a_stale_copy_upgraded_to_5_only_after_its_own_upgrade() {
+    let mut base = v3_vault();
+    populate(&mut base, 2);
+    let base = base.serialize();
+    let mut b = unlock(&base).unwrap();
+    b.set_device_id(Uuid::from_u128(0xB));
+    let rotated =
+        rotated_by_an_older_build(&base, &pw(), NEW_PASSWORD, fresh_kdf(0x51), T_NOW, device());
+    let mut a = unlock_with(&rotated, &new_pw()).unwrap();
+    a.set_device_id(device());
+    b.upgrade_format(&pw(), T_NOW + 10).unwrap();
+    assert_eq!((a.header().format_version, a.key_epoch()), (3, 0));
+    assert_eq!(
+        (b.header().format_version, b.key_epoch()),
+        (FORMAT_VERSION, 0)
+    );
+    let (key, header_a, header_b) = (a.local_state_tag(), a.header().clone(), b.header().clone());
+    assert_eq!(a.merge_from(&b).unwrap_err(), VaultError::StaleKeyEpoch);
+    assert_eq!(b.merge_from(&a).unwrap_err(), VaultError::StaleKeyEpoch);
+    assert!(a.header() == &header_a && b.header() == &header_b && a.local_state_tag() == key);
+
+    a.upgrade_format(&new_pw(), T_NOW + 20).unwrap();
+    assert!(!a.merge_from(&b).unwrap().header_updated);
+    assert!(b.merge_from(&a).unwrap().header_updated);
+    assert!(b.header() == a.header() && b.local_state_tag() == key);
+    let bytes = b.serialize();
+    assert!(unlock_with(&bytes, &new_pw()).is_ok());
+    assert_eq!(
+        unlock_with(&bytes, &pw()).unwrap_err(),
+        VaultError::WrongPassword
+    );
+}
+
 /// The reviewer's scenario (security review of format 4, W1). A changes the password and
 /// rotates a version 3 vault; B still holds the pre-rotation copy and upgrades it with
 /// the OLD password, later. Before the fix A's rotation left (3, epoch 0), or (4, 0) once

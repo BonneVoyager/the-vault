@@ -146,6 +146,15 @@ pub enum SyncEvent {
     /// [`SyncEvent::KeyMismatch`] report that; their re-unlock with the password adopts the
     /// new header without this event). A session unlocked with Touch ID is told too.
     PasswordChangedElsewhere,
+    /// Merging a conflicted copy replaced the session's vault key (03 §6, review W-b of
+    /// format 5 package 5): the copy was opened with the password just entered (its key is
+    /// not ours), and its header won the merge (a higher key epoch, or the later change at
+    /// equal epochs), so the session now holds the copy's key and slot set and is saved under
+    /// them. No key mismatch preceded it, as one does for the vault file
+    /// ([`SyncEvent::KeyRotatedOnDisk`]). Touch ID enrolled under the old key no longer
+    /// opens the vault; the app re-checks its enrolment and tells the user. Emitted once per
+    /// merge that changed the key, before that copy's `ConflictAbsorbed`.
+    KeyChangedByConflictCopy,
 }
 
 /// Plaintext freshness facts of a vault file, readable without unlocking: the newest item

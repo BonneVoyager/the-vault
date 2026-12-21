@@ -145,6 +145,7 @@ impl SyncedVault {
             {
                 // Finding 77: before anything is kept or merged.
                 check_key_direction(current, &backup.vault)?;
+                check_version(current, &backup.vault)?;
             }
 
             // Bug hunt 2026-11-22 L3: the restore replaces memory, so keep what only memory
@@ -276,7 +277,7 @@ impl SyncedVault {
                     Err(e) => return Err(e),
                     Ok(durable) => {
                         drop(write_lock);
-                        return Ok(self.finish_verbatim(backup, durable));
+                        return Ok(self.finish_verbatim(backup, durable, password));
                     }
                 }
             }
@@ -510,6 +511,7 @@ impl SyncedVault {
         &mut self,
         backup: Backup,
         durable: Result<(), SyncError>,
+        password: &SecretString,
     ) -> RestoreOutcome {
         self.locked = backup.locked;
         self.locked_fallback = None;
@@ -526,7 +528,7 @@ impl SyncedVault {
             self.emit_error(e);
         }
         // Restoring from locked is an unlock: absorb conflicted copies queued meanwhile.
-        self.after_unlock();
+        self.after_unlock(Some(password));
         // The restored references may name blobs that cleanup quarantined (M-02).
         self.restore_quarantined_blobs();
         tracing::info!(path = %self.path.display(), "replaced the vault file with a backup");
@@ -569,6 +571,24 @@ fn check_key_direction(current: &UnlockedVault, backup: &UnlockedVault) -> Resul
             backup_epoch,
             vault_epoch,
         });
+    }
+    Ok(())
+}
+
+/// Core's version refusal of `restore_content_from` (a restore never moves the header: a
+/// vault below format 5 cannot take a format 5 backup's content), checked before anything
+/// is kept, merged or written so that the refusal changes nothing, not even the backups
+/// folder. Same error as core's. A format 4 backup into a vault at 5 is read as a merge
+/// reads an older peer and goes ahead.
+fn check_version(current: &UnlockedVault, backup: &UnlockedVault) -> Result<(), SyncError> {
+    let five = vault_core::format::VALUE_ID_VERSION;
+    let backup_version = backup.header().format_version;
+    if current.header().format_version < five && backup_version >= five {
+        tracing::warn!(
+            backup_version,
+            "restore refused: the backup is at a format version the open vault is not at"
+        );
+        return Err(VaultError::UnsupportedVersion(backup_version).into());
     }
     Ok(())
 }
@@ -666,6 +686,71 @@ fn run_before_restore_lock() {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const V4_EMPTY: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-empty.vault");
+
+    fn pw() -> SecretString {
+        SecretString::new("correct horse battery staple".to_owned())
+    }
+
+    /// The fixture (4, epoch 0, key K0), rotated `rotations` times from it (each rotation
+    /// draws a new key), then upgraded to 5 when `five`.
+    fn vault(rotations: u32, five: bool) -> UnlockedVault {
+        let mut v = LockedVault::parse(V4_EMPTY).unwrap().unlock(&pw()).unwrap();
+        for i in 0..rotations {
+            v.rotate_vault_key(&pw(), 10 + u64::from(i)).unwrap();
+        }
+        if five {
+            v.upgrade_format(&pw(), 100).unwrap();
+        }
+        v
+    }
+
+    /// Finding 77 across format versions (format 5 package 5): only the key and the epoch
+    /// decide; the version does not. Same key: allowed. Other key: refused exactly when the
+    /// backup's epoch is the greater, whichever side is at 5. Separately, a backup at 5 into
+    /// a vault at 4 is refused by version (core's rule, before anything is kept).
+    #[test]
+    fn key_direction_and_version_across_formats() {
+        // (backup rotations, backup at 5, current rotations, current at 5, same key)
+        for (b_rot, b_five, c_rot, c_five) in [
+            (0, false, 0, false),
+            (0, false, 0, true),
+            (0, true, 0, false),
+            (0, true, 0, true),
+            (1, false, 0, true),
+            (1, true, 0, false),
+            (0, false, 1, true),
+            (0, true, 1, false),
+            (1, false, 1, true),
+            (1, true, 1, false),
+        ] {
+            let (backup, current) = (vault(b_rot, b_five), vault(c_rot, c_five));
+            let case = (b_rot, b_five, c_rot, c_five);
+            let same_key = backup.local_state_tag() == current.local_state_tag();
+            // Each `vault()` rotation draws its own key: equal only without rotations.
+            assert_eq!(same_key, b_rot == 0 && c_rot == 0, "{case:?}");
+            let later = !same_key && backup.key_epoch() > current.key_epoch();
+            match check_key_direction(&current, &backup) {
+                Ok(()) => assert!(!later, "{case:?}"),
+                Err(SyncError::RestoreFromLaterKey {
+                    backup_epoch,
+                    vault_epoch,
+                }) => {
+                    assert!(later, "{case:?}");
+                    assert_eq!((backup_epoch, vault_epoch), (1, 0), "{case:?}");
+                }
+                Err(e) => panic!("{case:?}: {e:?}"),
+            }
+            match check_version(&current, &backup) {
+                Ok(()) => assert!(!b_five || c_five, "{case:?}"),
+                Err(SyncError::Vault(VaultError::UnsupportedVersion(5))) => {
+                    assert!(b_five && !c_five, "{case:?}");
+                }
+                Err(e) => panic!("{case:?}: {e:?}"),
+            }
+        }
+    }
 
     #[test]
     fn core_refusals_map_to_clear_errors() {

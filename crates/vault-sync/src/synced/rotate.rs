@@ -188,7 +188,7 @@ impl SyncedVault {
         if self.needs_password_unlock {
             // Finding 25 residual: the save below would stamp the key-slot session's
             // unfiltered header (and keep it stamped if the rotation then stops).
-            self.adopt_password_filtered(verified)?;
+            self.adopt_password_filtered(verified, old)?;
         }
         self.needs_password_unlock = false;
         // Before anything is re-sealed: an item holding one attachment id twice (only a key
