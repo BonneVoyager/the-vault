@@ -513,7 +513,7 @@ impl AppState {
     /// Touch ID setup, last-seen KDF costs and the freshness anchor of the vault `id` the
     /// rotation ran on, whatever is showing now. `vault` is still unlocked. The entries of
     /// the session `old` move to the new key's tag in the same step (L-39).
-    fn rotation_effects(
+    pub(super) fn rotation_effects(
         &mut self,
         id: Uuid,
         old: Option<LocalSession>,

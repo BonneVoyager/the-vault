@@ -57,6 +57,13 @@ pub enum CopyTarget {
 /// scan 2026-12-05 finding 43): a merge that reorders same-stamp, same-field entries of
 /// equal length keeps `nth` and `len` but changes `rev`, so a reveal or a copy made for
 /// the old order names nothing afterwards. `Debug` leaves it out too.
+///
+/// At format 5 an entry has an id ([`HistoryEntry::rev`]) and the key names it by that:
+/// `entry` is an opaque tag of the id (a keyed hash under the same per-process random key,
+/// never stored, shown or logged; `Debug` leaves it out) and `nth` is 0, so two entries with
+/// equal stamps (two fields set in one save) are two keys, and a list that hides
+/// current-value entries cannot shift a rank. Below 5 `entry` is `None` and the key is as
+/// before.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HistoryKey {
     pub replaced_at: u64,
@@ -64,6 +71,7 @@ pub struct HistoryKey {
     pub nth: usize,
     pub len: usize,
     pub rev: u64,
+    pub entry: Option<u64>,
 }
 
 /// The revision of an item's history as a window sees it: a keyed hash (a per-process
@@ -86,12 +94,28 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// The per-process random SipHash key of [`history_rev`] and [`entry_tag`].
+fn keyed_hasher() -> std::hash::DefaultHasher {
+    use std::hash::BuildHasher as _;
+    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
+    KEY.get_or_init(std::hash::RandomState::new).build_hasher()
+}
+
+/// The opaque tag a [`HistoryKey`] holds for a format 5 entry id: a keyed hash, so the
+/// key stays `Copy` and holds no byte of the id.
+fn entry_tag(rev: &vault_core::item::Rev) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = keyed_hasher();
+    h.write_u8(0xE5);
+    rev.hash(&mut h);
+    h.finish()
+}
+
 fn hash_history(history: &[HistoryEntry]) -> u64 {
-    use std::hash::{BuildHasher as _, Hasher as _};
+    use std::hash::Hasher as _;
     #[cfg(test)]
     HISTORY_HASHES.with(|n| n.set(n.get() + 1));
-    static KEY: std::sync::OnceLock<std::hash::RandomState> = std::sync::OnceLock::new();
-    let mut h = KEY.get_or_init(std::hash::RandomState::new).build_hasher();
+    let mut h = keyed_hasher();
     h.write_usize(history.len());
     for e in history {
         let value = e.value.expose_secret().as_bytes();
@@ -121,12 +145,17 @@ impl HistoryKey {
     pub fn of(entries: &[&HistoryEntry], i: usize, rev: u64) -> Option<Self> {
         let h = entries.get(i)?;
         let same = |e: &&&HistoryEntry| e.replaced_at == h.replaced_at && e.field_id == h.field_id;
+        let entry = h.rev.as_ref().map(entry_tag);
         Some(Self {
             replaced_at: h.replaced_at,
             field_id: h.field_id,
-            nth: entries[..i].iter().filter(same).count(),
+            nth: match entry {
+                Some(_) => 0,
+                None => entries[..i].iter().filter(same).count(),
+            },
             len: h.value.expose_secret().len(),
             rev,
+            entry,
         })
     }
 
@@ -136,11 +165,14 @@ impl HistoryKey {
         if history_rev(history) != self.rev {
             return None;
         }
-        history
+        let mut same = history
             .iter()
-            .filter(|h| h.replaced_at == self.replaced_at && h.field_id == self.field_id)
-            .nth(self.nth)
-            .filter(|h| h.value.expose_secret().len() == self.len)
+            .filter(|h| h.replaced_at == self.replaced_at && h.field_id == self.field_id);
+        match self.entry {
+            Some(tag) => same.find(|h| h.rev.as_ref().map(entry_tag) == Some(tag)),
+            None => same.nth(self.nth),
+        }
+        .filter(|h| h.value.expose_secret().len() == self.len)
     }
 }
 

@@ -30,7 +30,8 @@ use super::sync_banners;
 use crate::actions::{DETAIL_CONTEXT, DeleteItem, EditItem, RecoverItem, ToggleFavorite};
 use crate::audit::FieldIssue;
 use crate::state::{
-    AppState, CopyTarget, HistoryKey, Mode, ToastPlace, cached_totp, expiry_text, parse_totp,
+    AppState, CopyTarget, HistoryKey, HistoryRemoval, Mode, ToastPlace, cached_totp, expiry_text,
+    parse_totp,
 };
 use crate::ui::Clickable as _;
 use crate::{text, ui};
@@ -858,7 +859,7 @@ impl ReadDetail<'_> {
 
         // Grouped once per render, not per row (findings 67 and 75: an import may give
         // an item 10 000 fields).
-        let history = history_by_row(&item.fields, &item.history);
+        let history = history_by_row(item);
         let live;
         let all_issues: &[FieldIssue] = match self.source {
             ItemSource::Backup(issues) => issues.get(&item.id).map_or(&[], Vec::as_slice),
@@ -1230,14 +1231,15 @@ pub(super) fn history_row(fields: &[Field], h: &HistoryEntry) -> Option<usize> {
         .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Pin))
 }
 
-/// Every history entry under its row ([`history_row`]), grouped in one pass over the
-/// fields and one over the history, in history order: `[row]` is that row's entries.
-pub(super) fn history_by_row<'a>(
-    fields: &[Field],
-    history: &'a [HistoryEntry],
-) -> Vec<Vec<&'a HistoryEntry>> {
+/// Every previous value of the stored `item` under its row ([`history_row`]), grouped in
+/// one pass over the fields and one over the history, in history order: `[row]` is that
+/// row's entries. An entry that holds its field's current value (format 5,
+/// [`Item::is_current_value`]) is not a previous value and is left out, so counts and the
+/// disclosure itself follow the rows shown.
+pub(super) fn history_by_row(item: &Item) -> Vec<Vec<&HistoryEntry>> {
     #[cfg(test)]
     tests::GROUPINGS.with(|g| g.set(g.get() + 1));
+    let (fields, history) = (&item.fields, &item.history);
     let mut rows: Vec<Vec<&HistoryEntry>> = vec![Vec::new(); fields.len()];
     if history.is_empty() {
         return rows;
@@ -1254,7 +1256,19 @@ pub(super) fn history_by_row<'a>(
         .iter()
         .position(|f| f.kind == FieldKind::Password)
         .or_else(|| fields.iter().position(|f| f.kind == FieldKind::Pin));
-    for h in history {
+    // Candidates for `is_current_value` by a map, so a large imported item is not scanned
+    // once per entry; core's own answer is asked only for an entry whose id matches.
+    // (The first field of an id wins, as in `Item::field_by_id`.)
+    let mut revs: HashMap<Uuid, Option<&vault_core::item::Rev>> = HashMap::new();
+    for f in fields.iter() {
+        revs.entry(f.id).or_insert(f.rev.as_ref());
+    }
+    let current = |h: &HistoryEntry| {
+        h.rev.is_some()
+            && h.field_id.and_then(|id| revs.get(&id).copied().flatten()) == h.rev.as_ref()
+            && item.is_current_value(h)
+    };
+    for h in history.iter().filter(|h| !current(h)) {
         let row = h
             .field_id
             .and_then(|id| owner.get(&id).copied())
@@ -1474,6 +1488,8 @@ fn history_view(
             let remove = editing.then(|| {
                 let state = state.clone();
                 let sfx = sfx.clone();
+                // This entry exactly at format 5 (its id, held, never shown); by stamp below.
+                let removal = HistoryRemoval::of(h);
                 ui::icon_button(
                     (id("history-remove"), j),
                     IconName::Trash,
@@ -1481,7 +1497,8 @@ fn history_view(
                 )
                 .debug_selector(move || format!("history-remove {j}{sfx}"))
                 .on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.edit(cx, |b| b.remove_history(stamp)))
+                    let removal = removal.clone();
+                    state.update(cx, |s, cx| s.edit(cx, |b| b.remove_history(removal)))
                 })
             });
             ui::h_flex()
@@ -1514,13 +1531,10 @@ fn history_view(
                 .children(remove.map(|r| div().flex_none().child(r)))
         });
 
-    // Marks only this disclosure's entries, by (stamp, field id). Removal itself is per
-    // stamp in core, so an entry of another field sharing the stamp (both fields changed
-    // in one save) goes with it.
-    let stamps: Vec<_> = history
-        .iter()
-        .map(|h| (h.replaced_at, h.field_id))
-        .collect();
+    // Marks this disclosure's entries: each by its id at format 5, so an entry of another
+    // field sharing a stamp (both fields changed in one save) stays. Below 5 removal is per
+    // stamp in core, so such an entry goes with it, as before format 5.
+    let names: Vec<HistoryRemoval> = history.iter().map(|h| HistoryRemoval::of(h)).collect();
     let clear_sfx = sfx.clone();
     let clear = (editing && count > 0).then(|| {
         let state = state.clone();
@@ -1534,7 +1548,7 @@ fn history_view(
                 .on_click(move |_, _, cx| {
                     state.update(cx, |s, cx| {
                         s.edit(cx, |b| {
-                            b.clear_history(|h| stamps.contains(&(h.replaced_at, h.field_id)))
+                            b.clear_history(|h| names.iter().any(|r| r.names(h)))
                         })
                     })
                 }),

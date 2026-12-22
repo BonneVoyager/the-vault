@@ -1047,6 +1047,14 @@ fn v4m_failed_rotation_below_4_changes_nothing() {
 /// rotation (ledger-made, v3, new password, 5 s) upgraded at 6 s; the stale copy A upgraded at 9 s
 /// wins the merge in both orders and the revoked password opens the result. Remedy: B rotates
 /// again at version 4 (epoch 1) and then wins against the same stale copy in both orders.
+///
+/// 2026-12-21, format 5 package 6 (owner rule, 01 §9: `upgrade_format` stamps the header at
+/// `stamp + 1` whatever the clock): turned round. CLOSED half: a stale copy that merely
+/// upgrades later (9 s) no longer wins; B's rotated header wins in both orders and the revoked
+/// password opens neither result. NARROWED half (still pinned): a stale copy that makes a REAL
+/// slot change after the rotation (enrols an enclave slot at 9 s) still wins in both orders,
+/// and the revoked password opens the result. Remedy unchanged: B rotates at version 4
+/// (epoch 1) and then wins against that enrolling stale copy in both orders.
 #[test]
 fn v4n_residual_older_build_rotation_at_v3() {
     let (v, _) = fresh(1);
@@ -1059,11 +1067,15 @@ fn v4n_residual_older_build_rotation_at_v3() {
         0,
         "an older build's rotation counted nothing"
     );
-    let stale = || {
+    let stale_with = |enrols: bool| {
         let mut a = unlock_pw(&f0, FPW).unwrap();
         a.upgrade_format(&pw(FPW), 9_000).unwrap();
+        if enrols {
+            a.add_enclave_slot(&secrecy::SecretVec::new(vec![9u8; 32]), 9_000);
+        }
         a
     };
+    let stale = || stale_with(true);
     let mut bad = vec![];
     let check = |bad: &mut Vec<String>, label: &str, out: &[u8], want_revoked_opens: bool| {
         let revoked = unlock_pw(out, FPW).is_ok();
@@ -1074,7 +1086,18 @@ fn v4n_residual_older_build_rotation_at_v3() {
             ));
         }
     };
-    // residual: the stale copy's later stamp wins (both epochs 0)
+    // closed: a bare later upgrade of the stale copy loses (its header is at f0's stamp + 1)
+    let fb4 = b.serialize();
+    let mut a = stale_with(false);
+    let fa = a.serialize();
+    a.merge_from(&unlock_pw(&fb4, "revoked old").unwrap())
+        .unwrap();
+    check(&mut bad, "closed A <- B", &a.serialize(), false);
+    let mut b1 = unlock_pw(&fb4, "revoked old").unwrap();
+    b1.merge_from(&unlock_pw(&fa, FPW).unwrap()).unwrap();
+    check(&mut bad, "closed B <- A", &b1.serialize(), false);
+    // narrowed residual: a real slot change on the stale copy after the rotation wins (both
+    // epochs 0, last writer)
     let mut a = stale();
     let fa = a.serialize();
     let fb4 = b.serialize();

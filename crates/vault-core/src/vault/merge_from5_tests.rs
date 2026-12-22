@@ -314,6 +314,135 @@ fn a_rotation_at_5_cannot_undo_a_later_password_change_made_at_4() {
     assert!(opens(&b, &new) && !opens(&b, &pw()) && state(&open_with(&b, &new)) == state(&a));
 }
 
+/// A clock as the app passes one: far past every stamp these tests write.
+const WALL: Millis = 1_800_000_000_000;
+
+fn fixture(name: &str) -> &'static [u8] {
+    FIXTURES.iter().find(|f| f.0 == name).unwrap().1
+}
+
+/// Owner decision 2026-12-21 (review W-a of package 5): an upgrade changes no key and no
+/// password, so it stamps the header one past its own stamp, whatever clock the caller
+/// passes; a header that never had a stamp reads as 0 and gets 1, and the file such a
+/// vault saved first (stamped 1 by that save) gets 2.
+#[test]
+fn an_upgrade_stamps_one_past_the_header_stamp_whatever_the_clock() {
+    let (rich, unstamped) = (rich(), fixture("v1-empty"));
+    let saved = open(unstamped).serialize();
+    assert!(open(unstamped).header.slots_modified_at.is_none());
+    for (bytes, name) in [
+        (&rich[..], "4"),
+        (unstamped, "unstamped"),
+        (&saved, "saved"),
+    ] {
+        let before = open(bytes).header.slots_stamp();
+        assert!((before == 0) == (name == "unstamped") && before < WALL);
+        for now in [0, before, WALL, u64::MAX] {
+            let v = up(device(bytes, 0xA), now);
+            assert!(v.header.format_version == V5, "{name}");
+            assert!(v.header.slots_modified_at == Some(before + 1), "{name}");
+            assert!(v.header.slots_device_id == Some(Uuid::from_u128(0xA)));
+        }
+    }
+}
+
+/// The ordinary upgrade of a vault on several devices: each upgrades the file it holds,
+/// at its own clock. Both land on one stamp with slot sets that differ in their nonces,
+/// and the header tuple still orders them: the greater device id wins on both sides, and
+/// for one device id used twice the slot bytes do. One merge each way and both hold one
+/// header and one state, in silence afterwards. From a stamped and a never-stamped file.
+#[test]
+fn two_upgrades_of_one_file_at_different_clocks_end_on_one_header() {
+    let rich = rich();
+    for bytes in [&rich[..], fixture("v1-empty")] {
+        for (one, two) in [(0xA, 0xB), (0xB, 0xA), (0xA, 0xA)] {
+            let (a, b) = (up(device(bytes, one), WALL), up(device(bytes, two), 7));
+            assert!(a.header.slots_modified_at == b.header.slots_modified_at);
+            assert!(state(&a).0 != state(&b).0 && state(&a).1 == state(&b).1);
+            let (mut ab, mut ba) = (copy(&a), copy(&b));
+            let adopted = [&mut ab, &mut ba].map(|v| {
+                let peer = if v.header.slots == a.header.slots {
+                    &b
+                } else {
+                    &a
+                };
+                v.merge_from(peer).unwrap().header_updated
+            });
+            assert!(adopted[0] != adopted[1] && state(&ab) == state(&ba));
+            let winner = if adopted[0] { &b } else { &a };
+            assert!(state(&ab) == state(winner) && opens(&ab, &pw()));
+            assert!(one == two || winner.device_id == Uuid::from_u128(one.max(two)));
+            for peer in [&a, &b, &ba] {
+                assert!(!ab.merge_from(peer).unwrap().changed());
+            }
+        }
+    }
+}
+
+/// The defect of W-a, in both orders. Two devices replace the key separately, one at 4
+/// and one at 5: refused until the device at 4 upgrades, as the app does it, with the wall
+/// clock. That upgrade must not make its side the later one: whichever change was made
+/// LATER wins, whoever merges first, and its password is the one that opens every copy.
+/// (With the clock as the stamp, the device that upgraded last won both.)
+#[test]
+fn an_upgrade_at_the_wall_clock_leaves_the_later_of_two_rotations_the_winner() {
+    let (bytes, new) = (rich(), secret("new"));
+    for later_at_5 in [true, false] {
+        // The side that must lose carries the greater device id.
+        let ids = if later_at_5 { (0xB, 0xA) } else { (0xA, 0xB) };
+        let (mut a, mut b) = (device(&bytes, ids.0), device(&bytes, ids.1));
+        b.upgrade_format(&pw(), 10_000).unwrap();
+        let (earlier, later) = match later_at_5 {
+            true => (&mut a, &mut b),
+            false => (&mut b, &mut a),
+        };
+        earlier.rotate_vault_key(&pw(), 20_000).unwrap();
+        change_and_rotate(later, 50_000);
+        let key = later.local_state_tag();
+        assert!((a.header.format_version, b.header.format_version) == (4, V5));
+        assert!(refused(&mut a, &b) && refused(&mut b, &a), "{later_at_5}");
+        let (own, last) = if later_at_5 {
+            (pw(), 20_000)
+        } else {
+            (secret("new"), 50_000)
+        };
+        a.upgrade_format(&own, WALL).unwrap();
+        assert!(a.header.slots_modified_at == Some(last + 1), "{later_at_5}");
+        let (mut a2, mut b2) = (copy(&a), copy(&b));
+        assert!(a.merge_from(&b).unwrap().header_updated == later_at_5);
+        assert!(b.merge_from(&a).unwrap().header_updated != later_at_5);
+        assert!(b2.merge_from(&a2).unwrap().header_updated != later_at_5);
+        assert!(a2.merge_from(&b2).unwrap().header_updated == later_at_5);
+        for v in [&a, &b, &a2, &b2] {
+            assert!(
+                state(v) == state(&a) && v.local_state_tag() == key,
+                "{later_at_5}"
+            );
+            assert!(opens(v, &new) && !opens(v, &pw()), "{later_at_5}");
+        }
+    }
+}
+
+/// A header that never carried a stamp holds no slot change to protect, so its upgrade
+/// gets the least stamp there is and cannot outrank a real change: a twin that upgraded
+/// and then changed its password keeps its header against a later upgrade of the old
+/// file made at the wall clock, in both directions.
+#[test]
+fn the_upgrade_of_a_never_stamped_file_loses_to_a_real_change_made_before_it() {
+    let bytes = fixture("v1-empty");
+    let (new, kdf) = (secret("new"), KdfParams::for_tests());
+    let mut changed = up(device(bytes, 0xA), 10_000);
+    changed.change_password(&pw(), &new, kdf, 20_000).unwrap();
+    let late = up(device(bytes, 0xB), WALL);
+    assert!(late.header.slots_modified_at == Some(1));
+    assert!(changed.header.slots_modified_at == Some(20_000));
+    let (mut ours, mut theirs) = (copy(&late), copy(&changed));
+    assert!(ours.merge_from(&changed).unwrap().header_updated);
+    assert!(!theirs.merge_from(&late).unwrap().changed());
+    assert!(state(&ours) == state(&changed) && state(&theirs) == state(&changed));
+    assert!(opens(&ours, &new) && !opens(&ours, &pw()));
+}
+
 fn open_with(v: &UnlockedVault, password: &SecretString) -> UnlockedVault {
     let file = VaultFile::parse(&v.serialize()).unwrap();
     let mut back = LockedVault { file }.unlock(password).unwrap();

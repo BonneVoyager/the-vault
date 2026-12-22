@@ -585,7 +585,11 @@ impl SyncedVault {
                 return Err(SyncError::KeyMismatch);
             };
             match open(&self.locked) {
-                Ok(theirs) => self.adopt_reverified(theirs, password)?,
+                Ok(theirs) => {
+                    self.adopt_reverified(theirs, password)?;
+                    // As a password unlock does with the copies queued at lock.
+                    self.retry_unmergeable(password);
+                }
                 Err(VaultError::Tampered(kind)) => {
                     tracing::warn!(
                         ?kind,
@@ -2027,6 +2031,12 @@ impl SyncedVault {
             vault_id: self.locked.vault_id(),
             slots: self.locked.slots().collect(),
         }
+    }
+
+    /// The `key_epoch` (01 §7) of `vault.bin` as last read or written: during a key mismatch,
+    /// the file our key does not open. Unauthenticated plaintext: a UI hint only.
+    pub fn disk_key_epoch(&self) -> u64 {
+        self.locked.header().key_epoch
     }
 
     /// [`Freshness`] of `vault.bin` as last read or written, once it has opened with the vault

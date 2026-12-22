@@ -1987,12 +1987,13 @@ the epochs are equal and `*self.keys.local_state_tag != *other.keys.local_state_
   decides. Consequence to keep in mind (accepted with the decision, PROGRESS W2 line):
   with a real clock the upgrading side's fresh stamp is the latest, so the side that was
   at the lower version wins even when its rotation was the EARLIER one. The epoch is
-  still a count, not an order of events.
+  still a count, not an order of events. (SUPERSEDED the same day: an upgrade now
+  stamps `stamp + 1`, so the later CHANGE wins; see the upgrade stamp rule at the end.)
 - **Also refused now, not named in the brief:** an UNCOUNTED rotation by a build from
   before format 4 (`common::rotated_by_an_older_build`: (3, 0, new key)) against a
   pre-rotation copy upgraded to 5 ((5, 0, old key)). Before, the version brought the old
-  key back unconditionally; now refused, and after the rotated side upgrades it is a
-  stamp race (pinned with the later stamp winning). Same for epochs saturated at
+  key back unconditionally; now refused, and after the rotated side upgrades the
+  rotation's stamp + 1 beats the bare upgrade (upgrade stamp rule at the end). Same for epochs saturated at
   `u64::MAX` (not tested). Pairs below 5 on both sides (3 vs 4) stay on the frozen path.
 - **Display text changed** (pinned in `the_upgrade_of_a_device_on_the_old_key_..`):
   "merge refused: the vault at the newer format version does not hold the key the other
@@ -2014,3 +2015,61 @@ the epochs are equal and `*self.keys.local_state_tag != *other.keys.local_state_
   site list) now has a second way in: a conflict copy or on-disk file from a device
   that rotated separately; the remedy there is to upgrade OUR vault when ours is the
   lower version, or to wait for the peer when it is.
+
+## UPGRADE STAMP RULE: `upgrade_format` STAMPS `slots_modified_at + 1`, NEVER THE CLOCK (2026-12-21, on 7dcccc6, uncommitted at the time of writing)
+
+Owner decision 2026-12-21 (review W-a of package 5, PROGRESS "Log — Format 5 package 6").
+Supersedes the "consequence to keep in mind" of the W2 entry above (the side that upgrades
+last no longer wins).
+
+- **Rule as built:** `upgrade_format_to` ends on `bump_slots_stamp(0)`, i.e.
+  `stamp(0, header.slots_stamp())` = old stamp + 1 (saturating), device id = this device.
+  Public `upgrade_format(password, _now)` keeps its signature; `now` is UNUSED (no item
+  stamp is written by an upgrade either). Private `upgrade_format_to(target, password)`
+  lost the parameter (two in-crate callers). A rotation that is also the upgrade
+  (`commit_rotation`, vault below 4) is a real change and still stamps `max(now, s + 1)`.
+- **Never-stamped header gets 1, not `now`** (stricter reading; the brief allowed `now`
+  "if the only sensible value"). Only a v1 file from before v1.1 that no stamping build
+  saved is unstamped; it holds no slot change, and with `now` its late upgrade would
+  outrank a twin that upgraded earlier and changed its password since (pinned). Same
+  value as `header_for_write` (first save = 1); a file saved once then upgraded = 2.
+- **Two upgrades of one file tie on the stamp**; the header tuple `(version, key_epoch,
+  stamp, slots_device_id, canonical slot bytes)` falls to the device id (greater wins on
+  both sides), for one device id used twice to the slot bytes (nonces differ). One merge
+  each way, then silence. Before the rule the later clock decided; both deterministic.
+- **Why it is sound:** a device with at least one real slot change plus its upgrade is
+  at `s + 2` or later, a bare upgrade at `s + 1`; between two real changes the upgrade
+  adds one to each. Residual stated in the doc comment: two changes 1 ms apart, the
+  earlier before its device's upgrade and the later after, tie and fall to the device id.
+- **Consequence not in the brief:** the documented residual of 01 §9 (a rotation by a
+  pre-format-4 build, epoch 0, lost to a stale copy merely UPGRADED later) is CLOSED for
+  the bare upgrade; it remains only for a stale copy that makes a real slot change after
+  the rotation (last writer at equal epochs). 01 §9 sentence reworded; the test is now
+  `a_rotation_by_an_older_build_at_version_3_beats_a_stale_copy_upgraded_later`
+  (`tests/rotate_with_password.rs`, `stale(enrolls)` pins both halves and the remedy).
+- **Tests added** (`merge_from5_tests`, const `WALL`, helper `fixture(name)`):
+  `an_upgrade_stamps_one_past_the_header_stamp_whatever_the_clock` (rich at 4, unstamped
+  v1-empty, the same saved once; `now` in 0, stamp, wall, u64::MAX),
+  `two_upgrades_of_one_file_at_different_clocks_end_on_one_header` (stamped and
+  unstamped; device ids A/B, B/A, A/A), `an_upgrade_at_the_wall_clock_leaves_the_later_of_two_rotations_the_winner`
+  (both orders, both merge directions, loser carries the greater device id),
+  `the_upgrade_of_a_never_stamped_file_loses_to_a_real_change_made_before_it`.
+  `upgrade_laws5_tests`: law 9 header equality now also across clocks; law 10 pins equal
+  stamps and "one header both ways" (the second fleet device, greater id, wins).
+- **Existing tests that changed (all asserted the clock as the stamp):** `v3_binding` (3
+  asserts), `v4_binding` (enrolment stamp + 1), `merge_hunt` (unstamped: 1),
+  `planted_slots` header size 338 -> 330 for `upgrade_format` (stamp 1 is a one-byte
+  integer), `rotate_with_password` (the residual test above; in
+  `a_rotation_below_version_4_upgrades_and_beats_..` B now enrolls Touch ID to get the
+  later stamp the epoch must beat). `fixtures.rs`: `v5-history.vault` keeps its old
+  clock stamp `V5H_AT + 10` (frozen file, regenerator historical; comment only).
+- **Do not "fix" by threading `now` back in.** A test that needs a later header stamp
+  on an upgraded vault makes a real slot change (`add_enclave_slot`), not a late upgrade.
+- **Outside vault-core, left alone:** vault-sync's two `upgrade_format(password, 0)`
+  calls (`synced/reconcile.rs` `merge_across_versions`, `synced.rs` C1 path) are now
+  redundant and harmless; the app (`vault-app/src/state.rs`) and CLI (`vault-cli/src/main.rs`)
+  still pass the wall clock, which is ignored. Ledger test
+  `qa/spec-checks/tests/v4_format_1130.rs::v4n_residual_older_build_rotation_at_v3` pins
+  the closed residual and FAILS by design until the ledger's owner turns it round
+  (not edited: the ledger is independent of implementers). Spec lines: 02
+  (`upgrade_format`), 01 §9 (residual), 03 §5 "Upgrade stamp".

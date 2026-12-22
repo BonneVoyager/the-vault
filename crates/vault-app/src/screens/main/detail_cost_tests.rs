@@ -56,7 +56,10 @@ fn history_groups_match_the_per_entry_rule() {
         entry("r2", 3, Some(fields[3].id)),
     ];
     let check = |fields: &[Field]| {
-        let rows = history_by_row(fields, &history);
+        let mut item = Item::new("x", Uuid::nil(), 1);
+        item.fields = fields.to_vec();
+        item.history = history.clone();
+        let rows = history_by_row(&item);
         let mut expected: Vec<Vec<&HistoryEntry>> = vec![Vec::new(); fields.len()];
         for h in &history {
             if let Some(row) = history_row(fields, h) {

@@ -591,6 +591,10 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
             SyncEvent::ForeignVault => r
                 .lines
                 .push("note: a different vault sits next to this one; left alone".to_owned()),
+            // 03 §6 (review W-b): worth a line, the vault now saves under another key.
+            SyncEvent::KeyChangedByConflictCopy => r
+                .lines
+                .push("note: this vault's key was taken from a merged conflict copy".to_owned()),
             SyncEvent::Error(m) | SyncEvent::BackupFailed { message: m, .. } => {
                 r.problems.push(sanitize_line(&format!("error: {m}")))
             }
@@ -1360,7 +1364,10 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(v) = totp_uri {
                 push("totp", FieldKind::Totp, v);
             }
-            let id = sv.edit(|v| v.insert(item, now)).map_err(sync_err)?;
+            let id = sv
+                .edit(|v| v.try_insert(item, now))
+                .map_err(sync_err)?
+                .context("adding the item")?;
             save_and_warn(&mut sv)?;
             println!("{id}");
         }
@@ -1582,15 +1589,24 @@ fn run(cli: Cli) -> Result<()> {
             let now = now_millis();
             let items = import_csv(&bytes, &CsvMapping::default(), sv.device_id(), now)?;
             let count = items.len();
-            sv.edit(|v| {
-                for item in items {
-                    v.insert(item, now);
-                }
-            })
-            .map_err(sync_err)?;
+            // All or nothing: on the first refused item nothing is saved (the edit stays
+            // in memory and the program exits with the error).
+            sv.edit(|v| insert_all(v, items, now))
+                .map_err(sync_err)?
+                .context("importing the items")?;
             save_and_warn(&mut sv)?;
             println!("imported {count} items");
         }
+    }
+    Ok(())
+}
+
+/// Inserts `items` through `try_insert` (an id the vault holds is refused at format 5, as
+/// is a malformed item), stopping at the first refusal with its error. The caller does not
+/// save on error, so an import is all or nothing on disk.
+fn insert_all(v: &mut UnlockedVault, items: Vec<Item>, now: u64) -> Result<(), VaultError> {
+    for item in items {
+        v.try_insert(item, now)?;
     }
     Ok(())
 }
@@ -2020,6 +2036,24 @@ mod tests {
         );
     }
 
+    /// Package 6: an import that meets an id the vault holds (format 5 refuses it) fails
+    /// with the error instead of panicking, and the item already held is untouched.
+    #[test]
+    fn insert_all_returns_the_refusal_of_a_held_id() {
+        let mut v = test_vault();
+        assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+        let held = Item::new("held", Uuid::nil(), 1);
+        let id = v.insert(held.clone(), 1);
+        let fresh = Item::new("fresh", Uuid::nil(), 1);
+        let again = Item {
+            title: "again".into(),
+            ..held
+        };
+        assert!(insert_all(&mut v, vec![fresh, again], 2).is_err());
+        assert_eq!(v.get(id).unwrap().title, "held");
+        assert!(insert_all(&mut v, vec![Item::new("ok", Uuid::nil(), 1)], 3).is_ok());
+    }
+
     #[test]
     fn malformed_image_value_keeps_attachments_visible_and_icon_on_removal() {
         let mut v = test_vault();
@@ -2184,6 +2218,16 @@ mod tests {
         assert!(!all.contains('\u{1b}'), "{all}");
         assert!(r.lines[0].contains("\\u{1b}[31mred"));
         assert_eq!(r.problems.len(), 2);
+    }
+
+    #[test]
+    fn sync_report_names_a_key_taken_from_a_conflict_copy() {
+        let r = sync_report(vec![vault_sync::SyncEvent::KeyChangedByConflictCopy].into_iter());
+        assert_eq!(
+            r.lines,
+            vec!["note: this vault's key was taken from a merged conflict copy".to_owned()]
+        );
+        assert!(r.problems.is_empty());
     }
 
     #[test]

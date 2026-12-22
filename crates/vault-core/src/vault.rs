@@ -53,7 +53,8 @@
 //! re-encrypted on the next `serialize` because every item/manifest key derives from
 //! `vault_key` (01 §3). Each of them also stamps `header.slots_modified_at` with
 //! `max(now, previous + 1)` so the header merge (03 §5, [`UnlockedVault::merge_from`]) can
-//! tell which device's slot set is newer. `create` stamps too (01 §2), so only files written
+//! tell which device's slot set is newer (`upgrade_format`, which changes no key and no
+//! password, stamps `previous + 1` whatever the clock). `create` stamps too (01 §2), so only files written
 //! before v1.1 lack the stamp, and `serialize` stamps such a header (with 1) on its first
 //! save; `merge_from` never adopts a peer header that lacks it (L-02, 2026-11-26).
 
@@ -1849,9 +1850,46 @@ impl UnlockedVault {
     /// AAD (01 §2), so relabelling the file means re-wrapping every slot, and the core holds
     /// a KEK only for the credential it was given. This verifies `password`, re-wraps the
     /// `vault_key` (unchanged) into every `password` slot under the new version's AAD with
-    /// fresh nonces, sets `header.format_version`, and stamps the header (03 §5) so the
-    /// upgraded slot set wins the header merge. Items and the manifest are sealed under the
-    /// new version's AADs on the next `serialize`.
+    /// fresh nonces, sets `header.format_version`, and stamps the header one past its own
+    /// stamp (below). Items and the manifest are sealed under the new version's AADs on the
+    /// next `serialize`.
+    ///
+    /// **The header stamp is `slots_modified_at + 1`, whatever `now` is** (owner decision
+    /// 2026-12-21, review W-a of format 5 package 5; it was `max(now, stamp + 1)`). An
+    /// upgrade changes no key and no password, so it must rank as the state it started
+    /// from, moved by the least step that still tells the two headers apart. With the
+    /// caller's clock, the device that upgraded LAST outranked a later rotation or
+    /// password change made elsewhere: two vaults that rotated separately at two versions
+    /// are refused ([`VaultError::StaleKeyEpoch`]) until the lower one upgrades, and that
+    /// upgrade's fresh stamp then beat the other side's later change.
+    ///
+    /// 1. *A header without a stamp* reads as 0 ([`format::Header::slots_stamp`]) and gets
+    ///    **1**, not `now`: the stamp the first plain save of such a file writes
+    ///    ([`UnlockedVault::header_for_write`]). Only a version 1 file from before v1.1 that
+    ///    no stamping build has saved or changed is in this state (`create`, every slot
+    ///    change and every way to a later version stamp), so it carries no change to
+    ///    protect, and 1 is the least stamp there is: at one version and epoch it loses to
+    ///    every header that holds a real change (2 or later) and ties only with another
+    ///    bare upgrade of the same file (point 2). `now` would let such an upgrade outrank
+    ///    a twin that upgraded earlier and changed its password since.
+    /// 2. *Two devices that upgrade one file* both land on `stamp + 1` with slot sets that
+    ///    differ only in the wrapping nonces. The header tuple of the merge is
+    ///    `(format_version, key_epoch, stamp, slots_device_id, canonical slot bytes)`:
+    ///    the greater device id wins on both sides, and for a cloned device id the
+    ///    greater slot bytes do, so both hold one header after one merge each way. Either
+    ///    header wraps the same key under the same password.
+    /// 3. A device that made a real slot change since the common header is at `stamp + 2`
+    ///    or later once it is upgraded (each change and each upgrade moves the stamp by at
+    ///    least one), so a bare upgrade never outranks it, and between two real changes
+    ///    the upgrade adds one to each: the later one stays later. Residual: two changes
+    ///    one millisecond apart, the earlier one made before its device's upgrade and the
+    ///    later one after, tie on the stamp and fall to the device id.
+    /// 4. No item stamp is written by an upgrade (below), so `now` has no use left. The
+    ///    parameter stays so that no caller changes; pass anything. (A stamp of
+    ///    `u64::MAX` stays where it is, saturating as every stamp does.)
+    ///
+    /// A rotation that is also the upgrade (a vault below version 4) IS a real change and
+    /// keeps stamping `max(now, stamp + 1)` ([`UnlockedVault::commit_rotation`]).
     ///
     /// **`enclave`, `recovery` and opaque slots are dropped**, exactly as by
     /// [`UnlockedVault::rotate_vault_key`] and for the same reason: their KEKs are not
@@ -1941,9 +1979,9 @@ impl UnlockedVault {
     pub fn upgrade_format(
         &mut self,
         password: &SecretString,
-        now: Millis,
+        _now: Millis,
     ) -> Result<(), VaultError> {
-        self.upgrade_format_to(FORMAT_VERSION, password, now)
+        self.upgrade_format_to(FORMAT_VERSION, password)
     }
 
     /// [`UnlockedVault::upgrade_format`] to `target`: every slot kept is wrapped under the
@@ -1958,7 +1996,6 @@ impl UnlockedVault {
         &mut self,
         target: u16,
         password: &SecretString,
-        now: Millis,
     ) -> Result<(), VaultError> {
         if self.header.format_version >= target {
             return Ok(());
@@ -1979,7 +2016,9 @@ impl UnlockedVault {
             slot.nonce = nonce;
         }
         self.enter_version(target);
-        self.bump_slots_stamp(now);
+        // One past the header's own stamp (a missing one reads as 0), never a clock: an
+        // upgrade is not a change and must not outrank one (see `upgrade_format`).
+        self.bump_slots_stamp(0);
         Ok(())
     }
 
@@ -3237,8 +3276,9 @@ fn stamp(now: Millis, previous: Millis) -> Millis {
 
 /// The one place a header stamp is written: `slots_modified_at = max(now, previous + 1)`
 /// (a missing stamp reads as 0) and `slots_device_id = device_id`. Used by every slot
-/// mutation ([`UnlockedVault::bump_slots_stamp`]) and by the first save of a never-stamped
-/// header ([`UnlockedVault::header_for_write`]).
+/// mutation ([`UnlockedVault::bump_slots_stamp`]) and, with `now = 0` (`previous + 1`), by
+/// the first save of a never-stamped header ([`UnlockedVault::header_for_write`]) and by
+/// [`UnlockedVault::upgrade_format`].
 fn stamp_header(header: &mut Header, now: Millis, device_id: Uuid) {
     header.slots_modified_at = Some(stamp(now, header.slots_stamp()));
     header.slots_device_id = Some(device_id);
@@ -3324,7 +3364,7 @@ mod tests {
         // it (4; against it the frozen format 4 merge runs) and as this build's does.
         let upgraded_bytes = |target: u16| {
             let mut v = open(&v1, 0xB);
-            v.upgrade_format_to(target, &pw, 5_000).unwrap();
+            v.upgrade_format_to(target, &pw).unwrap();
             assert_eq!(v.header.format_version, target);
             v.serialize()
         };

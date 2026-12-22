@@ -15,7 +15,8 @@ use super::*;
 use crate::format::VALUE_ID_VERSION as V5;
 use crate::item::{Field, FieldKind};
 
-/// Upgrade stamps, past every stamp a walk writes (the clocks start near 10,000).
+/// Upgrade clocks, past every stamp a walk writes (the clocks start near 10,000). No
+/// stamp comes from them: an upgrade stamps the header one past its own stamp.
 const N: Millis = 50_000;
 /// The restore stamp, past every stamp a walk writes too.
 const T: Millis = 30_000;
@@ -60,14 +61,16 @@ proptest! {
             fleet.step(step);
         }
         let (one, two) = (&fleet.devices[0], &fleet.devices[1]);
-        // Law 9: the session and its saved file, upgraded at one stamp, are one vault to
-        // the byte but for the slot wrapping; at another stamp, the items are.
+        // Law 9: the session and its saved file, upgraded at any clock, are one vault to
+        // the byte but for the slot wrapping (the header stamp is one past the old one
+        // whatever the clock, 2026-12-21).
         let up_one = up(copy(one), N);
         let again = up(reopen(one), N);
         let later = up(reopen(one), N + 7);
         prop_assert!(state(&again).1 == state(&up_one).1, "law 9: items differ");
-        prop_assert!(state(&later).1 == state(&up_one).1, "law 9: the stamp moved an item");
+        prop_assert!(state(&later).1 == state(&up_one).1, "law 9: the clock moved an item");
         prop_assert!(same_header_but_the_wrapping(&up_one, &again), "law 9: headers differ");
+        prop_assert!(same_header_but_the_wrapping(&up_one, &later), "law 9: the clock");
         // Law 11: a format 4 vault that takes in its own upgrade IS that upgrade, header
         // included (the peer's slots and stamp are adopted, so even the wrapping is equal);
         // against an upgrade of its own the header differs only as law 9 allows. Nothing
@@ -81,13 +84,17 @@ proptest! {
         prop_assert!(!copy(&up_one).merge_from(one).unwrap().changed(), "law 11: reverse");
         // Law 10, from either side: `up(S1) + up(S2)` holds the items of `up(S1) + S2`
         // read as format 4, and the whole state of `S1 + up(S2)` when `up(S2)` is the
-        // later header. The header of `up(S1) + S2` is `up(S1)`'s: not comparable.
-        let up_two = up(copy(two), N + 1);
+        // winning header. It is: the two upgrades stamp one past the header the fleet
+        // shares, whatever their clocks, and the greater device id, the second device's,
+        // decides on both sides. The header of `up(S1) + S2` is `up(S1)`'s: not comparable.
+        let up_two = up(copy(two), N - 1);
+        prop_assert!(up_one.header.slots_modified_at == up_two.header.slots_modified_at);
         let both = merged(&up_one, &up_two);
         prop_assert!(state(&both).1 == state(&merged(&up_one, two)).1, "law 10");
         prop_assert!(state(&both) == state(&merged(one, &up_two)), "law 10: adoption");
         let both = merged(&up_two, &up_one);
         prop_assert!(state(&both).1 == state(&merged(&up_two, one)).1, "law 10: reverse");
+        prop_assert!(state(&both).0 == state(&up_two).0, "law 10: one header both ways");
         prop_assert!(sound(&both), "law 8 after law 10");
     }
 }

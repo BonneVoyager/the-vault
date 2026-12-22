@@ -537,6 +537,10 @@ impl Render for UnlockScreen {
             if let Some(notice) = state.unlock_upgrade_notice() {
                 controls = controls.child(notice_line(notice, cx));
             }
+            // Locked while a key mismatch stood: where this Mac's changes went.
+            if let Some(notice) = state.unlock_mismatch_notice() {
+                controls = controls.child(notice_line(notice, cx));
+            }
             // A failed unlock that says more than "wrong password" (L-01, I-15).
             if let Some(status) = state.unlock_status() {
                 let key = format!("unlock-status {status}");

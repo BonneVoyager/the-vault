@@ -57,6 +57,17 @@ pub struct SyncUi {
     /// The prompt is for a key rotated elsewhere (`KeyRotatedOnDisk`): its own wording, and
     /// the Merged after re-verifying says the new key is in use.
     pub key_rotated: bool,
+    /// The prompt's text in place of its usual one: the next password to enter after a
+    /// re-entry that moved halfway ([`ENTER_FILE_PASSWORD`], [`ENTER_OWN_PASSWORD_FIRST`]).
+    pub key_mismatch_step: Option<&'static str>,
+    /// The session's format version at the first re-entry of this mismatch: a rise by the
+    /// time it resolves is an upgrade vault-sync made (format 5 package 6).
+    pub mismatch_from: Option<u16>,
+    /// A lock began while a key mismatch stood (`Some(key_rotated)`): the lock's report of
+    /// the session's vault decides [`Self::lock_notice`] ([`mismatch_lock_notice`]).
+    pub locked_in_mismatch: Option<bool>,
+    /// The unlock card's line after such a lock, until the next unlock.
+    pub lock_notice: Option<&'static str>,
     /// Newest first, as `SyncedVault::backups` returns them, validated entries only (an
     /// unvalidated file in this Mac's own folder is not shown, owner decision 2026-12-01).
     pub backups: Vec<BackupInfo>,
@@ -700,6 +711,8 @@ impl AppState {
             SyncEvent::Merged(vault_sync::MergeEvent { report, peer }) => {
                 self.sync.key_mismatch = false;
                 self.sync.key_mismatch_error = None;
+                self.sync.key_mismatch_step = None;
+                self.sync.mismatch_from = None;
                 self.vault_changed();
                 self.mark_remote_edits();
                 if std::mem::take(&mut self.sync.key_rotated) {
@@ -812,6 +825,8 @@ impl AppState {
                 unsafe_dir: true, ..
             } => self.refresh_backups(),
             SyncEvent::BackupFailed { message, .. } => self.sync_error(message, cx),
+            // The re-entry's own refusal, which vault-sync also emits: the prompt words it.
+            SyncEvent::Error(message) if said_by_the_prompt(&message) => {}
             SyncEvent::Error(message) => self.sync_error(message, cx),
             // A merge adopted another Mac's master password (or KDF) change: lock here too
             // (owner decision 2026-12-04), through the one lock path (saves, or keeps an
@@ -822,18 +837,10 @@ impl AppState {
             // before this was handled): the requirement is recorded all the same.
             // A conflicted copy opened with the password handed the session its key (03 §6,
             // review W-b). The session already holds that key and saves under it: no
-            // password prompt, no lock. The old Touch ID slot is gone with the old key, so
-            // re-derive the enrolment as after any merge; otherwise just say what happened.
-            // package 6: re-tag this vault's local state to the new key and run the Keychain
-            // cleanup and re-enrolment offer, as after the app's own key replacement; keep
-            // this notice from being replaced by the copy's "Vault updated" toast.
+            // password prompt, no lock.
             SyncEvent::KeyChangedByConflictCopy => {
                 if !self.locked {
-                    if self.recheck_touch_slot() {
-                        self.show_toast(super::touch_id::SLOT_GONE, cx);
-                    } else {
-                        self.show_toast("This vault's key was updated from another copy", cx);
-                    }
+                    self.key_taken_from_copy(cx);
                 }
             }
             SyncEvent::PasswordChangedElsewhere => {
@@ -863,7 +870,7 @@ impl AppState {
     /// there is no toast (the unlock screen shows no
     /// file-derived text), and the status line still has it after the unlock.
     fn sync_error(&mut self, message: String, cx: &mut Context<Self>) {
-        let message = error_text(&message);
+        let message = error_text(plain_refusals(message));
         if self.sync.save_blocked.is_none() {
             self.sync_status = SyncStatus::Error(message.clone().into());
         }
@@ -871,6 +878,37 @@ impl AppState {
         if !self.locked && !self.toast.as_ref().is_some_and(|t| t.danger) {
             self.show_toast(sync_problem_message(&message), cx);
         }
+    }
+
+    /// [`SyncEvent::KeyChangedByConflictCopy`], unlocked: as after this Mac's own key
+    /// replacement (`rotation.rs`), this Mac's Touch ID setup goes (Keychain item and
+    /// policy entry: its enclave slot wrapped the old key) and this vault's local state
+    /// moves to the new key's tag (L-39), so the next unlock finds it this vault's. The
+    /// notice is an instruction (`keep`): the copy's own "Vault updated" toast, which
+    /// follows (`ConflictAbsorbed` comes after this event), joins it instead of replacing it.
+    fn key_taken_from_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.vault_id else {
+            return;
+        };
+        let old = self.local;
+        // I-31: only a Touch ID setup of this session's own is ours to remove.
+        let had_touch = self.owned_policy().is_some();
+        if had_touch && let Err(e) = self.biometrics.unenroll(id) {
+            eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
+        }
+        if let Some(mut vault) = self.vault.take() {
+            self.rotation_effects(id, old, &mut vault, cx);
+            self.vault = Some(vault);
+        }
+        let message = if had_touch {
+            format!("{KEY_FROM_COPY} {}", local::TOUCH_ID_AGAIN)
+        } else {
+            KEY_FROM_COPY.to_owned()
+        };
+        self.set_toast(Toast {
+            keep: true,
+            ..Toast::window(message)
+        });
     }
 
     /// Marks edit-buffer rows (and the title) that the user touched and that changed
@@ -907,6 +945,14 @@ impl AppState {
         super::local_backups::unclaimed(&mut vault);
         let (id, prev) = (self.vault_id, self.local);
         self.sync.key_mismatch_error = None;
+        // The version this mismatch started at: an earlier entry may have upgraded the
+        // session already (`SessionUpgraded`), and versions only rise.
+        let before = match (self.sync.mismatch_from, super::format_before(&vault)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        self.sync.mismatch_from = before;
+        let env = self.unlock_env();
         self.run_bg(
             Busy::Reverifying,
             cx,
@@ -933,9 +979,16 @@ impl AppState {
                     _ => None,
                 };
                 let proven = proved.is_some_and(|p| p.holds(&vault)) && watch.holds(&vault);
-                (vault, result, saved, on_disk, proven)
+                // An upgrade vault-sync made on the way (03 §5 "Key epoch"): the Keychain
+                // half of the app's own upgrade, here, once the entry succeeded and its merge
+                // is saved (never on a halfway step, review W1); the rest on the main thread.
+                let done = result.is_ok() && !saved.as_ref().is_some_and(Result::is_err);
+                let upgraded = done
+                    .then(|| super::upgraded_by_sync(&mut vault, before, &*env.bio, &env.check))
+                    .flatten();
+                (vault, result, saved, on_disk, proven, upgraded)
             },
-            move |this, (mut vault, result, saved, on_disk, proven), outcome| match (
+            move |this, (mut vault, result, saved, on_disk, proven, upgraded), outcome| match (
                 outcome, result,
             ) {
                 (Outcome::Closed, _) => {
@@ -957,7 +1010,7 @@ impl AppState {
                     this.vault = Some(vault);
                     // The key this session now holds, maybe rotated elsewhere (L-39);
                     // claimed (or the old root put back) before the lock keeps edits.
-                    match result {
+                    match &result {
                         Ok(()) => {
                             let session = this.vault.as_ref().and_then(super::local_of);
                             this.claim_local(session, true);
@@ -966,10 +1019,15 @@ impl AppState {
                             if proven {
                                 this.password_proven();
                             }
+                            this.format_upgraded(upgraded);
                         }
                         Err(_) => this.apply_backups_root(),
                     }
                     let save_error = saved.and_then(|r| this.record_save(r));
+                    // Merged and written after all: nothing of this Mac's waits in a copy.
+                    if result.is_ok() && save_error.is_none() {
+                        this.sync.locked_in_mismatch = None;
+                    }
                     if let Some(vault) = this.vault.as_mut() {
                         let lock = super::lock_vault(vault);
                         this.report_lock(save_error.as_deref(), &lock);
@@ -984,7 +1042,11 @@ impl AppState {
                     if proven {
                         this.password_proven();
                     }
+                    // Keychain item, policy and toast as after the app's own upgrade.
+                    this.format_upgraded(upgraded);
                     this.sync.key_mismatch = false;
+                    this.sync.key_mismatch_step = None;
+                    this.sync.mismatch_from = None;
                     if let Some(e) = saved.and_then(|r| this.record_save(r)) {
                         this.set_toast(Toast::window(format!("Could not save: {e}")));
                     }
@@ -994,8 +1056,20 @@ impl AppState {
                     this.vault = Some(vault);
                     // Still the session it was: its root back.
                     this.apply_backups_root();
-                    this.sync.key_mismatch_error =
-                        Some(this.unlock_error_message(&e, on_disk).into());
+                    // Halfway through a merge across versions (03 §5 "Key epoch"): not an
+                    // error but the next password to enter; the prompt stays.
+                    match e {
+                        SyncError::SessionUpgraded => {
+                            this.sync.key_mismatch_step = Some(ENTER_FILE_PASSWORD);
+                        }
+                        SyncError::StaleKeyEpoch { upgraded: false } => {
+                            this.sync.key_mismatch_step = Some(ENTER_OWN_PASSWORD_FIRST);
+                        }
+                        e => {
+                            this.sync.key_mismatch_error =
+                                Some(this.unlock_error_message(&e, on_disk).into());
+                        }
+                    }
                 }
             },
         );
@@ -1147,6 +1221,9 @@ impl AppState {
             cx.notify();
             return;
         }
+        // The session's format: a backup at a newer one is refused until a password unlock
+        // upgrades the session (vault-sync's `check_version`), which is not file damage.
+        let session_version = self.unlocked_vault().map(|v| v.header().format_version);
         let Some(mut vault) = self.take_vault() else {
             return;
         };
@@ -1204,6 +1281,15 @@ impl AppState {
                     this.vault = Some(vault);
                     if let Some(r) = this.sync.restore.as_mut() {
                         r.error = Some(RESTORE_LATER_KEY.into());
+                    }
+                }
+                (Outcome::Fresh, Err(SyncError::Vault(VaultError::UnsupportedVersion(v))))
+                    if session_version.is_some_and(|s| s < v)
+                        && v <= vault_core::FORMAT_VERSION =>
+                {
+                    this.vault = Some(vault);
+                    if let Some(r) = this.sync.restore.as_mut() {
+                        r.error = Some(RESTORE_UNLOCK_FIRST.into());
                     }
                 }
                 // L-05: a planted package entry refuses every restore until repaired. This
@@ -1599,6 +1685,104 @@ pub const RESTORE_EXHAUSTED: &str =
 pub const RESTORE_LATER_KEY: &str = "This backup was saved after the vault key was replaced, \
      and the vault file open here still uses the earlier key. It cannot be restored over this \
      file.";
+
+/// The restore prompt's error for a backup at a newer format than the open session (it was
+/// unlocked with Touch ID only since the update; a password unlock upgrades it, 01 §9).
+pub const RESTORE_UNLOCK_FIRST: &str = "To restore this backup, lock Vault and unlock it with \
+     your master password first, then restore it again.";
+
+/// Key-mismatch prompt after [`SyncError::SessionUpgraded`]: this Mac's copy took the
+/// password and is ready; the file's password merges the two.
+pub const ENTER_FILE_PASSWORD: &str = "This Mac's copy of the vault is now up to date. Enter \
+     the password your other Mac uses for this vault to combine the two.";
+
+/// Key-mismatch prompt after [`SyncError::StaleKeyEpoch`] `{ upgraded: false }`: the
+/// password opened the file, not this Mac's copy, which needs its own password first.
+pub const ENTER_OWN_PASSWORD_FIRST: &str = "That password opens the vault file but not this \
+     Mac's copy. Enter the password you last used on this Mac first, then that one again.";
+
+/// [`SyncError::StaleKeyEpoch`] `{ upgraded: true }`: refused even after the upgrade (not
+/// expected). A real error: the prompt stays and nothing was merged.
+pub const COULD_NOT_COMBINE: &str = "Could not combine this Mac's copy with the vault file. \
+     Your changes stay on this Mac; locking keeps them as a backup copy.";
+
+/// Unlock card lines after a lock while a key mismatch stood (format 5 package 6, review
+/// C1), by [`mismatch_lock_notice`]. This Mac held the later key under its own password:
+/// the file's password would open the older key, where this Mac's copy can be neither
+/// restored nor copied from; this Mac's password fails on the file and offers the card's
+/// restore, which puts the copy back as it was.
+pub const LOCKED_KEEP_THIS_MAC: &str = "Vault locked before this Mac's changes were combined \
+     with the vault file, which uses an older key. To keep this Mac's version, enter this \
+     Mac's password; when it is refused, choose Restore from a backup\u{2026} and the Unsaved \
+     edits copy.";
+/// The file holds the later key (replaced on another Mac) and this Mac had unsaved edits:
+/// the file's password unlocks as usual and the copy's items can be copied across.
+pub const LOCKED_COPY_ACROSS: &str = "Vault locked before this Mac's changes were combined \
+     with the vault file, whose key was replaced on another Mac. Unlock with that Mac's \
+     password, then open the Unsaved edits copy in Settings \u{25b8} Sync & Backup with this \
+     Mac's password and copy the items across.";
+/// Equal key epochs, or this Mac's later key under the file's own password (which opens the
+/// file): only what is certain.
+pub const LOCKED_KEPT_COPY: &str = "Vault locked before this Mac's changes were combined \
+     with the vault file. They were kept as an Unsaved edits copy, which opens with the \
+     password you used on this Mac.";
+/// The lock could not keep them (`LockOutcome::Unpreserved`).
+pub const LOCKED_NOT_KEPT: &str = "Vault locked before this Mac's changes were combined with \
+     the vault file. They could not be kept.";
+
+/// The unlock card's line for a lock that began during a key mismatch. `keys`: the session
+/// against the file as the lock found them; `same_password`: the mismatch was reported as a
+/// key rotated under the session's password (`KeyRotatedOnDisk`). None when nothing of this
+/// Mac's is at stake: the lock kept nothing, or the file holds the later key and the session
+/// had no unsaved edit (the Mac that replaced the key had everything this Mac saved).
+pub(super) fn mismatch_lock_notice(
+    keys: super::KeysAtLock,
+    same_password: bool,
+    outcome: &vault_sync::LockOutcome,
+) -> Option<&'static str> {
+    use std::cmp::Ordering;
+    use vault_sync::LockOutcome;
+    if keys.later == Ordering::Less && !keys.dirty {
+        return None;
+    }
+    match outcome {
+        LockOutcome::Clean => None,
+        LockOutcome::Unpreserved(_) => Some(LOCKED_NOT_KEPT),
+        LockOutcome::Snapshotted(_) => Some(match keys.later {
+            Ordering::Greater if !same_password => LOCKED_KEEP_THIS_MAC,
+            Ordering::Less => LOCKED_COPY_ACROSS,
+            _ => LOCKED_KEPT_COPY,
+        }),
+    }
+}
+
+/// Toast when a conflicted copy opened with the password handed the session its key (03
+/// §6); [`super::local::TOUCH_ID_AGAIN`] follows when this Mac's Touch ID setup went.
+pub const KEY_FROM_COPY: &str = "This vault's key was updated from another copy of it.";
+
+/// A conflicted copy's merge refused across versions (`could not merge <name>: <refusal>`),
+/// in place of vault-sync's wording: the copy is tried again at the next password unlock.
+pub const COPY_NEEDS_PASSWORD: &str = "it was saved under another password or key; lock Vault \
+     and unlock it with your master password to try again";
+
+/// The Display of the typed refusals vault-sync also sends as free text.
+fn refusal_texts() -> [String; 2] {
+    [false, true].map(|upgraded| SyncError::StaleKeyEpoch { upgraded }.to_string())
+}
+
+/// `SyncEvent::Error` that is exactly a refusal the key-mismatch re-entry returned (vault-sync
+/// emits it beside the error): the prompt already says what to do.
+fn said_by_the_prompt(message: &str) -> bool {
+    refusal_texts().iter().any(|t| t == message)
+}
+
+/// `message` with vault-sync's words for a refused merge across versions replaced by
+/// [`COPY_NEEDS_PASSWORD`] (no "format version" or "epoch" on screen).
+fn plain_refusals(message: String) -> String {
+    refusal_texts().iter().fold(message, |m, raw| {
+        m.replace(raw.as_str(), COPY_NEEDS_PASSWORD)
+    })
+}
 
 /// Toast for a saved [`RestoreOutcome::Restamped`]: "Restored from <name>", then how many
 /// items live before the restore went to Recently Deleted (absent from the backup or only

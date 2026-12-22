@@ -738,7 +738,8 @@ fn upgrade_format_moves_every_older_version_to_the_current_one() {
 
         v.upgrade_format(&pw(), 1_900_000_000_100).unwrap();
         assert_eq!(v.header().format_version, FORMAT_VERSION, "{name}");
-        assert_eq!(v.header().slots_modified_at, Some(1_900_000_000_100));
+        // One past the enrolment's stamp, not the clock passed in (2026-12-21).
+        assert_eq!(v.header().slots_modified_at, Some(1_900_000_000_001));
         assert_eq!(v.header().slots_device_id, Some(device()));
         assert!(
             v.slots()

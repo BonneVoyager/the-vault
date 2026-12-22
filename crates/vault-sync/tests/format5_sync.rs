@@ -757,3 +757,96 @@ fn no_key_event_when_the_session_keeps_its_key() {
     assert_eq!(tag(&a), rotated);
     assert_eq!(key_changes(&events), 0);
 }
+
+/// Format 5 package 6: a copy our key cannot open, reported while unlocked, is tried again
+/// with the password re-entered to resolve a key mismatch (before, only the next password
+/// unlock from locked tried it). B changed its password with a rotation; its earlier file
+/// lands beside A as a copy, then its later file replaces A's primary.
+#[test]
+fn re_entered_password_retries_a_copy_reported_as_unmergeable() {
+    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    b.edit(|v| v.change_password_and_rotate(&pw(), &pw2(), KdfParams::for_tests(), now()))
+        .unwrap()
+        .unwrap();
+    add(&mut b, "B1");
+    let events = a.subscribe();
+    let copy = plant_copy(&pb, &pa);
+    settle(&mut a);
+    assert_eq!(errors(&events), 1, "reported once");
+    assert!(copy.exists());
+    // B's later file replaces A's primary.
+    add(&mut b, "B2");
+    let tmp = pa.join(".delivery.tmp");
+    fs::copy(bin(&pb), &tmp).unwrap();
+    fs::rename(&tmp, bin(&pa)).unwrap();
+    settle(&mut a);
+    assert!(a.save().is_err(), "key mismatch");
+    a.unlock(&pw2()).unwrap();
+    assert!(
+        !copy.exists(),
+        "the copy was tried with the password and absorbed"
+    );
+    assert_eq!(titles(&a), strings(&["A1", "B1", "B2"]));
+    assert_eq!(errors(&events), 0);
+}
+
+/// B's later file (pw2) replaces A's primary after `copies` of B's earlier one landed
+/// beside A, each reported as unmergeable; returns the copies.
+fn copies_then_delivery(
+    pa: &Path,
+    a: &mut SyncedVault,
+    pb: &Path,
+    b: &mut SyncedVault,
+    copies: usize,
+    rotate_again: bool,
+) -> Vec<PathBuf> {
+    b.edit(|v| v.change_password_and_rotate(&pw(), &pw2(), KdfParams::for_tests(), now()))
+        .unwrap()
+        .unwrap();
+    add(b, "B1");
+    let planted: Vec<PathBuf> = (2..2 + copies)
+        .map(|n| {
+            let copy = pa.join(format!("vault {n}.bin"));
+            fs::copy(bin(pb), &copy).unwrap();
+            copy
+        })
+        .collect();
+    settle(a);
+    assert!(planted.iter().all(|c| c.exists()));
+    if rotate_again {
+        b.edit(|v| v.rotate_vault_key(&pw2(), now()))
+            .unwrap()
+            .unwrap();
+    }
+    add(b, "B2");
+    let tmp = pa.join(".delivery.tmp");
+    fs::copy(bin(pb), &tmp).unwrap();
+    fs::rename(&tmp, bin(pa)).unwrap();
+    settle(a);
+    assert!(a.save().is_err(), "key mismatch");
+    planted
+}
+
+/// Review W3: the retry at a re-entry takes at most one poll's worth of copies (8); the
+/// rest wait for the next poll.
+#[test]
+fn re_entry_retries_at_most_one_polls_worth_of_copies() {
+    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    let copies = copies_then_delivery(&pa, &mut a, &pb, &mut b, 9, false);
+    a.unlock(&pw2()).unwrap();
+    let left = copies.iter().filter(|c| c.exists()).count();
+    assert_eq!(left, 1, "8 of 9 tried at the entry");
+}
+
+/// Review W3: the retry hands the typed password to the copy: here B rotated again after
+/// the copy was written, so the key A adopts at the entry does not open the copy; only the
+/// password does.
+#[test]
+fn re_entry_retries_a_copy_only_the_password_opens() {
+    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    let copies = copies_then_delivery(&pa, &mut a, &pb, &mut b, 1, true);
+    a.unlock(&pw2()).unwrap();
+    assert_eq!(on_disk(&pa).1, 2, "B's second key adopted");
+    assert!(!copies[0].exists(), "opened with the password and absorbed");
+    assert_eq!(titles(&a), strings(&["A1", "B1", "B2"]));
+}

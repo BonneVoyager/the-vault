@@ -2059,7 +2059,8 @@ fn v5_history_opens_with_its_records_markers_legacy_stamp_trash_and_shell() {
     check_kdf(&locked);
     let header = locked.header();
     assert_eq!((header.format_version, header.key_epoch), (5, 0));
-    // The upgrade stamped the header; the vault is the one of `v4-empty.vault`.
+    // The upgrade stamped the header with its clock, the rule until 2026-12-21 (now one
+    // past the old stamp; the file is frozen); the vault is the one of `v4-empty.vault`.
     assert_eq!(header.slots_modified_at, Some(V5H_AT + 10));
     assert_eq!(header.slots_device_id, Some(device()));
     let empty = std::fs::read(format!("{FIXTURE_DIR}/v4-empty.vault")).unwrap();

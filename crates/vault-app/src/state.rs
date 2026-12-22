@@ -63,7 +63,7 @@ pub use attachments::{
 };
 pub use confirm::CONFIRM_GUARD;
 pub use deleted_edit::DeletedElsewhere;
-pub use edit::{ADDABLE_KINDS, EditBuffer, Navigation, kind_name};
+pub use edit::{ADDABLE_KINDS, EditBuffer, HistoryRemoval, Navigation, kind_name};
 pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
 };
@@ -1684,9 +1684,12 @@ impl AppState {
             cx,
             move || {
                 let watch = touch_seal::ProofWatch::before_unlock(&vault);
+                let before = format_before(&vault);
                 let result = vault.unlock(&password);
                 let after = match result {
-                    Ok(()) => Some(after_password_unlock(&mut vault, &password, &env, &watch)),
+                    Ok(()) => Some(after_password_unlock(
+                        &mut vault, &password, &env, &watch, before,
+                    )),
                     Err(_) => None,
                 };
                 // L-01: the costs the file asks for now, to compare with the last ones seen.
@@ -2002,6 +2005,8 @@ impl AppState {
         self.locked = false;
         self.error = None;
         self.unlock_blocked = None;
+        self.sync.locked_in_mismatch = None;
+        self.sync.lock_notice = None;
         // Items past the 30 days go before anything shows them (05 §2.3), and from every
         // later write, vault-sync's own included (a reopened vault was not `install`ed).
         if let Some(vault) = self.vault.as_mut() {
@@ -2096,8 +2101,15 @@ impl AppState {
         self.locked = true;
         self.autosave = None;
         self.autosave_pending = false;
+        // Format 5 package 6: what this Mac's changes became is said on the unlock card
+        // (notice only, any trigger, auto-lock included), once the vault's lock reports it.
+        if self.sync.key_mismatch {
+            self.sync.locked_in_mismatch = Some(self.sync.key_rotated);
+        }
         self.sync.key_mismatch = false;
         self.sync.key_mismatch_error = None;
+        self.sync.key_mismatch_step = None;
+        self.sync.mismatch_from = None;
         self.sync.key_rotated = false;
         self.sync.restore = None;
         self.sync.delete_confirm = None;
@@ -2445,13 +2457,27 @@ pub(super) struct AfterUnlock {
     proven: bool,
 }
 
+/// The format version of `vault` before an unlock or re-entry: the session's when unlocked,
+/// otherwise the file's on disk now (a hint, for [`upgraded_by_sync`] only).
+pub(super) fn format_before(vault: &SyncedVault) -> Option<u16> {
+    match vault.vault() {
+        Some(v) => Some(v.header().format_version),
+        None => match vault.disk_format() {
+            vault_sync::DiskFormat::Version(v) => Some(v),
+            _ => None,
+        },
+    }
+}
+
 /// The thread half of every password unlock, right after `SyncedVault::unlock` succeeded
-/// (the unlock, and the unlock-screen restore whose file opened after all, L-47).
+/// (the unlock, and the unlock-screen restore whose file opened after all, L-47). `before`:
+/// [`format_before`] taken before the unlock.
 pub(super) fn after_password_unlock(
     vault: &mut SyncedVault,
     password: &SecretString,
     env: &UnlockEnv,
     watch: &touch_seal::ProofWatch,
+    before: Option<u16>,
 ) -> AfterUnlock {
     let proven = watch.holds(vault);
     let opened = vault.on_disk_freshness();
@@ -2470,7 +2496,8 @@ pub(super) fn after_password_unlock(
         unenroll,
         env.device_id,
         env.hooks.clone(),
-    );
+    )
+    .or_else(|| upgraded_by_sync(vault, before, &*env.bio, &env.check));
     AfterUnlock {
         opened,
         cleaned,
@@ -2507,12 +2534,7 @@ fn upgrade_format(
         .map_err(|e| e.to_string())
         .and_then(|r| r.map_err(|e| e.to_string()))
         .and_then(|()| vault.save().map_err(|e| e.to_string()));
-    let done = |bio: &dyn Biometrics| {
-        if unenroll && let Err(e) = bio.unenroll(vault_id) {
-            eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
-        }
-        Some(Upgrade::Done)
-    };
+    let done = |bio: &dyn Biometrics| Some(upgrade_done(bio, unenroll, vault_id));
     let error = match result {
         Ok(()) => return done(bio),
         Err(e) => e,
@@ -2544,6 +2566,44 @@ fn upgrade_format(
             locked: Some(lock_vault(vault)),
         }),
     }
+}
+
+/// The thread half of every finished upgrade: core dropped every enclave slot, so this
+/// Mac's Touch ID Keychain item goes, unless the setup stored for this vault id is another
+/// file's (`unenroll` false, L-39). [`AppState::format_upgraded`] does the rest.
+fn upgrade_done(bio: &dyn Biometrics, unenroll: bool, vault_id: Uuid) -> Upgrade {
+    if unenroll && let Err(e) = bio.unenroll(vault_id) {
+        eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
+    }
+    Upgrade::Done
+}
+
+/// vault-sync moved the session to a newer format itself during an unlock or a key-mismatch
+/// re-entry that succeeded (a merge across versions upgrades the older side, 03 §5 "Key
+/// epoch"): the header lost its enclave slots as with [`upgrade_format`], so the same
+/// follow-up runs (format 5 package 6). `before`: [`format_before`].
+///
+/// Review W1: a rise from the file's version is not proof that this Mac's enrolment went.
+/// While the stored setup's enclave slot is still in the session header, this vault was
+/// already at its version on this Mac (an upgrade drops every enclave slot) and nothing
+/// happens. Otherwise only once the upgraded header is on disk (saved here if need be; a
+/// failed save leaves everything for the next password unlock).
+fn upgraded_by_sync(
+    vault: &mut SyncedVault,
+    before: Option<u16>,
+    bio: &dyn Biometrics,
+    check: &touch_id::TouchCheck,
+) -> Option<Upgrade> {
+    let v = vault.vault()?;
+    let (version, vault_id) = (v.header().format_version, v.vault_id());
+    if !before.is_some_and(|b| b < version) || check.slot_in(vault) {
+        return None;
+    }
+    if vault.is_dirty() && vault.save().is_err() {
+        return None;
+    }
+    let unenroll = check.may_unenroll(local_of(vault));
+    Some(upgrade_done(bio, unenroll, vault_id))
 }
 
 impl AppState {
@@ -2644,6 +2704,10 @@ fn error_message(e: &SyncError) -> String {
         SyncError::AlreadyExists(p) => format!("{} already exists.", disk_name(p)),
         // `open` and `unlock` take the package's shared lock and wait for a writer.
         SyncError::SaveLockTimeout(_) => sync::SAVE_BUSY.into(),
+        // 03 §5 "Key epoch": the next password to enter, in plain words (format 5 package 6).
+        SyncError::SessionUpgraded => sync::ENTER_FILE_PASSWORD.into(),
+        SyncError::StaleKeyEpoch { upgraded: false } => sync::ENTER_OWN_PASSWORD_FIRST.into(),
+        SyncError::StaleKeyEpoch { upgraded: true } => sync::COULD_NOT_COMBINE.into(),
         // L-36: free text that can carry file names and file data.
         other => sync::error_text(other),
     }
@@ -2687,12 +2751,29 @@ fn lock_toast(save_error: Option<&str>, outcome: &LockOutcome) -> Option<Toast> 
 /// What a `SyncedVault::lock` did.
 pub(crate) struct VaultLock {
     pub outcome: LockOutcome,
+    /// The session as the lock found it; `None` when none was open.
+    pub keys: Option<KeysAtLock>,
+}
+
+/// The session against the file on disk at a lock (format 5 package 6, review C1).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeysAtLock {
+    /// The session's `key_epoch` against the file's: `Greater` when this Mac holds the
+    /// later vault key.
+    pub later: std::cmp::Ordering,
+    /// Unsaved edits.
+    pub dirty: bool,
 }
 
 /// Locks `vault`.
 pub(crate) fn lock_vault(vault: &mut SyncedVault) -> VaultLock {
+    let keys = vault.vault().map(|v| KeysAtLock {
+        later: v.key_epoch().cmp(&vault.disk_key_epoch()),
+        dirty: vault.is_dirty(),
+    });
     VaultLock {
         outcome: vault.lock(),
+        keys,
     }
 }
 
@@ -2707,6 +2788,11 @@ impl AppState {
         if let Some(toast) = lock_toast(save_error, &lock.outcome) {
             self.set_toast(toast);
         }
+        // A lock that began during a key mismatch, now that the session's lock is known.
+        if let (Some(same_password), Some(keys)) = (self.sync.locked_in_mismatch, lock.keys) {
+            self.sync.locked_in_mismatch = None;
+            self.sync.lock_notice = sync::mismatch_lock_notice(keys, same_password, &lock.outcome);
+        }
     }
 }
 
@@ -2717,6 +2803,10 @@ mod tests;
 #[cfg(test)]
 #[path = "state/upgrade_tests.rs"]
 mod upgrade_tests;
+
+#[cfg(test)]
+#[path = "state/format5_sync_tests.rs"]
+mod format5_sync_tests;
 
 #[cfg(test)]
 #[path = "state/local_tests.rs"]

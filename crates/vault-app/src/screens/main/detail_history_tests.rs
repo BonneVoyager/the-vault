@@ -37,17 +37,29 @@ fn open_history(
     dir: &std::path::Path,
     cx: &mut TestAppContext,
 ) -> (Entity<AppState>, Uuid, FakePasteboard, VisualTestContext) {
-    let (state, ids, mut vcx) = open_items_at_4(
-        dir,
-        |device| {
-            let mut item = login("GitHub", STRONG, device);
-            item.history = imported();
-            vec![item, login("Other", STRONG, device)]
-        },
-        cx,
-    );
+    open_history_at(4, dir, cx)
+}
+
+/// [`open_history`] at format `version` (4 or 5). At 5 the imported entries get ids and
+/// are clamped to the item's stamp, so their order among equal stamps is random.
+fn open_history_at(
+    version: u16,
+    dir: &std::path::Path,
+    cx: &mut TestAppContext,
+) -> (Entity<AppState>, Uuid, FakePasteboard, VisualTestContext) {
+    let make = |device| {
+        let mut item = login("GitHub", STRONG, device);
+        item.history = imported();
+        vec![item, login("Other", STRONG, device)]
+    };
+    let (state, ids, mut vcx) = match version {
+        4 => open_items_at_4(dir, make, cx),
+        _ => open_items(dir, make, cx),
+    };
     let board = FakePasteboard::default();
     state.update(&mut vcx, |s, cx| {
+        let v = s.unlocked_vault().unwrap().header().format_version;
+        assert_eq!(v, version);
         s.set_pasteboard(Box::new(board.clone()));
         s.settings.clipboard_clear_secs = 30;
         s.select(ids[0], cx);
@@ -486,4 +498,164 @@ fn a_save_that_merges_history_clears_the_reveal_before_any_poll(cx: &mut TestApp
         shown.iter().all(|masked| *masked),
         "nothing revealed: {shown:?}"
     );
+}
+
+/// Format 5 (package 6): rows are keyed by the entry's id, so entries sharing a stamp are
+/// separate rows: each eye reveals its own row only and each copy hands over that row's
+/// value, whatever the (random) tie order put where.
+#[gpui::test]
+fn at_5_rows_of_one_stamp_are_separately_selectable(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, board, mut vcx) = open_history_at(5, dir.path(), cx);
+    let (values, stamps): (Vec<String>, Vec<u64>) = state.read_with(&vcx, |s, _| {
+        let item = s.selected_item().unwrap();
+        let ids: std::collections::HashSet<_> = item
+            .history
+            .iter()
+            .map(|h| h.rev.clone().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 4, "four ids");
+        item.history
+            .iter()
+            .map(|h| (h.value.expose_secret().to_owned(), h.replaced_at))
+            .unzip()
+    });
+    assert!(
+        stamps.windows(2).any(|w| w[0] == w[1]),
+        "a shared stamp: {stamps:?}"
+    );
+    let mut copied = Vec::new();
+    for (j, value) in values.iter().enumerate() {
+        click(leak(format!("history-reveal {j}")), &mut vcx);
+        let want: Vec<bool> = (0..4).map(|k| k != j).collect();
+        assert_eq!(masks(&mut vcx), want, "row {j} alone revealed");
+        click(leak(format!("history-reveal {j}")), &mut vcx);
+        copy_entry(j, &mut vcx);
+        assert_eq!(board.contents().as_deref(), Some(value.as_str()), "row {j}");
+        copied.push(board.contents().unwrap());
+    }
+    copied.sort();
+    assert_eq!(copied, ["h0", "h1", "h2", "h3"], "every entry once");
+    assert_eq!(masks(&mut vcx), ALL);
+}
+
+/// Format 5 (package 6): an entry that holds its field's current value is not a previous
+/// value and is not listed (count included); once the value changes it is listed again.
+/// Made as a merge makes one: this Mac replaces v1 by v2 (recording v1 under v1's id)
+/// while another Mac renames the field later, keeping v1 and its id; the merge keeps the
+/// other Mac's field, so the record of v1 now names the value in use.
+#[gpui::test]
+fn at_5_an_entry_holding_the_current_value_is_not_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids, mut vcx) = open_items(dir.path(), |d| vec![login("GitHub", "v1", d)], cx);
+    let id = ids[0];
+    let board = FakePasteboard::default();
+    state.update(&mut vcx, |s, _| {
+        s.set_pasteboard(Box::new(board.clone()));
+        s.vault.as_mut().unwrap().save().unwrap();
+    });
+    let mut peer = SyncedVault::open(
+        &dir.path().join("t.vault"),
+        Uuid::new_v4(),
+        Arc::new(NoopHooks),
+    )
+    .unwrap();
+    peer.unlock(&SecretString::new("pw".into())).unwrap();
+    peer.edit(|v| v.update(id, 30_000, |it| it.fields[1].name = "Main password".into()))
+        .unwrap()
+        .unwrap();
+    peer.save().unwrap();
+    let field = state.update(&mut vcx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        vault
+            .edit(|v| v.set_field_named(id, "password", SecretString::new("v2".into()), 20_000))
+            .unwrap()
+            .unwrap();
+        vault.save().unwrap();
+        s.vault_changed();
+        s.select(id, cx);
+        s.toggle_history(cx);
+        let item = s.selected_item().unwrap();
+        assert_eq!(
+            item.fields[1].value.expose_secret(),
+            "v1",
+            "the peer's field won"
+        );
+        let current: Vec<_> = item
+            .history
+            .iter()
+            .filter(|h| item.is_current_value(h))
+            .collect();
+        assert_eq!(current.len(), 1, "the merge left a current-value entry");
+        assert_eq!(current[0].value.expose_secret(), "v1");
+        item.fields[1].id
+    });
+    vcx.run_until_parked();
+    let listed = |vcx: &mut VisualTestContext| {
+        (0..4)
+            .filter(|j| shown(leak(format!("history-copy {j}")), vcx))
+            .count()
+    };
+    let n = state.read_with(&vcx, |s, _| s.selected_item().unwrap().history.len());
+    assert_eq!(listed(&mut vcx), n - 1, "the current value is not listed");
+    let label = leak(format!("history-label Password history ({})", n - 1));
+    assert!(
+        n == 1 || shown(label, &mut vcx),
+        "the count follows the rows"
+    );
+    // Edit mode lists the same rows, asked of the stored item.
+    state.update(&mut vcx, |s, cx| {
+        s.begin_edit(cx);
+        assert_eq!(s.edit_buffer().unwrap().history().count(), n - 1);
+        s.cancel_edit(cx);
+    });
+    // A new value: v1 is a previous value again, and listed.
+    state.update(&mut vcx, |s, cx| {
+        s.vault
+            .as_mut()
+            .unwrap()
+            .edit(|v| v.set_field(id, field, SecretString::new("v3".into()), 40_000))
+            .unwrap()
+            .unwrap();
+        s.vault_changed();
+        cx.notify();
+    });
+    vcx.run_until_parked();
+    let item = state.read_with(&vcx, |s, _| s.selected_item().unwrap().clone());
+    assert!(!item.history.iter().any(|h| item.is_current_value(h)));
+    assert_eq!(listed(&mut vcx), item.history.len());
+    let v1_listed = (0..item.history.len()).any(|j| {
+        copy_entry(j, &mut vcx);
+        board.contents().as_deref() == Some("v1")
+    });
+    assert!(v1_listed, "v1 is listed as a previous value");
+}
+
+/// Review W3: read mode hides an entry only when it holds its field's id AND value; one
+/// that borrows the field's id with another value is a past value and stays listed.
+#[gpui::test]
+fn at_5_an_entry_borrowing_the_fields_id_with_another_value_is_listed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids, _vcx) = open_items(dir.path(), |d| vec![login("GitHub", "v1", d)], cx);
+    let mut item = state.read_with(cx, |s, _| {
+        s.unlocked_vault().unwrap().get(ids[0]).cloned().unwrap()
+    });
+    let row = item
+        .fields
+        .iter()
+        .position(|f| f.kind == FieldKind::Password)
+        .unwrap();
+    let field = item.fields[row].clone();
+    assert!(field.rev.is_some(), "at 5");
+    for value in ["v1", "other"] {
+        item.history.push(HistoryEntry {
+            value: SecretString::new(value.into()),
+            replaced_at: 50,
+            field_id: Some(field.id),
+            rev: field.rev.clone(),
+        });
+    }
+    let rows = history_by_row(&item);
+    let listed: Vec<_> = rows[row].iter().map(|h| h.value.expose_secret()).collect();
+    assert_eq!(listed, ["other"]);
 }

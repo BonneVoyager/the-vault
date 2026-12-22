@@ -196,6 +196,12 @@ impl AppState {
             .then_some(super::touch_id::UPGRADE_NOTICE)
     }
 
+    /// The unlock card's line after a lock while a key mismatch stood (format 5 package 6):
+    /// where this Mac's unsaved changes went. Until the next unlock.
+    pub fn unlock_mismatch_notice(&self) -> Option<&'static str> {
+        self.sync.lock_notice
+    }
+
     fn unlock_error_status(&self) -> Option<SharedString> {
         self.error
             .clone()

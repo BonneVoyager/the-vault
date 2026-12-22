@@ -166,7 +166,8 @@ fn v2_holder_merging_a_newer_v1_header_keeps_version_2_and_its_slots() {
     assert_eq!(report.updated, 1, "items still merge");
     assert_eq!(a.header().format_version, FORMAT_VERSION);
     assert_eq!(a.header().slots, v2_slots, "version 2 slots untouched");
-    assert_eq!(a.header().slots_modified_at, Some(3_000));
+    // The upgrade of a never-stamped header stamps 1, whatever its clock (2026-12-21).
+    assert_eq!(a.header().slots_modified_at, Some(1));
     let bytes = a.serialize();
     assert_eq!(&bytes[4..6], &CURRENT);
     let reopened = opens(&bytes);

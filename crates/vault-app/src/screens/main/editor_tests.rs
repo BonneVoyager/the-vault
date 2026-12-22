@@ -445,7 +445,13 @@ fn history_trash_buttons_only_in_edit_mode(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     state.read_with(&vcx, |s, _| {
         let b = s.edit_buffer().unwrap();
-        assert_eq!(b.removed_history, vec![stamps[0]]);
+        // By the entry's id at format 5 (the first row is the first entry).
+        let first = &s.selected_item().unwrap().history[0];
+        assert_eq!(first.replaced_at, stamps[0]);
+        assert_eq!(
+            b.removed_history,
+            vec![crate::state::HistoryRemoval::of(first)]
+        );
         assert!(s.revealed.is_empty(), "removing reveals nothing");
         assert_eq!(s.selected_item().unwrap().history.len(), 2, "not saved yet");
     });
@@ -2926,12 +2932,14 @@ fn field_icon_search_picks_a_catalog_icon(cx: &mut TestAppContext) {
     );
 }
 
-/// Review 2026-12-04: entries sharing a stamp (a 1PUX import stamps by the second) cannot
-/// be removed one by one: removal is per stamp in vault-core and in the format
-/// (`removed_history`). Trashing one marks all of them, and the note counts every entry
-/// that goes, so nothing disappears unannounced.
+/// Review 2026-12-04 made trashing one of several entries sharing a stamp (a 1PUX import
+/// stamps by the second) take all of them, removal being per stamp. At format 5 (package 6)
+/// an entry is removed by its id: trashing one marks that one, the note counts one, and the
+/// other two stay after Save. Which value sits at row 1 is a tie order (random ids), so the
+/// test reads it from the staged removal. The per-stamp rule below 5 is
+/// `state::edit::history5_tests::at_4_a_removal_still_takes_every_entry_of_its_stamp`.
 #[gpui::test]
-fn trashing_one_of_three_same_stamp_entries_counts_all_three(cx: &mut TestAppContext) {
+fn trashing_one_of_three_same_stamp_entries_removes_only_that_one(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (state, _main, mut vcx) = open(dir.path(), cx);
     state.update(&mut vcx, |s, cx| {
@@ -2970,17 +2978,28 @@ fn trashing_one_of_three_same_stamp_entries_counts_all_three(cx: &mut TestAppCon
     vcx.simulate_click(trash.center(), gpui::Modifiers::none());
     vcx.run_until_parked();
     assert!(
-        vcx.debug_bounds("history-removed 3").is_some(),
-        "all three counted"
+        vcx.debug_bounds("history-removed 1").is_some(),
+        "one counted"
     );
-    assert!(
-        vcx.debug_bounds("history-remove 0").is_none(),
-        "none left shown"
-    );
+    assert!(vcx.debug_bounds("history-remove 1").is_some(), "two left");
+    assert!(vcx.debug_bounds("history-remove 2").is_none());
+    let gone = state.read_with(&vcx, |s, _| {
+        let b = s.edit_buffer().unwrap();
+        let item = s.selected_item().unwrap();
+        let named: Vec<_> = item.history.iter().filter(|h| b.is_removed(h)).collect();
+        assert_eq!(named.len(), 1, "one entry staged");
+        named[0].value.expose_secret().to_owned()
+    });
     state.update(&mut vcx, |s, cx| s.save_edit(cx));
     vcx.run_until_parked();
     state.read_with(&vcx, |s, _| {
-        assert!(s.selected_item().unwrap().history.is_empty());
+        let mut left: Vec<String> = (s.selected_item().unwrap().history.iter())
+            .map(|h| h.value.expose_secret().to_owned())
+            .collect();
+        left.sort();
+        let mut want: Vec<String> = ["a", "b", "c"].map(String::from).to_vec();
+        want.retain(|v| *v != gone);
+        assert_eq!(left, want);
     });
 }
 
@@ -3405,5 +3424,68 @@ fn dropping_the_issue_cache_cancels_its_task() {
     assert!(
         crate::audit::score(values, &cancel).is_empty(),
         "nothing scored after it"
+    );
+}
+
+/// Review W3: the editor draws no row (and so no trash button) for an entry that holds its
+/// field's current value (format 5). Made as a merge makes one: this Mac replaces v1 by v2
+/// while another Mac renames the field later, keeping v1 under its id; the merge keeps that
+/// field, and also records v2 as a past value.
+#[gpui::test]
+fn the_editor_draws_no_row_for_a_current_value_entry(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _main, mut vcx) = open(dir.path(), cx);
+    let secret = |v: &str| SecretString::new(v.into());
+    let id = state.update(&mut vcx, |s, _| {
+        let vault = s.vault.as_mut().unwrap();
+        let device = vault.device_id();
+        let id = vault
+            .edit(|v| {
+                let mut it = vault_core::Item::new("GitHub", device, 10);
+                it.fields = vec![vault_core::Field::new(
+                    "password",
+                    FieldKind::Password,
+                    secret("v1"),
+                    10,
+                )];
+                v.try_insert(it, 10)
+            })
+            .unwrap()
+            .unwrap();
+        vault.save().unwrap();
+        id
+    });
+    let pkg = dir.path().join("t.vault");
+    let mut peer = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    peer.unlock(&secret(PW)).unwrap();
+    state.update(&mut vcx, |s, _| {
+        let vault = s.vault.as_mut().unwrap();
+        vault
+            .edit(|v| v.set_field_named(id, "password", secret("v2"), 20_000))
+            .unwrap()
+            .unwrap();
+        vault.save().unwrap();
+    });
+    peer.edit(|v| v.update(id, 30_000, |it| it.fields[0].name = "Main password".into()))
+        .unwrap()
+        .unwrap();
+    peer.save().unwrap();
+    state.update(&mut vcx, |s, cx| {
+        let vault = s.vault.as_mut().unwrap();
+        vault.edit(|_| ()).unwrap();
+        vault.save().unwrap();
+        s.vault_changed();
+        let item = s.unlocked_vault().unwrap().get(id).unwrap().clone();
+        let current = item.history.iter().filter(|h| item.is_current_value(h));
+        assert_eq!((item.history.len(), current.count()), (2, 1));
+        s.select(id, cx);
+        s.toggle_history(cx);
+        s.begin_edit(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("history-remove 0").is_some(), "v2's row");
+    assert!(
+        vcx.debug_bounds("history-remove 1").is_none(),
+        "no row for the current value"
     );
 }

@@ -16,6 +16,48 @@ use crate::icon::{self, Move, PickerCell, PickerCursor};
 use crate::templates::Template;
 use crate::text;
 
+/// A password-history removal staged in the editor and applied on Save.
+///
+/// At format 5 an entry is named by its id ([`HistoryEntry::rev`]): one row, one record,
+/// even when another field's entry shares its stamp (both set in one save). Below 5 (a
+/// Touch ID session not yet upgraded) entries have no id and core deletes by stamp, so a
+/// removal names every entry at that stamp, exactly as before format 5. The id is only held
+/// and compared: `Debug` prints no byte of it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum HistoryRemoval {
+    /// The entry with this id (format 5).
+    Entry(vault_core::item::Rev),
+    /// Every entry with this `replaced_at` (below format 5).
+    Stamp(Millis),
+}
+
+impl HistoryRemoval {
+    /// The removal that names `h`: by its id when it has one, else by its stamp.
+    pub fn of(h: &HistoryEntry) -> Self {
+        match &h.rev {
+            Some(rev) => Self::Entry(rev.clone()),
+            None => Self::Stamp(h.replaced_at),
+        }
+    }
+
+    /// Whether this removal takes `h`.
+    pub fn names(&self, h: &HistoryEntry) -> bool {
+        match self {
+            Self::Entry(rev) => h.rev.as_ref() == Some(rev),
+            Self::Stamp(at) => h.replaced_at == *at,
+        }
+    }
+}
+
+impl std::fmt::Debug for HistoryRemoval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Entry(_) => f.write_str("Entry(..)"),
+            Self::Stamp(at) => f.debug_tuple("Stamp").field(at).finish(),
+        }
+    }
+}
+
 /// A plain clone of the item being edited, plus what the editor needs to track rows.
 #[derive(Debug, Clone)]
 pub struct EditBuffer {
@@ -37,9 +79,9 @@ pub struct EditBuffer {
     pub remote_title: bool,
     /// Text in the tag input not yet committed with Enter or a comma; Save commits it.
     pub tag_draft: String,
-    /// `replaced_at` stamps of password-history entries the user removed in this edit.
-    /// Applied on Save (core `remove_history_entry`), dropped on Cancel.
-    pub removed_history: Vec<Millis>,
+    /// Password-history entries the user removed in this edit (by id at format 5, by
+    /// stamp below). Applied on Save ([`remove_history`]), dropped on Cancel.
+    pub removed_history: Vec<HistoryRemoval>,
     /// The icon picker popover: `Some(cursor)` while open. `item.icon` holds the choice.
     pub icon_picker: Option<PickerCursor>,
     /// Image icons sealed during this edit: their references are already on the stored
@@ -235,23 +277,33 @@ impl EditBuffer {
         )
     }
 
-    /// Password-history entries still shown: the item's history minus pending removals.
+    /// Whether `h` is the value its field holds now (format 5), asked of the item as it
+    /// was stored when editing began, never of the buffer (which may hold an unsaved new
+    /// value). Such an entry is not a previous value: it is not listed and not removable.
+    pub fn is_current_value(&self, h: &HistoryEntry) -> bool {
+        // No id, no current value (every entry below 5): skips the field lookup.
+        h.rev.is_some() && self.original.is_current_value(h)
+    }
+
+    /// Whether a staged removal takes `h`.
+    pub fn is_removed(&self, h: &HistoryEntry) -> bool {
+        self.removed_history.iter().any(|r| r.names(h))
+    }
+
+    /// Password-history entries still shown: the item's previous values (no current-value
+    /// entry) minus pending removals.
     pub fn history(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.item
             .history
             .iter()
-            .filter(|h| !self.removed_history.contains(&h.replaced_at))
+            .filter(|h| !self.is_current_value(h) && !self.is_removed(h))
     }
 
-    /// Trash button on a history entry: marks the entry with `replaced_at` for removal.
-    pub fn remove_history(&mut self, replaced_at: Millis) {
-        let known = self
-            .item
-            .history
-            .iter()
-            .any(|h| h.replaced_at == replaced_at);
-        if known && !self.removed_history.contains(&replaced_at) {
-            self.removed_history.push(replaced_at);
+    /// Trash button on a history entry: marks the entry `removal` names for removal.
+    pub fn remove_history(&mut self, removal: HistoryRemoval) {
+        let known = self.history().any(|h| removal.names(h));
+        if known && !self.removed_history.contains(&removal) {
+            self.removed_history.push(removal);
         }
     }
 
@@ -259,15 +311,15 @@ impl EditBuffer {
     /// (one disclosure's entries) for removal. Entries another device adds meanwhile are
     /// not touched.
     pub fn clear_history(&mut self, only: impl Fn(&HistoryEntry) -> bool) {
-        let mut stamps: Vec<Millis> = self
-            .history()
-            .filter(|h| only(h))
-            .map(|h| h.replaced_at)
-            .collect();
-        // Two merged entries can share a stamp; core removes them together.
-        stamps.sort_unstable();
-        stamps.dedup();
-        self.removed_history.extend(stamps);
+        let mut add: Vec<HistoryRemoval> = Vec::new();
+        for h in self.history().filter(|h| only(h)) {
+            // Below 5 two merged entries can share a stamp; core removes them together.
+            let r = HistoryRemoval::of(h);
+            if !add.contains(&r) {
+                add.push(r);
+            }
+        }
+        self.removed_history.extend(add);
     }
 
     /// The field row `field` started as when editing began (same field id), if any. A row
@@ -706,21 +758,46 @@ fn apply_edit(
     Ok(id)
 }
 
-/// Removes the history entries stamped `removed` from item `id`, one core call each.
-/// A stamp no longer in the stored history (removed by a merge meanwhile) is skipped:
-/// core rejects it, and the entry is already gone.
+/// Applies the staged history removals `removed` to item `id`, one core call each.
+///
+/// By id (format 5): `remove_history_entry_by_rev`. Its two refusals besides an unknown
+/// item are checked here first, against the stored item, and skipped as benign: no entry
+/// with that id any more (a merge took it meanwhile: already gone), or the entry now holds
+/// its field's current value (not a previous value: it is no longer listed, and a marker
+/// would name the value in use). Any error that is left is real and fails the Save.
+///
+/// By stamp (below 5): `remove_history_entry` as before format 5, skipped when no entry has
+/// the stamp any more. If the session was upgraded to 5 after the removal was staged, each
+/// stored entry at that stamp that is not a current value is removed by its id instead, so
+/// the stamp call's "current value" refusal cannot abort the Save.
 fn remove_history(
     v: &mut UnlockedVault,
     id: Uuid,
-    removed: &[Millis],
+    removed: &[HistoryRemoval],
     now: u64,
 ) -> Result<(), VaultError> {
-    for stamp in removed {
-        let present = v
-            .get(id)
-            .is_some_and(|it| it.history.iter().any(|h| h.replaced_at == *stamp));
-        if present {
-            v.remove_history_entry(id, *stamp, now)?;
+    for removal in removed {
+        let at_5 = v.header().format_version >= vault_core::format::VALUE_ID_VERSION;
+        let Some(item) = v.get(id) else {
+            return Ok(());
+        };
+        let targets: Vec<_> = item
+            .history
+            .iter()
+            .filter(|h| removal.names(h) && !item.is_current_value(h))
+            .filter_map(|h| h.rev.clone())
+            .collect();
+        match removal {
+            HistoryRemoval::Stamp(stamp) if !at_5 => {
+                if item.history.iter().any(|h| h.replaced_at == *stamp) {
+                    v.remove_history_entry(id, *stamp, now)?;
+                }
+            }
+            _ => {
+                for rev in &targets {
+                    v.remove_history_entry_by_rev(id, rev, now)?;
+                }
+            }
         }
     }
     Ok(())
@@ -1235,7 +1312,7 @@ impl AppState {
             for f in &mut item.fields {
                 f.modified_at = now;
             }
-            vault.edit(|v| Ok(v.insert(item, now)))
+            vault.edit(|v| v.try_insert(item, now))
         } else if deleted == Some(DeletedElsewhere::Purged) {
             let new = super::deleted_edit::as_new_item(item, device_id, now);
             vault.edit(|v| v.try_insert(new, now))
@@ -1360,3 +1437,7 @@ impl AppState {
 #[cfg(test)]
 #[path = "edit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "history5_tests.rs"]
+mod history5_tests;

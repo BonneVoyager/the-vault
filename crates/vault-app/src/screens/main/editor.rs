@@ -1832,7 +1832,13 @@ impl Render for Editor {
         // Each stored entry's row, in one pass: field index -> its entries, in item order.
         let mut owned_by_row: Vec<Vec<&HistoryEntry>> = vec![Vec::new(); fields.len()];
         if new_kind.is_none() {
-            for h in &buffer.item.history {
+            // A current-value entry (format 5) is not a previous value: not listed.
+            for h in buffer
+                .item
+                .history
+                .iter()
+                .filter(|h| !buffer.is_current_value(h))
+            {
                 if let Some(at) = super::detail::history_row(fields, h) {
                     owned_by_row[at].push(h);
                 }
@@ -1915,15 +1921,12 @@ impl Render for Editor {
             let history: Vec<_> = owned
                 .iter()
                 .copied()
-                .filter(|h| !buffer.removed_history.contains(&h.replaced_at))
+                .filter(|h| !buffer.is_removed(h))
                 .collect();
-            // Pending removals of this row's entries, counted as entries: removal is per
-            // stamp in core and in the format (`removed_history` holds stamps), so every
-            // entry sharing a trashed entry's stamp goes with it and is counted.
-            let removed = owned
-                .iter()
-                .filter(|h| buffer.removed_history.contains(&h.replaced_at))
-                .count();
+            // Pending removals of this row's entries, counted as entries: at format 5 one
+            // per trashed row (by id); below 5 removal is per stamp in core, so every entry
+            // sharing a trashed entry's stamp goes with it and is counted.
+            let removed = owned.iter().filter(|h| buffer.is_removed(h)).count();
             kinds.push(Child::History(row.key));
             rows.push(history_disclosure(
                 super::detail::History {

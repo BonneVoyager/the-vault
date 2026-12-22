@@ -396,7 +396,7 @@ fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
     let before_stamp = up.header().slots_stamp();
     up.upgrade_format(&pw(), before_stamp + 10).unwrap();
     assert_eq!(up.header().format_version, FORMAT_VERSION);
-    assert_eq!(up.header().slots_modified_at, Some(before_stamp + 10));
+    assert_eq!(up.header().slots_modified_at, Some(before_stamp + 1));
     let v3 = up.serialize();
     assert_eq!(&v3[4..6], &FORMAT_VERSION.to_be_bytes());
     let re = unlock(&v3).unwrap();
@@ -416,7 +416,7 @@ fn v2_fixture_unlocks_saves_as_v2_and_upgrades_to_v3() {
     assert_eq!(unlock(&closed_record).unwrap_err(), item(id), "v3: bound");
     // Idempotent: already at the current version.
     assert_eq!(up.upgrade_format(&secret("whatever"), 1), Ok(()));
-    assert_eq!(up.header().slots_modified_at, Some(before_stamp + 10));
+    assert_eq!(up.header().slots_modified_at, Some(before_stamp + 1));
 }
 
 /// How many unknown keys a file carries at the four plaintext sites outside the item
@@ -835,7 +835,9 @@ fn a_v3_vault_keeps_every_unknown_key_through_a_no_op_upgrade_and_a_self_merge()
         (slot_b.id, &slot_b.kind, slot_b.created_at, &slot_b.extras)
     );
     assert_ne!(slot_a.wrapped_key, slot_b.wrapped_key, "re-wrapped for 5");
-    assert_eq!(after.header.slots_modified_at, Some(9_000_000_000_000));
+    // One past its own stamp, whatever the clock passed in (2026-12-21).
+    let stamp = before.header.slots_stamp() + 1;
+    assert_eq!(after.header.slots_modified_at, Some(stamp));
     assert_eq!(after.manifest.extras, before.manifest.extras);
     assert_eq!(after.items[0].extras, before.items[0].extras);
     assert_vault_content_eq(&unlock(&saved).unwrap(), &unlock(V3_META).unwrap());

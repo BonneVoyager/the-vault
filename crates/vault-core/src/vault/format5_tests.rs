@@ -370,7 +370,7 @@ fn a_version_3_copy_merging_one_upgraded_to_4_becomes_4_by_the_format_4_rules() 
     let id = *ours.items.keys().next().unwrap();
     let mut peer = open(bytes);
     peer.set_device_id(Uuid::from_u128(0xB));
-    peer.upgrade_format_to(4, &pw(), at).unwrap();
+    peer.upgrade_format_to(4, &pw()).unwrap();
     peer.update(id, at + 500, |i| i.favorite = true).unwrap();
     edit(&mut ours, id).unwrap();
     let peer_file = peer.serialize();

@@ -1296,6 +1296,39 @@ impl SyncedVault {
         }
     }
 
+    /// A password entered while unlocked resolved a key mismatch (format 5 package 6): the
+    /// copies reported as unmergeable are tried once more with it, as a password unlock
+    /// tries the copies queued at lock, at most one poll's worth. A copy that fails again
+    /// stays reported once; one held back (package folder replaced, blobs over budget)
+    /// waits for the watcher's queue, or the next unlock without a watcher.
+    pub(super) fn retry_unmergeable(&mut self, password: &SecretString) {
+        let paths: Vec<PathBuf> = self
+            .sibling_reports
+            .values()
+            .filter(|(_, _, kind)| *kind == SiblingReport::Unmergeable)
+            .map(|(path, _, _)| path.clone())
+            .take(CANDIDATES_PER_POLL)
+            .collect();
+        self.set_blob_budget(true);
+        let mut later = Vec::new();
+        for path in paths {
+            if self.on_candidate_conflict(&path, Some(password)) || self.take_blob_deferred() {
+                later.push(path);
+            }
+        }
+        self.set_blob_budget(false);
+        for path in later {
+            match &mut self.watcher {
+                Some(watcher) => {
+                    watcher.queue.push(path);
+                }
+                None => {
+                    self.pending_conflicts.push(path);
+                }
+            }
+        }
+    }
+
     /// Whether candidates were left unremembered at the unreadable-report cap and there is
     /// room again (clears the mark): the caller then requests a rescan.
     fn unreadable_room(&mut self) -> bool {

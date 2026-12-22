@@ -653,7 +653,7 @@ fn removed_history_entry_is_gone_after_save(cx: &mut TestAppContext) {
     state.update(cx, |s, cx| {
         let before = stored(s, gh);
         assert_eq!(before.history.len(), 2);
-        let gone = before.history[0].replaced_at;
+        let gone = HistoryRemoval::of(&before.history[0]);
         let kept = before.history[1].replaced_at;
         s.begin_edit(cx);
         s.edit(cx, |b| b.remove_history(gone));
@@ -724,7 +724,7 @@ fn guard_prompts_when_only_a_history_removal_is_pending(cx: &mut TestAppContext)
     let (state, gh, note) = setup(dir.path(), cx);
     with_history(&state, gh, cx);
     state.update(cx, |s, cx| {
-        let stamp = stored(s, gh).history[0].replaced_at;
+        let stamp = HistoryRemoval::of(&stored(s, gh).history[0]);
         s.begin_edit(cx);
         s.edit(cx, |b| b.remove_history(stamp));
         s.select(note, cx);

@@ -2237,6 +2237,7 @@ mod tests {
                 nth: 0,
                 len: item.history[0].value.expose_secret().len(),
                 rev: crate::state::history_rev(&item.history),
+                entry: None,
             });
             w.act(DetailAction::RevealHistory(key.unwrap()), cx);
             w.select(other, cx);
@@ -2364,6 +2365,7 @@ mod tests {
                 nth: 0,
                 len: "Old-passphrase-42".len(),
                 rev,
+                entry: None,
             };
             w.act(DetailAction::CopyHistory(key(at)), cx);
             // No such entry: nothing copied.

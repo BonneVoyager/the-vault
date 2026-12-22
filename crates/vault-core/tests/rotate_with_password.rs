@@ -721,9 +721,10 @@ fn below_version_4_a_pre_rotation_header_with_a_later_stamp_undoes_the_rotation_
 /// 0 because the older build counted nothing, and two keys. Until then the version
 /// decided and the old key and password came back whatever the stamps. The pair is now
 /// refused in both directions with nothing touched; the rotated vault upgrades itself and
-/// the two merge as vaults at one version do. Its header stamp is the later one here, so
-/// its key stays on both devices (with the earlier stamp it would still lose: an
-/// uncounted rotation is last-writer-wins, as in the test above).
+/// the two merge as vaults at one version do. Its header stamp, one past the rotation's,
+/// is the later one whatever the two upgrade clocks (2026-12-21), so its key stays on
+/// both devices (against a later real slot change of the stale copy it would still lose:
+/// an uncounted rotation is last-writer-wins).
 #[test]
 fn an_uncounted_rotation_below_4_meets_a_stale_copy_upgraded_to_5_only_after_its_own_upgrade() {
     let mut base = v3_vault();
@@ -788,8 +789,11 @@ fn a_rotation_below_version_4_upgrades_and_beats_a_stale_copy_upgraded_later() {
             a.upgrade_format(&new_pw(), T_NOW + 1).unwrap();
             assert_eq!(a.header(), &before, "{ctx}: nothing left to upgrade");
         }
-        // B, on the old key and the old password, upgrades later and edits an item.
+        // B, on the old key and the old password, upgrades later, enrolls Touch ID (the
+        // upgrade alone leaves its stamp one past the old one since 2026-12-21, so a real
+        // slot change gives B the later stamp the epoch has to beat) and edits an item.
         b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
+        b.add_enclave_slot(&random_kek(), T_NOW + 1_000);
         b.update(item, T_NOW + 1_001, |i| i.title = "edited on B".into())
             .unwrap();
         assert_eq!(
@@ -828,15 +832,19 @@ fn a_rotation_below_version_4_upgrades_and_beats_a_stale_copy_upgraded_later() {
     }
 }
 
-/// **Documented residual** (security review of format 4, W1; not fixable in code). A
-/// rotation made by a build from before format version 4 was never counted: that vault is
-/// at epoch 0 when it later upgrades. A device still holding the pre-rotation copy that
-/// upgrades with a later stamp then wins the header merge, (4, 0, later) over (4, 0,
-/// earlier), and the old key and the old password are back. The remedy is the caller's:
-/// rotate once more after every device is on version 4. (The last lines show that this
-/// build's rotation, counted, is not undone by the same stale copy.)
+/// A rotation made by a build from before format version 4 was never counted: that vault
+/// is at epoch 0 when it later upgrades. Until 2026-12-21 a device still holding the
+/// pre-rotation copy that merely UPGRADED later won the header merge by its clock, and the
+/// old key and the old password were back (security review of format 4, W1, then a
+/// documented residual). An upgrade now stamps one past the header's own stamp, so the
+/// rotated vault, upgraded, stays the later header in both directions.
+///
+/// **Residual, narrowed.** At epoch 0 on both sides the later REAL slot change still wins
+/// (03 §5, last writer): a stale copy that enrolls Touch ID after the rotation takes the
+/// header back. The remedy is the caller's: rotate once more after every device is on
+/// this build. (The last lines show that a counted rotation is not undone by that copy.)
 #[test]
-fn residual_a_rotation_by_an_older_build_at_version_3_loses_to_a_stale_copy_upgraded_later() {
+fn a_rotation_by_an_older_build_at_version_3_beats_a_stale_copy_upgraded_later() {
     let mut base = v3_vault();
     populate(&mut base, 2);
     let base = base.serialize();
@@ -849,25 +857,37 @@ fn residual_a_rotation_by_an_older_build_at_version_3_loses_to_a_stale_copy_upgr
         (a.header().format_version, a.key_epoch()),
         (FORMAT_VERSION, 0)
     );
-    assert_eq!(
-        unlock_with(&a.serialize(), &pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
 
-    let stale = || {
+    let stale = |enrolls: bool| {
         let mut b = unlock(&base).unwrap();
         b.set_device_id(Uuid::from_u128(0xB));
         b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
+        if enrolls {
+            b.add_enclave_slot(&random_kek(), T_NOW + 1_000);
+        }
         assert_eq!(
             (b.header().format_version, b.key_epoch()),
             (FORMAT_VERSION, 0)
         );
         b
     };
-    let report = a.merge_from(&stale()).unwrap();
+    // The stale copy's upgrade, at a later clock, changes nothing on A and B takes A's
+    // header: the new password opens both and the old one neither.
+    let mut b = stale(false);
+    assert!(!a.merge_from(&b).unwrap().header_updated);
+    assert!(b.merge_from(&a).unwrap().header_updated);
+    for bytes in [a.serialize(), b.serialize()] {
+        assert!(unlock_with(&bytes, &new_pw()).is_ok());
+        assert_eq!(
+            unlock_with(&bytes, &pw()).unwrap_err(),
+            VaultError::WrongPassword
+        );
+    }
+
+    let report = a.merge_from(&stale(true)).unwrap();
     assert!(
         report.header_updated,
-        "the residual: the stale upgrade wins"
+        "the residual: a later slot change on the old key wins"
     );
     let bytes = a.serialize();
     assert!(unlock_with(&bytes, &pw()).is_ok(), "the old password opens");
@@ -881,7 +901,7 @@ fn residual_a_rotation_by_an_older_build_at_version_3_loses_to_a_stale_copy_upgr
     a.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(0x52), T_NOW + 2)
         .unwrap();
     assert_eq!(a.key_epoch(), 1);
-    assert!(!a.merge_from(&stale()).unwrap().header_updated);
+    assert!(!a.merge_from(&stale(true)).unwrap().header_updated);
     assert_eq!(
         unlock_with(&a.serialize(), &pw()).unwrap_err(),
         VaultError::WrongPassword

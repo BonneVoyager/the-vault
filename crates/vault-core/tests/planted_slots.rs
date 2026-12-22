@@ -1203,8 +1203,13 @@ fn the_header_a_planted_file_ends_with_is_a_few_hundred_bytes() {
     }
     for (call, upgrades, len) in &sizes {
         // One password slot and the stamp: 338 bytes; 349 with `key_epoch` 1 after a
-        // rotation.
-        let rotated = *upgrades && *call != "upgrade_format";
-        assert_eq!(*len, if rotated { 349 } else { 338 }, "{call}");
+        // rotation; 330 after the upgrade, which stamps this never-stamped header 1, a
+        // one-byte integer, where the others write their clock in nine (2026-12-21).
+        let expected = match *call {
+            "upgrade_format" => 330,
+            _ if *upgrades => 349,
+            _ => 338,
+        };
+        assert_eq!(*len, expected, "{call}");
     }
 }

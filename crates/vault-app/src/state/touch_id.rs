@@ -308,6 +308,17 @@ impl TouchCheck {
     pub(super) fn may_unenroll(&self, session: Option<LocalSession>) -> bool {
         self.claim(session).is_some_and(Claim::owns)
     }
+
+    /// Whether the stored setup's enclave slot is in `vault`'s session header (false
+    /// without a setup or a session).
+    pub(super) fn slot_in(&self, vault: &SyncedVault) -> bool {
+        self.policy.is_some_and(|p| {
+            vault.vault().is_some_and(|v| {
+                v.slots()
+                    .any(|(id, kind)| id == p.slot && kind == SlotKind::Enclave)
+            })
+        })
+    }
 }
 
 /// Runs on the unlock thread after a successful password unlock: removes a stale enrollment
