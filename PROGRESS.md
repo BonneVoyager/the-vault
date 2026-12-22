@@ -446,13 +446,22 @@ Split outlined first (`crypto-f5-merge`, fresh agent, read-only): ELEVEN slices,
 - Checks, orchestrator's own run on the final tree: fmt PASS, clippy PASS, non-UI nextest 1,650 / 22 skipped, vault-app FULL 1,146 / 2 ignored, ledger 606/606. NOT reviewed: this fix batch (the bug hunt follows it). The orchestrator read part 2's diff of `security.rs` and `rotation.rs`.
 
 
+## CHECKPOINT — Bug hunt 2026-12-22 (all of format 5 and 6f724fe, c259919, c4cee1f, cba7d6d, 28e6de3); both findings fixed; UNSTAGED on top of the staged set, on 25ad5ee
+- Hunt (`bug-hunt-1222`, report `docs/qa/bug-hunt-2026-12-22.md`): High 0, Medium 0, Low 2. Checks written first: `qa/spec-checks/tests/hunt_1222.rs` (48) and `cli/hunt_1222.sh` (24); 11 stale expectations of format 4 in `cli/run_all.sh` retargeted to 5 by the hunter (each check kept).
+- L1: `vault sync` unlocked before it started the watcher, so a conflicted copy sealed under another vault key was only tried with the session's key ("could not merge …: wrong password", "not converged", copy left; nothing lost). FIXED by the orchestrator (`vault-cli/src/main.rs`, about 25 lines): `sync` opens locked, starts watching, polls, then unlocks with the password (03 §6 step 2), then drains; `open_synced` split into `open_locked` and `unlock_synced`. Pinned by the hunt's `h22_s15` (failed before, passes now) and `h22_s05`.
+- L2: the release note said history "no longer lists the value a field holds now"; a value set, changed and set again (or back by a restore) still shows its earlier entry, as design §9 (2) says. Wording corrected in `docs/format-5-design.md`.
+- Held (hunter's runs): derived ids against its own UUIDv5; upgrades restamp nothing; hostile version 5 files (20,000 entries plus 20,000 markers unlock in about 70 ms; cut and bit-flip sweeps open nothing); a version 4 file carrying format 5 keys as unknown keys; a device writing version 4 for six rounds never brings back a deletion made at 5; attachments across upgrade and rotation from 3, 4 and 5; restore in both version directions; no value id or secret in any CLI output or error. NOT covered by the hunt: the app and Touch ID driven (read only), retention pruning across versions, long random multi-device schedules, fuzz, deny, audit.
+- Checks, orchestrator's own run after the two fixes: fmt PASS, clippy PASS, vault-cli 111, ledger 654/654 (606 + 48), `cli/run_all.sh` 239/239, `cli/hunt_1222.sh` 24/24. Hunter's run before the fixes: `cargo test --workspace` 2,912 passed / 32 ignored. Not rerun after the CLI fix: vault-app, vault-sync, vault-core (untouched by it).
+- STILL BEFORE A REAL VAULT: the eye checks (package 6 list plus the three of 2026-12-22) and the two-Mac run with the I-38 check, on test vaults. NOT reviewed: the fix batch of 2026-12-22 (W1, W2, W3) and the L1 fix, beyond the hunt.
+Bug hunt: run for this wave.
+
 ## CHECKPOINT — Format 5 after the review of the fix batches (2026-12-22); STAGED on the owner's instruction on 25ad5ee (package 6 committed), not committed
 - Staged: package 7 (ledger 606, fuzz notes, design Revision 4, specs, README) and the work of 2026-12-22 after it: the owner's decisions recorded, the review's fixes W1, W2, W3, N1, N4, N5, N6.
 - Review: `sec-f5-fixes`, SHIP WITH WARNINGS, no CRITICAL; all three warnings fixed in the batch above; that batch is NOT re-reviewed.
 - Checks, orchestrator's own run on the staged tree: fmt PASS, clippy PASS, non-UI 1,650 / 22 skipped, vault-app 1,146 / 2 ignored, ledger 606/606. Not rerun today: fuzz (no change to the format, the decoder, an importer or the merge), vault-macos (no change).
 - STILL BEFORE A REAL VAULT: the bug hunt (started after this checkpoint on the owner's instruction); the eye checks of the package 6 checkpoint plus today's: the one later-key lock notice (about 340 characters on the unlock card), the notice after a relaunch, the joined toast after Change Password at a format 4 session; the two-Mac run and the I-38 check on test vaults.
 - Stated limits added today: the lock gap (owner accepted 2026-12-22); (a), (b), (c) of the fix batch; N2, N3; an older-build Mac's password change can be undone by another Mac's upgrade (release note).
-Bug hunt: started 2026-12-22 for the format 5 waves; result not yet in.
+Bug hunt: run 2026-12-22 for this wave (see the checkpoint above).
 
 ## CHECKPOINT — Format 5 package 7 (ledger, fuzz, text) done (2026-12-22); UNSTAGED on top of the staged package 6, on 7dcccc6. ALL SEVEN PACKAGES OF FORMAT 5 ARE BUILT.
 - Size of package 7: 11 tracked files +177/−33 and the new ledger file (1,717 lines). One production file touched (a comment in `lineage.rs`).

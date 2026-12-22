@@ -240,6 +240,26 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   upgrade, the upgrade stamp `s + 1`; vault-sync R1/R2, `SessionUpgraded`, conflict copies at
   the other version, restore refusal before any write; CLI `upgrade` and add/edit/import/list/
   get/export at 5. Ledger total 560 → 606.
+- 2026-12-22 bug hunt (`docs/qa/bug-hunt-2026-12-22.md`): `hunt_1222` (derived ids on upgrade
+  against this ledger's own UUIDv5, incl. an entry without `field_id` and one stamped after its
+  item; upgrade no-op, wrong password, enclave slots dropped; key operations from every version;
+  `Rev`/`Item` debug and refusal texts with no id; a hostile version 5 file sealed under the real
+  key: missing or bad ids `Malformed`, the read normal form (prior cap, own rev, duplicates,
+  clamps, markers, ten per field) and its cost on 20,000 entries and markers; v4 unknown keys
+  named `rev`, `prior`, `removed_history_ids` through save, upgrade and both merge directions;
+  importers at 4 and 5; the imported tag limit; clear/remove/purge at 5; cut and flip sweeps over
+  the three v5 fixtures; hostile KDF at 5; a long-lived v4 device against an upgraded one; three
+  devices with two upgrades; attachments across an upgrade and `rotate_key` from 3, 4 and 5; a
+  v4 sibling package into a v5 primary; a rotation at 4 against a stale upgrade as the file and as
+  a conflicted copy (library and CLI); restores across versions incl. `OtherKey`; L-59 special
+  entries at our blob path; L-60 a file landing inside a restore; legacy stamps and field-form
+  markers at 5; the upgrade at a header stamp of `u64::MAX`; a second restore; every older fixture
+  upgraded; a v4 session saving over a v5 file; a refused watcher merge; CLI at 5: no id in any
+  output, hint and upgrade from 1 to 4, import by version, concurrent writers, upgrade racing
+  adds, `vault sync` with a copy under another key (`h22_s15`, fails by design: finding)), and
+  `cli/hunt_1222.sh` (`k01`..`k07`: init at 5, the 256-byte tag limit, `--set-env` warning and
+  non-UTF-8 refusals, the v4 hint and upgrade, v4/v5 conflict copies of both shapes, an
+  attachment across `vault upgrade`).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

@@ -210,7 +210,8 @@ BADPW="wrong horse battery staple" "$V" --vault "$T/up.vault" --password-env BAD
 if [ $rc -ne 0 ] && [ $rc -ne 101 ] && cmp -s "$T/up-before.bin" "$T/up.vault/vault.bin" && ! grep -q "wrong horse" "$T/o"; then ok "upgrade with wrong password: clean error, file untouched"; else bad "upgrade wrong password" "rc=$rc $(cat "$T/o")"; fi
 "$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 # 2026-11-30, format 4 (01 §9 "Version 4": `vault upgrade` moves a file to 4).
-[ $rc -eq 0 ] && [ "$(fv "$T/up.vault/vault.bin")" = "0004" ] && ok "upgrade writes the current version 4 (01 §9, updated 2026-11-30)" || bad "upgrade" "rc=$rc $(cat "$T/o")"
+# 2026-12-22 (bug hunt): FORMAT_VERSION is 5 since 2026-12-19 (01 §1, §9 "Version 5").
+[ $rc -eq 0 ] && [ "$(fv "$T/up.vault/vault.bin")" = "0005" ] && ok "upgrade writes the current version 5 (01 §9, updated 2026-12-22)" || bad "upgrade" "rc=$rc $(cat "$T/o")"
 "$V" --vault "$T/up.vault" --password-env FPW get AfterV1 >"$T/o" 2>&1 && ok "upgraded vault opens, items kept" || bad "after upgrade" "$(cat "$T/o")"
 cp "$T/up.vault/vault.bin" "$T/up-v2.bin"
 "$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
@@ -602,7 +603,7 @@ cmp -s "$T/g.bin" "$VAULT_FILE/vault 2.bin" && ok "unreadable copy left in place
 grep -q "$MPW" "$T/o" && bad "sync output contains the master password" || ok "sync output does not contain the master password"
 rm -f "$VAULT_FILE/vault 2.bin"
 # 03 §8: "unsupported format version (any value, 0 included)"
-for ver in '\x00\x00' '\x00\x05' '\xff\xff'; do  # 2026-11-27: 3 is current now, 4 is the newer version; 2026-11-30, format 4 (01 §1): 4 is current, 5 is the newer version
+for ver in '\x00\x00' '\x00\x06' '\xff\xff'; do  # 2026-11-27: 3 is current now, 4 is the newer version; 2026-11-30, format 4 (01 §1): 4 is current, 5 is the newer version; 2026-12-22: 5 is current, 6 is the newer version
   setver "$ver" "$VAULT_FILE/vault 3.bin"; cp "$VAULT_FILE/vault 3.bin" "$T/vc.bin"
   rc=$(sync_rc)
   if [ "$rc" = 1 ] && grep -q "not converged" "$T/o" && cmp -s "$T/vc.bin" "$VAULT_FILE/vault 3.bin"; then ok "per-file copy with version $ver: not converged, kept"; else bad "per-file copy with version $ver" "rc=$rc $(sed "s|$T|<tmp>|g" "$T/o" | head -2 | tr '\n' ' ')"; fi
@@ -874,7 +875,7 @@ echo "INFO 'vault list' on a version 2 file: rc $rc, version $before -> $after, 
 "$V" --vault "$T/v2.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
 # 2026-11-30, format 4 (01 §9 "Version 4": the CLI upgrades through `vault upgrade`, to 4).
-[ $rc -eq 0 ] && [ "$after" = "0004" ] && ok "vault upgrade moves a version 2 file to 4" || bad "vault upgrade v2 -> 3" "rc=$rc version=$after $(head -2 "$T/o")"
+[ $rc -eq 0 ] && [ "$after" = "0005" ] && ok "vault upgrade moves a version 2 file to 5 (current since 2026-12-19)" || bad "vault upgrade v2 -> 3" "rc=$rc version=$after $(head -2 "$T/o")"
 "$V" --vault "$T/v2.vault" --password-env FPW27 list >/dev/null 2>&1 && ok "upgraded file opens" || bad "upgraded file opens" ""
 # ---- 2026-11-30 format 4 (new checks c4-01..c4-04). 01 §1 "new vaults are written as 4";
 # 01 §9 "Version 3": "the CLI never upgrades on its own: a command on an older file leaves its
@@ -883,7 +884,7 @@ after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
 fv4() { xxd -s 4 -l 2 -p "$1"; }
 export VAULT_FILE="$T/i4.vault"
 v init --kdf-test-params >/dev/null 2>&1
-[ "$(fv4 "$VAULT_FILE/vault.bin")" = "0004" ] && ok "c4-01 vault init writes version 4" || bad "c4-01 vault init version" "$(fv4 "$VAULT_FILE/vault.bin")"
+[ "$(fv4 "$VAULT_FILE/vault.bin")" = "0005" ] && ok "c4-01 vault init writes version 5 (current since 2026-12-19)" || bad "c4-01 vault init version" "$(fv4 "$VAULT_FILE/vault.bin")"
 v list >"$T/o" 2>&1
 grep -q "upgrade available" "$T/o" && bad "c4-01b a current (v4) vault prints an upgrade hint" "$(head -2 "$T/o")" || ok "c4-01b no upgrade hint on a version 4 vault"
 for fx in v2-basic v3-basic; do
@@ -891,10 +892,10 @@ for fx in v2-basic v3-basic; do
   b0=$(fv4 "$T/h4.vault/vault.bin")
   "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
   a0=$(fv4 "$T/h4.vault/vault.bin")
-  if [ $rc -eq 0 ] && [ "$b0" = "$a0" ] && grep -qF 'upgrade available (to 4): run `vault upgrade`' "$T/o"; then ok "c4-02 list on $fx: version $b0 kept, hint 'upgrade available (to 4)'"; else bad "c4-02 hint on $fx" "rc=$rc version $b0 -> $a0 $(head -2 "$T/o")"; fi
+  if [ $rc -eq 0 ] && [ "$b0" = "$a0" ] && grep -qF 'upgrade available (to 5): run `vault upgrade`' "$T/o"; then ok "c4-02 list on $fx: version $b0 kept, hint 'upgrade available (to 5)'"; else bad "c4-02 hint on $fx" "rc=$rc version $b0 -> $a0 $(head -2 "$T/o")"; fi
   "$V" --vault "$T/h4.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
   a1=$(fv4 "$T/h4.vault/vault.bin")
-  [ $rc -eq 0 ] && [ "$a1" = "0004" ] && ok "c4-03 vault upgrade moves $fx to 4" || bad "c4-03 upgrade $fx" "rc=$rc version=$a1 $(head -2 "$T/o")"
+  [ $rc -eq 0 ] && [ "$a1" = "0005" ] && ok "c4-03 vault upgrade moves $fx to 5" || bad "c4-03 upgrade $fx" "rc=$rc version=$a1 $(head -2 "$T/o")"
   "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
   if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o"; then ok "c4-04 upgraded $fx opens without a hint"; else bad "c4-04 upgraded $fx" "rc=$rc $(head -2 "$T/o")"; fi
 done
@@ -971,11 +972,11 @@ rm -rf "$T/u30.vault"; mkdir -p "$T/u30.vault"; cp "$FIXD/v1-basic.vault" "$T/u3
 n0=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
 "$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 n1=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
-if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0004" ] && [ "$n0" = "$n1" ]; then ok "c30-05 vault upgrade moves v1-basic to 4 with its items ($n1 lines)"; else bad "c30-05 upgrade v1" "rc=$rc version=$(fv4 "$T/u30.vault/vault.bin") lines $n0 -> $n1 $(head -2 "$T/o")"; fi
+if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0005" ] && [ "$n0" = "$n1" ]; then ok "c30-05 vault upgrade moves v1-basic to 5 with its items ($n1 lines)"; else bad "c30-05 upgrade v1" "rc=$rc version=$(fv4 "$T/u30.vault/vault.bin") lines $n0 -> $n1 $(head -2 "$T/o")"; fi
 h0=$(shasum "$T/u30.vault/vault.bin")
 "$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
 h1=$(shasum "$T/u30.vault/vault.bin")
-if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0004" ]; then ok "c30-06 vault upgrade on a version 4 vault: rc 0, still 4"; else bad "c30-06 upgrade on 4" "rc=$rc $(head -2 "$T/o")"; fi
+if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0005" ]; then ok "c30-06 vault upgrade on a current (5) vault: rc 0, still 5"; else bad "c30-06 upgrade on 4" "rc=$rc $(head -2 "$T/o")"; fi
 [ "$h0" = "$h1" ] && echo "INFO c30 upgrade on a current vault leaves the file byte-identical" || echo "INFO c30 upgrade on a current vault rewrote the file: $(head -1 "$T/o")"
 
 # 02 "import / export": KeePass import removed with the `kdbx` feature (2026-11-29).
@@ -1045,7 +1046,7 @@ export VAULT_FILE="$T/cw30.vault"
 v init --kdf-test-params >/dev/null 2>&1
 for k in 1 2 3 4 5 6 7 8 9 10; do ( v add --title "conc30-$k" >/dev/null 2>"$T/cw30-$k.err" ) & done; wait
 n=$(v list 2>/dev/null | grep -c "conc30-")
-if [ "$n" = 10 ] && [ "$(fv4 "$VAULT_FILE/vault.bin")" = "0004" ]; then ok "c30-14 10 concurrent adds on a v4 vault: all 10 kept, version 4"; else bad "c30-14 concurrent adds" "kept $n, version $(fv4 "$VAULT_FILE/vault.bin"); $(cat "$T"/cw30-*.err | head -3)"; fi
+if [ "$n" = 10 ] && [ "$(fv4 "$VAULT_FILE/vault.bin")" = "0005" ]; then ok "c30-14 10 concurrent adds on a new (v5) vault: all 10 kept, version 5"; else bad "c30-14 concurrent adds" "kept $n, version $(fv4 "$VAULT_FILE/vault.bin"); $(cat "$T"/cw30-*.err | head -3)"; fi
 export VAULT_FILE="$T/main.vault"
 
 # Found in the step-4 source read (bug hunt 2026-11-30, F1): 01 §1 parse bounds "before any part of

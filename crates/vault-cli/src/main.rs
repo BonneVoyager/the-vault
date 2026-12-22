@@ -791,8 +791,20 @@ fn sync_err(e: SyncError) -> anyhow::Error {
 }
 
 fn open_synced(path: &Path, password: &SecretString) -> Result<SyncedVault> {
+    let mut sv = open_locked(path)?;
+    unlock_synced(&mut sv, password)?;
+    Ok(sv)
+}
+
+/// The package opened and still locked, with this device's backups folder.
+fn open_locked(path: &Path) -> Result<SyncedVault> {
     let mut sv = SyncedVault::open(path, device_id()?, Arc::new(NoopHooks)).map_err(sync_err)?;
     sv.set_backups_dir(backups_root());
+    Ok(sv)
+}
+
+/// The password unlock of every command, with the KDF floor warning.
+fn unlock_synced(sv: &mut SyncedVault, password: &SecretString) -> Result<()> {
     sv.unlock(password).map_err(sync_err)?;
     if sv
         .vault()
@@ -801,7 +813,7 @@ fn open_synced(path: &Path, password: &SecretString) -> Result<SyncedVault> {
         // Not `eprintln!`: a closed stderr must not end the command (an export would be lost).
         let _ = writeln!(std::io::stderr(), "{KDF_FLOOR_WARNING}");
     }
-    Ok(sv)
+    Ok(())
 }
 
 /// Printed after a successful unlock of a vault whose KDF costs are under
@@ -1480,9 +1492,15 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Sync => {
             let path = vault_path(&cli)?;
             let pw = master_password(&cli, false)?;
-            let mut sv = open_synced(&path, &pw)?;
+            // Watching starts while locked, and the unlock comes after the copies are seen
+            // (bug hunt 2026-12-22 L1): only a password unlock opens a conflicted copy sealed
+            // under another vault key (03 §6 step 2); unlocked first, such a copy was tried
+            // with the session's key alone and reported as "wrong password".
+            let mut sv = open_locked(&path)?;
             let rx = sv.subscribe();
             let run = sv.start_watching().map_err(sync_err).and_then(|()| {
+                while sv.poll() > 0 {}
+                unlock_synced(&mut sv, &pw)?;
                 // One poll handles a bounded batch of conflict candidates; drain them all.
                 // `poll` returns 0 once the queue is empty and no rescan is due.
                 while sv.poll() > 0 {}
