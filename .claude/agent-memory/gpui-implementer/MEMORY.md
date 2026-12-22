@@ -10,5 +10,5 @@
 - [touch seal testing](touch-seal-testing.md) — L-57 ProofWatch rule; arrange adopted password change via future-stamped other-Mac change
 - [no real OS side effects in tests](feedback-no-real-os-side-effects-in-tests.md) — cfg(test) record-and-return hook for quarantine/Keychain-like vault-macos calls
 - [format 5 history](format5-history-testing.md) — HistoryRemoval/HistoryKey.entry by rev, current-value rows hidden; test recipes for equal stamps + current-value entries
-- [vault-app change gates](vault-app-change-gates.md) — log not tracing; EditBuffer::rev touch sites; editor notice refresh gated on (item, rev, content_version)
-- [format 5 sync app testing](format5-sync-app-testing.md) — v4 session, delivery, locked copy rescan, foreign root, keep toasts, real enclave enrolment, current-value entry via merge, lock-notice paths + persisted lock_notices (Tagged flattens: struct value), relaunch recipe
+- [vault-app change gates](vault-app-change-gates.md) — log not tracing; EditBuffer::rev touch sites; editor notice refresh gated on (item, rev, content_version); poll_sync before acting on queued events; open_url logs URLs; L-68 display sanitising
+- [format 5 sync app testing](format5-sync-app-testing.md) — v4 session, delivery, locked copy rescan, foreign root, keep toasts, real enclave enrolment, current-value entry via merge, lock-notice paths + persisted lock_notices (Tagged flattens: struct value), relaunch recipe, key offers (offered_copy, watcher never offers, real unlock hold test)

@@ -9,6 +9,7 @@
 //! there is no key at all.
 
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -47,6 +48,17 @@ pub(crate) enum SiblingReport {
     Foreign,
     /// Our vault, but it does not open with our key: [`SyncEvent::Error`].
     Unmergeable,
+    /// Opened with the password of a plain unlock; its merge would replace the session's
+    /// vault key, so it was offered instead: [`SyncEvent::KeyOfferedByConflictCopy`] (owner
+    /// decision 2026-12-22 on review W-b).
+    KeyOffer,
+}
+
+impl SiblingReport {
+    /// Copies a later password (unlock, re-entry after a key mismatch) tries again.
+    pub(crate) fn retried_with_password(self) -> bool {
+        matches!(self, Self::Unmergeable | Self::KeyOffer)
+    }
 }
 
 /// A conflicted package kept until a blob is in place (`SyncedVault::waiting_for_blobs`).
@@ -60,6 +72,21 @@ pub(crate) struct WaitingCopy {
     /// How many of its re-checks merged something new (`poll` counts a re-check as work only
     /// when this moves or the package stops waiting).
     merges: u32,
+}
+
+/// L-67 (security review 2026-12-22): which per-sibling maps (`sibling_reports`,
+/// `kept_copies`, `waiting_for_blobs`) left a sibling unremembered at their cap, so a rescan
+/// finds it once there is room (as for `unreadable_conflicts`), and whether a sibling's
+/// [`SyncEvent::ForeignVault`] was emitted in this poll (at most one per poll).
+#[derive(Debug, Default)]
+pub(crate) struct SiblingBounds {
+    reports: bool,
+    /// Review 2026-12-22 W3: foreign vaults' reports have their own budget.
+    foreign: bool,
+    offers: bool,
+    kept: bool,
+    waiting: bool,
+    foreign_emitted: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -152,8 +179,10 @@ impl SyncedVault {
         if self.watcher.is_none() {
             return 0;
         }
-        // Room again for unreadable candidates left unremembered at the cap: rescan for them.
-        let room = self.unreadable_room();
+        // Room again for candidates left unremembered at a cap: rescan for them.
+        let room = self.room_again();
+        // L-67: a new poll may emit one sibling's `ForeignVault`.
+        self.sibling_bounds.foreign_emitted = false;
         // Hidden leftovers a bounded pass did not reach (finding 66): the next pass now.
         let leftovers = if std::mem::take(&mut self.leftovers_more) {
             self.recover_leftovers()
@@ -298,6 +327,17 @@ impl SyncedVault {
     #[doc(hidden)]
     pub fn pending_candidates_for_tests(&self) -> usize {
         self.watcher.as_ref().map_or(0, |w| w.queue.len())
+    }
+
+    /// Tests only: entries in `sibling_reports`, `kept_copies` and `waiting_for_blobs` (L-67).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn sibling_maps_for_tests(&self) -> [usize; 3] {
+        [
+            self.sibling_reports.len(),
+            self.kept_copies.len(),
+            self.waiting_for_blobs.len(),
+        ]
     }
 
     /// Tests only: what the watcher thread does for an event on one of our blobs (sets the
@@ -598,10 +638,11 @@ impl SyncedVault {
     /// candidate); the caller keeps it in `pending_conflicts`, which `poll` hands back to the
     /// queue once the folder is back (or the next unlock does).
     ///
-    /// `password`: the one just entered, at a password unlock only (`after_unlock`): a copy
-    /// our key does not open is tried with it, and the merge may upgrade the older side
-    /// with it ([`merge_across_versions`]). `None` from `poll`.
-    fn on_candidate_conflict(&mut self, path: &Path, password: Option<&SecretString>) -> bool {
+    /// `typed`: the password just entered, at a password unlock only (`after_unlock`): a copy
+    /// our key does not open is tried with it if its KDF costs no more than `typed.opened`
+    /// (M-11), and the merge may upgrade the older side with it ([`merge_across_versions`]).
+    /// `None` from `poll`.
+    fn on_candidate_conflict(&mut self, path: &Path, typed: Option<Typed<'_>>) -> bool {
         if !self.note_package_state() {
             tracing::debug!(path = %path.display(), "package folder replaced; conflict copy deferred");
             return true;
@@ -610,15 +651,15 @@ impl SyncedVault {
             .parent()
             .is_some_and(|p| package::path_key(p) == package::path_key(&self.path))
         {
-            self.on_file_conflict(path, password);
+            self.on_file_conflict(path, typed);
         } else {
-            self.on_package_conflict(path, password);
+            self.on_package_conflict(path, typed);
         }
         false
     }
 
     /// 03 §6 for `<pkg>/vault 2.bin`, `<pkg>/vault (… conflicted copy …).bin`, …
-    fn on_file_conflict(&mut self, path: &Path, password: Option<&SecretString>) {
+    fn on_file_conflict(&mut self, path: &Path, typed: Option<Typed<'_>>) {
         let Some(kind) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -636,10 +677,10 @@ impl SyncedVault {
                 return;
             }
         }
-        let Some((mut opened, merged)) = self.open_conflict(path, path, kind, password) else {
+        let Some((mut opened, merged)) = self.open_conflict(path, path, kind, typed) else {
             return;
         };
-        let Some(report) = self.merge_conflict(path, &mut opened, merged, None, password) else {
+        let Some(report) = self.merge_conflict(path, &mut opened, merged, None, typed) else {
             return;
         };
         if kind == ConflictKind::Generic {
@@ -656,8 +697,21 @@ impl SyncedVault {
     fn keep_merged(&mut self, path: &Path, merged: [u8; 32], report: MergeReport) {
         tracing::info!(path = %path.display(), "merged a vault copy that is not a provider's conflict copy; left in place");
         self.forget_sibling(path);
-        self.kept_copies
-            .insert(package::path_key(path), (path.to_owned(), merged));
+        let key = package::path_key(path);
+        if self.kept_copies.len() >= MAX_PENDING_CANDIDATES {
+            // L-67: merged (nothing is lost) but not remembered, so its next event merges it
+            // again; reported only if it changed ours, so re-merges of the same bytes stay
+            // silent. Remembered after a rescan once there is room.
+            warn_at_cap(&mut self.sibling_bounds.kept, "kept vault copies");
+            if report.changed() {
+                self.emit(SyncEvent::ConflictAbsorbed {
+                    path: path.to_owned(),
+                    report,
+                });
+            }
+            return;
+        }
+        self.kept_copies.insert(key, (path.to_owned(), merged));
         self.emit(SyncEvent::ConflictAbsorbed {
             path: path.to_owned(),
             report,
@@ -708,7 +762,7 @@ impl SyncedVault {
     }
 
     /// 03 §6 for a `*.vault` sibling package.
-    fn on_package_conflict(&mut self, path: &Path, password: Option<&SecretString>) {
+    fn on_package_conflict(&mut self, path: &Path, typed: Option<Typed<'_>>) {
         let Some(kind) = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -753,8 +807,10 @@ impl SyncedVault {
                 }
             }
             tracing::debug!(path = %path.display(), "candidate package has no vault.bin");
-            // A `vault.bin` arriving later is judged afresh.
+            // A `vault.bin` arriving later is judged afresh (an offer for the one that
+            // left goes with it).
             self.unreadable_conflicts.remove(&package::path_key(path));
+            self.key_offers.remove(&package::path_key(path));
             return;
         }
         if kind == ConflictKind::Generic && self.kept_copies.contains_key(&package::path_key(path))
@@ -768,13 +824,12 @@ impl SyncedVault {
                 }
             }
         }
-        let Some((mut opened, merged)) = self.open_conflict(path, &inner, kind, password) else {
+        let Some((mut opened, merged)) = self.open_conflict(path, &inner, kind, typed) else {
             return;
         };
         // The merge copies the blobs its result references from the package before it saves
         // (03 §6 step 4).
-        let Some(report) = self.merge_conflict(path, &mut opened, merged, Some(path), password)
-        else {
+        let Some(report) = self.merge_conflict(path, &mut opened, merged, Some(path), typed) else {
             return;
         };
         if kind == ConflictKind::Generic {
@@ -798,7 +853,18 @@ impl SyncedVault {
             // Once per deferred package, not on every re-check while nothing arrived; again
             // when a re-check merged something new (the copy's `vault.bin` was replaced).
             let key = package::path_key(path);
+            let full = self.waiting_for_blobs.len() >= MAX_PENDING_CANDIDATES;
             let first = match self.waiting_for_blobs.entry(key) {
+                Entry::Vacant(_) if full => {
+                    // L-67: kept in place but neither remembered nor reported; its report
+                    // waits for the event that finds it again (a rescan once there is room).
+                    warn_at_cap(
+                        &mut self.sibling_bounds.waiting,
+                        "packages waiting for blobs",
+                    );
+                    self.stash_unreported(path, report);
+                    return;
+                }
                 Entry::Vacant(slot) => {
                     slot.insert(WaitingCopy {
                         path: path.to_owned(),
@@ -830,7 +896,7 @@ impl SyncedVault {
     }
 
     /// Steps 1-2 for the conflicted vault file `inner` of candidate `path`: read, parse, check
-    /// the vault id, defer while locked, open with our key, else with `password` (the one
+    /// the vault id, defer while locked, open with our key, else with `typed` (the password
     /// just entered at a password unlock, as the unlock opens the primary). `None` (after
     /// reporting as needed) when there is nothing to merge now.
     fn open_conflict(
@@ -838,9 +904,12 @@ impl SyncedVault {
         path: &Path,
         inner: &Path,
         kind: ConflictKind,
-        password: Option<&SecretString>,
+        typed: Option<Typed<'_>>,
     ) -> Option<(UnlockedVault, [u8; 32])> {
         note_conflict_read();
+        // A key offer is judged again from scratch: whatever the copy is now decides whether
+        // it is offered again (owner decision 2026-12-22 on review W-b).
+        let offered = self.key_offers.remove(&package::path_key(path));
         let read = match self.read_parsed(inner) {
             Ok(Some(r)) => r,
             Ok(None) => {
@@ -910,19 +979,43 @@ impl SyncedVault {
         let opened = self.open_with_current_key(&theirs).or_else(|e| {
             // An older key (we rotated since, or the copy is a stale upgrade): the password
             // just entered may open it, as it opens a re-keyed primary at unlock.
-            let Some(password) = password.filter(|_| !tried) else {
+            let Some(typed) = typed.filter(|_| !tried) else {
                 return Err(e);
             };
-            let mut v = theirs.unlock(password).inspect_err(|_| failed_now = true)?;
+            // M-11: the copy's KDF parameters are unauthenticated. No derivation costlier
+            // than the one that just opened the vault file: such a copy stays as one the
+            // password does not open (reported, kept, tried at later password unlocks).
+            if !within_cost(&theirs.header().kdf, typed.opened) {
+                tracing::warn!(path = %path.display(), "conflicted copy asks for a costlier password derivation than the vault file; not tried");
+                return Err(e);
+            }
+            let mut v = theirs
+                .unlock(typed.password)
+                .inspect_err(|_| failed_now = true)?;
             v.set_device_id(self.device_id);
             tracing::info!(path = %path.display(), "conflicted copy opened with the password just entered");
             Ok(v)
         });
         if failed_now && self.password_failed.len() < MAX_UNREPORTED_MERGES {
-            self.password_failed.insert(key, (hash, slots));
+            self.password_failed.insert(key.clone(), (hash, slots));
         }
+        // These very bytes were offered for their key (W-b, 2026-12-22): not an error now
+        // that no password opens them (an event, Touch ID); still offered within the
+        // session that offered them, which a lock ends, whether or not a full map kept its
+        // report (review 2026-12-22 W3).
+        let offered = offered.filter(|(_, h)| *h == hash);
         match opened {
             Ok(v) => Some((v, hash)),
+            Err(_)
+                if offered.is_some()
+                    || (self.sibling_reports.get(&key))
+                        .is_some_and(|(_, h, k)| (*h, *k) == (hash, SiblingReport::KeyOffer)) =>
+            {
+                if let Some(offer) = offered {
+                    self.key_offers.insert(key, offer);
+                }
+                None
+            }
             Err(e) => {
                 // Another key the password (if any) does not open, or damage. Leave it for
                 // the user; a later password unlock tries again (`drop_session`).
@@ -940,6 +1033,52 @@ impl SyncedVault {
         self.report_sibling_once(path, hash, SiblingReport::Unmergeable, event);
     }
 
+    /// The copy at `path` (contents `hash`), opened with the password of a plain unlock,
+    /// would replace the session's vault key if merged: leave it in place untouched, list it
+    /// in [`Self::key_offers`] and report it once per content (owner decision 2026-12-22 on
+    /// review W-b). Not an error, not "wrong password".
+    fn offer_key(&mut self, path: &Path, hash: [u8; 32]) {
+        tracing::warn!(path = %path.display(), "a conflicted copy holds another vault key that would replace the session's; offered, not merged");
+        // At most one poll's worth per unlock, and a lock clears them: the cap is a backstop.
+        let key = package::path_key(path);
+        if self.key_offers.len() < MAX_PENDING_CANDIDATES || self.key_offers.contains_key(&key) {
+            self.key_offers.insert(key, (path.to_owned(), hash));
+        } else {
+            warn_at_cap(&mut self.sibling_bounds.offers, "key offers");
+        }
+        let event = SyncEvent::KeyOfferedByConflictCopy(path.to_owned());
+        self.report_sibling_once(path, hash, SiblingReport::KeyOffer, event);
+    }
+
+    /// Conflicted copies offered in this session for their vault key (owner decision
+    /// 2026-12-22 on review W-b): each was opened with the password of this session's unlock
+    /// and its merge would replace the session's key, so it was left in place unmerged.
+    /// Sorted; a copy whose vault file is no longer there is left out. Empty while locked
+    /// (a lock ends every offer; the next password unlock offers the copy again).
+    /// [`SyncedVault::accept_key_from_copies`] takes them with the password.
+    pub fn key_offers(&self) -> Vec<PathBuf> {
+        let mut offers: Vec<PathBuf> = self
+            .key_offers
+            .values()
+            .map(|(path, _)| path.clone())
+            .filter(|path| fs::symlink_metadata(self.conflict_vault_file(path)).is_ok())
+            .collect();
+        offers.sort();
+        offers
+    }
+
+    /// The vault file of candidate `path`: the file itself for a copy inside our package,
+    /// `vault.bin` inside it for a sibling package.
+    fn conflict_vault_file(&self, path: &Path) -> PathBuf {
+        let inside = path
+            .parent()
+            .is_some_and(|p| package::path_key(p) == package::path_key(&self.path));
+        match inside {
+            true => path.to_owned(),
+            false => package::vault_file(path),
+        }
+    }
+
     /// Step 3: merge `opened` (the copy at candidate `path`) into ours and save. Returns what
     /// this copy changed in ours since it was last reported: this merge's report (the same
     /// type [`SyncEvent::Merged`] carries) folded with any change an earlier attempt made but
@@ -954,41 +1093,78 @@ impl SyncedVault {
     /// or the winning copy drops never brings its blob back, hunt 2026-12-07 L1). If that
     /// copy fails the package stays where it is and is retried on its next event or unlock;
     /// the merge stays in memory and is written by the next save, with the package kept as
-    /// the source of the blobs. `password`: see [`Self::on_candidate_conflict`].
+    /// the source of the blobs. `typed`: see [`Self::on_candidate_conflict`]; unless it
+    /// adopts these bytes ([`Typed::adopts`]), a merge that would replace the session's
+    /// vault key is undone and the copy offered instead ([`Self::offer_key`]; `None`).
     fn merge_conflict(
         &mut self,
         path: &Path,
         opened: &mut UnlockedVault,
         hash: [u8; 32],
         package: Option<&Path>,
-        password: Option<&SecretString>,
+        typed: Option<Typed<'_>>,
     ) -> Option<MergeReport> {
+        let ours = self.unlocked.as_ref()?;
+        let key_before = ours.local_state_tag();
+        // Owner decision 2026-12-22 on review W-b: a plain password unlock never changes the
+        // session's vault key because of a copy. Only a copy under another key (opened with
+        // the password) can change it, and then only if its header wins the merge, which the
+        // merge itself decides (across format versions after an upgrade). So the session is
+        // kept as it is first (its own serialisation re-opened with its key, no KDF run) and
+        // put back if the merge replaced the key; the copy is then offered, untouched.
+        let undo = match typed {
+            Some(t) if !t.adopts(path, hash) && opened.local_state_tag() != key_before => {
+                match session_copy(ours, self.device_id) {
+                    Ok(copy) => Some(copy),
+                    Err(e) => {
+                        tracing::error!(path = %path.display(), error = %e, "could not keep the session before a merge that may change its key; copy left in place");
+                        self.report_unmergeable(path, hash, &e);
+                        return None;
+                    }
+                }
+            }
+            _ => None,
+        };
         let ours = self.unlocked.as_mut()?;
         let password_before = PasswordSlots::of(ours.header());
-        let key_before = ours.local_state_tag();
         // A copy opened with our key never needs an upgrade (see `merge_in`); one opened with
         // the password just entered may (a stale upgrade beside a rotated session).
+        let password = typed.map(|t| t.password);
         let (report, upgraded) = match merge_across_versions(ours, opened, password) {
             Ok(m) => (m.report, m.into_upgraded),
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "conflicted copy could not be merged; left in place");
+                if let Some(before) = undo {
+                    // An upgrade of ours may have run before the refusal.
+                    self.unlocked = Some(before);
+                }
                 self.report_unmergeable(path, hash, &e);
                 return None;
             }
         };
+        // Review W-b: a copy opened with the password can hand the session its key (its
+        // header won the merge); unlike the main file, no `KeyRotatedOnDisk` came first.
+        let key_changed = ours.local_state_tag() != key_before;
+        if key_changed && let Some(before) = undo {
+            // Dropping the merged vault zeroises it; the session is as it was, not dirtier.
+            self.unlocked = Some(before);
+            self.offer_key(path, hash);
+            return None;
+        }
+        self.conflict_merges = self.conflict_merges.wrapping_add(1);
+        let ours = self.unlocked.as_ref()?;
         // Reported at adoption, ahead of the copy's own event (which may be deferred to a
         // retry): the adoption happens once, in memory, whatever the save does.
         let password_changed =
             report.header_updated && PasswordSlots::of(ours.header()) != password_before;
-        // Review W-b: a copy opened with the password can hand the session its key (its
-        // header won the merge); unlike the main file, no `KeyRotatedOnDisk` came first.
-        let key_changed = ours.local_state_tag() != key_before;
-        if password_changed {
-            self.note_password_changed_elsewhere();
-        }
+        // The key change first (review 2026-12-22 W2): the app locks on
+        // `PasswordChangedElsewhere` and must have run the key change's cleanup before.
         if key_changed {
             tracing::warn!(path = %path.display(), "the session took its vault key from a conflicted copy");
             self.emit(SyncEvent::KeyChangedByConflictCopy);
+        }
+        if password_changed {
+            self.note_password_changed_elsewhere();
         }
         if report.changed() || upgraded {
             self.dirty = true;
@@ -1172,6 +1348,7 @@ impl SyncedVault {
     /// reported again, even within one mtime tick; the same bytes re-delivered are not.
     fn report_unreadable(&mut self, path: &Path, hash: [u8; 32]) {
         let key = package::path_key(path);
+        self.key_offers.remove(&key);
         // Capped like the candidate queue (security scan 2026-12-05 finding 7): past it a
         // candidate is neither remembered nor reported now; once there is room the next poll
         // rescans and finds it again.
@@ -1205,17 +1382,49 @@ impl SyncedVault {
         event: SyncEvent,
     ) {
         let key = package::path_key(path);
-        if self
-            .sibling_reports
-            .get(&key)
-            .is_some_and(|(_, h, k)| (*h, *k) == (hash, kind))
-        {
-            tracing::debug!(path = %path.display(), ?kind, "already reported; not repeating");
-            return;
+        let foreign = kind == SiblingReport::Foreign;
+        match self.sibling_reports.get(&key) {
+            Some((_, h, k)) if (*h, *k) == (hash, kind) => {
+                tracing::debug!(path = %path.display(), ?kind, "already reported; not repeating");
+                return;
+            }
+            Some((_, _, k)) if (*k == SiblingReport::Foreign) == foreign => {}
+            // L-67: past the cap neither remembered nor reported; a rescan finds it once
+            // there is room. Foreign vaults have a budget of their own (review 2026-12-22
+            // W3): planted ones never take the room of our vault's offers and errors.
+            _ if self.sibling_reports_of(foreign) >= MAX_PENDING_CANDIDATES => {
+                let mark = match foreign {
+                    true => &mut self.sibling_bounds.foreign,
+                    false => &mut self.sibling_bounds.reports,
+                };
+                return warn_at_cap(mark, "sibling reports");
+            }
+            _ => {}
         }
         self.sibling_reports
             .insert(key, (path.to_owned(), hash, kind));
+        // L-67: one `ForeignVault` per poll (the event names no sibling); the rest are
+        // remembered as reported.
+        if kind == SiblingReport::Foreign
+            && std::mem::replace(&mut self.sibling_bounds.foreign_emitted, true)
+        {
+            return;
+        }
         self.emit(event);
+    }
+
+    /// Entries of `sibling_reports` in the foreign budget (`true`) or in our vault's.
+    fn sibling_reports_of(&self, foreign: bool) -> usize {
+        (self.sibling_reports.values())
+            .filter(|(_, _, k)| (*k == SiblingReport::Foreign) == foreign)
+            .count()
+    }
+
+    /// Whether a conflict candidate was left unremembered at a cap and not yet found again
+    /// (review 2026-12-22 W3): a run that wants to say it converged (`vault sync`) cannot.
+    pub fn candidates_over_cap(&self) -> bool {
+        let b = &self.sibling_bounds;
+        self.unreadable_overflow || b.reports || b.foreign || b.kept || b.waiting || b.offers
     }
 
     /// Drop per-sibling bookkeeping (reports, blob wait, unreadable report) for a copy that
@@ -1229,13 +1438,17 @@ impl SyncedVault {
         self.kept_copies.remove(&key);
         self.copy_failed.remove(&key);
         self.password_failed.remove(&key);
+        self.key_offers.remove(&key);
     }
 
     /// Work deferred while locked: rewrite a corrupt primary and absorb queued copies.
-    /// `password`: the one this unlock was made with (`None` for Touch ID); the copies
+    /// `typed`: the password this unlock was made with (`None` for Touch ID); the copies
     /// absorbed here (at most one poll's worth) may use it to open and merge a copy under
-    /// another key or format version. Copies handed on to the watcher's queue do not.
-    pub(super) fn after_unlock(&mut self, password: Option<&SecretString>) {
+    /// another key or format version, if their KDF costs no more than the file the password
+    /// opened (M-11). Copies handed on to the watcher's queue do not.
+    pub(super) fn after_unlock(&mut self, typed: Option<Typed<'_>>) {
+        // L-67: one poll's worth of copies, so at most one sibling's `ForeignVault`.
+        self.sibling_bounds.foreign_emitted = false;
         if std::mem::take(&mut self.rewrite_on_unlock) {
             self.dirty = true;
             self.dirty_from_corrupt = true;
@@ -1261,7 +1474,7 @@ impl SyncedVault {
             let Some(path) = self.pending_conflicts.pop() else {
                 break;
             };
-            if self.on_candidate_conflict(&path, password) {
+            if self.on_candidate_conflict(&path, typed) {
                 // Package folder replaced (finding 23): pushed back after the loop, so this
                 // pass never pops the same copy again.
                 held.push(path);
@@ -1275,7 +1488,7 @@ impl SyncedVault {
         }
         // Copies dropped at a cap while locked, and the unreadable memory having overflowed:
         // a rescan finds them again.
-        let rescan = self.pending_conflicts.take_overflow() || self.unreadable_room();
+        let rescan = self.pending_conflicts.take_overflow() || self.room_again();
         match &mut self.watcher {
             Some(watcher) => {
                 while let Some(path) = self.pending_conflicts.pop() {
@@ -1301,18 +1514,53 @@ impl SyncedVault {
     /// tries the copies queued at lock, at most one poll's worth. A copy that fails again
     /// stays reported once; one held back (package folder replaced, blobs over budget)
     /// waits for the watcher's queue, or the next unlock without a watcher.
-    pub(super) fn retry_unmergeable(&mut self, password: &SecretString) {
+    ///
+    /// It is an explicit step (owner decision 2026-12-22 on review W-b): [`Adopt::Any`],
+    /// so a copy may hand the session its key here, and copies reported as key offers (in
+    /// this session or before a lock) are tried too.
+    pub(super) fn retry_unmergeable(&mut self, typed: Typed<'_>) {
         let paths: Vec<PathBuf> = self
             .sibling_reports
             .values()
-            .filter(|(_, _, kind)| *kind == SiblingReport::Unmergeable)
+            .filter(|(_, _, kind)| kind.retried_with_password())
             .map(|(path, _, _)| path.clone())
             .take(CANDIDATES_PER_POLL)
             .collect();
+        self.try_with_password(paths, typed);
+    }
+
+    /// [`SyncedVault::accept_key_from_copies`] after the password was verified: the copies
+    /// offered in this session, at most one poll's worth, with key adoption allowed for the
+    /// bytes offered only ([`Adopt::Offered`]). Returns how many were tried.
+    pub(super) fn accept_offers(&mut self, password: &SecretString, opened: &KdfParams) -> usize {
+        // A copy that is gone (its event may not have come yet) is no longer offered.
+        let mut paths = self.key_offers();
+        let live: HashSet<PathBuf> = paths.iter().map(|p| package::path_key(p)).collect();
+        self.key_offers.retain(|key, _| live.contains(key));
+        paths.truncate(CANDIDATES_PER_POLL);
+        let tried = paths.len();
+        // Review W1: judging a copy drops its offer, so the offered bytes are kept apart.
+        let offered: HashMap<PathBuf, [u8; 32]> = (self.key_offers.iter())
+            .map(|(key, (_, hash))| (key.clone(), *hash))
+            .collect();
+        let typed = Typed {
+            password,
+            opened,
+            adopt: Adopt::Offered(&offered),
+        };
+        self.try_with_password(paths, typed);
+        tried
+    }
+
+    /// Judge each of `paths` again with `typed`, under one poll's blob budget; a copy held
+    /// back (package folder replaced, blobs over budget) waits for the watcher's queue, or
+    /// the next unlock without a watcher.
+    fn try_with_password(&mut self, paths: Vec<PathBuf>, typed: Typed<'_>) {
+        self.sibling_bounds.foreign_emitted = false;
         self.set_blob_budget(true);
         let mut later = Vec::new();
         for path in paths {
-            if self.on_candidate_conflict(&path, Some(password)) || self.take_blob_deferred() {
+            if self.on_candidate_conflict(&path, Some(typed)) || self.take_blob_deferred() {
                 later.push(path);
             }
         }
@@ -1329,14 +1577,34 @@ impl SyncedVault {
         }
     }
 
-    /// Whether candidates were left unremembered at the unreadable-report cap and there is
-    /// room again (clears the mark): the caller then requests a rescan.
-    fn unreadable_room(&mut self) -> bool {
-        if self.unreadable_overflow && self.unreadable_conflicts.len() < MAX_PENDING_CANDIDATES {
-            self.unreadable_overflow = false;
-            return true;
+    /// Whether candidates were left unremembered at the cap of the unreadable-report map or
+    /// of a per-sibling map (L-67) and that map has room again (clears its mark): the caller
+    /// then requests a rescan.
+    fn room_again(&mut self) -> bool {
+        let cap = MAX_PENDING_CANDIDATES;
+        let (ours, foreign) = (
+            self.sibling_reports_of(false),
+            self.sibling_reports_of(true),
+        );
+        let b = &mut self.sibling_bounds;
+        let mut room = false;
+        for (mark, len) in [
+            (
+                &mut self.unreadable_overflow,
+                self.unreadable_conflicts.len(),
+            ),
+            (&mut b.reports, ours),
+            (&mut b.foreign, foreign),
+            (&mut b.kept, self.kept_copies.len()),
+            (&mut b.waiting, self.waiting_for_blobs.len()),
+            (&mut b.offers, self.key_offers.len()),
+        ] {
+            if *mark && len < cap {
+                *mark = false;
+                room = true;
+            }
         }
-        false
+        room
     }
 
     /// Put back conflicted copies left under a private name by an interrupted or refused
@@ -1483,6 +1751,14 @@ impl SyncedVault {
         tracing::warn!(error = %e, "sync error");
         self.emit(SyncEvent::Error(e.to_string()));
     }
+}
+
+/// The session `ours` as a separate vault (UnlockedVault has no `Clone`): its own
+/// serialisation, which holds every unsaved edit, re-opened with its key. No KDF run. Used to
+/// put the session back when a merge would replace its key at a plain unlock (owner decision
+/// 2026-12-22 on review W-b).
+fn session_copy(ours: &UnlockedVault, device_id: Uuid) -> Result<UnlockedVault, VaultError> {
+    LockedVault::parse(&ours.serialize())?.unlock_with_key(&ours.export_vault_key(), device_id)
 }
 
 /// What [`merge_across_versions`] did.
@@ -1656,6 +1932,61 @@ impl PasswordSlots {
             kdf: header.kdf.clone(),
             ids,
         }
+    }
+}
+
+/// A password just entered, with the KDF parameters of the vault file it opened (the header's
+/// `kdf`, which every password slot of a file shares): the cost bound for trying it on
+/// conflicted copies (security review 2026-12-22 M-11).
+#[derive(Clone, Copy)]
+pub(super) struct Typed<'a> {
+    pub(super) password: &'a SecretString,
+    pub(super) opened: &'a KdfParams,
+    /// Whether a copy may change the session's vault key here (owner decision 2026-12-22 on
+    /// review W-b): never at a plain unlock (such a copy is offered, not merged).
+    pub(super) adopt: Adopt<'a>,
+}
+
+/// Which copies a password step may take the vault key from.
+#[derive(Clone, Copy)]
+pub(super) enum Adopt<'a> {
+    /// None (a plain unlock): a copy whose merge would replace the key is offered instead.
+    Never,
+    /// `accept_key_from_copies`: only a copy whose bytes, as read and merged now, are the
+    /// bytes offered (path key -> blake3), review 2026-12-22 W1. Other bytes are judged as
+    /// at an unlock: merged under the session's key or offered anew.
+    Offered(&'a HashMap<PathBuf, [u8; 32]>),
+    /// Any copy the password opens (the re-entry after a key mismatch).
+    Any,
+}
+
+impl Typed<'_> {
+    /// Whether the copy at `path`, read now as bytes `hash`, may hand the session its key.
+    fn adopts(&self, path: &Path, hash: [u8; 32]) -> bool {
+        match self.adopt {
+            Adopt::Never => false,
+            Adopt::Offered(offers) => offers.get(&package::path_key(path)) == Some(&hash),
+            Adopt::Any => true,
+        }
+    }
+}
+
+/// M-11: whether deriving at `copy`'s parameters costs no more than at `opened`'s: no more
+/// memory (`m_cost`) and no more work (`m_cost × t_cost` blocks). `p_cost` is not compared:
+/// Argon2 splits the same `m_cost` into lanes, so it adds neither memory nor block work.
+fn within_cost(copy: &KdfParams, opened: &KdfParams) -> bool {
+    let work = |k: &KdfParams| u64::from(k.m_cost_kib) * u64::from(k.t_cost);
+    copy.m_cost_kib <= opened.m_cost_kib && work(copy) <= work(opened)
+}
+
+/// L-67: a per-sibling map is full; one warning per episode (`mark` set until a rescan).
+fn warn_at_cap(mark: &mut bool, what: &str) {
+    if !std::mem::replace(mark, true) {
+        tracing::warn!(
+            cap = MAX_PENDING_CANDIDATES,
+            what,
+            "too many conflict candidates to remember; the rest are handled once there is room"
+        );
     }
 }
 

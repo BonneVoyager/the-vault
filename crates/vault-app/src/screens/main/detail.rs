@@ -685,7 +685,7 @@ impl MainScreen {
             None => div().into_any_element(),
         };
 
-        let banners = sync_banners::render(s, &self.state, &self.key_input, cx);
+        let banners = sync_banners::render(s, &self.state, &self.key_input, &self.offer_focus, cx);
         let save_sheet = attachments::save_sheet(s, &self.state, cx);
         let droppable = s.can_attach();
         let drop_state = self.state.clone();
@@ -799,6 +799,8 @@ impl ReadDetail<'_> {
         .clickable_when(!frozen)
         .on_click(|_, window, cx| window.dispatch_action(Box::new(ToggleFavorite), cx));
 
+        // L-68: bidi and invisible characters shown (the title helper).
+        let shown_title = text::item_title(&item.title);
         let header = ui::h_flex()
             .debug_selector(|| "detail-header".into())
             .gap(px(14.))
@@ -807,12 +809,12 @@ impl ReadDetail<'_> {
                 ui::v_flex().flex_1().min_w_0().child(
                     div()
                         .debug_selector({
-                            let title = item.title.clone();
+                            let title = shown_title.clone();
                             move || format!("detail-title {title}")
                         })
                         .map(title_text)
                         .truncate()
-                        .child(item.title.clone()),
+                        .child(shown_title),
                 ),
             )
             // The buttons reach into the title-bar band: clicks there must not move the window.
@@ -1047,7 +1049,11 @@ impl ReadDetail<'_> {
                 div()
                     .text_color(theme.link)
                     .truncate()
-                    .child(value.to_string())
+                    // L-68: drawn safe; Copy and Open use the stored value.
+                    .child(text::sanitize_line(value, usize::MAX))
+                    .debug_selector(move || {
+                        format!("field-url {ix} {}", text::sanitize_line(value, 80))
+                    })
                     .into_any_element()
             }
             // GFM Markdown (owner 2026-10-31; safety rules in `notes`).
@@ -1067,7 +1073,9 @@ impl ReadDetail<'_> {
             // Rendered as a heading before this match (see `render_field`); unreachable.
             FieldKind::Section => div().into_any_element(),
             FieldKind::Text | FieldKind::Email | FieldKind::Date | FieldKind::MonthYear => {
-                div().truncate().child(value.to_string()).into_any_element()
+                // L-68, as titles: joiners kept for Persian and emoji text.
+                let shown = text::sanitize_label(value, usize::MAX);
+                div().truncate().child(shown).into_any_element()
             }
         };
         buttons.push(

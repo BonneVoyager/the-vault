@@ -838,6 +838,13 @@ impl AppState {
         if self.busy.is_some() || self.touch_enable_blocker().is_some() {
             return;
         }
+        // L-65: a save may have adopted another Mac's password change whose event is
+        // still queued (a receiver cannot be peeked): handle the queue first, as the next
+        // tick would. That event locks, and the blocker above then refuses.
+        self.poll_sync(cx);
+        if self.busy.is_some() || self.touch_enable_blocker().is_some() {
+            return;
+        }
         let (Some(vault_id), Some(owner)) = (self.vault_id, self.write_owner()) else {
             return;
         };

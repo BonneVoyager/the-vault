@@ -147,14 +147,25 @@ pub enum SyncEvent {
     /// new header without this event). A session unlocked with Touch ID is told too.
     PasswordChangedElsewhere,
     /// Merging a conflicted copy replaced the session's vault key (03 §6, review W-b of
-    /// format 5 package 5): the copy was opened with the password just entered (its key is
-    /// not ours), and its header won the merge (a higher key epoch, or the later change at
-    /// equal epochs), so the session now holds the copy's key and slot set and is saved under
-    /// them. No key mismatch preceded it, as one does for the vault file
-    /// ([`SyncEvent::KeyRotatedOnDisk`]). Touch ID enrolled under the old key no longer
-    /// opens the vault; the app re-checks its enrolment and tells the user. Emitted once per
-    /// merge that changed the key, before that copy's `ConflictAbsorbed`.
+    /// format 5 package 5): the copy was opened with a password entered for that purpose (its
+    /// key is not ours), and its header won the merge (a higher key epoch, or the later change
+    /// at equal epochs), so the session now holds the copy's key and slot set and is saved
+    /// under them. Since 2026-12-22 (owner decision on review W-b) only an explicit step
+    /// emits it: [`crate::SyncedVault::accept_key_from_copies`], or the password re-entered
+    /// after a key mismatch; a plain unlock offers such a copy instead
+    /// ([`SyncEvent::KeyOfferedByConflictCopy`]). Touch ID enrolled under the old key no
+    /// longer opens the vault; the app re-checks its enrolment. Emitted once per merge that
+    /// changed the key, before that copy's `ConflictAbsorbed` and before the same merge's
+    /// [`SyncEvent::PasswordChangedElsewhere`] (review 2026-12-22 W2).
     KeyChangedByConflictCopy,
+    /// A conflicted copy opened with the password of a password unlock would hand the session
+    /// its vault key if merged (its header wins: a higher key epoch, or the later change at
+    /// equal epochs). It was NOT merged and is left in place untouched (owner decision
+    /// 2026-12-22 on review W-b: a plain unlock never changes the vault key because of a
+    /// copy); [`crate::SyncedVault::key_offers`] lists it until it is accepted with
+    /// [`crate::SyncedVault::accept_key_from_copies`], goes away or changes, or the session
+    /// locks (the next password unlock offers it again). Emitted once per copy content.
+    KeyOfferedByConflictCopy(PathBuf),
 }
 
 /// Plaintext freshness facts of a vault file, readable without unlocking: the newest item

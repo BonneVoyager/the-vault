@@ -70,6 +70,21 @@ pub enum LockOutcome {
     Unpreserved(SyncError),
 }
 
+/// What [`SyncedVault::accept_key_from_copies`] did (owner decision 2026-12-22 on review
+/// W-b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyAcceptance {
+    /// Offered copies tried with the password (at most one poll's worth per call).
+    pub tried: usize,
+    /// Of those, the copies merged into the session (saving and deleting them are reported
+    /// by the usual events: `ConflictAbsorbed`, `Error`, ...).
+    pub merged: usize,
+    /// The session's vault key changed ([`SyncEvent::KeyChangedByConflictCopy`] was emitted).
+    pub key_changed: bool,
+    /// Copies still offered afterwards ([`SyncedVault::key_offers`]).
+    pub still_offered: usize,
+}
+
 /// Fingerprint of the bytes most recently written to (or read from) the primary file, used to
 /// recognise our own writes echoing back through the watcher (03 §2 step 6, §3 steps 1-2).
 ///
@@ -177,14 +192,18 @@ pub struct SyncedVault {
     locked_fallback: Option<LockedVault>,
     /// Last `ForeignVault` / `Error` reported per sibling, with the bytes' hash, so a file
     /// that keeps firing watcher events is reported once until it changes or disappears.
-    /// Keyed by [`package::path_key`].
+    /// Keyed by [`package::path_key`]. Capped at `MAX_PENDING_CANDIDATES` (L-67).
     sibling_reports: HashMap<PathBuf, (PathBuf, [u8; 32], reconcile::SiblingReport)>,
+    /// L-67: which per-sibling maps dropped an entry at their cap (rescan once there is room)
+    /// and whether this poll already emitted a sibling's `ForeignVault`.
+    sibling_bounds: reconcile::SiblingBounds,
     /// Conflicted packages whose move is deferred until their blobs arrive and for which
     /// [`SyncEvent::WaitingForBlobs`] was emitted: [`package::path_key`] -> the package as
     /// received and the blob it waits on (re-checked when that blob of ours changes).
     /// An entry goes when the package is absorbed or disappears; the whole map is cleared by
     /// `start_watching`, `stop_watching` and `lock` (whose entries are re-checked at the next
     /// unlock), so a package still waiting after any of those is reported once more.
+    /// Capped at `MAX_PENDING_CANDIDATES` (L-67).
     waiting_for_blobs: HashMap<PathBuf, reconcile::WaitingCopy>,
     /// Conflicted packages whose merge was done but whose blobs could not be copied (review
     /// N2): [`package::path_key`] -> the package as received. `lock` hands them to the next
@@ -218,8 +237,20 @@ pub struct SyncedVault {
     /// the user made), left in place: [`package::path_key`] -> (path, blake3 of the vault file
     /// merged). The same bytes are neither merged nor reported again; other bytes are. An
     /// entry goes when the copy disappears ([`reconcile`]'s `forget_sibling`). In memory only:
-    /// after a restart a kept copy is merged once more (an unchanged report).
+    /// after a restart a kept copy is merged once more (an unchanged report). Capped at
+    /// `MAX_PENDING_CANDIDATES` (L-67).
     kept_copies: HashMap<PathBuf, (PathBuf, [u8; 32])>,
+    /// Key offers (owner decision 2026-12-22 on review W-b): conflicted copies the password
+    /// of this session's unlock opened whose merge would replace the session's vault key, so
+    /// they were left unmerged: [`package::path_key`] -> (path, blake3 of the bytes opened).
+    /// Live in this session only: cleared by `lock` (the paths go back to the pending list,
+    /// so the next password unlock offers them again). An entry goes when the copy is
+    /// accepted, judged again as anything else, or disappears. Capped at
+    /// `MAX_PENDING_CANDIDATES` (the event memory is `sibling_reports`).
+    key_offers: HashMap<PathBuf, (PathBuf, [u8; 32])>,
+    /// Conflicted copies merged into the session in memory (wrapping count; what
+    /// `accept_key_from_copies` reports as merged).
+    conflict_merges: u64,
     /// The primary was found missing while unlocked ([`SyncEvent::PrimaryMissing`] emitted,
     /// vault marked dirty). Cleared when the primary is read or written again, and on lock.
     primary_missing: bool,
@@ -331,12 +362,15 @@ impl SyncedVault {
             needs_password_unlock: false,
             locked_fallback: None,
             sibling_reports: HashMap::new(),
+            sibling_bounds: Default::default(),
             waiting_for_blobs: HashMap::new(),
             copy_failed: HashMap::new(),
             password_failed: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
+            key_offers: HashMap::new(),
+            conflict_merges: 0,
             primary_missing: false,
             package_id,
             package_replaced: AtomicBool::new(false),
@@ -462,12 +496,15 @@ impl SyncedVault {
             needs_password_unlock: false,
             locked_fallback: None,
             sibling_reports: HashMap::new(),
+            sibling_bounds: Default::default(),
             waiting_for_blobs: HashMap::new(),
             copy_failed: HashMap::new(),
             password_failed: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
+            key_offers: HashMap::new(),
+            conflict_merges: 0,
             primary_missing: false,
             package_id,
             package_replaced: AtomicBool::new(false),
@@ -554,6 +591,49 @@ impl SyncedVault {
         self.open_with(None, |locked| locked.unlock_with_kek(slot, kek), check)
     }
 
+    /// The explicit step that takes a vault key from conflicted copies (owner decision
+    /// 2026-12-22 on review W-b, 03 §6): a plain unlock never changes the session's key
+    /// because of a copy and offers such a copy instead ([`SyncEvent::KeyOfferedByConflictCopy`],
+    /// [`SyncedVault::key_offers`]). Only while unlocked ([`SyncError::Locked`]); during a key
+    /// mismatch the password re-entry ([`SyncedVault::unlock`]) is the step and this returns
+    /// [`SyncError::KeyMismatch`].
+    ///
+    /// `password` is verified as the re-entry while unlocked verifies it (against the vault
+    /// file; one KDF run): a wrong password changes nothing and returns that error. Then the
+    /// offered copies, at most one poll's worth, are opened with it (only a copy whose KDF
+    /// costs no more than that file's, security review M-11) and merged with key adoption
+    /// allowed: the session's unsaved edits are merged in, never dropped, and a copy whose
+    /// header wins hands the session its key and slots
+    /// ([`SyncEvent::KeyChangedByConflictCopy`]); then saved and the copy absorbed as usual.
+    pub fn accept_key_from_copies(
+        &mut self,
+        password: &SecretString,
+    ) -> Result<KeyAcceptance, SyncError> {
+        let Some(before) = self.unlocked.as_ref().map(|v| v.local_state_tag()) else {
+            return Err(SyncError::Locked);
+        };
+        if self.key_mismatch {
+            return Err(SyncError::KeyMismatch);
+        }
+        // The re-entry's verification against the file this handle holds; it also lifts a
+        // pending password requirement as that re-entry does.
+        self.unlock(password)?;
+        let opened = self.locked.header().kdf.clone();
+        let merges = self.conflict_merges;
+        let tried = self.accept_offers(password, &opened);
+        let key_changed = self
+            .unlocked
+            .as_ref()
+            .is_some_and(|v| v.local_state_tag() != before);
+        Ok(KeyAcceptance {
+            tried,
+            merged: usize::try_from(self.conflict_merges.wrapping_sub(merges))
+                .unwrap_or(usize::MAX),
+            key_changed,
+            still_offered: self.key_offers().len(),
+        })
+    }
+
     fn open_with(
         &mut self,
         password: Option<&SecretString>,
@@ -586,9 +666,15 @@ impl SyncedVault {
             };
             match open(&self.locked) {
                 Ok(theirs) => {
+                    // M-11: the file the password just opened bounds the copies' KDF cost.
+                    let opened = theirs.header().kdf.clone();
                     self.adopt_reverified(theirs, password)?;
                     // As a password unlock does with the copies queued at lock.
-                    self.retry_unmergeable(password);
+                    self.retry_unmergeable(reconcile::Typed {
+                        password,
+                        opened: &opened,
+                        adopt: reconcile::Adopt::Any,
+                    });
                 }
                 Err(VaultError::Tampered(kind)) => {
                     tracing::warn!(
@@ -685,6 +771,8 @@ impl SyncedVault {
         // so bound) by an autosave; the password path verifies it (and its save stamps it).
         let unstamped = vault.header().slots_modified_at.is_none();
         self.needs_password_unlock = !password_path && unstamped;
+        // M-11: the KDF of exactly the file the password opened bounds the copies tried.
+        let opened = vault.header().kdf.clone();
         self.install(vault);
         if self.needs_password_unlock {
             tracing::warn!(
@@ -694,7 +782,11 @@ impl SyncedVault {
         }
         // Stale tmp cleanup runs only while unlocked (03 §1.1 "never while locked").
         self.prune_stale_tmp(SystemTime::now() + self.prune_clock_offset);
-        self.after_unlock(password);
+        self.after_unlock(password.map(|password| reconcile::Typed {
+            password,
+            opened: &opened,
+            adopt: reconcile::Adopt::Never,
+        }));
         // Unlocked over a primary that is gone: what we just opened is the only copy.
         if !disk_read
             && self.package_intact()
@@ -880,10 +972,11 @@ impl SyncedVault {
         if std::mem::take(&mut self.dirty_from_corrupt) {
             self.rewrite_on_unlock = true;
         }
-        // Packages still waiting for blobs (or whose blob copy failed) and unreadable
-        // candidates: re-check (and report
-        // again) after the next unlock, even if no watcher event arrives for them meanwhile.
-        // Both maps and the pending list are capped, and the dedup is by key: linear.
+        // Packages still waiting for blobs (or whose blob copy failed), unreadable candidates
+        // and copies reported as unmergeable: re-check (and report again) after the next
+        // unlock, even if no watcher event arrives for them meanwhile. Every map and the
+        // pending list are capped at `MAX_PENDING_CANDIDATES` (the waiting and report maps
+        // since L-67, 2026-12-22), and the dedup is by key: linear.
         let recheck = std::mem::take(&mut self.waiting_for_blobs)
             .into_values()
             .map(|w| w.path)
@@ -895,13 +988,16 @@ impl SyncedVault {
             )
             // Copies our key could not open or merge: a password unlock may (format 5
             // package 5). Their reports are kept, so a copy failing again stays silent.
+            // Key offers end with the session (owner decision 2026-12-22, review W-b): the
+            // next password unlock finds the copy again and offers it again.
             .chain(
                 self.sibling_reports
                     .values()
-                    .filter(|(_, _, kind)| *kind == reconcile::SiblingReport::Unmergeable)
+                    .filter(|(_, _, kind)| kind.retried_with_password())
                     .map(|(path, _, _)| path.clone())
                     .collect::<Vec<_>>(),
             );
+        self.key_offers.clear();
         let mut first = true;
         for path in recheck {
             if std::mem::take(&mut first) {

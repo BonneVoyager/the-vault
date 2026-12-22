@@ -27,13 +27,16 @@ const UNTITLED: &str = "Untitled";
 
 /// The window title for an item titled `title` (owner decision 2026-10-31: the item's
 /// name, following renames): trimmed, control characters (newlines, tabs) shown as
-/// spaces, "Untitled" when blank, cut to [`TITLE_MAX_CHARS`] with a trailing ellipsis.
+/// spaces, bidi and invisible format characters as U+FFFD, "Untitled" when blank, cut to
+/// [`TITLE_MAX_CHARS`] with a trailing ellipsis.
 fn window_title_for(title: &str) -> String {
     let clean: String = title
         .trim()
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
+    // L-68: bidi and invisible characters shown as U+FFFD, as in the window.
+    let clean = text::item_title(&clean);
     let clean = clean.trim();
     if clean.is_empty() {
         return UNTITLED.to_owned();
@@ -674,6 +677,15 @@ mod tests {
         rename(&state, plain, "", cx);
         assert_eq!(title_of(handle, cx).as_deref(), Some(UNTITLED));
         assert_eq!(window_title_for("\t\n"), UNTITLED);
+        // L-68: bidi and invisible characters shown; Persian's ZWNJ kept.
+        assert_eq!(
+            window_title_for("a\u{202e}b\u{200b}c"),
+            "a\u{fffd}b\u{fffd}c"
+        );
+        assert_eq!(
+            window_title_for("\u{645}\u{6cc}\u{200c}\u{62e}"),
+            "\u{645}\u{6cc}\u{200c}\u{62e}"
+        );
         assert_eq!(
             window_title_for(&"a".repeat(120)),
             "a".repeat(120),

@@ -116,7 +116,7 @@ pub fn row_text(item: &Item) -> RowText {
         prefix(&item.title, ROW_TEXT_CHARS)
     };
     RowText {
-        title: title.to_owned().into(),
+        title: text::item_title(title).into(),
         subtitle: subtitle(item).into(),
     }
 }
@@ -285,7 +285,8 @@ fn trash(vault: &UnlockedVault, query: &str, issues: Rc<Issues>) -> Listing {
 /// [`NOTE_LINE_SCAN`] bytes of the note (`text::last4` reads only the number's tail).
 pub fn subtitle(item: &Item) -> String {
     if let Some(f) = username_field(item) {
-        return prefix(f.value.expose_secret(), ROW_TEXT_CHARS).to_owned();
+        // Drawn safe like the title (review 2026-12-22 of the fix set; L-68).
+        return text::sanitize_label(prefix(f.value.expose_secret(), ROW_TEXT_CHARS), usize::MAX);
     }
     if let Some(last4) = item
         .fields
@@ -643,6 +644,18 @@ mod tests {
             };
             assert_eq!(text.title.as_ref(), title);
         }
+        // L-68: the list (and search results, the backup viewer) draw the title safe.
+        let item = Item::new("a\u{202e}b\u{200c}c", Uuid::new_v4(), 1);
+        assert_eq!(row_text(&item).title.as_ref(), "a\u{fffd}b\u{200c}c");
+        // And the username subtitle (review of the fix set, 2026-12-22).
+        let mut item = Item::new("t", Uuid::new_v4(), 1);
+        let value = SecretString::new("u\u{202e}v\u{7}w\u{200d}x".into());
+        item.fields
+            .push(Field::new("username", FieldKind::Text, value, 1));
+        assert_eq!(
+            row_text(&item).subtitle.as_ref(),
+            "u\u{fffd}v\u{fffd}w\u{200d}x"
+        );
     }
 
     /// Multi-MiB values: every row text is at most `ROW_TEXT_CHARS` characters, cut on a

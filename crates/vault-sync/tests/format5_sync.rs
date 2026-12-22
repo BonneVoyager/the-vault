@@ -659,7 +659,9 @@ fn session_at_4_absorbing_a_copy_that_adds_nothing_is_saved_at_5() {
 
 /// Mutant M14: a verbatim restore (the file does not open with the password, opt-in mode)
 /// is an unlock: a conflicted copy queued while locked that only the password opens (it is
-/// under another key) is absorbed by it.
+/// under another key) is judged by it. Retargeted 2026-12-22 (owner decision on review W-b):
+/// this copy holds a rotated key whose header wins, so the restore, like a plain unlock,
+/// offers it (left in place, key unchanged) and the explicit step absorbs it.
 #[test]
 fn verbatim_restore_absorbs_a_copy_only_the_password_opens() {
     let dir = tempfile::tempdir().unwrap();
@@ -690,6 +692,16 @@ fn verbatim_restore_absorbs_a_copy_only_the_password_opens() {
         .restore_from_with(&snap, &pw(), RestoreMode::ReplaceUnopenable)
         .unwrap();
     assert!(matches!(outcome, RestoreOutcome::Replaced), "{outcome:?}");
+    let restored = tag(&a);
+    assert!(copy.exists(), "merged at the restore");
+    assert_eq!(
+        fs::read(&copy).unwrap(),
+        rekeyed,
+        "the offered copy was changed"
+    );
+    assert_eq!((a.key_offers(), tag(&a)), (vec![copy.clone()], restored));
+    assert_eq!(titles(&a), strings(&["A1"]));
+    assert!(a.accept_key_from_copies(&pw()).unwrap().key_changed);
     assert!(!copy.exists(), "the copy was not absorbed");
     assert_eq!(titles(&a), strings(&["A1", "C1"]));
     assert!(!a.is_dirty());
@@ -702,21 +714,38 @@ fn key_changes(events: &crossbeam_channel::Receiver<SyncEvent>) -> usize {
         .count()
 }
 
-/// Review W-b, the honest case: the stale upgrade's session ((5, 0)) absorbs the rotated
-/// Mac's file ((4, 1)) as a conflicted copy at its password unlock. The copy's header wins
-/// (higher epoch), so the session takes its key: `KeyChangedByConflictCopy` exactly once,
-/// the session is coherent (every item, (5, 1), the rotated key, what a fresh unlock of the
-/// file gives) and the save is clean.
+/// Review W-b, the honest case: the stale upgrade's session ((5, 0)) finds the rotated Mac's
+/// file ((4, 1)) as a conflicted copy at its password unlock. The copy's header wins (higher
+/// epoch). Retargeted 2026-12-22 (owner decision on review W-b, "ask instead"): the plain
+/// unlock offers the copy (event once) and keeps its key; the explicit step with the
+/// password takes it: `KeyChangedByConflictCopy` exactly once, the session is coherent
+/// (every item, (5, 1), the rotated key, what a fresh unlock of the file gives) and the save
+/// is clean. Before, the unlock itself took the key.
 #[test]
 fn key_taken_from_a_conflict_copy_is_reported_once() {
     let (_dir, pa, a, pb, mut b) = rotated_and_stale_upgrade();
     let rotated = tag(&a);
     drop(a);
+    let own = tag(&b);
     assert!(matches!(b.lock(), LockOutcome::Clean));
     let copy = plant_copy(&pa, &pb);
     settle(&mut b);
     let events = b.subscribe();
     b.unlock(&pw()).unwrap();
+    let seen: Vec<SyncEvent> = events.try_iter().collect();
+    assert_eq!(seen, [SyncEvent::KeyOfferedByConflictCopy(copy.clone())]);
+    assert_eq!(tag(&b), own);
+    assert_eq!(b.key_offers(), vec![copy.clone()]);
+    let done = b.accept_key_from_copies(&pw()).unwrap();
+    assert_eq!(
+        (
+            done.tried,
+            done.merged,
+            done.key_changed,
+            done.still_offered
+        ),
+        (1, 1, true, 0)
+    );
     assert_eq!(key_changes(&events), 1);
     assert!(!copy.exists());
     assert_eq!(

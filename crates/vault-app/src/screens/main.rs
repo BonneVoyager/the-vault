@@ -27,6 +27,9 @@ mod frozen_tests;
 #[cfg(test)]
 #[path = "main/guard_tests.rs"]
 mod guard_tests;
+#[cfg(test)]
+#[path = "main/key_offer_tests.rs"]
+mod key_offer_tests;
 mod prompts;
 mod save_blocked;
 #[cfg(test)]
@@ -198,8 +201,11 @@ pub struct MainScreen {
     search: Entity<InputState>,
     /// Master password for the "re-keyed on another device" prompt.
     key_input: Entity<InputState>,
-    /// The key-mismatch re-entry's task, to clear the field when it ends.
+    /// The key-mismatch re-entry's task (or the key-offer step's), to clear the field
+    /// when it ends.
     key_task: ui::TaskEnd,
+    /// The key-offer prompt's "Continue" and "Not now" (tests check the Tab order).
+    pub(crate) offer_focus: [FocusHandle; 2],
     editor: Entity<Editor>,
     generator: Entity<GeneratorView>,
     list_focus: FocusHandle,
@@ -328,6 +334,7 @@ impl MainScreen {
             search,
             key_input,
             key_task: ui::TaskEnd::default(),
+            offer_focus: [cx.focus_handle(), cx.focus_handle()],
             editor,
             generator,
             list_focus,
@@ -449,7 +456,8 @@ impl MainScreen {
         // still up (a failure).
         let (reverifying, prompt_up) = {
             let s = self.state.read(cx);
-            (s.busy == Some(Busy::Reverifying), s.sync.key_mismatch)
+            let prompt = s.sync.key_mismatch || s.sync.offers_key();
+            (s.busy == Some(Busy::Reverifying), prompt)
         };
         ui::release_task_focus(reverifying, &[&self.key_input], window, cx);
         if !reverifying {

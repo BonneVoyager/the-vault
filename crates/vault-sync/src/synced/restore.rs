@@ -521,6 +521,8 @@ impl SyncedVault {
         // The restored vault was opened with the password.
         self.needs_password_unlock = false;
         self.rewrite_on_unlock = false;
+        // M-11: the restored file, opened with `password`, bounds the copies' KDF cost.
+        let opened = backup.vault.header().kdf.clone();
         self.install(backup.vault);
         if let Err(e) = durable {
             // The restore took effect but is not known durable: the next save rewrites it.
@@ -528,7 +530,11 @@ impl SyncedVault {
             self.emit_error(e);
         }
         // Restoring from locked is an unlock: absorb conflicted copies queued meanwhile.
-        self.after_unlock(Some(password));
+        self.after_unlock(Some(super::reconcile::Typed {
+            password,
+            opened: &opened,
+            adopt: super::reconcile::Adopt::Never,
+        }));
         // The restored references may name blobs that cleanup quarantined (M-02).
         self.restore_quarantined_blobs();
         tracing::info!(path = %self.path.display(), "replaced the vault file with a backup");

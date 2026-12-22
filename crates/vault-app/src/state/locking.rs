@@ -22,7 +22,7 @@ use vault_core::Uuid;
 use vault_sync::{SyncEvent, SyncedVault};
 
 use super::local::{self, LocalSession, PasswordChangedMark};
-use super::touch_seal::Seal;
+use super::touch_seal::{HeaderPrint, Seal};
 use super::{AppState, Busy, Outcome, VaultLock, lock_vault};
 
 /// How long the lock's save runs before the unlock card says so (no flicker for a save
@@ -64,6 +64,7 @@ impl AppState {
         let Some(mut vault) = (if dirty { self.vault.take() } else { None }) else {
             // Nothing to save: the file keeps the header the current seal describes.
             self.touch.seal_pending = None;
+            self.touch.pending_header = None;
             if let Some(vault) = self.vault.as_mut() {
                 // The watcher keeps running: vault-sync needs it to see changes made while
                 // locked, and it holds no key material.
@@ -77,6 +78,10 @@ impl AppState {
         self.frozen = None;
         let owner = self.vault_id.zip(self.write_owner());
         let pending = self.touch.seal_pending.take();
+        // L-65: the header the deferred change made, as for `seal_pending()` (L-57). An
+        // earlier save may have adopted another Mac's header and failed to write it; this
+        // save then raises no event, so only the header itself tells.
+        let proven = self.touch.pending_header.take();
         let boot = self.boot_secs();
         // The stored entry, whose MAC decides whether its slot id is carried (finding 78).
         let entry = self
@@ -89,14 +94,14 @@ impl AppState {
             let password_changed = events
                 .try_iter()
                 .any(|e| e == SyncEvent::PasswordChangedElsewhere);
-            // Not when the same save adopted another Mac's password change: that header
-            // is not the one this Mac's proof was for.
+            // Not when the same save adopted another Mac's password change, and only for
+            // the header the proof was for (none known: no seal).
             let seal = pending
                 .filter(|_| saved.is_ok() && !password_changed)
                 .and_then(|at| {
-                    vault
-                        .vault()
-                        .map(|v| Seal::proof(v, at, boot, entry.as_ref()))
+                    let v = vault.vault()?;
+                    let same = proven.is_some_and(|p| HeaderPrint::of(v) == p);
+                    same.then(|| Seal::proof(v, at, boot, entry.as_ref()))
                 });
             let lock = lock_vault(&mut vault);
             Locked {

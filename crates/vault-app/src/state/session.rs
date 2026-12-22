@@ -1199,30 +1199,42 @@ mod tests {
     fn non_web_links_are_not_opened(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, [gh, ..]) = state_with_items(dir.path(), cx);
-        state.update(cx, |s, cx| {
-            let now = text::now_millis();
-            let vault = s.vault.as_mut().unwrap();
-            vault
-                .edit(|v| {
-                    v.update(gh, now, |it| {
-                        it.fields.push(Field::new(
-                            "website",
-                            FieldKind::Url,
-                            SecretString::new("file:///etc/passwd".into()),
-                            0,
-                        ));
+        // A scheme other than http(s), and (L-69) URLs macOS cannot parse.
+        let bad = [
+            "file:///etc/passwd",
+            "https://exa mple.com/a b",
+            "https://user:tok@[zz/x",
+            "http://%zz",
+        ];
+        for url in bad {
+            state.update(cx, |s, cx| {
+                let now = text::now_millis();
+                let vault = s.vault.as_mut().unwrap();
+                vault
+                    .edit(|v| {
+                        v.update(gh, now, |it| {
+                            it.fields.retain(|f| f.kind != FieldKind::Url);
+                            it.fields.push(Field::new(
+                                "website",
+                                FieldKind::Url,
+                                SecretString::new(url.into()),
+                                0,
+                            ));
+                        })
                     })
-                })
-                .unwrap()
-                .unwrap();
-            s.vault_changed();
-            s.select(gh, cx);
-            s.open_url(None, cx);
-            assert_eq!(
-                s.toast.as_ref().unwrap().message.as_ref(),
-                "Can't open this link"
-            );
-        });
+                    .unwrap()
+                    .unwrap();
+                s.vault_changed();
+                s.select(gh, cx);
+                s.toast = None;
+                s.open_url(None, cx);
+                assert_eq!(
+                    s.toast.as_ref().unwrap().message.as_ref(),
+                    "Can't open this link",
+                    "{url}"
+                );
+            });
+        }
     }
 
     #[gpui::test]

@@ -1732,6 +1732,8 @@ fn h22_s04_rotated_at_4_meets_a_stale_upgrade_as_the_file() {
 /// unlock ... the copies ... that our key does not open are opened with the password just
 /// entered, and their merge may upgrade the older side with it"), driven by `vault sync` in the
 /// CLI, which unlocks with the password. The rotated key must stand and the copy be absorbed.
+/// Checked again 2026-12-22 (review W-b, owner decision "ask instead"): unchanged under the new
+/// rule, since this copy's merge keeps the session's key, so plain `vault sync` still absorbs it.
 #[test]
 fn h22_s05_cli_sync_stale_upgrade_as_a_conflict_copy() {
     ensure_cli();
@@ -3083,9 +3085,12 @@ fn h22_k05_cli_upgrade_racing_adds() {
 }
 
 /// h22_s05 with the legitimate direction: another Mac replaced the key (5, epoch 1) and its file
-/// arrives as a provider's conflicted copy beside our file (5, epoch 0). 03 §6 step 2: "A copy
-/// opened with the password is under another key, and its header may win the merge (a higher key
-/// epoch ...): the session then takes the copy's key". Through `vault sync`.
+/// arrives as a provider's conflicted copy beside our file (5, epoch 0). Through `vault sync`.
+/// Retargeted 2026-12-22 (review W-b, owner decision "ask instead"; 03 §6 step 2): a plain unlock
+/// never changes the vault key because of a copy. Plain `vault sync` leaves the copy in place
+/// byte for byte, keeps the file's key, names the copy and `--accept-key`, and exits "not
+/// converged"; `vault sync --accept-key` (the explicit step, same password) then takes the copy's
+/// key and absorbs it. Before, plain `vault sync` absorbed it and took the key.
 #[test]
 fn h22_s15_cli_sync_a_rotated_copy_under_the_same_password() {
     ensure_cli();
@@ -3103,12 +3108,36 @@ fn h22_s15_cli_sync_a_rotated_copy_under_the_same_password() {
         .unwrap();
     other.rotate_vault_key(&pw(P), now()).unwrap();
     let rotated_tag = other.local_state_tag();
-    std::fs::write(
-        pkg.join("vault (Other Mac's conflicted copy 2026-12-22).bin"),
-        other.serialize(),
-    )
-    .unwrap();
+    let copy = pkg.join("vault (Other Mac's conflicted copy 2026-12-22).bin");
+    let copy_bytes = other.serialize();
+    std::fs::write(&copy, &copy_bytes).unwrap();
+    let mut bad: Vec<String> = vec![];
+    // The plain run: offered, not merged.
     let (rc, out) = cli(&pkg, &[], &["sync"]);
+    let plain = open_b(&std::fs::read(pkg.join("vault.bin")).unwrap()).unwrap();
+    eprintln!(
+        "INFO h22_s15 plain: rc={rc} copy kept={} key kept={}: {}",
+        std::fs::read(&copy).ok().as_deref() == Some(&copy_bytes[..]),
+        plain.local_state_tag() != rotated_tag,
+        out.lines()
+            .filter(|l| !l.starts_with("warning: this vault's encryption"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    );
+    if rc == 0 {
+        bad.push("plain `vault sync` reported converged with a key offer pending".into());
+    }
+    if std::fs::read(&copy).ok().as_deref() != Some(&copy_bytes[..]) {
+        bad.push("plain `vault sync` changed or removed the offered copy".into());
+    }
+    if plain.local_state_tag() == rotated_tag || titles(&plain).contains(&"theirs".to_string()) {
+        bad.push("plain `vault sync` merged the copy or took its key".into());
+    }
+    // Retargeted 2026-12-22 (review of the fix set): the CLI says "another vault key".
+    if !out.contains("holds another vault key") || !out.contains("--accept-key") {
+        bad.push(format!("plain `vault sync` did not name the offer: {out}"));
+    }
+    let (rc, out) = cli(&pkg, &[], &["sync", "--accept-key"]);
     let after = open_b(&std::fs::read(pkg.join("vault.bin")).unwrap()).unwrap();
     let copy_left = dev::ls(&pkg).iter().any(|n| n.contains("conflicted copy"));
     eprintln!(
@@ -3121,10 +3150,13 @@ fn h22_s15_cli_sync_a_rotated_copy_under_the_same_password() {
             .collect::<Vec<_>>()
             .join(" | ")
     );
-    let mut bad: Vec<String> = vec![];
-    if copy_left || !titles(&after).contains(&"theirs".to_string()) {
+    if rc != 0
+        || copy_left
+        || !titles(&after).contains(&"theirs".to_string())
+        || after.local_state_tag() != rotated_tag
+    {
         bad.push(format!(
-            "03 §6 step 2: `vault sync` with the password did not absorb a copy under the other key (rc={rc}; {})",
+            "03 §6 step 2: `vault sync --accept-key` did not take the key and absorb the copy (rc={rc}; {})",
             out.lines().filter(|l| l.starts_with("error")).collect::<Vec<_>>().join(" | ")
         ));
     }

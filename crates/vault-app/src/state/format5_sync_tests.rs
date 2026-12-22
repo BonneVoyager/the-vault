@@ -427,23 +427,23 @@ fn copy_then_unlock(
     planted
 }
 
-/// Review W2, the real path of `KeyChangedByConflictCopy` (X2, X6): Mac B at 5 on the old
-/// key ((5, 0) after a stale upgrade), or at (5, 1) after a rotation of its own when
-/// `b_rotates`, enrolled for real; A's later rotation ((4, 1), "A2") lands beside B's file
-/// as a conflicted copy while B is locked, and B's password unlock takes A's key from it.
-/// Returns the state, the fake Keychain, A's key tag, B's package and the enrolment.
-#[allow(clippy::type_complexity)]
-fn key_from_a_copy(
-    dir: &Path,
-    b_rotates: bool,
-    cx: &mut TestAppContext,
-) -> (
+/// What [`offered_copy`] returns: the state, the fake Keychain, A's key tag, B's package,
+/// the enrolment and the offered copy.
+type Offered = (
     Entity<AppState>,
     Arc<FakeBiometrics>,
     [u8; 32],
     PathBuf,
     (Uuid, SecretVec<u8>),
-) {
+    PathBuf,
+);
+
+/// Review W2, the real path of `KeyChangedByConflictCopy` (X2, X6): Mac B at 5 on the old
+/// key ((5, 0) after a stale upgrade), or at (5, 1) after a rotation of its own when
+/// `b_rotates`, enrolled for real; A's later rotation ((4, 1), "A2") lands beside B's file
+/// as a conflicted copy while B is locked. Since 2026-12-22 (owner decision on review W-b)
+/// B's password unlock only offers it: checked here, nothing changed and the prompt up.
+fn offered_copy(dir: &Path, b_rotates: bool, cx: &mut TestAppContext) -> Offered {
     let (pa, mut a, pb, mut b) = two_macs(dir);
     b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
     if b_rotates {
@@ -464,6 +464,41 @@ fn key_from_a_copy(
     use_slot(&state, &bio, enrolment.0, cx);
     lock(&state, cx);
     let planted = copy_then_unlock(&state, &pa, &pb, cx);
+    state.read_with(cx, |s, _| {
+        assert!(!s.locked, "{:?}", s.error);
+        assert_eq!(
+            s.vault.as_ref().unwrap().key_offers(),
+            std::slice::from_ref(&planted)
+        );
+        assert!(s.sync.offers_key(), "the prompt is up");
+        assert_ne!(s.unlocked_vault().unwrap().local_state_tag(), a_tag);
+        assert!(s.foreign_strip().is_none());
+        assert!(
+            !unenrolled(&bio) && s.owned_policy().is_some(),
+            "Touch ID kept"
+        );
+        assert!(!toast(s).contains(KEY_FROM_COPY), "{}", toast(s));
+    });
+    (state, bio, a_tag, pb, enrolment, planted)
+}
+
+/// [`offered_copy`], then the prompt's Continue with the master password: the key is
+/// taken (2026-12-22: the app's explicit step, not the unlock).
+#[allow(clippy::type_complexity)]
+fn key_from_a_copy(
+    dir: &Path,
+    b_rotates: bool,
+    cx: &mut TestAppContext,
+) -> (
+    Entity<AppState>,
+    Arc<FakeBiometrics>,
+    [u8; 32],
+    PathBuf,
+    (Uuid, SecretVec<u8>),
+) {
+    let (state, bio, a_tag, pb, enrolment, planted) = offered_copy(dir, b_rotates, cx);
+    state.update(cx, |s, cx| s.accept_key_offers(pw(), cx));
+    cx.run_until_parked();
     state.update(cx, |s, _| {
         assert!(!s.locked, "{:?}", s.error);
         assert!(!planted.exists(), "absorbed");
@@ -508,34 +543,34 @@ fn a_key_from_a_copy_at_a_higher_epoch_cleans_up(cx: &mut TestAppContext) {
     );
 }
 
-/// X6: equal epochs (both Macs replaced the key; the copy's is the later stamp): the
-/// unlock judges the key foreign. Nothing is cleaned up yet, and nothing stale is usable:
-/// the old enrolment opens nothing, Touch ID is withheld until "Use this vault on this
-/// Mac", which then removes the setup.
+/// X6: equal epochs (both Macs replaced the key; the copy's is the later stamp).
+/// Retargeted 2026-12-22 (owner decision on review W-b; was "is foreign and fails
+/// closed", when the unlock took the key): the plain unlock offers the copy and changes
+/// nothing (`offered_copy`); the user's Continue with the master password accepts the key
+/// as this vault's at equal epochs too: Touch ID cleaned up as at a higher epoch, the local
+/// state moved to the new key, no foreign-vault strip, now or at the next unlock.
 #[gpui::test]
-fn a_key_from_a_copy_at_equal_epochs_is_foreign_and_fails_closed(cx: &mut TestAppContext) {
+fn a_key_from_a_copy_at_equal_epochs_is_accepted_by_the_explicit_step(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (state, bio, _, pb, enrolment) = key_from_a_copy(dir.path(), true, cx);
-    state.read_with(cx, |s, _| {
-        assert!(s.foreign_strip().is_some());
-        assert!(!unenrolled(&bio), "nothing cleaned yet");
-        assert!(s.settings.touch_id.contains_key(&s.vault_id.unwrap()));
-        assert!(s.owned_policy().is_none(), "not this session's setup");
-    });
+    let (state, bio, a_tag, pb, enrolment) = key_from_a_copy(dir.path(), true, cx);
+    let check = |s: &AppState| {
+        assert_eq!(s.unlocked_vault().unwrap().key_epoch(), 1, "equal epochs");
+        assert!(s.foreign_strip().is_none());
+        assert!(unenrolled(&bio), "Keychain item removed");
+        assert!(!s.settings.touch_id.contains_key(&s.vault_id.unwrap()));
+        assert_eq!(s.local_session().unwrap().tag.0, a_tag);
+    };
+    state.read_with(cx, |s, _| check(s));
     assert!(
         !kek_opens(&pb, &enrolment),
         "the old enrolment opens nothing"
     );
-    state.update(cx, |s, cx| {
-        s.request_use_this_vault(cx);
-        s.confirm_use_old_file(cx);
-        s.use_this_vault(pw(), cx);
-    });
+    lock(&state, cx);
+    state.update(cx, |s, cx| s.unlock(pw(), cx));
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
-        assert!(s.foreign_strip().is_none());
-        assert!(unenrolled(&bio), "removed by Use this vault on this Mac");
-        assert!(!s.settings.touch_id.contains_key(&s.vault_id.unwrap()));
+        assert!(!s.locked, "{:?}", s.error);
+        check(s);
     });
 }
 
@@ -591,6 +626,9 @@ fn a_valid_enrolment_at_5_survives_an_older_main_file_beside_its_own_copy(cx: &m
     });
     assert!(kek_opens(&pa, &enrolment));
 }
+
+#[path = "key_offer_tests.rs"]
+mod key_offer_tests;
 
 /// Restore of a format 5 backup into a session still at 4 says to unlock with the password
 /// first, not that the file is damaged.

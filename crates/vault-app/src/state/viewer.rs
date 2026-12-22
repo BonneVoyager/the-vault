@@ -155,7 +155,8 @@ impl AppState {
             }
         }
         let title = copy.title.clone();
-        let result = self.vault.as_mut()?.edit(|v| Ok(v.insert(copy, now)));
+        // 02: `try_insert`, so an item the check above missed is refused, not a panic.
+        let result = self.vault.as_mut()?.edit(|v| v.try_insert(copy, now));
         match edit_result(result) {
             Ok(id) => {
                 self.vault_changed();

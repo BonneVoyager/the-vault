@@ -96,7 +96,7 @@ pub use session::{
     COPIED_TTL, CopyTarget, FocusTarget, HistoryKey, NotePrep, PreparedNote, cached_note,
     cached_totp, history_rev, parse_totp,
 };
-pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
+pub use sync::{BACKUPS_TRUNCATED, KEY_OFFER, RESTORE_CONFIRM};
 #[cfg(test)]
 pub use sync::{FOLDER_MOVED, RESTORE_REPLACED};
 #[cfg(test)]
@@ -238,11 +238,15 @@ impl Busy {
         matches!(self, Self::Unlocking | Self::TouchUnlocking)
     }
 
-    /// The unlocked vault is inside the task: sync events must wait for it.
+    /// The unlocked vault is inside the task: sync events must wait for it. An unlock
+    /// counts (security review 2026-12-22 L-64): the events its thread raised wait for its
+    /// finish, so they are handled unlocked and not by a tick that falls in its hold.
     pub fn holds_unlocked_vault(self) -> bool {
         matches!(
             self,
-            Self::Reverifying
+            Self::Unlocking
+                | Self::TouchUnlocking
+                | Self::Reverifying
                 | Self::Restoring
                 | Self::ChangingPassword
                 | Self::Recalibrating
@@ -2050,6 +2054,9 @@ impl AppState {
         self.unlock_blocked = None;
         self.sync.locked_in_mismatch = false;
         self.set_lock_notice(None);
+        // From the vault, not from event timing (L-64): copies this unlock offered.
+        self.sync.key_offer_error = None;
+        self.show_key_offers();
         // Items past the 30 days go before anything shows them (05 §2.3), and from every
         // later write, vault-sync's own included (a reopened vault was not `install`ed).
         if let Some(vault) = self.vault.as_mut() {
@@ -2154,6 +2161,9 @@ impl AppState {
         self.sync.key_mismatch_step = None;
         self.sync.mismatch_from = None;
         self.sync.key_rotated = false;
+        self.sync.key_offer = false;
+        self.sync.key_offer_error = None;
+        self.sync.offers_dismissed.clear();
         self.sync.restore = None;
         self.sync.delete_confirm = None;
         self.sync.export_confirm = false;

@@ -576,11 +576,13 @@ impl AppState {
                 return 0;
             }
         }
+        // 02: `try_insert`, not the panicking `insert`. The check above ran the same
+        // validation under the same borrow, so a refusal here is not expected; if one came,
+        // the items before it stay in (the vault is dirty) and the toast says it failed.
         let result = vault.edit(|v| {
-            for item in items {
-                v.insert(item, now);
-            }
-            Ok(())
+            items
+                .into_iter()
+                .try_for_each(|item| v.try_insert(item, now).map(drop))
         });
         if let Err(e) = edit_result(result) {
             self.show_toast(format!("Import failed: {}", super::error_text(&e)), cx);

@@ -29,3 +29,10 @@ Added 2026-12-22 (lock-notice fix batch):
 - Lock notice kind persists in `Settings::lock_notices` (`Tagged<LockNoticeMark>`); `Tagged` FLATTENS its value, so a bare enum cannot be the value (wrap it in a struct). Loaded in `install`, cleared via `set_lock_notice(None)` in `unlocked()` and restore `Replaced`. Relaunch test recipe: `set_settings_dir_for_tests(support)` before the lock, drop the state, new `AppState` with `settings = persist::load_settings_from(support)` + same dir/local dir, `open_vault(pkg)`.
 - Re-calibrate in tests: `edit(|v| v.change_password(&pw(), &pw(), KdfParams::for_tests(), now()))` (same password, new slot ids: mismatch is then not `KeyRotatedOnDisk`).
 - The `Merged` event arm runs the upgrade follow-up when `sync.mismatch_from` is still set (watcher cleared a mismatch after a halfway upgrade).
+
+Added 2026-12-22 (key-offer prompt, review W-b "ask instead", L-64):
+
+- A plain password unlock no longer takes a copy's key: it OFFERS it (`SyncedVault::key_offers`). Helper `offered_copy` in format5_sync_tests (child mod `key_offer_tests.rs` uses its private helpers via `#[path] mod` inside it); `key_from_a_copy` = offered + `AppState::accept_key_offers(pw)` + run_until_parked.
+- A copy seen by the WATCHER while unlocked is never offered (reported unmergeable); offers only come from a password unlock / restore from locked. So "new offer while unlocked" can only be tested via `handle_sync_event(KeyOfferedByConflictCopy(p))`.
+- `Busy::Unlocking`/`TouchUnlocking` are in `holds_unlocked_vault`: events of an unlock wait for its finish. Real-hold test: `s.unlock_hold = MIN_UNLOCK_HOLD` before `unlock`, run_until_parked (busy still Unlocking), tick, `sync_events.len() > 0`, then `advance_clock(MIN_UNLOCK_HOLD)`. No existing test depended on the old draining.
+- Locked-outcome cleanup for a task that changed the key: do it in the finish before `lock_vault` (the queued event is later read while locked = no-op); `hold_for_unlock(toast)` shows the notice at the next unlock.

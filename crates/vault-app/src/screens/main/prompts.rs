@@ -82,7 +82,10 @@ pub fn delete(s: &AppState, state: &Entity<AppState>, cx: &App) -> Option<AnyEle
     let title = if item.title.trim().is_empty() {
         "this item".to_owned()
     } else {
-        format!("\u{2018}{}\u{2019}", crate::text::truncate(&item.title, 40))
+        format!(
+            "\u{2018}{}\u{2019}",
+            crate::text::sanitize_label(&item.title, 40)
+        )
     };
     // A trashed item is deleted for good; a live one goes to Recently Deleted.
     let (message, detail) = if item.is_deleted() {

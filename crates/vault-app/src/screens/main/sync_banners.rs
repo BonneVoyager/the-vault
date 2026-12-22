@@ -1,18 +1,18 @@
 //! Sync banners at the top of the detail column (specs/05-ui.md §3, specs/03-sync.md §3):
-//! unreadable file on disk, waiting for iCloud, and the inline "re-keyed on another
-//! device" password prompt. They start 12 px into the title-bar band (or under the
+//! unreadable file on disk, waiting for iCloud, the inline "re-keyed on another device"
+//! password prompt, and the key-offer prompt (a conflicted copy under another vault key). They start 12 px into the title-bar band (or under the
 //! save-blocked strip), above the item or editor.
 
 use gpui::{
-    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::alert::Alert;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
-use gpui_component::{ActiveTheme as _, Sizable as _};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _};
 
-use crate::state::{AppState, Busy};
+use crate::state::{AppState, Busy, KEY_OFFER};
 use crate::ui::{self, Clickable as _};
 
 pub const CORRUPT: &str =
@@ -32,6 +32,7 @@ pub fn render(
     s: &AppState,
     state: &Entity<AppState>,
     key_input: &Entity<InputState>,
+    offer_focus: &[FocusHandle; 2],
     cx: &App,
 ) -> Option<AnyElement> {
     if !s.sync.has_banner() {
@@ -105,7 +106,10 @@ pub fn render(
                 ui::notice_banner(WAITING_FOR_CLOUD, cx).debug_selector(|| "banner-cloud".into()),
             )
         })
-        .children(key_prompt);
+        .children(key_prompt)
+        .when(s.sync.offers_key(), |col| {
+            col.child(key_offer(s, state, key_input, offer_focus, busy, cx))
+        });
     Some(
         div()
             // Both measured from the column's edge, inside the detail's focus ring; the
@@ -122,6 +126,76 @@ pub fn render(
 /// margin above the box).
 pub const BANNER_TOP: f32 = 12.;
 
+/// The key-offer prompt (05 §3, owner decision 2026-12-22 on review W-b): the copy's key
+/// is taken only with the master password; "Not now" leaves the copy where it is. Same box
+/// and field as the key-mismatch prompt (the two never show together).
+fn key_offer(
+    s: &AppState,
+    state: &Entity<AppState>,
+    key_input: &Entity<InputState>,
+    [submit_focus, dismiss_focus]: &[FocusHandle; 2],
+    busy: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let (submit_state, submit_input, dismiss_state) =
+        (state.clone(), key_input.clone(), state.clone());
+    ui::v_flex()
+        .debug_selector(|| "banner-key-offer".into())
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(theme.radius)
+        .bg(theme.warning.opacity(0.10))
+        .border_1()
+        .border_color(theme.warning.opacity(0.40))
+        .child(div().text_sm().child(KEY_OFFER))
+        .child(ui::refuse_plain_copy(
+            div().w_full().child(ui::task_input(key_input, busy)),
+        ))
+        .child(
+            ui::h_flex()
+                .gap(px(8.))
+                .flex_wrap()
+                .child(
+                    ui::task_button(
+                        Button::new("key-offer-submit")
+                            .primary()
+                            .small()
+                            .label("Continue")
+                            .debug_selector(|| "key-offer-submit".into()),
+                        busy,
+                        crate::screens::security::CHECKING_PASSWORD,
+                    )
+                    .track_focus(submit_focus)
+                    .clickable_when(!busy)
+                    .on_click(move |_, window, cx| {
+                        submit_key(&submit_state, &submit_input, window, cx);
+                    }),
+                )
+                .child(
+                    Button::new("key-offer-dismiss")
+                        .small()
+                        .label("Not now")
+                        .debug_selector(|| "key-offer-dismiss".into())
+                        .track_focus(dismiss_focus)
+                        .disabled(busy)
+                        .clickable_when(!busy)
+                        .on_click(move |_, _, cx| {
+                            dismiss_state.update(cx, |s, cx| s.dismiss_key_offer(cx));
+                        }),
+                ),
+        )
+        .when_some(s.sync.key_offer_error.clone(), |col, error| {
+            col.child(
+                div()
+                    .text_sm()
+                    .text_color(crate::theme::danger_text(cx))
+                    .child(error),
+            )
+        })
+}
+
 /// Enter in the prompt or "Continue": hand the password to the state.
 pub fn submit_key(
     state: &Entity<AppState>,
@@ -135,7 +209,14 @@ pub fn submit_key(
     // Cleared at once, as before 2026-12-04; dots stand in while the check runs and go
     // when it ends (`MainScreen::sync`).
     let password = ui::take_for_task(input, window, cx);
-    state.update(cx, |s, cx| s.resolve_key_mismatch(password, cx));
+    // One field for both prompts; the key-mismatch prompt wins when both apply.
+    state.update(cx, |s, cx| {
+        if s.sync.key_mismatch {
+            s.resolve_key_mismatch(password, cx);
+        } else {
+            s.accept_key_offers(password, cx);
+        }
+    });
     if state.read(cx).busy != Some(Busy::Reverifying) {
         ui::end_task_dots(input, KEY_PLACEHOLDER, window, cx);
     }

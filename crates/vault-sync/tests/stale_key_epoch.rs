@@ -418,6 +418,7 @@ fn w_a_conflict_copy_across_versions_ends_on_the_later_rotation() {
         } else {
             (&pb, &pa, &mut b)
         };
+        let (own, own_session) = (tag(v), session(v));
         assert!(matches!(v.lock(), LockOutcome::Clean));
         let copy = pkg.join("vault 2.bin");
         fs::copy(bin(from), pkg.join(".copy.tmp")).unwrap();
@@ -425,6 +426,18 @@ fn w_a_conflict_copy_across_versions_ends_on_the_later_rotation() {
         v.simulate_signal_overflow_for_tests();
         while v.poll() > 0 {}
         v.unlock(&pw()).unwrap();
+        // Retargeted 2026-12-22 (owner decision on review W-b): when the copy holds the later
+        // rotation, the plain unlock leaves it in place as a key offer and the session keeps
+        // its key, version and items (even when the merge had upgraded it first); the
+        // explicit step then ends on the later rotation as the unlock used to.
+        if winner != own {
+            assert!(copy.exists(), "{case:?}: merged at a plain unlock");
+            assert_eq!(v.key_offers(), vec![copy.clone()], "{case:?}");
+            assert_eq!((tag(v), session(v)), (own, own_session), "{case:?}");
+            assert!(!v.is_dirty(), "{case:?}");
+            let done = v.accept_key_from_copies(&pw()).unwrap();
+            assert!(done.key_changed && done.merged == 1, "{case:?}: {done:?}");
+        }
         assert!(!copy.exists(), "{case:?}: not absorbed");
         assert_eq!(
             (titles(v), session(v), tag(v)),

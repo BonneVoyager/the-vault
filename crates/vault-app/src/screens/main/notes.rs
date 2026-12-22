@@ -1623,7 +1623,8 @@ impl MarkdownPlugin for Inline {
         match node.data::<Shown>() {
             Some(Shown::Link(url)) => {
                 let (url, state) = (url.clone(), self.state.clone());
-                let tip = url.clone();
+                // L-68: the host first, then the URL drawn safe.
+                let tip = SharedString::from(crate::text::link_tooltip(&url));
                 let selector = format!("note-link {url}");
                 // The same URL can appear twice: its source offset keeps ids unique.
                 let at = node.source_range().map_or(0, |r| r.start);

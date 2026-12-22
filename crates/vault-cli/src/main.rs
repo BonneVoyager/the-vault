@@ -98,7 +98,13 @@ enum Cmd {
     /// shell history); use --set-env for secrets.
     Edit(EditArgs),
     /// Absorb queued conflict copies, merge pending changes from disk and save if needed.
-    Sync,
+    Sync {
+        /// Also take the vault key from conflict copies that hold a newer one (the same master
+        /// password is used for that step). Without it such a copy is left in place and
+        /// reported.
+        #[arg(long)]
+        accept_key: bool,
+    },
     /// Upgrade the vault file to the current format version (drops non-password slots).
     Upgrade {
         /// Do not warn when the master password is under 50 bits of strength.
@@ -560,6 +566,19 @@ struct SyncReport {
     absorbed: usize,
 }
 
+/// `vault sync` when a conflict copy was left unremembered at a cap (review 2026-12-22 W3).
+const OVER_CAP_LINE: &str =
+    "too many vault copies beside this one to track in one run; some were not looked at";
+
+/// What `vault sync` says about a conflict copy left in place as a key offer (owner decision
+/// 2026-12-22 on review W-b); the name comes from another device, so it is made terminal-safe.
+fn key_offer_line(path: &std::path::Path) -> String {
+    format!(
+        "conflict copy {} holds another vault key; left in place. To take its key, run `vault sync --accept-key`",
+        sanitize_line(&path.display().to_string())
+    )
+}
+
 fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncReport {
     use vault_sync::SyncEvent;
     let mut r = SyncReport {
@@ -591,10 +610,14 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
             SyncEvent::ForeignVault => r
                 .lines
                 .push("note: a different vault sits next to this one; left alone".to_owned()),
-            // 03 §6 (review W-b): worth a line, the vault now saves under another key.
-            SyncEvent::KeyChangedByConflictCopy => r
-                .lines
-                .push("note: this vault's key was taken from a merged conflict copy".to_owned()),
+            // 03 §6 (review W-b): worth a line, the vault now saves under another key. Since
+            // 2026-12-22 only `--accept-key` leads here.
+            SyncEvent::KeyChangedByConflictCopy => r.lines.push(
+                "note: this vault's key was taken from a merged conflict copy (--accept-key)"
+                    .to_owned(),
+            ),
+            // Judged after the run from `key_offers()` (an accepted offer is no problem).
+            SyncEvent::KeyOfferedByConflictCopy(_) => {}
             SyncEvent::Error(m) | SyncEvent::BackupFailed { message: m, .. } => {
                 r.problems.push(sanitize_line(&format!("error: {m}")))
             }
@@ -1489,7 +1512,8 @@ fn run(cli: Cli) -> Result<()> {
             }
             println!("updated {item}");
         }
-        Cmd::Sync => {
+        Cmd::Sync { accept_key } => {
+            let accept_key = *accept_key;
             let path = vault_path(&cli)?;
             let pw = master_password(&cli, false)?;
             // Watching starts while locked, and the unlock comes after the copies are seen
@@ -1504,11 +1528,23 @@ fn run(cli: Cli) -> Result<()> {
                 // One poll handles a bounded batch of conflict candidates; drain them all.
                 // `poll` returns 0 once the queue is empty and no rescan is due.
                 while sv.poll() > 0 {}
+                // Owner decision 2026-12-22 (review W-b): the unlock never takes a vault key
+                // from a copy; it offers the copy. Taking it is this explicit step.
+                while accept_key && !sv.key_offers().is_empty() {
+                    let done = sv.accept_key_from_copies(&pw).map_err(sync_err)?;
+                    while sv.poll() > 0 {}
+                    if done.merged == 0 {
+                        break;
+                    }
+                }
                 if sv.is_dirty() {
                     sv.save().map_err(sync_err)?;
                 }
                 Ok(())
             });
+            let offers = sv.key_offers();
+            // Review 2026-12-22 W3: a copy left unremembered at a cap was not judged to the end.
+            let over_cap = sv.candidates_over_cap();
             // Always stop the watcher and report what was queued, even when a step failed.
             sv.stop_watching();
             let report = sync_report(rx.try_iter());
@@ -1518,8 +1554,14 @@ fn run(cli: Cli) -> Result<()> {
             for p in &report.problems {
                 eprintln!("{p}");
             }
+            for p in &offers {
+                eprintln!("{}", key_offer_line(p));
+            }
+            if over_cap {
+                eprintln!("{OVER_CAP_LINE}");
+            }
             run?;
-            if !report.problems.is_empty() {
+            if !report.problems.is_empty() || !offers.is_empty() || over_cap {
                 bail!("not converged");
             }
             println!("synced: {} conflict copies absorbed", report.absorbed);
@@ -2243,9 +2285,31 @@ mod tests {
         let r = sync_report(vec![vault_sync::SyncEvent::KeyChangedByConflictCopy].into_iter());
         assert_eq!(
             r.lines,
-            vec!["note: this vault's key was taken from a merged conflict copy".to_owned()]
+            vec![
+                "note: this vault's key was taken from a merged conflict copy (--accept-key)"
+                    .to_owned()
+            ]
         );
         assert!(r.problems.is_empty());
+    }
+
+    /// Owner decision 2026-12-22 (review W-b): an offer is judged from `key_offers()` after the
+    /// run, not from its event (accepted with `--accept-key`, it is no problem); its line names
+    /// the copy terminal-safe and says how to accept.
+    #[test]
+    fn sync_report_leaves_key_offers_to_the_run_and_names_them_safely() {
+        let r = sync_report(
+            vec![vault_sync::SyncEvent::KeyOfferedByConflictCopy(
+                PathBuf::from("/x/vault 2.bin"),
+            )]
+            .into_iter(),
+        );
+        assert!(r.lines.is_empty() && r.problems.is_empty());
+        let line = key_offer_line(Path::new("/x/vault 2.bin\n\u{1b}[2J"));
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line}");
+        // Retargeted 2026-12-22 (review of the fix set): "another", not "newer" (equal epochs).
+        assert!(line.contains("holds another vault key"), "{line}");
+        assert!(line.contains("vault sync --accept-key"), "{line}");
     }
 
     #[test]

@@ -1171,6 +1171,68 @@ fn l57_enabling_touch_id_adopting_a_change_seals_the_proven_header(cx: &mut Test
     state.read_with(cx, |s, _| assert!(s.touch_policy().is_err()));
 }
 
+// Security review 2026-12-22 L-65: Change Password whose save adopts another Mac's later
+// change and then fails to write leaves the session dirty on their header, the pending seal
+// set without a proven header, and the event queued.
+fn adopted_by_a_failed_save(state: &Entity<AppState>, path: &Path, cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt as _;
+    other_mac_changes_password_to(path, "third", crate::text::now_millis() + 3_600_000);
+    let mode = |m| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    state.update(cx, |s, cx| {
+        s.change_master_password(secret(PW), secret(PW2), secret(PW2), cx)
+    });
+    cx.run_until_parked();
+    mode(0o700);
+    state.read_with(cx, |s, _| {
+        assert!(!s.locked && s.vault.as_ref().unwrap().is_dirty());
+        assert!(s.touch.seal_pending.is_some() && s.touch.pending_header.is_none());
+    });
+}
+
+/// The queued event locks; the lock's save succeeds and raises no event of its own. No
+/// seal is written over the adopted header: the next unlock needs the password.
+#[gpui::test]
+fn l65_lock_save_after_a_failed_adopting_save_does_not_seal(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, bio, path) = setup(dir.path(), cx);
+    let sealed = entry(&state, cx);
+    adopted_by_a_failed_save(&state, &path, cx);
+    state.update(cx, |s, cx| s.poll_sync(cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.locked && s.busy.is_none() && s.touch.seal_pending.is_none());
+        assert!(
+            !s.vault.as_ref().unwrap().is_dirty(),
+            "the lock's save wrote"
+        );
+    });
+    let now = entry(&state, cx);
+    assert_eq!(now.salt_sha256, sealed.salt_sha256, "not sealed for theirs");
+    assert_eq!(now.mac, sealed.mac);
+    mark_deleted_then_touch_refused(&state, &bio, &path, cx);
+}
+
+/// Enable Touch ID in the same tick, before the queued event is handled: refused, as the
+/// event locks first; no entry is sealed over the adopted header.
+#[gpui::test]
+fn l65_enable_touch_id_handles_a_queued_password_change_first(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_vault(dir.path());
+    let bio = FakeBiometrics::new();
+    let state = launch(Settings::default(), &bio, &path, cx);
+    password_unlock(&state, PW, cx);
+    adopted_by_a_failed_save(&state, &path, cx);
+    state.update(cx, |s, cx| s.enable_touch_id(cx));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.locked);
+        assert_eq!(s.unlock_notice(), Some(PASSWORD_CHANGED_ELSEWHERE));
+        assert!(s.settings.touch_id.is_empty(), "no entry");
+    });
+    assert!(bio.calls().is_empty(), "nothing enrolled");
+}
+
 /// Another Mac replaces the vault key (the open session then hits the key mismatch).
 fn other_mac_rotates_key(path: &Path) {
     let mut other = other_device(path);

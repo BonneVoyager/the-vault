@@ -131,6 +131,13 @@ pub fn sanitize_line(s: &str, max: usize) -> String {
     sanitize(s, max, false)
 }
 
+/// An item title for display (security review 2026-12-22 L-68): [`sanitize_label`] with
+/// no cut of its own (the rows and the header cut at their width). Display only: the
+/// editor, search and copies use the stored title.
+pub fn item_title(title: &str) -> String {
+    sanitize_label(title, usize::MAX)
+}
+
 /// A stored attachment name (or the file name of one being added) for display (security
 /// review 2026-12-11 I-41): [`sanitize_line`] with no cut of its own; the rows cut with an
 /// ellipsis at their width.
@@ -303,10 +310,138 @@ pub fn browser_url(raw: &str) -> Option<String> {
     }
     match scheme_of(raw) {
         Some(s) if s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https") => {
-            Some(raw.to_owned())
+            openable(raw)
         }
         Some(_) => None,
-        None => Some(format!("https://{raw}")),
+        None => openable(&format!("https://{raw}")),
+    }
+}
+
+/// Security review 2026-12-22 L-69: `url` (http or https) only in a form macOS's URL
+/// parser accepts, since gpui logs a URL it cannot parse whole. Conservative, by hand:
+/// `scheme://`, then an authority of optional user info (unreserved, sub-delims, `:`,
+/// `%XX`), a non-empty host (ASCII letters, digits, `-._~`, or a bracketed IPv6 literal
+/// of hex digits, `:` and `.`) and an optional port of 1–5 digits. Anywhere: no
+/// whitespace, control, bidi or invisible format character, and every `%` starts a valid
+/// escape. In the path, query and fragment, other characters RFC 3986 does not allow
+/// there (non-ASCII, `"<>\^`{|}[]`, a second `#`) are percent-encoded as UTF-8.
+fn openable(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once(':')?;
+    let rest = rest.strip_prefix("//")?;
+    let (authority, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    if !valid_authority(authority) {
+        return None;
+    }
+    let mut out = format!("{scheme}://{authority}");
+    let (mut fragment, mut chars) = (false, tail.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() || unsafe_in_line(c) => return None,
+            '%' => {
+                let hex: String = chars.by_ref().take(2).collect();
+                if hex.len() != 2 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                out.push('%');
+                out.push_str(&hex);
+            }
+            '#' if !fragment => {
+                fragment = true;
+                out.push('#');
+            }
+            c if c != '#' && c.is_ascii() && (url_plain(c as u8) || "/?:@".contains(c)) => {
+                out.push(c);
+            }
+            c => {
+                for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                    out.push_str(&format!("%{b:02X}"));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+/// RFC 3986 unreserved and sub-delims characters.
+fn url_plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=".contains(&b)
+}
+
+/// See [`openable`].
+fn valid_authority(authority: &str) -> bool {
+    let (user, host_port) = match authority.rsplit_once('@') {
+        Some((user, rest)) => (user, rest),
+        None => ("", authority),
+    };
+    let mut user_bytes = user.bytes();
+    while let Some(b) = user_bytes.next() {
+        let ok = match b {
+            b'%' => {
+                user_bytes
+                    .by_ref()
+                    .take(2)
+                    .filter(u8::is_ascii_hexdigit)
+                    .count()
+                    == 2
+            }
+            b => url_plain(b) || b == b':',
+        };
+        if !ok {
+            return false;
+        }
+    }
+    let (host_ok, port) = match host_port.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((addr, port)) => (
+                addr.contains(':')
+                    && addr
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit() || b":.".contains(&b)),
+                port,
+            ),
+            None => return false,
+        },
+        None => {
+            let (host, port) = host_port
+                .find(':')
+                .map_or((host_port, ""), |i| host_port.split_at(i));
+            let ok = !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b));
+            (ok, port)
+        }
+    };
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|p| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()));
+    host_ok && port_ok
+}
+
+/// The host a link opens, for its tooltip (L-68): `None` when it cannot be opened.
+fn link_host(raw: &str) -> Option<String> {
+    let url = browser_url(raw)?;
+    let authority = url.split_once("://")?.1;
+    let authority = &authority[..authority.find(['/', '?', '#']).unwrap_or(authority.len())];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => &host_port[..v6.find(']')? + 2],
+        None => host_port.split(':').next()?,
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+/// Longest URL a link's tooltip shows, in characters.
+const LINK_TIP_MAX: usize = 200;
+
+/// A note link's tooltip (security review 2026-12-22 L-68): the host it opens, then the
+/// URL through [`sanitize_line`]; a link that cannot be opened shows the URL alone.
+pub fn link_tooltip(raw: &str) -> String {
+    let url = sanitize_line(raw.trim(), LINK_TIP_MAX);
+    match link_host(raw) {
+        Some(host) => format!("{host} \u{2014} {url}"),
+        None => url,
     }
 }
 
@@ -536,5 +671,69 @@ mod tests {
         ] {
             assert!(browser_url(bad).is_none(), "{bad} must be rejected");
         }
+    }
+
+    /// L-69: only a URL macOS's parser accepts reaches `open_url`.
+    #[test]
+    fn browser_url_refuses_what_macos_cannot_parse() {
+        for bad in [
+            "https://exa mple.com/a b",
+            "https://user:tok@[zz/x",
+            "http://%zz",
+            "https://example.com/a%2",
+            "https://example.com/a\tb",
+            "https://evil.example/\u{202e}moc.knab",
+            "https://",
+            "http:example.com",
+            "https://b\u{fc}cher.de/",
+            "https://host:/",
+            "https://host:123456/",
+            "https://u%zz@host/",
+            "https://[::1/",
+            "https://[]/",
+        ] {
+            assert!(browser_url(bad).is_none(), "{bad:?} must be refused");
+        }
+        for (raw, url) in [
+            ("https://[::1]:8080/x", "https://[::1]:8080/x"),
+            (
+                "https://u:p%40ss@example.com/",
+                "https://u:p%40ss@example.com/",
+            ),
+            ("example.com/a?q=1#f", "https://example.com/a?q=1#f"),
+            (
+                "https://example.com/caf\u{e9}?q=a|b#x#y",
+                "https://example.com/caf%C3%A9?q=a%7Cb#x%23y",
+            ),
+        ] {
+            assert_eq!(browser_url(raw).as_deref(), Some(url), "{raw:?}");
+        }
+    }
+
+    /// L-68: a link's tooltip names the host it opens, then the URL drawn safe; a title
+    /// keeps Hebrew, Arabic and Persian (ZWNJ) and emoji joiners.
+    #[test]
+    fn link_tooltip_shows_the_host_first() {
+        for kept in [
+            "\u{5e9}\u{5dc}\u{5d5}\u{5dd}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}",
+            "\u{1f468}\u{200d}\u{1f467}",
+        ] {
+            assert_eq!(item_title(kept), kept);
+        }
+        assert_eq!(item_title("a\u{2066}b\u{feff}"), "a\u{fffd}b\u{fffd}");
+        assert_eq!(
+            link_tooltip("https://bank.example@Evil.example:8443/x"),
+            "evil.example \u{2014} https://bank.example@Evil.example:8443/x"
+        );
+        assert_eq!(
+            link_tooltip("https://[::1]/a"),
+            "[::1] \u{2014} https://[::1]/a"
+        );
+        assert_eq!(
+            link_tooltip("https://evil.example/\u{202e}moc.knab"),
+            "https://evil.example/\u{fffd}moc.knab",
+            "cannot be opened: the URL alone"
+        );
     }
 }

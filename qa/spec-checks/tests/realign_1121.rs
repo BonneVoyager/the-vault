@@ -953,6 +953,9 @@ fn foreign_pkg(dir: &Path, name: &str) -> std::path::PathBuf {
 
 /// 03 §6 step 1 (aligned 2026-11-19): "if vault_id != ours → emit SyncEvent::ForeignVault once per
 /// sibling and ignore". Two foreign sibling packages, each rewritten three times.
+/// Retargeted 2026-12-22 (security review L-67, 03 §2 "Backlog bounds"): at most one
+/// `ForeignVault` per poll, so two siblings seen in one poll give one event; never more than
+/// one per sibling, and a rewrite never raises it again.
 #[test]
 fn ra19_foreign_vault_event_once_per_sibling() {
     let d = tempdir();
@@ -982,8 +985,8 @@ fn ra19_foreign_vault_event_once_per_sibling() {
         .filter(|e| e.starts_with("ForeignVault"))
         .count();
     assert!(s2.join("vault.bin").exists() && s3.join("vault.bin").exists());
-    assert_eq!(
-        n, 2,
+    assert!(
+        (1..=2).contains(&n),
         "ForeignVault events {n} for 2 siblings; all: {:?}",
         a.seen
     );

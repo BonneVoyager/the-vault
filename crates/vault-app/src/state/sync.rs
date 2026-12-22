@@ -19,8 +19,8 @@ use gpui::{Context, SharedString};
 use serde::{Deserialize, Serialize};
 use vault_core::{Item, RestoreRefusal, SecretString, VaultError};
 use vault_sync::{
-    BackupInfo, DiskFormat, Freshness, RestoreOutcome, SaveBlocked, SyncError, SyncEvent,
-    SyncedVault,
+    BackupInfo, DiskFormat, Freshness, KeyAcceptance, RestoreOutcome, SaveBlocked, SyncError,
+    SyncEvent, SyncedVault,
 };
 
 use super::local::{self, LocalSession};
@@ -61,6 +61,20 @@ pub struct SyncUi {
     /// The prompt's text in place of its usual one: the next password to enter after a
     /// re-entry that moved halfway ([`ENTER_FILE_PASSWORD`], [`ENTER_OWN_PASSWORD_FIRST`]).
     pub key_mismatch_step: Option<&'static str>,
+    /// A conflicted copy offers its vault key (`SyncedVault::key_offers`, owner decision
+    /// 2026-12-22 on review W-b): the prompt shows while no key mismatch stands. Set from
+    /// the vault at an unlock and on a new offer; "Not now" clears it.
+    pub key_offer: bool,
+    /// The key-offer prompt's red line (a wrong password, a copy not combined).
+    pub key_offer_error: Option<SharedString>,
+    /// The offered copies the prompt last showed (`SyncedVault::key_offers`).
+    pub(super) offers_shown: Vec<PathBuf>,
+    /// The copies on screen at "Not now" whose own offer events were still queued behind a
+    /// task holding the vault: the first event of each is that one, and keeps it hidden.
+    pub(super) offers_dismissed: Vec<PathBuf>,
+    /// The accept's key change was cleaned up before its queued events were handled
+    /// (review 2026-12-22 W2): its own `KeyChangedByConflictCopy` repeats nothing.
+    pub(super) key_change_applied: bool,
     /// The session's format version at the first re-entry of this mismatch: a rise by the
     /// time it resolves is an upgrade vault-sync made (format 5 package 6).
     pub mismatch_from: Option<u16>,
@@ -146,6 +160,7 @@ pub fn sync_event_label(event: &SyncEvent) -> &'static str {
         SyncEvent::BackupFailed { .. } => "backup failed",
         SyncEvent::PasswordChangedElsewhere => "password changed elsewhere",
         SyncEvent::KeyChangedByConflictCopy => "key changed by conflict copy",
+        SyncEvent::KeyOfferedByConflictCopy(_) => "key offered by conflict copy",
     }
 }
 
@@ -189,7 +204,13 @@ pub const SAVE_CHANGED: &str = "The vault changed while saving. Try again in a m
 impl SyncUi {
     /// True when a banner or prompt sits at the top of the detail column.
     pub fn has_banner(&self) -> bool {
-        self.corrupt || self.waiting_for_cloud || self.key_mismatch
+        self.corrupt || self.waiting_for_cloud || self.key_mismatch || self.offers_key()
+    }
+
+    /// The key-offer prompt is up: an offer not dismissed, and no key mismatch (whose
+    /// re-entry takes the offered copies itself).
+    pub fn offers_key(&self) -> bool {
+        self.key_offer && !self.key_mismatch
     }
 }
 
@@ -637,6 +658,10 @@ impl AppState {
         for event in events {
             self.handle_sync_event(event, cx);
         }
+        // An offered copy that went (deleted, judged again) takes the prompt with it.
+        if self.sync.key_offer {
+            self.show_key_offers();
+        }
         if drained > 0 && !cloud_failed && self.sync.waiting_for_cloud {
             self.sync.waiting_for_cloud = false;
             cx.notify();
@@ -848,8 +873,19 @@ impl AppState {
             // review W-b). The session already holds that key and saves under it: no
             // password prompt, no lock.
             SyncEvent::KeyChangedByConflictCopy => {
-                if !self.locked {
+                if !self.locked && !self.sync.key_change_applied {
                     self.key_taken_from_copy(cx);
+                }
+            }
+            // A copy the password opened would replace the key: left in place and offered
+            // (owner decision 2026-12-22 on review W-b). Once per copy content, so a new
+            // one brings back a prompt dismissed with "Not now".
+            SyncEvent::KeyOfferedByConflictCopy(path) => {
+                let dismissed = self.sync.offers_dismissed.iter().position(|p| *p == path);
+                if let Some(i) = dismissed {
+                    self.sync.offers_dismissed.swap_remove(i);
+                } else if !self.locked {
+                    self.show_key_offers();
                 }
             }
             SyncEvent::PasswordChangedElsewhere => {
@@ -896,9 +932,14 @@ impl AppState {
     /// notice is an instruction (`keep`): the copy's own "Vault updated" toast, which
     /// follows (`ConflictAbsorbed` comes after this event), joins it instead of replacing it.
     fn key_taken_from_copy(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.vault_id else {
-            return;
-        };
+        if let Some(toast) = self.take_copy_key(cx) {
+            self.set_toast(toast);
+        }
+    }
+
+    /// [`Self::key_taken_from_copy`]'s cleanup, returning its notice.
+    fn take_copy_key(&mut self, cx: &mut Context<Self>) -> Option<Toast> {
+        let id = self.vault_id?;
         let old = self.local;
         // I-31: only a Touch ID setup of this session's own is ours to remove.
         let had_touch = self.owned_policy().is_some();
@@ -914,10 +955,115 @@ impl AppState {
         } else {
             KEY_FROM_COPY.to_owned()
         };
-        self.set_toast(Toast {
+        Some(Toast {
             keep: true,
             ..Toast::window(message)
-        });
+        })
+    }
+
+    /// The key-offer prompt from the vault's offers; nothing while the vault is in a task.
+    pub(super) fn show_key_offers(&mut self) {
+        if let Some(vault) = self.vault.as_ref() {
+            let offers = vault.key_offers();
+            self.sync.key_offer = !self.locked && !offers.is_empty();
+            self.sync.offers_shown = offers;
+        }
+    }
+
+    /// "Not now": the prompt goes until the next unlock or a new offer; the copy stays.
+    /// It holds for the copies on screen: the unlock's own offer events, which may still
+    /// be queued, are handled now (or, behind a task holding the vault, matched to those
+    /// copies), so only a copy reported later (another path, or other bytes: vault-sync
+    /// reports once per content) brings the prompt back.
+    pub fn dismiss_key_offer(&mut self, cx: &mut Context<Self>) {
+        if self.busy == Some(Busy::Reverifying) {
+            return;
+        }
+        self.sync.key_offer = false;
+        self.sync.offers_dismissed = std::mem::take(&mut self.sync.offers_shown);
+        if !self.busy.is_some_and(Busy::holds_unlocked_vault) {
+            self.poll_sync(cx);
+            self.sync.offers_dismissed.clear();
+        }
+        self.sync.key_offer_error = None;
+        cx.notify();
+    }
+
+    /// "Continue" in the key-offer prompt: the explicit step that takes a copy's key with
+    /// the master password (03 §6 "Key offers"), off the main thread under the re-entry's
+    /// busy state. Its events are handled when it returns: the key change runs this Mac's
+    /// cleanup, accepted as this vault's key at any epoch since the user confirmed it.
+    pub fn accept_key_offers(&mut self, password: SecretString, cx: &mut Context<Self>) {
+        if self.busy.is_some() || self.locked || !self.sync.offers_key() {
+            return;
+        }
+        let Some(mut vault) = self.take_vault() else {
+            return;
+        };
+        self.sync.key_offer_error = None;
+        self.run_bg_cx(
+            Busy::Reverifying,
+            cx,
+            move || {
+                let result = vault.accept_key_from_copies(&password);
+                (vault, result)
+            },
+            |this, (vault, result), outcome, cx| {
+                this.key_offers_accepted(vault, result, outcome, cx);
+            },
+        );
+    }
+
+    fn key_offers_accepted(
+        &mut self,
+        mut vault: SyncedVault,
+        result: Result<KeyAcceptance, SyncError>,
+        outcome: Outcome,
+        cx: &mut Context<Self>,
+    ) {
+        match (outcome, result) {
+            (Outcome::Closed, _) => self.report_lock(None, &super::lock_vault(&mut vault)),
+            (Outcome::Locked, result) => {
+                self.vault = Some(vault);
+                // The key was taken and saved: the cleanup now, before the lock, so the
+                // next unlock finds this Mac's state under it; the notice waits for it.
+                if result.is_ok_and(|done| done.key_changed)
+                    && let Some(toast) = self.take_copy_key(cx)
+                {
+                    self.hold_for_unlock(toast);
+                }
+                // The step's queued events, read while locked (they change nothing now).
+                self.poll_sync(cx);
+                if let Some(vault) = self.vault.as_mut() {
+                    let lock = super::lock_vault(vault);
+                    self.report_lock(None, &lock);
+                }
+            }
+            (Outcome::Fresh, Ok(done)) => {
+                self.vault = Some(vault);
+                // Review 2026-12-22 W2: the key change's cleanup before the step's events,
+                // one of which (`PasswordChangedElsewhere`) may lock; a lock keeps the notice
+                // for the next unlock.
+                let notice = done.key_changed.then(|| self.take_copy_key(cx)).flatten();
+                if let Some(toast) = notice.clone() {
+                    self.set_toast(toast);
+                }
+                self.sync.key_change_applied = done.key_changed;
+                self.poll_sync(cx);
+                self.sync.key_change_applied = false;
+                if let Some(toast) = notice.filter(|_| self.locked) {
+                    self.hold_for_unlock(toast);
+                }
+                self.show_key_offers();
+                if self.sync.key_offer && done.merged == 0 && done.tried > 0 {
+                    self.sync.key_offer_error = Some(KEY_OFFER_NOT_COMBINED.into());
+                }
+            }
+            (Outcome::Fresh, Err(e)) => {
+                self.vault = Some(vault);
+                self.sync.key_offer_error = Some(super::error_message(&e).into());
+            }
+        }
     }
 
     /// Marks edit-buffer rows (and the title) that the user touched and that changed
@@ -1802,6 +1948,15 @@ pub(super) fn mismatch_lock_notice(
 /// Toast when a conflicted copy opened with the password handed the session its key (03
 /// §6); [`super::local::TOUCH_ID_AGAIN`] follows when this Mac's Touch ID setup went.
 pub const KEY_FROM_COPY: &str = "This vault's key was updated from another copy of it.";
+
+/// The key-offer prompt (05 §3, owner decision 2026-12-22 on review W-b).
+pub const KEY_OFFER: &str = "A conflicted copy of this vault was saved with another vault key. \
+     If you replaced the vault key on another Mac, enter the master password to combine it \
+     and use that key here. If you did not, choose Not now: the copy stays where it is.";
+/// The key-offer prompt's red line when the password was right but no copy was combined
+/// (one costlier to open than the vault file, 03 §6 M-11).
+pub const KEY_OFFER_NOT_COMBINED: &str =
+    "The copy could not be combined with this vault. It stays where it is.";
 
 /// A conflicted copy's merge refused across versions (`could not merge <name>: <refusal>`),
 /// in place of vault-sync's wording: the copy is tried again at the next password unlock.

@@ -1828,3 +1828,43 @@ thread_local! {
 
 #[path = "detail_cost_tests.rs"]
 mod cost;
+
+/// Security review 2026-12-22 L-68, L-69: the title and a URL value are drawn with bidi and
+/// invisible characters shown as U+FFFD; the stored value is unchanged, and a URL macOS
+/// cannot parse is refused with the toast, never opened.
+#[gpui::test]
+fn titles_and_url_values_are_drawn_safe(cx: &mut TestAppContext) {
+    const URL: &str = "https://evil.example/\u{202e}moc.knab";
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids, mut vcx) = open_items(
+        dir.path(),
+        |device| {
+            let mut item = Item::new("Bank\u{202e}lanigiro", device, 1);
+            let url = SecretString::new(URL.into());
+            item.fields = vec![Field::new("website", FieldKind::Url, url, 1)];
+            vec![item]
+        },
+        cx,
+    );
+    select(&state, ids[0], &mut vcx);
+    assert!(shown("detail-title Bank\u{fffd}lanigiro", &mut vcx));
+    assert!(shown(
+        "field-url 0 https://evil.example/\u{fffd}moc.knab",
+        &mut vcx
+    ));
+    state.update(&mut vcx, |s, cx| {
+        let item = s.shown_item().unwrap();
+        assert_eq!(
+            item.fields[0].value.expose_secret(),
+            URL,
+            "stored as it was"
+        );
+        s.open_url(Some(0), cx);
+        assert_eq!(
+            s.toast.as_ref().unwrap().message.as_ref(),
+            "Can't open this link"
+        );
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.cx.opened_url(), None);
+}
