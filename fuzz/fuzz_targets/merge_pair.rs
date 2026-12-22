@@ -1,12 +1,14 @@
 //! Two devices of one vault, a fuzzer-chosen script of public mutations on each, then the
 //! merge laws of 03 §5 (security review 2026-12-11 I-40).
 //!
-//! Base: the committed `v4-basic.vault`, opened per run with `unlock_with_key` and the fixture's
-//! real key (Argon2 runs once per process, in a `OnceLock`; the base is a committed file, so a
-//! crash reproduces). Input: 2 bytes pick the two device ids (from disjoint pools, so the sides
-//! never share one), 2 bytes the clock skew, then up to 24 steps of 5 bytes (op, side, signed
-//! clock step, two arguments). Each side has its own clock that may run backwards, and clock
-//! steps are small, so same-stamp ties are frequent. Ops: insert, title, tags, set_field,
+//! Base: the committed `v5-twin-base.vault` (format 5, upgraded from format 4: derived value
+//! ids, history entries, a legacy `removed_history` stamp, a field removal marker, an
+//! attachment reference, an item in the trash), opened per run with `unlock_with_key` and the
+//! fixture's real key (Argon2 runs once per process, in a `OnceLock`; the base is a committed
+//! file, so a crash reproduces). Input: 2 bytes pick the two device ids (from disjoint pools,
+//! so the sides never share one), 2 bytes the clock skew, then up to 24 steps of 5 bytes (op,
+//! side, signed clock step, two arguments). Each side has its own clock that may run
+//! backwards, and clock steps are small, so same-stamp ties are frequent. Ops: insert, title, tags, set_field,
 //! add field (text/password/pin), remove_field, delete, recover, remove_history_entry, add and
 //! remove attachment ref, merge from the peer. Mutations that return `Err` are legal outcomes.
 //!
@@ -18,15 +20,14 @@
 //! round reports no change; `serialize()` of each side parses and unlocks with the key;
 //! `serialized_len()` and `serialized_len_with(&[], now)` equal `serialize().len()`.
 //!
-//! Format 5 (`docs/format-5-design.md` section 5). The high bit of each device byte opens
-//! that side from the base after `upgrade_format` (done once per process, then saved), so a
-//! run has both sides, one side or neither upgraded. Items are compared as payloads of
-//! the vault's version, ids included. When either side is at `VALUE_ID_VERSION` or above,
-//! the pair as the script left it must also merge exactly (laws 1 and 2 of the design,
-//! which have no tie exemption at 5): `a <- b` and `b <- a`, on copies, hold equal items,
-//! and the result merged with either input again changes nothing, not even once. Since `FORMAT_VERSION` is 5 (2026-12-19) `upgrade_format` takes the base to 5, so
-//! a run with a high bit set reaches the format 5 item merge; a run with neither side
-//! upgraded is the frozen format 4 merge, where the format 5 laws are skipped.
+//! Format 5 (`docs/format-5-design.md` section 5). Both sides are at format 5 in every run
+//! (since 2026-12-22, package 3 of the removal of formats 1 to 4: the base was `v4-basic`
+//! and the high bit of a device byte upgraded that side first; that upgrade step and the
+//! frozen format 4 merge it left reachable are gone from this target). Items are compared
+//! as payloads at 5, ids included. The pair as the script left it must also merge exactly
+//! (laws 1 and 2 of the design, which have no tie exemption at 5): `a <- b` and `b <- a`,
+//! on copies, hold equal items, and the result merged with either input again changes
+//! nothing, not even once.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -38,12 +39,10 @@ use vault_core::{
     Field, FieldKind, Item, LockedVault, SecretString, UnlockedVault, Uuid, VaultKeyHandle,
 };
 
-const BASE: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v4-basic.vault");
+const BASE: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v5-twin-base.vault");
 const PASSWORD: &str = "correct horse battery staple";
 const MAX_STEPS: usize = 24;
 const ROUNDS: usize = 4; // 2N with N = 2 devices
-/// The stamp the upgraded base's header carries (after every stamp in the fixture).
-const UPGRADED_AT: u64 = 1_700_000_001_000;
 
 fn key() -> &'static VaultKeyHandle {
     static KEY: OnceLock<VaultKeyHandle> = OnceLock::new();
@@ -56,25 +55,8 @@ fn key() -> &'static VaultKeyHandle {
     })
 }
 
-/// The base after `upgrade_format`, saved: at `FORMAT_VERSION` (the key is unchanged).
-fn upgraded_base() -> &'static [u8] {
-    static BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-    BYTES.get_or_init(|| {
-        let password = SecretString::new(PASSWORD.to_owned());
-        let mut vault = LockedVault::parse(BASE)
-            .expect("fixture parses")
-            .unlock(&password)
-            .expect("fixture unlocks");
-        vault
-            .upgrade_format(&password, UPGRADED_AT)
-            .expect("the fixture's password upgrades it");
-        vault.serialize()
-    })
-}
-
-fn open(device: Uuid, upgraded: bool) -> UnlockedVault {
-    let base = if upgraded { upgraded_base() } else { BASE };
-    LockedVault::parse(base)
+fn open(device: Uuid) -> UnlockedVault {
+    LockedVault::parse(BASE)
         .expect("base parses")
         .unlock_with_key(key(), device)
         .expect("base unlocks with its key")
@@ -285,14 +267,11 @@ fn check_serialization(v: &UnlockedVault, now: u64) {
     assert_eq!(snapshot(v), snapshot(&back), "items changed over a save");
 }
 
-/// Laws 1 and 2 of the format 5 merge on the pair as it stands; nothing below 5, where the
-/// tie-tolerant law of the rounds is the one that holds. `assert!`, never `assert_eq!`:
-/// the payloads at 5 carry ids, which are not printed.
+/// Laws 1 and 2 of the format 5 merge on the pair as it stands. `assert!`, never
+/// `assert_eq!`: the payloads at 5 carry ids, which are not printed.
 fn laws_at_5(a: &UnlockedVault, b: &UnlockedVault) {
-    let at = a.header().format_version.max(b.header().format_version);
-    if at < VALUE_ID_VERSION {
-        return;
-    }
+    let at = |v: &UnlockedVault| v.header().format_version >= VALUE_ID_VERSION;
+    assert!(at(a) && at(b), "both sides at format 5");
     let (mut x, mut y) = (copy(a), copy(b));
     x.merge_from(b).expect("same vault");
     y.merge_from(a).expect("same vault");
@@ -311,8 +290,8 @@ fuzz_target!(|data: &[u8]| {
     let mut c = Cursor(data);
     let (da, db) = (c.u8(), c.u8());
     let skew = u64::from(u16::from_le_bytes([c.u8(), c.u8()]));
-    let a = open(Uuid::from_u128(1 + u128::from(da)), da >= 0x80);
-    let b = open(Uuid::from_u128(0x1000 + u128::from(db)), db >= 0x80);
+    let a = open(Uuid::from_u128(1 + u128::from(da)));
+    let b = open(Uuid::from_u128(0x1000 + u128::from(db)));
     let base = a
         .items_including_deleted()
         .map(|i| i.modified_at)
