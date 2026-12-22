@@ -224,6 +224,22 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   repair from a conflict package; the backlog bounds; history deletion against a conflict copy;
   `hs7_23_finding_l1_…`, failing by design), `macos_1207` (`strip_acl`, the iCloud pin), and a
   `run_all.sh` 2026-12-07 section (`c7-01`..`c7-15`).
+- 2026-12-22 format 5 (package 7b): `v5_format_1222`, 46 checks `f5_01`..`f5_46` from
+  `docs/format-5-design.md` (rev. 3), 01, 02, 03 and the owner decisions of packages 3 to 6,
+  public APIs and the CLI only, no tie winner asserted: creation at 5, v4 files kept at 4 until
+  `upgrade_format` or a merge with a copy at 5 (adoption equals the upgrade, derived ids agree,
+  nothing restamped), versions above 5 refused; value ids (`rev` changes exactly with the value,
+  no carried id kept, `is_current_value`, no id in exports or CLI output, read back with the
+  ledger's own decoder, imports start new lineages); history at 5 (by-rev deletion of one of two
+  entries at one stamp, the current value never deleted, deletions surviving both directions,
+  three devices and pre-upgrade files incl. the §6 rule of 2026-12-19, ten per field); twins at 5
+  of m03, m05, hc7_11..15, 17, 18, 20, 21 (random scripts with reach counters printed as INFO);
+  merge (ties agree in both orders, idempotence, two tombstones to the later `deleted_at`,
+  attachments following the item winner, insert over a held id refused); restore across
+  versions; `StaleKeyEpoch` in both documented cases, the later key after the older side's
+  upgrade, the upgrade stamp `s + 1`; vault-sync R1/R2, `SessionUpgraded`, conflict copies at
+  the other version, restore refusal before any write; CLI `upgrade` and add/edit/import/list/
+  get/export at 5. Ledger total 560 → 606.
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

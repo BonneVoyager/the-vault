@@ -92,13 +92,21 @@ Output goes to `target/package/` as `Vault.app`, a `.dmg`, and `Vault.app.dSYM` 
   - `attachments/`: encrypted attachment blobs, one immutable file each
 - Backups are not in the package: each Mac keeps its own rotating snapshots of `vault.bin` in `~/Library/Application Support/dev.vault.app/backups/<vault id>/`. A provider's conflicted copy is merged and then deleted.
 
+## Updating to the format 5 build
+
+- The first unlock with your master password upgrades the vault to format 5. From then on a Mac still on an older build cannot open it until that Mac is updated, so update every Mac that syncs the vault.
+- The upgrade switches Touch ID off. Enable it again in Settings on each Mac.
+- Update every Mac before you change the master password or replace the vault key: such a change made on a Mac still on the older build can be undone when another Mac upgrades the vault.
+
+More in the release notes at the end of `docs/format-5-design.md`.
+
 ## Known limitations
 
 - Attachments are not backed up. A restored backup may reference blobs that no longer exist, and the app shows them as missing.
-- Vault format 4 (since 2026-11-30: the manifest also binds the bytes of every record, and replacing the vault key raises a counter so that an older header cannot win a merge; on top of format 3's binding of every plaintext header key and every record's unknown keys, and format 2's fields identified by id with duplicate and empty field names allowed) is written for new vaults. A format 1, 2 or 3 vault keeps its version until it is upgraded, which the app does automatically on the next password unlock (Touch ID must then be enabled again) and the CLI does with `vault upgrade`. After the upgrade a device still running an older build cannot open the file until it is updated. Until the upgrade, an older build opening the same format 1 file still merges fields by name and can drop a second field with the same name.
+- Vault format 5 (since 2026-12-19: every field value carries an id, so history, deletions of history and merges follow the value and no longer its timestamp; see `docs/format-5-design.md`) is written for new vaults, on top of format 4 (since 2026-11-30: the manifest also binds the bytes of every record, and replacing the vault key raises a counter so that an older header cannot win a merge; on top of format 3's binding of every plaintext header key and every record's unknown keys, and format 2's fields identified by id with duplicate and empty field names allowed). A format 1, 2, 3 or 4 vault keeps its version until it is upgraded, which the app does automatically on the next password unlock (Touch ID must then be enabled again) and the CLI does with `vault upgrade`. After the upgrade a device still running an older build cannot open the file until it is updated. Until the upgrade, an older build opening the same format 1 file still merges fields by name and can drop a second field with the same name.
 - HEIC images have no in-app preview. PNG previews ignore the image's own colour profile and EXIF orientation.
 - CSV export is unencrypted and holds titles, usernames, passwords, one-time-code secrets, URLs and notes only. A username, URL or notes field that is masked (a password or PIN field with that name) is left out of the file.
-- Password history is merged by timestamp. A history entry you deleted can come back when a device that had not yet synced merges an older copy of that field; a complete fix needs a file-format change and is planned.
+- In a vault below format 5, password history is merged by timestamp: a history entry you deleted can come back when a device that had not yet synced merges an older copy of that field. Format 5 records each deletion against the value's id, so it stays deleted; an item keeps at least 256 such records, and past that the oldest are dropped (`docs/format-5-design.md`, "Marker cap").
 - After updating from a build before 2026-12-07, each Mac asks for the master password once before Touch ID is offered again.
 - A vault file is limited to 64 MiB and each field value to 1 MiB; the app refuses to save past the limit and shows a banner until large notes are removed (also from Recently Deleted). 1Password exports are read up to 1 GiB; CSV files up to 64 MiB.
 - No leaked-password checks, because the app never uses the network.

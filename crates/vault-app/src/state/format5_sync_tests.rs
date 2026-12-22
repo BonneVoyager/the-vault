@@ -853,9 +853,9 @@ fn no_lock_notice_without_a_mismatch_or_anything_at_stake(cx: &mut TestAppContex
     assert_eq!(notice(&state, cx), None);
 }
 
-/// Equal key epochs (both Macs replaced the key), and this Mac's later key under the
-/// file's own password: only that a copy was kept and which password opens it. A lock that
-/// kept nothing says so.
+/// Equal key epochs (both Macs replaced the key): only that a copy was kept and which
+/// password opens it. This Mac's later key under the file's own password: the one
+/// later-key line. A lock that kept nothing says so.
 #[gpui::test]
 fn lock_notice_when_only_the_copy_is_certain_or_nothing_was_kept(cx: &mut TestAppContext) {
     for (b_upgrades, keep) in [(false, true), (false, false), (true, true)] {
@@ -880,10 +880,10 @@ fn lock_notice_when_only_the_copy_is_certain_or_nothing_was_kept(cx: &mut TestAp
             state.update(cx, |s, _| s.vault.as_mut().unwrap().set_backups_dir(None));
         }
         lock(&state, cx);
-        let want = if keep {
-            LOCKED_KEPT_COPY
-        } else {
-            LOCKED_NOT_KEPT
+        let want = match (keep, b_upgrades) {
+            (false, _) => LOCKED_NOT_KEPT,
+            (true, false) => LOCKED_KEPT_COPY,
+            (true, true) => LOCKED_KEEP_THIS_MAC,
         };
         assert_eq!(notice(&state, cx), Some(want), "{case}");
     }
@@ -905,4 +905,252 @@ fn a_lock_during_a_failing_re_entry_keeps_the_notice(cx: &mut TestAppContext) {
         assert!(s.locked);
         assert_eq!(s.unlock_mismatch_notice(), Some(LOCKED_KEEP_THIS_MAC));
     });
+}
+
+/// The stated limit of review C1 (owner decision 2026-12-22): this Mac replaced the key
+/// under the same password, a stale Mac's file on the older key came over it, and the vault
+/// locked during the mismatch. The password opens the older file without this Mac's saved
+/// "A2" and unsaved "A3"; the card offers no restore; the file is another file's to this
+/// Mac. Once it is taken as this Mac's vault, the Unsaved edits copy still refuses its items
+/// (the later key); after one more key replacement they copy across.
+#[gpui::test]
+fn the_later_key_here_under_the_files_password_needs_the_key_replaced_again(
+    cx: &mut TestAppContext,
+) {
+    for b_upgrades in [false, true] {
+        let case = format!("b upgrades {b_upgrades}");
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, mut a, pb, mut b) = two_macs(dir.path());
+        if b_upgrades {
+            b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+        }
+        add(&mut b, "B1");
+        later();
+        a.edit(|v| v.rotate_vault_key(&pw(), now()))
+            .unwrap()
+            .unwrap();
+        add(&mut a, "A2");
+        let (state, _bio) = app_on(a, &dir.path().join("local"), cx);
+        deliver(&pb, &pa);
+        mismatch_with_unsaved(&state, cx);
+        lock(&state, cx);
+        assert_eq!(notice(&state, cx), Some(LOCKED_KEEP_THIS_MAC), "{case}");
+        state.update(cx, |s, cx| s.unlock(pw(), cx));
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            assert!(!s.locked, "{case}: {:?}", s.error);
+            assert_eq!(session(s), (5, 0), "{case}: the older key");
+            assert_eq!(titles(s), ["A1", "B1"], "{case}");
+            assert!(!s.unlock_restore_offered(), "{case}");
+            assert_eq!(
+                s.foreign_strip(),
+                Some(local::ForeignStrip { rollback: true }),
+                "{case}"
+            );
+            s.request_use_this_vault(cx);
+            s.confirm_use_old_file(cx);
+            s.use_this_vault(pw(), cx);
+        });
+        cx.run_until_parked();
+        let copy = state.update(cx, |s, cx| {
+            assert!(s.foreign_strip().is_none(), "{case}");
+            s.refresh_backups();
+            let copy = s
+                .sync
+                .backups
+                .iter()
+                .find(|b| b.kind == BackupKind::Unsaved)
+                .expect("the Unsaved edits copy is listed")
+                .path
+                .clone();
+            let backup = LockedVault::parse(&std::fs::read(&copy).unwrap())
+                .unwrap()
+                .unlock(&pw())
+                .expect("opens with the password used on this Mac");
+            let a3 = backup.items().find(|i| i.title == "A3").unwrap().clone();
+            assert_eq!(s.copy_backup_item(&a3, &backup, cx), None, "{case}");
+            s.set_security_form(Some(SecurityForm::RotateKey), cx);
+            s.rotate_key(pw(), cx);
+            copy
+        });
+        cx.run_until_parked();
+        state.update(cx, |s, cx| {
+            assert_eq!(session(s), (5, 1), "{case}: replaced again");
+            let backup = LockedVault::parse(&std::fs::read(&copy).unwrap())
+                .unwrap()
+                .unlock(&pw())
+                .unwrap();
+            for title in ["A2", "A3"] {
+                let item = backup.items().find(|i| i.title == title).unwrap().clone();
+                assert!(s.copy_backup_item(&item, &backup, cx).is_some(), "{case}");
+            }
+            assert_eq!(titles(s), ["A1", "A2", "A3", "B1"], "{case}");
+        });
+        cx.run_until_parked();
+    }
+}
+
+/// Review XA1, XA6: this Mac holds the later key under a password the file's slots verify
+/// too, but under other slot ids (a Re-calibrate on either Mac), so the mismatch is not
+/// reported as a key rotated under the same password. The one later-key line still holds:
+/// here this Mac's password opens the older file, and the line says what then.
+#[gpui::test]
+fn the_later_key_line_holds_when_a_recalibration_hides_the_same_password(cx: &mut TestAppContext) {
+    for case in [
+        "b recalibrates",
+        "b upgrades, recalibrates",
+        "a recalibrates",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, mut a, pb, mut b) = two_macs(dir.path());
+        let recalibrate = |v: &mut SyncedVault| {
+            v.edit(|v| v.change_password(&pw(), &pw(), KdfParams::for_tests(), now()))
+                .unwrap()
+                .unwrap();
+        };
+        if case.contains("upgrades") {
+            b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+        }
+        if case.starts_with('b') {
+            recalibrate(&mut b);
+        }
+        add(&mut b, "B1");
+        later();
+        a.edit(|v| v.rotate_vault_key(&pw(), now()))
+            .unwrap()
+            .unwrap();
+        if case.starts_with('a') {
+            recalibrate(&mut a);
+        }
+        add(&mut a, "A2");
+        let (state, _bio) = app_on(a, &dir.path().join("local"), cx);
+        deliver(&pb, &pa);
+        mismatch_with_unsaved(&state, cx);
+        lock(&state, cx);
+        let shown = notice(&state, cx).unwrap_or_default();
+        assert!(shown.contains("If it opens the vault"), "{case}: {shown}");
+        state.update(cx, |s, cx| s.unlock(pw(), cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(
+                !s.locked,
+                "{case}: this Mac's password opens the older file"
+            );
+            assert_eq!(s.unlock_mismatch_notice(), None, "{case}");
+        });
+    }
+}
+
+/// Review XA2: the line after such a lock outlives a quit (a quit is a lock): a new app
+/// state over the same settings folder and package shows it on the unlock card, and the
+/// next successful unlock removes it, from the saved settings too.
+#[gpui::test]
+fn the_lock_notice_survives_a_relaunch_until_the_next_unlock(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let support = tempfile::tempdir().unwrap();
+    let (state, _) = this_mac_later(dir.path(), false, cx);
+    state.update(cx, |s, _| {
+        s.set_settings_dir_for_tests(support.path().to_owned())
+    });
+    lock(&state, cx);
+    assert_eq!(notice(&state, cx), Some(LOCKED_KEEP_THIS_MAC));
+    let pkg = state.read_with(cx, |s, _| s.vault_path.clone().unwrap());
+    drop(state);
+    let again = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+    again.update(cx, |s, cx| {
+        s.settings = crate::persist::load_settings_from(support.path());
+        s.set_settings_dir_for_tests(support.path().to_owned());
+        s.set_biometrics(FakeBiometrics::new());
+        s.set_local_dir(dir.path().join("local"));
+        s.open_vault(pkg, cx);
+    });
+    cx.run_until_parked();
+    again.read_with(cx, |s, _| {
+        assert!(s.locked);
+        assert_eq!(s.unlock_mismatch_notice(), Some(LOCKED_KEEP_THIS_MAC));
+    });
+    // The file's password: a successful unlock, if onto the older key.
+    again.update(cx, |s, cx| s.unlock(pw(), cx));
+    cx.run_until_parked();
+    again.read_with(cx, |s, _| {
+        assert!(!s.locked, "{:?}", s.error);
+        assert_eq!(s.unlock_mismatch_notice(), None);
+    });
+    let on_disk = crate::persist::load_settings_from(support.path());
+    assert!(
+        on_disk.lock_notices.is_empty(),
+        "{:?}",
+        on_disk.lock_notices
+    );
+}
+
+/// Review XA8 (N1): another Mac's ordinary password change with a key replacement, this Mac
+/// at 4 with nothing unsaved. This Mac's old password entered once (vault-sync upgrades its
+/// session in memory to merge) or not at all, then a lock: nothing of this Mac's is at
+/// stake, so no line, and the other Mac's password unlocks with every item.
+#[gpui::test]
+fn no_lock_notice_after_the_old_password_once_with_nothing_unsaved(cx: &mut TestAppContext) {
+    for typed_old in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (pa, a, pb, mut b) = two_macs(dir.path());
+        b.edit(|v| {
+            v.upgrade_format(&pw(), now())?;
+            v.change_password_and_rotate(&pw(), &pw2(), KdfParams::for_tests(), now())
+        })
+        .unwrap()
+        .unwrap();
+        add(&mut b, "B1");
+        let (state, _bio) = app_on(a, &dir.path().join("local"), cx);
+        deliver(&pb, &pa);
+        assert!(wait_for(&state, cx, |s| s.sync.key_mismatch));
+        if typed_old {
+            enter(&state, pw(), cx);
+            state.read_with(cx, |s, _| {
+                assert_eq!(s.sync.key_mismatch_step, Some(ENTER_FILE_PASSWORD));
+                assert_eq!(session(s), (5, 0));
+            });
+        }
+        lock(&state, cx);
+        assert_eq!(notice(&state, cx), None, "typed old: {typed_old}");
+        state.update(cx, |s, cx| s.unlock(pw2(), cx));
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| {
+            assert!(!s.locked, "{typed_old}: {:?}", s.error);
+            assert_eq!(titles(s), ["A1", "B1"], "{typed_old}");
+        });
+    }
+}
+
+/// Review XA7 (N4): halfway through the two entries (this Mac's session upgraded to 5 in
+/// memory, its enclave slot dropped), the provider puts this Mac's own file back; the
+/// watcher's merge clears the mismatch and the session is saved at 5. The app's upgrade
+/// follow-up runs as after the second entry: Keychain item, policy, toast.
+#[gpui::test]
+fn own_file_back_after_the_halfway_upgrade_gets_the_follow_up(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (pa, mut a, pb, mut b) = two_macs(dir.path());
+    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+    add(&mut b, "B1");
+    later();
+    a.edit(|v| v.change_password_and_rotate(&pw(), &pw2(), KdfParams::for_tests(), now()))
+        .unwrap()
+        .unwrap();
+    add(&mut a, "A2");
+    let enrolment = enrol(&mut a);
+    let own = std::fs::read(pa.join(VAULT_FILE_NAME)).unwrap();
+    let (state, bio) = app_on(a, &dir.path().join("local"), cx);
+    use_slot(&state, &bio, enrolment.0, cx);
+    deliver(&pb, &pa);
+    assert!(wait_for(&state, cx, |s| s.sync.key_mismatch));
+    enter(&state, pw2(), cx);
+    state.read_with(cx, |s, _| assert_eq!(session(s), (5, 1)));
+    std::fs::write(pa.join(".own.tmp"), &own).unwrap();
+    std::fs::rename(pa.join(".own.tmp"), pa.join(VAULT_FILE_NAME)).unwrap();
+    assert!(wait_for(&state, cx, |s| !s.sync.key_mismatch));
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(!s.vault.as_ref().unwrap().is_dirty(), "saved");
+        assert_post_upgrade(s, &bio, "XA7");
+    });
+    assert!(!kek_opens(&pa, &enrolment));
 }

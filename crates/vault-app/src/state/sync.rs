@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use gpui::{Context, SharedString};
+use serde::{Deserialize, Serialize};
 use vault_core::{Item, RestoreRefusal, SecretString, VaultError};
 use vault_sync::{
     BackupInfo, DiskFormat, Freshness, RestoreOutcome, SaveBlocked, SyncError, SyncEvent,
@@ -63,9 +64,9 @@ pub struct SyncUi {
     /// The session's format version at the first re-entry of this mismatch: a rise by the
     /// time it resolves is an upgrade vault-sync made (format 5 package 6).
     pub mismatch_from: Option<u16>,
-    /// A lock began while a key mismatch stood (`Some(key_rotated)`): the lock's report of
-    /// the session's vault decides [`Self::lock_notice`] ([`mismatch_lock_notice`]).
-    pub locked_in_mismatch: Option<bool>,
+    /// A lock began while a key mismatch stood: the lock's report of the session's vault
+    /// decides [`Self::lock_notice`] ([`mismatch_lock_notice`]).
+    pub locked_in_mismatch: bool,
     /// The unlock card's line after such a lock, until the next unlock.
     pub lock_notice: Option<&'static str>,
     /// Newest first, as `SyncedVault::backups` returns them, validated entries only (an
@@ -712,7 +713,15 @@ impl AppState {
                 self.sync.key_mismatch = false;
                 self.sync.key_mismatch_error = None;
                 self.sync.key_mismatch_step = None;
-                self.sync.mismatch_from = None;
+                // A mismatch whose halfway entry upgraded the session, cleared by the
+                // watcher (review XA7): the follow-up of the re-entry's success, same rules.
+                if let Some(before) = self.sync.mismatch_from.take() {
+                    let (bio, check) = (self.biometrics.clone(), self.touch_check());
+                    let upgraded = (self.vault.as_mut()).and_then(|vault| {
+                        super::upgraded_by_sync(vault, Some(before), &*bio, &check)
+                    });
+                    self.format_upgraded(upgraded);
+                }
                 self.vault_changed();
                 self.mark_remote_edits();
                 if std::mem::take(&mut self.sync.key_rotated) {
@@ -1026,7 +1035,7 @@ impl AppState {
                     let save_error = saved.and_then(|r| this.record_save(r));
                     // Merged and written after all: nothing of this Mac's waits in a copy.
                     if result.is_ok() && save_error.is_none() {
-                        this.sync.locked_in_mismatch = None;
+                        this.sync.locked_in_mismatch = false;
                     }
                     if let Some(vault) = this.vault.as_mut() {
                         let lock = super::lock_vault(vault);
@@ -1459,6 +1468,8 @@ impl AppState {
                     last_saved: Some(SystemTime::now()),
                     ..SyncUi::default()
                 };
+                // The file is the backup now: the lock line no longer applies (XA2).
+                self.set_lock_notice(None);
                 self.sync_status = SyncStatus::Idle;
                 // The restored file may carry another key (a backup from before a rotation,
                 // or a planted file this password opens): judged like an unlock, never
@@ -1706,23 +1717,54 @@ pub const ENTER_OWN_PASSWORD_FIRST: &str = "That password opens the vault file b
 pub const COULD_NOT_COMBINE: &str = "Could not combine this Mac's copy with the vault file. \
      Your changes stay on this Mac; locking keeps them as a backup copy.";
 
-/// Unlock card lines after a lock while a key mismatch stood (format 5 package 6, review
-/// C1), by [`mismatch_lock_notice`]. This Mac held the later key under its own password:
-/// the file's password would open the older key, where this Mac's copy can be neither
-/// restored nor copied from; this Mac's password fails on the file and offers the card's
-/// restore, which puts the copy back as it was.
+/// The unlock card's line after a lock while a key mismatch stood (format 5 package 6,
+/// review C1), by [`mismatch_lock_notice`]. Only the kind is kept, in memory and in
+/// `Settings::lock_notices` (no secrets), so the line outlives a quit (review XA2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LockNotice {
+    KeepThisMac,
+    CopyAcross,
+    KeptCopy,
+    NotKept,
+}
+
+/// Content of a `lock_notices` entry (a struct: `Tagged` flattens its value).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockNoticeMark {
+    pub notice: LockNotice,
+}
+
+impl LockNotice {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::KeepThisMac => LOCKED_KEEP_THIS_MAC,
+            Self::CopyAcross => LOCKED_COPY_ACROSS,
+            Self::KeptCopy => LOCKED_KEPT_COPY,
+            Self::NotKept => LOCKED_NOT_KEPT,
+        }
+    }
+}
+
+/// This Mac held the later key. Whether this Mac's password opens the older file is not
+/// known at the lock (the same password under other slot ids looks like a changed one,
+/// review XA1), so the line names both outcomes: refused, the card's restore puts the
+/// Unsaved edits copy back; accepted, the copy's items can be copied across once the open
+/// vault's key epoch is no lower than the copy's ([`AppState::backup_key_is_later`]), which
+/// one more key replacement gives when this Mac was one replacement ahead (a stated limit,
+/// owner decision 2026-12-22, 05).
 pub const LOCKED_KEEP_THIS_MAC: &str = "Vault locked before this Mac's changes were combined \
      with the vault file, which uses an older key. To keep this Mac's version, enter this \
-     Mac's password; when it is refused, choose Restore from a backup\u{2026} and the Unsaved \
-     edits copy.";
+     Mac's password. If it is refused, choose Restore from a backup\u{2026} and the Unsaved \
+     edits copy. If it opens the vault, the copy's items can be copied across once the vault \
+     key has been replaced again.";
 /// The file holds the later key (replaced on another Mac) and this Mac had unsaved edits:
 /// the file's password unlocks as usual and the copy's items can be copied across.
 pub const LOCKED_COPY_ACROSS: &str = "Vault locked before this Mac's changes were combined \
      with the vault file, whose key was replaced on another Mac. Unlock with that Mac's \
      password, then open the Unsaved edits copy in Settings \u{25b8} Sync & Backup with this \
      Mac's password and copy the items across.";
-/// Equal key epochs, or this Mac's later key under the file's own password (which opens the
-/// file): only what is certain.
+/// Equal key epochs: only what is certain.
 pub const LOCKED_KEPT_COPY: &str = "Vault locked before this Mac's changes were combined \
      with the vault file. They were kept as an Unsaved edits copy, which opens with the \
      password you used on this Mac.";
@@ -1731,15 +1773,13 @@ pub const LOCKED_NOT_KEPT: &str = "Vault locked before this Mac's changes were c
      the vault file. They could not be kept.";
 
 /// The unlock card's line for a lock that began during a key mismatch. `keys`: the session
-/// against the file as the lock found them; `same_password`: the mismatch was reported as a
-/// key rotated under the session's password (`KeyRotatedOnDisk`). None when nothing of this
-/// Mac's is at stake: the lock kept nothing, or the file holds the later key and the session
-/// had no unsaved edit (the Mac that replaced the key had everything this Mac saved).
+/// against the file as the lock found them. None when nothing of this Mac's is at stake:
+/// the lock kept nothing, or the file holds the later key and the session had no unsaved
+/// edit (the Mac that replaced the key had everything this Mac saved).
 pub(super) fn mismatch_lock_notice(
     keys: super::KeysAtLock,
-    same_password: bool,
     outcome: &vault_sync::LockOutcome,
-) -> Option<&'static str> {
+) -> Option<LockNotice> {
     use std::cmp::Ordering;
     use vault_sync::LockOutcome;
     if keys.later == Ordering::Less && !keys.dirty {
@@ -1747,11 +1787,11 @@ pub(super) fn mismatch_lock_notice(
     }
     match outcome {
         LockOutcome::Clean => None,
-        LockOutcome::Unpreserved(_) => Some(LOCKED_NOT_KEPT),
+        LockOutcome::Unpreserved(_) => Some(LockNotice::NotKept),
         LockOutcome::Snapshotted(_) => Some(match keys.later {
-            Ordering::Greater if !same_password => LOCKED_KEEP_THIS_MAC,
-            Ordering::Less => LOCKED_COPY_ACROSS,
-            _ => LOCKED_KEPT_COPY,
+            Ordering::Greater => LockNotice::KeepThisMac,
+            Ordering::Less => LockNotice::CopyAcross,
+            Ordering::Equal => LockNotice::KeptCopy,
         }),
     }
 }

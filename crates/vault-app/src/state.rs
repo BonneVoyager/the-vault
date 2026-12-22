@@ -100,6 +100,8 @@ pub use sync::{BACKUPS_TRUNCATED, RESTORE_CONFIRM};
 #[cfg(test)]
 pub use sync::{FOLDER_MOVED, RESTORE_REPLACED};
 #[cfg(test)]
+pub use sync::{LockNotice, LockNoticeMark};
+#[cfg(test)]
 pub use sync::{NOTHING_TO_REPAIR, PASSWORD_CHANGED_ELSEWHERE, REPAIR_FIRST};
 pub use sync::{RestorePrompt, STALE_STRIP, SYNC_TAB, SyncUi, TRANSFER_TAB, disk_name, error_text};
 pub use touch_id::{TouchAuto, TouchDenied, TouchIdPolicy, TouchUi};
@@ -403,6 +405,13 @@ pub struct Settings {
     /// malformed entry is dropped alone.
     #[serde(deserialize_with = "lenient_map")]
     pub password_changed: BTreeMap<Uuid, Tagged<PasswordChangedMark>>,
+    /// The unlock card's line after a lock while a key mismatch stood (format 5 package 6,
+    /// review XA2): its kind only, so it outlives a quit. Shown for any entry of the id
+    /// before an unlock; removed by the next successful unlock of that vault, whichever
+    /// file it opens, so never judged for ownership. No secrets. Tagged like `touch_id`
+    /// with the locked session; a malformed or unknown entry is dropped alone.
+    #[serde(deserialize_with = "lenient_map")]
+    pub lock_notices: BTreeMap<Uuid, Tagged<sync::LockNoticeMark>>,
     /// Folders of the last plaintext writes (CSV export, "Save decrypted copy…"), newest
     /// first, at most `plain_temps::MAX_DIRS`: swept for stale temps at launch and after
     /// each unlock (security review 2026-11-28 I-20). Folders only, never a file name. A
@@ -775,6 +784,7 @@ impl Default for Settings {
             freshness_seen: BTreeMap::new(),
             stale_vaults: BTreeMap::new(),
             password_changed: BTreeMap::new(),
+            lock_notices: BTreeMap::new(),
             plain_temp_dirs: Vec::new(),
         }
     }
@@ -2005,8 +2015,8 @@ impl AppState {
         self.locked = false;
         self.error = None;
         self.unlock_blocked = None;
-        self.sync.locked_in_mismatch = None;
-        self.sync.lock_notice = None;
+        self.sync.locked_in_mismatch = false;
+        self.set_lock_notice(None);
         // Items past the 30 days go before anything shows them (05 §2.3), and from every
         // later write, vault-sync's own included (a reopened vault was not `install`ed).
         if let Some(vault) = self.vault.as_mut() {
@@ -2104,7 +2114,7 @@ impl AppState {
         // Format 5 package 6: what this Mac's changes became is said on the unlock card
         // (notice only, any trigger, auto-lock included), once the vault's lock reports it.
         if self.sync.key_mismatch {
-            self.sync.locked_in_mismatch = Some(self.sync.key_rotated);
+            self.sync.locked_in_mismatch = true;
         }
         self.sync.key_mismatch = false;
         self.sync.key_mismatch_error = None;
@@ -2349,6 +2359,10 @@ impl AppState {
         self.vault_path = Some(vault.path().to_owned());
         self.vault_id = Some(vault.locked_summary().vault_id);
         self.local = None;
+        // A lock line saved before a quit (review XA2), until the next unlock.
+        self.sync.lock_notice = (self.vault_id)
+            .and_then(|id| self.settings.lock_notices.get(&id))
+            .map(|e| e.notice.text());
         // A vault installed unlocked (create, tests) claims its local state now (L-39).
         let session = local_of(&vault);
         self.vault = Some(vault);
@@ -2524,21 +2538,70 @@ fn upgrade_format(
     device_id: Uuid,
     hooks: Arc<dyn vault_sync::CloudHooks>,
 ) -> Option<Upgrade> {
-    let v = vault.vault()?;
+    let id = vault.vault().map(vault_core::UnlockedVault::vault_id);
+    let h = hooks.clone();
+    let e = match upgrade_format_then(vault, password, bio, unenroll, device_id, h, |_| Ok(())) {
+        Ok(done) => return done,
+        // Not reachable after an unlock with this password; a failed upgrade as before.
+        Err(e) => e.to_string(),
+    };
+    let id = id?;
+    Some(upgrade_failed(
+        vault, password, bio, unenroll, id, device_id, hooks, e,
+    ))
+}
+
+/// [`upgrade_format`] with `then` run on the upgraded vault before its one save (review
+/// W3: Change Password, Re-calibrate and Rotate Key upgrade a session below the current
+/// format first, with the password just typed, 01 §9). `Err`: the upgrade's own password
+/// check refused and nothing changed. A refusal by `then` or a failed save discards the
+/// upgrade and `then`'s change with it, as a failed save at an unlock does.
+fn upgrade_format_then(
+    vault: &mut SyncedVault,
+    password: &SecretString,
+    bio: &dyn Biometrics,
+    unenroll: bool,
+    device_id: Uuid,
+    hooks: Arc<dyn vault_sync::CloudHooks>,
+    then: impl FnOnce(&mut vault_core::UnlockedVault) -> Result<(), VaultError>,
+) -> Result<Option<Upgrade>, VaultError> {
+    let Some(v) = vault.vault() else {
+        return Ok(None);
+    };
     if v.header().format_version >= vault_core::FORMAT_VERSION {
-        return None;
+        return Ok(None);
     }
     let vault_id = v.vault_id();
+    // Core leaves the vault unchanged when the password unwraps no slot.
+    if let Ok(Err(e)) = vault.edit(|v| v.upgrade_format(password, crate::text::now_millis())) {
+        return Err(e);
+    }
     let result = vault
-        .edit(|v| v.upgrade_format(password, crate::text::now_millis()))
+        .edit(then)
         .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| e.to_string()))
+        .and_then(|r| r.map_err(|e| error_text(&e)))
         .and_then(|()| vault.save().map_err(|e| e.to_string()));
-    let done = |bio: &dyn Biometrics| Some(upgrade_done(bio, unenroll, vault_id));
-    let error = match result {
-        Ok(()) => return done(bio),
-        Err(e) => e,
-    };
+    Ok(Some(match result {
+        Ok(()) => upgrade_done(bio, unenroll, vault_id),
+        Err(error) => upgrade_failed(
+            vault, password, bio, unenroll, vault_id, device_id, hooks, error,
+        ),
+    }))
+}
+
+/// The upgrade in memory was not saved: the file on disk decides.
+#[allow(clippy::too_many_arguments)]
+fn upgrade_failed(
+    vault: &mut SyncedVault,
+    password: &SecretString,
+    bio: &dyn Biometrics,
+    unenroll: bool,
+    vault_id: Uuid,
+    device_id: Uuid,
+    hooks: Arc<dyn vault_sync::CloudHooks>,
+    error: String,
+) -> Upgrade {
+    let done = |bio: &dyn Biometrics| upgrade_done(bio, unenroll, vault_id);
     // A failed save does not say whether the file was replaced (a directory fsync can
     // fail after the rename): the file on disk decides.
     let reopened = SyncedVault::open(vault.path(), device_id, hooks)
@@ -2551,20 +2614,21 @@ fn upgrade_format(
             *vault = fresh;
             if landed {
                 // The upgrade is on disk after all: finish it (Keychain, policy, toast).
-                return done(bio).map(|_| Upgrade::DoneReopened);
+                done(bio);
+                return Upgrade::DoneReopened;
             }
-            Some(Upgrade::Failed {
+            Upgrade::Failed {
                 error,
                 locked: None,
-            })
+            }
         }
         // Cannot get back to the file's state: lock, so nothing upgraded is saved by a
         // later edit (the lock's unsaved snapshot goes to this Mac's backups folder, never
         // the file).
-        Err(_) => Some(Upgrade::Failed {
+        Err(_) => Upgrade::Failed {
             error,
             locked: Some(lock_vault(vault)),
-        }),
+        },
     }
 }
 
@@ -2789,9 +2853,33 @@ impl AppState {
             self.set_toast(toast);
         }
         // A lock that began during a key mismatch, now that the session's lock is known.
-        if let (Some(same_password), Some(keys)) = (self.sync.locked_in_mismatch, lock.keys) {
-            self.sync.locked_in_mismatch = None;
-            self.sync.lock_notice = sync::mismatch_lock_notice(keys, same_password, &lock.outcome);
+        if let (true, Some(keys)) = (self.sync.locked_in_mismatch, lock.keys) {
+            self.sync.locked_in_mismatch = false;
+            self.set_lock_notice(sync::mismatch_lock_notice(keys, &lock.outcome));
+        }
+    }
+
+    /// The unlock card's lock line (format 5 package 6), in memory and in settings.json for
+    /// the open vault id (review XA2); `None` removes it.
+    pub(super) fn set_lock_notice(&mut self, notice: Option<sync::LockNotice>) {
+        self.sync.lock_notice = notice.map(sync::LockNotice::text);
+        let Some(id) = self.vault_id else {
+            return;
+        };
+        let entry = notice.map(|notice| {
+            let mark = sync::LockNoticeMark { notice };
+            match self.local {
+                Some(owner) => Tagged::new(owner, mark),
+                None => Tagged::unclaimed(mark),
+            }
+        });
+        let stored = self.settings.lock_notices.get(&id).map(|e| e.notice);
+        if stored != notice {
+            match entry {
+                Some(e) => self.settings.lock_notices.insert(id, e),
+                None => self.settings.lock_notices.remove(&id),
+            };
+            self.save_policy();
         }
     }
 }
@@ -2803,6 +2891,10 @@ mod tests;
 #[cfg(test)]
 #[path = "state/upgrade_tests.rs"]
 mod upgrade_tests;
+
+#[cfg(test)]
+#[path = "state/upgrade_first_tests.rs"]
+mod upgrade_first_tests;
 
 #[cfg(test)]
 #[path = "state/format5_sync_tests.rs"]

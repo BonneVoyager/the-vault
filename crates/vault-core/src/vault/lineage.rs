@@ -373,7 +373,7 @@ fn normalize_history(item: &mut Item) {
     let live: BTreeSet<Uuid> = item.fields.iter().map(|f| f.id).collect();
     let (item_id, legacy) = (item.id, &item.removed_history);
     let history: &mut Vec<HistoryEntry> = &mut item.history;
-    // RULE 2026-12-19 (final review of package 3, to be confirmed by the owner; this block
+    // RULE 2026-12-19 (final review of package 3, confirmed by the owner 2026-12-19; this block
     // and `named` in `five::cap_markers` are all of it, the reference model apart): an
     // entry with a DERIVED id that names its field is also dropped when the field-form id
     // of (its field, its value) is under a marker. A deletion at 5 marks that id

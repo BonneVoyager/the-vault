@@ -307,8 +307,9 @@ fn c1_two_entries_end_on_a_password_change_with_rotation_at_4() {
 }
 
 /// C1's distinct outcome only where it helps: a password that opens neither the file nor
-/// the session is still a wrong password, and changes nothing; a session at the file's
-/// version is never upgraded by it (the old answer, wrong password).
+/// the session (here below the file's version) is still a wrong password, and changes
+/// nothing: the session is not upgraded and not dirty. A session already at the file's
+/// version is not exercised here.
 #[test]
 fn c1_wrong_password_upgrades_nothing() {
     let (_dir, pa, mut a, pb, mut b) = two_macs();
@@ -331,8 +332,11 @@ fn c1_wrong_password_upgrades_nothing() {
 
 /// Review W-a, the order the reviewer found: A rotated at 4 EARLIER (pw); B upgraded and
 /// changed its password with a rotation at 5 LATER (pw2). Whichever file reaches the other
-/// Mac, both end on B's key and pw2 with every item: B's re-unlock upgrades A's file in
-/// memory at A's own stamp + 1 (not now); A's two entries upgrade A's session the same way.
+/// Mac, both end on B's key and pw2 with every item. What this pins now is the outcome of
+/// the upgrade-then-merge through vault-sync (B's re-unlock upgrading A's file in memory,
+/// A's two entries upgrading A's session): vault-core's `upgrade_format` ignores `now` and
+/// stamps the header at its own stamp + 1, so the helper's `now = 0` is no longer what is
+/// tested; a stamp at the wall clock would fail here only through vault-core.
 #[test]
 fn w_a_later_password_change_at_5_beats_an_earlier_rotation_at_4() {
     for b_receives in [true, false] {
@@ -376,6 +380,9 @@ fn w_a_later_password_change_at_5_beats_an_earlier_rotation_at_4() {
 /// Review W-a through a conflicted copy (same password, so the copy opens with the one
 /// entered at unlock): one Mac rotated at 4, the other upgraded and rotated at 5, in either
 /// order; the copy of either file absorbed by the other Mac ends on the LATER rotation's key.
+/// Pins the outcome of the copy's merge across versions; the stamp the upgrade gives comes
+/// from vault-core's `upgrade_format` (header stamp + 1, `now` ignored), not from the
+/// helper's `now = 0`.
 #[test]
 fn w_a_conflict_copy_across_versions_ends_on_the_later_rotation() {
     for (five_later, into_four) in [(true, true), (true, false), (false, true), (false, false)] {

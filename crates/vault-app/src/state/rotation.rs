@@ -30,7 +30,7 @@ use vault_sync::{ResealControl, ResealProgress, RotateOutcome, SyncError, Synced
 
 use super::local::{self, LocalSession};
 use super::security::kdf_seen_of;
-use super::{AppState, Busy, Navigation, Outcome, Toast, VaultLock, local_of, lock_vault};
+use super::{AppState, Busy, Navigation, Outcome, Toast, Upgrade, VaultLock, local_of, lock_vault};
 
 /// The change-password form's checkbox and its two-line hint (owner decision 2026-11-28).
 pub const REPLACE_KEY_LABEL: &str = "Also replace the vault key";
@@ -192,8 +192,13 @@ fn outcome_toast(old_blobs_left: usize, durable: bool) -> Toast {
 
 /// What the background task hands back.
 enum Finished {
-    /// `rotate_key` returned: the vault it ran on and its result.
-    Done(SyncedVault, Result<RotateOutcome, SyncError>),
+    /// `rotate_key` returned: the vault it ran on and its result, and the format upgrade
+    /// that ran first (W3; a failed one stands for the rotation, which did not run).
+    Done(
+        SyncedVault,
+        Result<RotateOutcome, SyncError>,
+        Option<Upgrade>,
+    ),
     /// The task panicked. The handle it ran on was dropped (its in-memory state is
     /// unknown) with every password, and this Mac's Keychain item for the vault removed.
     /// The package opened again LOCKED (no credential), for the unlock screen if the app
@@ -334,7 +339,11 @@ impl AppState {
             progress: None,
             control: control.clone(),
         });
-        let (bio, device) = (self.biometrics.clone(), self.device_id);
+        let (bio, device, hooks) = (
+            self.biometrics.clone(),
+            self.device_id,
+            crate::cloud::hooks(),
+        );
         // Each update carries the phase as it was when sent (tests pin the order).
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<(ResealProgress, bool)>();
         #[cfg(test)]
@@ -355,6 +364,16 @@ impl AppState {
             cx,
             move || {
                 let path = vault.path().to_owned();
+                // W3 (01 §9): below the current format the upgrade comes first, with its own
+                // save as at an unlock (`rotate_key` saves a dirty vault before re-sealing),
+                // so another Mac's version 5 header cannot outrank this rotation.
+                let up = |_: &mut UnlockedVault| Ok(());
+                let (refused, upgraded) = match super::upgrade_format_then(
+                    &mut vault, &old, &*bio, unenroll, device, hooks, up,
+                ) {
+                    Ok(upgraded) => (None, upgraded),
+                    Err(e) => (Some(SyncError::from(e)), None),
+                };
                 let mut progress = |p: ResealProgress| {
                     // Tests: the user presses Cancel as blob `n` is about to start.
                     #[cfg(test)]
@@ -372,13 +391,17 @@ impl AppState {
                     if panic_seam {
                         panic!("test: key replacement panicked");
                     }
-                    let result = vault.rotate_key(
-                        &old,
-                        new.as_ref(),
-                        kdf,
-                        crate::text::now_millis(),
-                        &mut progress,
-                    );
+                    let result = match (refused, &upgraded) {
+                        (Some(e), _) => Err(e),
+                        (_, Some(Upgrade::Failed { .. })) => Ok(RotateOutcome::Cancelled),
+                        _ => vault.rotate_key(
+                            &old,
+                            new.as_ref(),
+                            kdf,
+                            crate::text::now_millis(),
+                            &mut progress,
+                        ),
+                    };
                     // Tests: a panic after the switch was saved.
                     #[cfg(test)]
                     if panic_after {
@@ -389,14 +412,15 @@ impl AppState {
                 let done = match run {
                     Ok(result) => {
                         // Core dropped every enclave slot; this Mac's Keychain item goes
-                        // with it.
+                        // with it (already gone with an upgrade).
                         if matches!(result, Ok(RotateOutcome::Rotated { .. }))
                             && unenroll
+                            && upgraded.is_none()
                             && let Err(e) = bio.unenroll(vault_id)
                         {
                             eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
                         }
-                        Finished::Done(vault, result)
+                        Finished::Done(vault, result, upgraded)
                     }
                     Err(_) => {
                         drop(vault);
@@ -558,8 +582,8 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         self.end_replacement(control);
-        let (mut vault, result) = match done {
-            Finished::Done(vault, result) => (vault, result),
+        let (mut vault, result, mut upgraded) = match done {
+            Finished::Done(vault, result, upgraded) => (vault, result, upgraded),
             Finished::Panicked(locked) => {
                 return self.replacement_panicked(vault_id, old, locked, outcome, cx);
             }
@@ -597,10 +621,23 @@ impl AppState {
                 self.hold_for_unlock(held);
                 let lock = lock_vault(&mut vault);
                 self.vault = Some(vault);
+                // A failed upgrade that locked the session needs nothing more.
+                if !matches!(
+                    upgraded,
+                    Some(Upgrade::Failed {
+                        locked: Some(_),
+                        ..
+                    })
+                ) {
+                    self.format_upgraded(upgraded);
+                }
                 self.report_lock(None, &lock);
             }
             Outcome::Fresh => {
                 self.vault = Some(vault);
+                // W3: the upgrade's follow-up and toast; the rotation's text joins it.
+                let upgrade_failed = matches!(upgraded, Some(Upgrade::Failed { .. }));
+                self.format_upgraded(upgraded.take());
                 match (rotated, failure) {
                     (Some((left, durable)), _) => {
                         if durable {
@@ -613,6 +650,7 @@ impl AppState {
                     (None, Some((inline, _))) => {
                         self.security.error = Some(SharedString::from(inline));
                     }
+                    (None, None) if upgrade_failed => {}
                     (None, None) => self.security.notice = Some(CANCELLED.into()),
                 }
             }

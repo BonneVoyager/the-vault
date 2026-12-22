@@ -24,8 +24,7 @@
 //! the vault's version, ids included. When either side is at `VALUE_ID_VERSION` or above,
 //! the pair as the script left it must also merge exactly (laws 1 and 2 of the design,
 //! which have no tie exemption at 5): `a <- b` and `b <- a`, on copies, hold equal items,
-//! and the result merged with either input again changes at most once (a restamp), then
-//! never. Since `FORMAT_VERSION` is 5 (2026-12-19) `upgrade_format` takes the base to 5, so
+//! and the result merged with either input again changes nothing, not even once. Since `FORMAT_VERSION` is 5 (2026-12-19) `upgrade_format` takes the base to 5, so
 //! a run with a high bit set reaches the format 5 item merge; a run with neither side
 //! upgraded is the frozen format 4 merge, where the format 5 laws are skipped.
 #![no_main]

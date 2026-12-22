@@ -17,7 +17,7 @@ use vault_core::{
 use vault_sync::{SyncError, SyncedVault};
 
 use super::touch_seal::{HeaderPrint, ProofWatch};
-use super::{AppState, Busy, KDF_TARGET, KdfSeen, Navigation, Outcome, Toast};
+use super::{AppState, Busy, KDF_TARGET, KdfSeen, Navigation, Outcome, Toast, Upgrade};
 
 /// Unlock error for a wrong password when the file's Argon2 costs differ from the ones last
 /// seen on this Mac (security review 2026-11-26 L-01): an attacker who raises them makes the
@@ -45,6 +45,11 @@ pub(super) fn on_disk_kdf(vault: &SyncedVault) -> Option<KdfSeen> {
     let locked = LockedVault::parse(&bytes).ok()?;
     Some(KdfSeen::from(locked.kdf_params()))
 }
+
+/// Inline error of a Security operation whose save failed after it upgraded the format,
+/// when the file on disk turned out upgraded (review W3): the operation may not be there.
+pub const NOT_CONFIRMED: &str = "The vault was upgraded, but this change may not have been \
+    saved. Try again.";
 
 /// Index of the Security tab in the settings sheet.
 pub const SECURITY_TAB: usize = 1;
@@ -339,14 +344,15 @@ impl AppState {
         }
         self.security_op(
             Busy::ChangingPassword,
+            current,
             cx,
-            move |v| {
+            move |v, current| {
                 let kdf = KdfParams {
                     // `recommended` draws a fresh 32-byte salt from OsRng.
                     salt: KdfParams::recommended().salt,
                     ..v.header().kdf.clone()
                 };
-                v.change_password(&current, &new, kdf, crate::text::now_millis())
+                v.change_password(current, &new, kdf, crate::text::now_millis())
             },
             |_: &mut Self| "Master password changed".into(),
         );
@@ -358,10 +364,11 @@ impl AppState {
         let target = self.security.calibration_target;
         self.security_op(
             Busy::Recalibrating,
+            password,
             cx,
-            move |v| {
+            move |v, password| {
                 let kdf = KdfParams::calibrate(target);
-                v.change_password(&password, &password, kdf, crate::text::now_millis())
+                v.change_password(password, password, kdf, crate::text::now_millis())
             },
             |_: &mut Self| "Encryption re-calibrated for this Mac".into(),
         );
@@ -373,23 +380,43 @@ impl AppState {
         self.replace_vault_key(password, None, cx);
     }
 
-    /// Runs `op` on the vault in the background, then saves there. `done` builds the toast.
+    /// Runs `op` with the typed `password` on the vault in the background, then saves
+    /// there. `done` builds the toast. Below the current format the upgrade runs first, in
+    /// the same save (review W3, 01 §9): a header at an older version loses to any version 5
+    /// header, so a password change made at 4 would be undone by another Mac's upgrade.
     fn security_op(
         &mut self,
         busy: Busy,
+        password: SecretString,
         cx: &mut Context<Self>,
-        op: impl FnOnce(&mut UnlockedVault) -> Result<(), VaultError> + Send + 'static,
+        op: impl FnOnce(&mut UnlockedVault, &SecretString) -> Result<(), VaultError> + Send + 'static,
         done: impl FnOnce(&mut Self) -> String + 'static,
     ) {
-        self.security_task(
+        let env = self.unlock_env();
+        self.security_task_upgrading(
             busy,
             cx,
             move |vault| {
-                vault
-                    .edit(op)
-                    .map_err(Failure::Save)?
-                    .map_err(|e| Failure::Refused(vault_error_message(&e)))?;
-                vault.save().map_err(Failure::Save)
+                let unenroll = env.check.may_unenroll(super::local_of(vault));
+                let (bio, device, hooks) = (&*env.bio, env.device_id, env.hooks.clone());
+                let mut op = Some(op);
+                let mut run = |v: &mut UnlockedVault| match op.take() {
+                    Some(op) => op(v, &password),
+                    None => Ok(()),
+                };
+                match super::upgrade_format_then(
+                    vault, &password, bio, unenroll, device, hooks, &mut run,
+                ) {
+                    Err(e) => Err(Failure::Refused(vault_error_message(&e))),
+                    Ok(Some(upgraded)) => Ok(Some(upgraded)),
+                    Ok(None) => {
+                        vault
+                            .edit(run)
+                            .map_err(Failure::Save)?
+                            .map_err(|e| Failure::Refused(vault_error_message(&e)))?;
+                        vault.save().map_err(Failure::Save).map(|()| None)
+                    }
+                }
             },
             done,
         );
@@ -404,6 +431,18 @@ impl AppState {
         busy: Busy,
         cx: &mut Context<Self>,
         work: impl FnOnce(&mut SyncedVault) -> Result<(), Failure> + Send + 'static,
+        done: impl FnOnce(&mut Self) -> String + 'static,
+    ) {
+        self.security_task_upgrading(busy, cx, |v| work(v).map(|()| None), done);
+    }
+
+    /// [`Self::security_task`] for a `work` that may upgrade the format first (W3): its
+    /// [`Upgrade`] gets the follow-up of the app's own upgrade at an unlock.
+    fn security_task_upgrading(
+        &mut self,
+        busy: Busy,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut SyncedVault) -> Result<Option<Upgrade>, Failure> + Send + 'static,
         done: impl FnOnce(&mut Self) -> String + 'static,
     ) {
         if self.busy.is_some() || self.locked || self.vault.is_none() {
@@ -428,9 +467,27 @@ impl AppState {
                 let watch = ProofWatch::before_events(&vault);
                 let result = work(&mut vault);
                 let proven = watch.holds(&vault);
-                (vault, result, proven)
+                // W3: the upgrade did not land, and the operation saved with it did not
+                // either: the session is the file's again (re-read, or locked), as after a
+                // failed upgrade at an unlock. Re-read after a failed save that landed the
+                // upgrade: its follow-up runs, the operation is not confirmed.
+                let (result, upgraded) = match result {
+                    Ok(Some(Upgrade::Failed { error, locked })) => (
+                        Err(Failure::Refused(error.clone())),
+                        Some(Upgrade::Failed { error, locked }),
+                    ),
+                    Ok(Some(Upgrade::DoneReopened)) => (
+                        Err(Failure::Refused(NOT_CONFIRMED.into())),
+                        Some(Upgrade::DoneReopened),
+                    ),
+                    Ok(upgraded) => (Ok(()), upgraded),
+                    Err(e) => (Err(e), None),
+                };
+                (vault, result, proven, upgraded)
             },
-            move |this, (mut vault, result, proven), outcome, cx| match (outcome, result) {
+            move |this, (mut vault, result, proven, mut upgraded), outcome, cx| match (
+                outcome, result,
+            ) {
                 (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
@@ -451,13 +508,26 @@ impl AppState {
                             if seal.is_some() {
                                 this.apply_seal(seal);
                             }
+                            this.format_upgraded(upgraded.take());
                             let message = done(this);
                             this.remember_kdf(seen, cx);
                             this.set_toast(Toast::window(message));
                             None
                         }
                         Err(Failure::Save(e)) => Some(super::error_message(&e)),
-                        Err(Failure::Refused(_)) => None,
+                        Err(Failure::Refused(_)) => {
+                            // A failed upgrade that locked the session needs nothing more.
+                            if !matches!(
+                                upgraded,
+                                Some(Upgrade::Failed {
+                                    locked: Some(_),
+                                    ..
+                                })
+                            ) {
+                                this.format_upgraded(upgraded.take());
+                            }
+                            None
+                        }
                     };
                     // Last, so what happened to the unsaved change is what the user sees.
                     this.report_lock(save_error.as_deref(), &lock);
@@ -471,6 +541,8 @@ impl AppState {
                     if proven {
                         this.password_proven();
                     }
+                    // W3: the upgrade's follow-up and toast; the operation's text joins it.
+                    this.format_upgraded(upgraded.take());
                     this.security.form = None;
                     let message = done(this);
                     this.remember_kdf(seen, cx);
@@ -479,6 +551,7 @@ impl AppState {
                 }
                 (Outcome::Fresh, Err(Failure::Refused(message))) => {
                     this.vault = Some(vault);
+                    this.format_upgraded(upgraded.take());
                     this.security.error = Some(message.into());
                 }
                 (Outcome::Fresh, Err(Failure::Save(e))) => {

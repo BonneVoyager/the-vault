@@ -755,9 +755,12 @@ impl SyncedVault {
     ///
     /// The upgrade stamps the header at its stamp + 1 (`now` = 0), never the wall clock, so
     /// it does not outrank a later change made elsewhere (review W-a; same rule as
-    /// [`reconcile::merge_across_versions`]). Dirty (the upgraded vault must be written); the
-    /// key mismatch stays. `false` (nothing changed) when the versions do not call for it or
-    /// `password` does not open this vault.
+    /// [`reconcile::merge_across_versions`]). Not marked dirty (review N1): nothing is
+    /// written while the key mismatch stands, which stays, and every way out of it judges
+    /// the upgraded vault against the file itself (the re-entry's merge report, the watcher's
+    /// `disk_behind`, the lock's copy kept for the mismatch), so a dirty flag here only made
+    /// an unchanged session look unsaved. `false` (nothing changed) when the versions do not
+    /// call for it or `password` does not open this vault.
     fn upgrade_session_for_merge(&mut self, password: &SecretString) -> bool {
         let file_version = self.locked.header().format_version;
         let Some(ours) = self.unlocked.as_mut() else {
@@ -770,7 +773,6 @@ impl SyncedVault {
             tracing::debug!(error = %e, "the password opens neither the file nor this session");
             return false;
         }
-        self.dirty = true;
         tracing::warn!(
             "upgraded this session's vault to merge it with the file; the file's password is needed next"
         );

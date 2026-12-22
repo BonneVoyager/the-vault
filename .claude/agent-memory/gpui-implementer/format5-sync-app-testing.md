@@ -23,3 +23,9 @@ Added 2026-12-22 (package 6 fix batch, same file plus `history5_tests.rs`):
 - A file holding the LATER key unlocks as this vault's (no foreign strip), Unsaved copy listed and `copy_backup_item` works; this Mac's later key + its own different password: card unlock fails → `open_unlock_restore` lists the Unsaved copy → Replaced; same password: no in-app path keeps the later key.
 
 **Why:** these took several failed runs to discover. **How to apply:** reuse for any later app test of merge-across-versions, Touch ID follow-up or Unsaved-copy listing. Related: [[format5-history-testing]], [[touch-seal-testing]].
+
+Added 2026-12-22 (lock-notice fix batch):
+
+- Lock notice kind persists in `Settings::lock_notices` (`Tagged<LockNoticeMark>`); `Tagged` FLATTENS its value, so a bare enum cannot be the value (wrap it in a struct). Loaded in `install`, cleared via `set_lock_notice(None)` in `unlocked()` and restore `Replaced`. Relaunch test recipe: `set_settings_dir_for_tests(support)` before the lock, drop the state, new `AppState` with `settings = persist::load_settings_from(support)` + same dir/local dir, `open_vault(pkg)`.
+- Re-calibrate in tests: `edit(|v| v.change_password(&pw(), &pw(), KdfParams::for_tests(), now()))` (same password, new slot ids: mismatch is then not `KeyRotatedOnDisk`).
+- The `Merged` event arm runs the upgrade follow-up when `sync.mismatch_from` is still set (watcher cleared a mismatch after a halfway upgrade).

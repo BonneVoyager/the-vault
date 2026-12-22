@@ -455,6 +455,16 @@ mod tests {
                 Tagged::new(owner(4, 2), crate::state::PasswordChangedMark {}),
             )]
             .into(),
+            lock_notices: [(
+                vault_core::Uuid::new_v4(),
+                Tagged::new(
+                    owner(5, 3),
+                    crate::state::LockNoticeMark {
+                        notice: crate::state::LockNotice::KeepThisMac,
+                    },
+                ),
+            )]
+            .into(),
             plain_temp_dirs: vec![PathBuf::from("/Users/a/Downloads"), PathBuf::from("/tmp")],
         };
         save_settings_to(dir.path(), &settings);
@@ -865,6 +875,8 @@ mod tests {
                     "slots_modified_at": 7, "item_count": 2, "future_inner": [1]}}}},
                 "stale_vaults": {{"{a}": {{{owner}}}}},
                 "password_changed": {{"{b}": {{}}}},
+                "lock_notices": {{"{a}": {{{owner}, "notice": "copy_across"}},
+                    "{b}": {{"notice": "a_later_kind"}}}},
                 "plain_temp_dirs": ["/Users/a/Downloads"],
                 "future_key": {{"nested": [[[{{"x": null}}]]], "n": 1.5}},
                 "future_flag": true}}"#
@@ -890,6 +902,15 @@ mod tests {
         assert_eq!(first.freshness_seen[&a].item_count, 2);
         assert_eq!(first.stale_vaults[&a].tag, Some(tag(0x5a)));
         assert_eq!(first.password_changed.keys().collect::<Vec<_>>(), [&b]);
+        assert_eq!(
+            first.lock_notices.keys().collect::<Vec<_>>(),
+            [&a],
+            "a kind this build does not know is dropped alone"
+        );
+        assert_eq!(
+            first.lock_notices[&a].notice,
+            crate::state::LockNotice::CopyAcross
+        );
         assert_eq!(first.plain_temp_dirs, [PathBuf::from("/Users/a/Downloads")]);
         save_settings_to(dir.path(), &first);
         let saved = fs::read_to_string(&path).unwrap();
