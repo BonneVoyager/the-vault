@@ -251,6 +251,21 @@ Phase 1 must commit:
 
 A device on an older build sees `UnsupportedVersion(5)` until it is updated (release note). Fixtures: `v5-basic.vault` (created at 5: a one-pair `prior`, a history entry, an attachment reference and a removal marker), `v5-history.vault` (filled at 4, upgraded, written at 5: derived and random ids, a `prior`, two `removed_history_ids`, a legacy `removed_history` stamp, an entry without `field_id`, an item in the trash, a stripped shell) and `v5-meta.vault` (unknown keys at all eight sites of `v4-meta.vault`); the version 4 regenerators are historical.
 
+Fixtures at 5 that carry what an older past leaves in a version 5 file (2026-12-22; made with `upgrade_format` by `tests/fixtures_v5_provenance.rs`, frozen: their tests in `tests/fixtures_v5.rs` read nothing below 5):
+
+- `v5-from-v1-basic.vault`: the three items of `v1-basic` with derived ids only, no `created_at`, no per-attribute stamp, a legacy `kind` key each; header stamped 1 (the source never was).
+- `v5-from-v1-attach.vault`: two attachment references; the source's blobs, byte for byte, in `v5-from-v1-attach.vault.attachments/`.
+- `v5-from-v1-icon.vault`: a symbol icon with a colour, a logo icon, an item without one; no per-attribute stamp.
+- `v5-from-v2-trash-legacy.vault`: two legacy tombstones (emptied, `deleted_at == modified_at`, in the trash) and a live item.
+- `v5-from-v2-field-icon.vault`: a field icon, a field without one, and the former `"icon": null` read as none.
+- `v5-from-v3-meta.vault`: the unknown keys of `v3-meta` at its seven sites, bound at 5.
+- `v5-from-v4-basic.vault`: a login with TOTP and a note, at key epoch 0 (`key_epoch` absent).
+- `v5-from-v4-epoch.vault`: `key_epoch` 2.
+- `v5-from-v4-meta.vault`: the unknown keys of `v4-meta` without its opaque slot, which the upgrade dropped.
+- `v5-twin-base.vault`: one vault filled at 4 (a password set four times and a PIN twice, one record deleted at 4, a removed field, an attachment reference, an item in the trash) upgraded once: derived history ids, a legacy `removed_history` stamp, a `removed_fields` marker.
+- `v5-twin-a.vault`: the same version 4 bytes upgraded by a second device, then at 5 the password changed, an older record deleted by id (two `removed_history_ids`), an item added whose password changed once (a random history id).
+- `v5-twin-b.vault`: the same bytes upgraded by a third device, then at 5 the password changed to another value later than A's, the note edited, an item moved to the trash.
+
 Every `FORMAT_VERSION` keeps its fixtures under `tests/fixtures/` forever, and a test opens every fixture in that directory with the current reader. `v1-forward.vault` carries an opaque slot, an unknown item kind, an unknown field kind, and unknown keys at every level. `v1-icon.vault` carries a symbol icon with a colour, a logo icon without one, and an icon-less item. `v1-meta.vault` carries one item with `created_at` and a section heading followed by two text fields, and one item with no `created_at` key. `v2-field-icon.vault` carries one item with a field whose `icon` is "key", a field without the key and a field with `"icon": null`. `v2-meta.vault` carries one item with all four per-attribute stamps at distinct values and one item without any of them (the pre-stamp shape). `v2-trash-legacy.vault` carries pre-2026-11-03 tombstones: emptied lists and `deleted_at == modified_at`, which still count as trashed (02 "Recently Deleted").
 
 ## 10. Non-goals of the format

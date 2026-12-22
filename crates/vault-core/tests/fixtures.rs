@@ -2582,28 +2582,32 @@ fn every_fixture_in_the_directory_opens() {
     }
     // Written after the item-kind removal (no legacy `kind` extra) and after stamp-at-create
     // (header carries `slots_modified_at`). `v3-meta` is the upgraded `v1-forward`, so it
-    // keeps that file's legacy `kind` extra but carries a stamp.
+    // keeps that file's legacy `kind` extra but carries a stamp. `v5-from-<old>` is `<old>`
+    // upgraded (`tests/fixtures_v5_provenance.rs`): its items are `<old>`'s and the upgrade
+    // stamped its header; the `v5-twin-*` files were written after the removal.
     let post_removal = |name: &str| {
-        matches!(
-            name,
-            "v1-stamped.vault"
-                | "v1-icon.vault"
-                | "v1-meta.vault"
-                | "v2-basic.vault"
-                | "v2-meta.vault"
-                | "v2-trash-legacy.vault"
-                | "v2-field-icon.vault"
-                | "v3-basic.vault"
-                | "v4-basic.vault"
-                | "v4-empty.vault"
-                | "v4-epoch.vault"
-                | "v4-meta.vault"
-                | "v5-basic.vault"
-                | "v5-history.vault"
-                | "v5-meta.vault"
-        )
+        name.starts_with("v5-twin-")
+            || matches!(
+                name.strip_prefix("v5-from-").unwrap_or(name),
+                "v1-stamped.vault"
+                    | "v1-icon.vault"
+                    | "v1-meta.vault"
+                    | "v2-basic.vault"
+                    | "v2-meta.vault"
+                    | "v2-trash-legacy.vault"
+                    | "v2-field-icon.vault"
+                    | "v3-basic.vault"
+                    | "v4-basic.vault"
+                    | "v4-empty.vault"
+                    | "v4-epoch.vault"
+                    | "v4-meta.vault"
+                    | "v5-basic.vault"
+                    | "v5-history.vault"
+                    | "v5-meta.vault"
+            )
     };
-    let stamped = |name: &str| post_removal(name) || name == "v3-meta.vault";
+    let stamped =
+        |name: &str| post_removal(name) || name == "v3-meta.vault" || name.starts_with("v5-");
     for name in &names {
         let bytes = std::fs::read(format!("{FIXTURE_DIR}/{name}")).unwrap();
         // The name's version is the file's prefix version, and every version this build
