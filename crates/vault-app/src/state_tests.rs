@@ -607,6 +607,64 @@ fn open_main_window(state: &gpui::Entity<AppState>, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// 05 §3 (owner report 2026-12-22): a window toast stays 60 ms per character, 3 s to 12 s.
+#[test]
+fn toast_time_follows_the_message_length() {
+    let ms = |n: usize, c: &str| toast_ttl(&c.repeat(n)).as_millis();
+    assert_eq!((ms(0, "a"), ms(49, "a"), ms(50, "a")), (3000, 3000, 3000));
+    assert_eq!(
+        (ms(51, "a"), ms(100, "a"), ms(199, "a")),
+        (3060, 6000, 11940)
+    );
+    assert_eq!(
+        (ms(200, "a"), ms(201, "a"), ms(5000, "a")),
+        (12000, 12000, 12000)
+    );
+    // Characters, not bytes.
+    assert_eq!(ms(100, "\u{e9}"), 6000);
+    assert_eq!(Toast::window("a".repeat(100)).ttl.as_millis(), 6000);
+    // The danger toast keeps its longer 10 s.
+    assert_eq!(Toast::danger("a".repeat(100)).ttl.as_millis(), 10_000);
+    assert_eq!(Toast::danger("a".repeat(190)).ttl.as_millis(), 11_400);
+}
+
+/// A caller's longer time wins; a shorter one gets the length's time; the detail pill
+/// keeps its own. Joined text grows the time to what the joined message needs, never
+/// shrinking it.
+#[gpui::test]
+fn toast_time_takes_the_longer_and_grows_on_append(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+    let long = "a".repeat(100);
+    state.update(cx, |s, cx| {
+        let ttl = |s: &AppState| s.toast.as_ref().unwrap().ttl;
+        s.toast_at(
+            long.clone(),
+            ToastPlace::Window,
+            Duration::from_secs(20),
+            cx,
+        );
+        assert_eq!(ttl(s), Duration::from_secs(20), "the caller's longer time");
+        s.toast_at(long.clone(), ToastPlace::Window, Duration::from_secs(1), cx);
+        assert_eq!(ttl(s), Duration::from_secs(6), "the length's time");
+        s.show_toast(long.clone(), cx);
+        assert_eq!(ttl(s), Duration::from_secs(6));
+        s.toast_at(long.clone(), ToastPlace::Detail, COPIED_TTL, cx);
+        assert_eq!(ttl(s), COPIED_TTL, "the copy pill keeps its 2 s");
+    });
+
+    let mut toast = Toast::window("a".repeat(50));
+    toast.append(&Toast::window("b".repeat(100)));
+    // 50 + space + 100 characters.
+    assert_eq!(toast.ttl.as_millis(), 151 * 60);
+    let mut toast = Toast::danger("a".repeat(20));
+    toast.append(&Toast::window("short"));
+    assert_eq!(toast.ttl, Duration::from_secs(10), "never shrinks");
+    let mut toast = Toast::window("a".repeat(150));
+    toast.append(&Toast::window("b".repeat(150)));
+    assert_eq!(toast.ttl, TOAST_MAX);
+}
+
 /// 05 §3 "Toasts without a window": no main window, so the toast's clock does not run.
 #[gpui::test]
 fn toast_without_a_window_is_held(cx: &mut TestAppContext) {
@@ -618,11 +676,11 @@ fn toast_without_a_window_is_held(cx: &mut TestAppContext) {
             "no dismiss task for a held toast"
         );
     });
-    cx.executor().advance_clock(TOAST_TTL * 3);
+    cx.executor().advance_clock(TOAST_MIN * 3);
     cx.run_until_parked();
     state.update(cx, |s, cx| {
         assert!(s.toast_held);
-        s.toast.as_mut().unwrap().shown_at -= TOAST_TTL * 3;
+        s.toast.as_mut().unwrap().shown_at -= TOAST_MIN * 3;
         s.tick(0.0, cx);
         assert_eq!(s.toast.as_ref().unwrap().message.as_ref(), "Hello");
         // The newest ordinary toast takes the one slot.
@@ -637,14 +695,14 @@ fn toast_without_a_window_is_held(cx: &mut TestAppContext) {
 fn opening_a_window_releases_the_held_toast(cx: &mut TestAppContext) {
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
     state.update(cx, |s, cx| s.show_toast("Hello", cx));
-    cx.executor().advance_clock(TOAST_TTL * 2);
+    cx.executor().advance_clock(TOAST_MIN * 2);
     open_main_window(&state, cx);
     state.read_with(cx, |s, _| {
         assert!(!s.toast_held, "released");
-        assert!(s.toast.as_ref().unwrap().shown_at.elapsed() < TOAST_TTL);
+        assert!(s.toast.as_ref().unwrap().shown_at.elapsed() < TOAST_MIN);
     });
     cx.executor()
-        .advance_clock(TOAST_TTL - Duration::from_millis(1));
+        .advance_clock(TOAST_MIN - Duration::from_millis(1));
     cx.run_until_parked();
     assert!(state.read_with(cx, |s, _| s.toast.is_some()), "full TTL");
     cx.executor().advance_clock(Duration::from_millis(1));
@@ -653,6 +711,21 @@ fn opening_a_window_releases_the_held_toast(cx: &mut TestAppContext) {
     // With the window up, toasts are not held.
     state.update(cx, |s, cx| s.show_toast("Live", cx));
     assert!(state.read_with(cx, |s, _| !s.toast_held));
+    // A toast whose time grew after its dismissal was scheduled (text appended to it)
+    // stays for the longer time.
+    state.update(cx, |s, cx| {
+        s.show_toast("Live", cx);
+        let toast = s.toast.as_mut().unwrap();
+        toast.append(&Toast::window("b".repeat(100)));
+        assert_eq!(toast.ttl.as_millis(), 105 * 60);
+    });
+    cx.executor().advance_clock(TOAST_MIN);
+    cx.run_until_parked();
+    assert!(state.read_with(cx, |s, _| s.toast.is_some()), "grown time");
+    cx.executor()
+        .advance_clock(Duration::from_millis(105 * 60) - TOAST_MIN);
+    cx.run_until_parked();
+    assert!(state.read_with(cx, |s, _| s.toast.is_none()), "then closed");
 }
 
 /// A held danger toast is never replaced by an ordinary one, however long it waits, and

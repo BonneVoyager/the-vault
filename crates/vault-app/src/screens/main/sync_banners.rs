@@ -1,6 +1,7 @@
 //! Sync banners at the top of the detail column (specs/05-ui.md §3, specs/03-sync.md §3):
 //! unreadable file on disk, waiting for iCloud, and the inline "re-keyed on another
-//! device" password prompt. They sit in the title-bar band, above the item or editor.
+//! device" password prompt. They start 12 px into the title-bar band (or under the
+//! save-blocked strip), above the item or editor.
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
@@ -86,38 +87,40 @@ pub fn render(
                 )
             })
     });
+    // Only the banners claim the mouse: the padding around them still moves the window.
+    let banners = ui::no_window_drag(ui::v_flex().debug_selector(|| "sync-banners".into()))
+        .gap(px(8.))
+        .when(s.sync.corrupt, |col| {
+            // The library alert's own red text is 3.72:1 on its tint in light mode.
+            col.child(
+                Alert::error("banner-corrupt", CORRUPT)
+                    .small()
+                    .text_color(crate::theme::danger_text(cx)),
+            )
+        })
+        .when(s.sync.waiting_for_cloud, |col| {
+            // The orange notice (owner report 2026-12-04): the library's warning alert
+            // drew #F5A524 text at 1.98:1 on its light tint.
+            col.child(
+                ui::notice_banner(WAITING_FOR_CLOUD, cx).debug_selector(|| "banner-cloud".into()),
+            )
+        })
+        .children(key_prompt);
     Some(
-        ui::v_flex()
-            // Clear of the title band, or just below the save-blocked strip, which
-            // already pushed the detail column below the band.
-            .pt(px(if super::save_blocked::any(s) {
-                12.
-            } else {
-                ui::TITLEBAR_HEIGHT
-            }))
-            // Same inset as the item and editor below (inside the detail's focus ring).
+        div()
+            // Both measured from the column's edge, inside the detail's focus ring; the
+            // sides on the same inset as the item and editor below.
+            .pt(px(BANNER_TOP - ui::FOCUS_RING_WIDTH))
             .px(px(ui::COLUMN_PAD_X - ui::FOCUS_RING_WIDTH))
-            .gap(px(8.))
-            .when(s.sync.corrupt, |col| {
-                // The library alert's own red text is 3.72:1 on its tint in light mode.
-                col.child(
-                    Alert::error("banner-corrupt", CORRUPT)
-                        .small()
-                        .text_color(crate::theme::danger_text(cx)),
-                )
-            })
-            .when(s.sync.waiting_for_cloud, |col| {
-                // The orange notice (owner report 2026-12-04): the library's warning alert
-                // drew #F5A524 text at 1.98:1 on its light tint.
-                col.child(
-                    ui::notice_banner(WAITING_FOR_CLOUD, cx)
-                        .debug_selector(|| "banner-cloud".into()),
-                )
-            })
-            .children(key_prompt)
+            .child(banners)
             .into_any_element(),
     )
 }
+
+/// Gap above the first banner, from the top of the detail column: in the title band, or
+/// under the save-blocked strip (owner report 2026-12-22: 44 px in the band left an empty
+/// margin above the box).
+pub const BANNER_TOP: f32 = 12.;
 
 /// Enter in the prompt or "Continue": hand the password to the state.
 pub fn submit_key(

@@ -26,8 +26,8 @@ use vault_sync::{
 use super::local::{self, LocalSession};
 use super::touch_seal::ProofWatch;
 use super::{
-    AppState, Busy, FreshnessSeen, Mode, Navigation, Outcome, SyncStatus, TOAST_TTL, Toast,
-    ToastPlace,
+    AppState, Busy, FreshnessSeen, Mode, Navigation, Outcome, SyncStatus, Toast, ToastPlace,
+    toast_ttl,
 };
 use crate::text;
 
@@ -1433,6 +1433,9 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let name = disk_name(backup);
+        // Every restore that ran closes Settings, so the vault and the toast show (owner
+        // decision 2026-12-22), saved or not; a refused one keeps the prompt open.
+        self.settings_open = false;
         self.leave_edit_mode();
         self.discard_prompt = None;
         self.delete_confirm = None;
@@ -1894,14 +1897,15 @@ fn delete_failure_reason(e: &SyncError, backup: &Path) -> String {
 }
 
 impl Toast {
-    /// A window toast built without a `Context` (background-task completions).
-    /// The 1 s tick expires it.
+    /// A window toast built without a `Context` (background-task completions), up for
+    /// its length ([`toast_ttl`]). The 1 s tick expires it.
     pub(super) fn window(message: impl Into<SharedString>) -> Self {
+        let message = message.into();
         Self {
-            message: message.into(),
+            ttl: toast_ttl(&message),
+            message,
             shown_at: std::time::Instant::now(),
             place: ToastPlace::Window,
-            ttl: TOAST_TTL,
             danger: false,
             keep: false,
             own: None,
@@ -1910,10 +1914,11 @@ impl Toast {
 
     /// A window toast in the danger colour that stays up longer: unsaved edits were lost.
     pub(super) fn danger(message: impl Into<SharedString>) -> Self {
+        let toast = Self::window(message);
         Self {
             danger: true,
-            ttl: DANGER_TOAST_TTL,
-            ..Self::window(message)
+            ttl: toast.ttl.max(DANGER_TOAST_TTL),
+            ..toast
         }
     }
 }
@@ -2855,8 +2860,11 @@ mod tests {
             let anchor = flag_stale(s);
             let saved_at = s.sync.last_saved;
             s.toast = Some(Toast::window("an older toast"));
+            s.settings_open = true;
             s.restored(&path, restamped(0, false), cx);
             assert!(!s.locked && s.stale_strip(), "unsaved keeps the flag");
+            // Restored in memory: Settings closes too (owner decision 2026-12-22).
+            assert!(!s.settings_open, "Settings closes");
             assert_eq!(
                 s.toast.as_ref().unwrap().message.as_ref(),
                 "Restored from t-x.vault.bin. Not saved yet."
@@ -2942,6 +2950,10 @@ mod tests {
         cx.run_until_parked();
         state.read_with(cx, |s, _| {
             assert!(!s.locked);
+            assert!(
+                !s.settings_open,
+                "Settings closes (owner decision 2026-12-22)"
+            );
             assert!(!s.is_editing(), "edit buffer discarded");
             assert!(s.sync.restore.is_none());
             let vault = s.unlocked_vault().unwrap();
@@ -3012,6 +3024,7 @@ mod tests {
             assert!(!s.locked);
             let r = s.sync.restore.as_ref().expect("prompt stays up");
             assert_eq!(r.error.as_deref(), Some(RESTORE_LATER_KEY));
+            assert!(s.settings_open, "a refused restore keeps Settings open");
         });
         assert_eq!(fs::read(path.join("vault.bin")).unwrap(), old);
     }
@@ -3045,6 +3058,7 @@ mod tests {
             assert!(!s.locked);
             let r = s.sync.restore.as_ref().expect("prompt stays up");
             assert_eq!(r.error.as_deref(), Some(RESTORE_EXHAUSTED));
+            assert!(s.settings_open, "a refused restore keeps Settings open");
         });
     }
 
@@ -3188,6 +3202,7 @@ mod tests {
         state.update(cx, |s, cx| {
             let r = s.sync.restore.as_ref().unwrap();
             assert_eq!(r.error.as_deref(), Some("Wrong password. Try again."));
+            assert!(s.settings_open, "a wrong password keeps Settings open");
             s.restore_backup(secret(PW), cx);
         });
         cx.run_until_parked();

@@ -578,7 +578,7 @@ mod tests {
 
         // No window: the toast waits past its TTL (05 §3 "Toasts without a window") and
         // shows for its full time once the window opens.
-        let ttl = crate::state::TOAST_TTL;
+        let ttl = crate::state::toast_ttl(NO_ITEM_TOAST);
         cx.executor().advance_clock(ttl * 2);
         cx.run_until_parked();
         state.read_with(cx, |s, _| {

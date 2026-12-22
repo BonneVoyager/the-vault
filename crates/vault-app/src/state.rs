@@ -114,8 +114,21 @@ pub use unlock_restore::{
 
 /// Target duration of one KDF derivation on this Mac (01 §6).
 const KDF_TARGET: Duration = Duration::from_millis(500);
-/// How long a window toast stays up.
-pub(crate) const TOAST_TTL: Duration = Duration::from_secs(3);
+/// How long a window toast stays up per character of its message (owner report
+/// 2026-12-22): between [`TOAST_MIN`] and [`TOAST_MAX`], see [`toast_ttl`].
+const TOAST_PER_CHAR: Duration = Duration::from_millis(60);
+/// Shortest time a window toast stays up.
+pub(crate) const TOAST_MIN: Duration = Duration::from_secs(3);
+/// Longest time a window toast stays up for its length (a caller may ask for longer).
+pub(crate) const TOAST_MAX: Duration = Duration::from_secs(12);
+
+/// How long a window toast showing `message` stays up: 60 ms per character, 3 s to 12 s.
+pub(crate) fn toast_ttl(message: &str) -> Duration {
+    let chars = u32::try_from(message.chars().count()).unwrap_or(u32::MAX);
+    TOAST_PER_CHAR
+        .saturating_mul(chars)
+        .clamp(TOAST_MIN, TOAST_MAX)
+}
 /// Longest the quit hook waits for in-flight background work.
 const BACKGROUND_QUIT_WAIT: Duration = Duration::from_secs(30);
 /// Shortest time "Unlocking…" stays up, from the start of a password or Touch ID unlock
@@ -329,6 +342,8 @@ impl Toast {
             self.own = Some(self.message.clone());
         }
         self.message = joined(&self.message);
+        // Long enough for the joined text; never shorter than before.
+        self.ttl = self.ttl.max(toast_ttl(&self.message));
     }
 
     /// Drops the ordinary text appended after the toast was first shown (a lock).
@@ -1380,7 +1395,7 @@ impl AppState {
     }
 
     pub fn show_toast(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.toast_at(message, ToastPlace::Window, TOAST_TTL, cx);
+        self.toast_at(message, ToastPlace::Window, TOAST_MIN, cx);
     }
 
     /// Shows a toast and schedules its dismissal after `ttl`.
@@ -1422,7 +1437,7 @@ impl AppState {
                 current.append(&toast);
                 let left = current.ttl.saturating_sub(current.shown_at.elapsed());
                 current.shown_at = Instant::now();
-                current.ttl = left.max(toast.ttl);
+                current.ttl = left.max(toast.ttl).max(toast_ttl(&current.message));
                 self.toast_restarted = true;
             }
             return false;
@@ -1509,17 +1524,30 @@ impl AppState {
 
     fn dismiss_toast_after(&mut self, shown_at: Instant, ttl: Duration, cx: &mut Context<Self>) {
         self.toast_dismiss = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(ttl).await;
-            this.update(cx, |this, cx| {
-                if this.toast.as_ref().is_some_and(|t| t.shown_at == shown_at) {
+            let (mut waited, mut wait) = (Duration::ZERO, ttl);
+            loop {
+                cx.background_executor().timer(wait).await;
+                waited += wait;
+                // The same toast: closed, or waited on if its time grew (text appended).
+                let more = this.update(cx, |this, cx| {
+                    let t = this.toast.as_ref().filter(|t| t.shown_at == shown_at)?;
+                    if t.ttl > waited {
+                        return Some(t.ttl - waited);
+                    }
                     this.toast = None;
                     cx.notify();
+                    None
+                });
+                match more {
+                    Ok(Some(more)) => wait = more,
+                    _ => break,
                 }
-            })
-            .ok();
+            }
         }));
     }
 
+    /// Shows a toast for `ttl`; a window toast at least for its length ([`toast_ttl`]).
+    /// The detail pill ("Copied") keeps its own short `ttl`.
     pub fn toast_at(
         &mut self,
         message: impl Into<SharedString>,
@@ -1527,9 +1555,14 @@ impl AppState {
         ttl: Duration,
         cx: &mut Context<Self>,
     ) {
+        let message = message.into();
+        let ttl = match place {
+            ToastPlace::Window => ttl.max(toast_ttl(&message)),
+            ToastPlace::Detail => ttl,
+        };
         let shown_at = Instant::now();
         let shown = self.set_toast(Toast {
-            message: message.into(),
+            message,
             shown_at,
             place,
             ttl,
@@ -1993,7 +2026,7 @@ impl AppState {
         {
             return;
         }
-        self.toast_at(SETTINGS_RESET, ToastPlace::Window, TOAST_TTL, cx);
+        self.show_toast(SETTINGS_RESET, cx);
         if self
             .toast
             .as_ref()

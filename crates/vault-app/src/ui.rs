@@ -769,12 +769,19 @@ pub fn divider(cx: &App) -> Div {
 
 /// The rounded "toast" pill. Drawn in the opposite appearance's elevated palette so it
 /// stands out (owner decision 2026-11-21, option A): dark pill in light mode and vice versa.
+/// In a [`toast_row`] a long message wraps, centred, and the pill grows in height.
 pub fn pill(message: impl Into<SharedString>, cx: &App) -> Div {
     let inverse = crate::theme::VaultTheme::for_appearance(!cx.theme().is_dark());
     gpui::div()
+        // May shrink to the row's width, so its text wraps (05 §3, owner report 2026-12-22).
+        .min_w_0()
         .px(px(14.))
         .py(px(6.))
-        .rounded_full()
+        // Over half a one-line pill's height at every text size (clamped to it, so a
+        // one-line pill stays fully round); a wrapped pill keeps its text clear of the
+        // corners.
+        .rounded(gpui::rems(1.25))
+        .text_center()
         .bg(inverse.bg_elevated)
         .border_1()
         .border_color(inverse.border)
@@ -1944,14 +1951,22 @@ pub fn busy_overlay(
 
 /// Transient copy feedback, positioned consistently over either detail host.
 pub fn detail_copy_feedback(message: impl Into<SharedString>, cx: &App) -> Div {
+    toast_row(pill(message, cx)).debug_selector(|| "detail-copy-feedback".into())
+}
+
+/// Space between a toast pill and its host's bottom and side edges.
+pub const TOAST_MARGIN: f32 = 20.;
+
+/// Bottom-centred row holding a toast `pill`: at most the host's width less
+/// [`TOAST_MARGIN`] on each side, so a long message wraps inside the window.
+pub fn toast_row(pill: Div) -> Div {
     h_flex()
-        .debug_selector(|| "detail-copy-feedback".into())
         .absolute()
-        .bottom(px(20.))
-        .left_0()
-        .right_0()
+        .bottom(px(TOAST_MARGIN))
+        .left(px(TOAST_MARGIN))
+        .right(px(TOAST_MARGIN))
         .justify_center()
-        .child(pill(message, cx))
+        .child(pill)
 }
 
 /// Empty-state art (05 §2.3): a tinted disc holding `icon`, with an optional `badge` icon

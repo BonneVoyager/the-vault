@@ -465,19 +465,14 @@ impl Render for VaultRoot {
             })
             .child(content)
             .when_some(toast, |root, (message, danger)| {
+                let pill = if danger {
+                    ui::danger_pill(message, cx)
+                } else {
+                    ui::pill(message, cx)
+                };
                 root.child(
-                    ui::h_flex()
-                        .debug_selector(|| "window-toast".into())
-                        .absolute()
-                        .bottom(px(20.))
-                        .left_0()
-                        .right_0()
-                        .justify_center()
-                        .child(if danger {
-                            ui::danger_pill(message, cx)
-                        } else {
-                            ui::pill(message, cx)
-                        }),
+                    ui::toast_row(pill.debug_selector(|| "window-toast-pill".into()))
+                        .debug_selector(|| "window-toast".into()),
                 )
             })
     }

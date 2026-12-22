@@ -854,8 +854,9 @@ fn a_backup_failure_never_replaces_the_upgrade_toast(cx: &mut TestAppContext) {
         s.release_held_toast(cx);
     });
     let one = Duration::from_secs(1);
-    cx.executor().advance_clock(TOAST_TTL - one);
-    state.update(cx, |s, cx| {
+    cx.executor()
+        .advance_clock(toast_ttl(&upgraded_message()) - one);
+    let joined = state.update(cx, |s, cx| {
         s.handle_sync_event(
             vault_sync::SyncEvent::BackupFailed {
                 unsafe_dir: false,
@@ -868,6 +869,9 @@ fn a_backup_failure_never_replaces_the_upgrade_toast(cx: &mut TestAppContext) {
         assert!(message.starts_with(&upgraded_message()), "{message}");
         assert!(message.contains("Permission denied"), "{message}");
         assert!(toast.keep && !toast.danger);
+        // The joined text's own time, from now (05 §3: 60 ms per character).
+        assert_eq!(toast.ttl, toast_ttl(&message));
+        toast.ttl
     });
     // Past the original dismissal: still up, with the appended text.
     cx.executor().advance_clock(one * 2);
@@ -880,7 +884,7 @@ fn a_backup_failure_never_replaces_the_upgrade_toast(cx: &mut TestAppContext) {
         );
     });
     // Past the extended time: gone.
-    cx.executor().advance_clock(TOAST_TTL);
+    cx.executor().advance_clock(joined - one * 2);
     cx.run_until_parked();
     state.read_with(cx, |s, _| {
         assert!(s.toast.is_none(), "closed after its full time")

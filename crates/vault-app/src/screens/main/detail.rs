@@ -707,11 +707,8 @@ impl MainScreen {
                         drop_state.update(cx, |s, cx| s.add_attachment_files(paths, cx));
                     })
             })
-            .children(
-                banners
-                    .into_iter()
-                    .map(|b| ui::no_window_drag(div()).child(b)),
-            )
+            // The banners themselves opt out of the window drag (`sync_banners::render`).
+            .children(banners)
             .child(
                 div()
                     .flex_1()

@@ -1424,3 +1424,53 @@ fn only_lock_and_quit_pass_the_gate() {
         assert!(!autolock::passes_lock(&k(other)), "{other}");
     }
 }
+
+/// Owner report 2026-12-22: a long toast wraps inside the window, a margin from each
+/// edge, on the unlock screen and the main screen, at the default text size and at
+/// Larger, at the main window's minimum widths (collapsed and expanded sidebar).
+#[gpui::test]
+fn long_toast_wraps_inside_the_window(cx: &mut TestAppContext) {
+    use crate::state::{LOCK_KEPT, TextSize};
+    use gpui::{px, size};
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _root, mut vcx) = root_with_vault(dir.path(), cx);
+    // About the longest joined toast (two notices and an ordinary toast appended).
+    let joined = format!(
+        "This vault's key was updated from another copy of it. Touch ID needs to be enabled \
+         again. Vault updated from another device {LOCK_KEPT} Backup failed: Permission denied"
+    );
+    assert!(joined.chars().count() >= 230, "{}", joined.len());
+    let m = ui::TOAST_MARGIN;
+    for unlocked in [false, true] {
+        if unlocked {
+            state.update(&mut vcx, |s, cx| {
+                s.unlock(vault_core::SecretString::new("pw".into()), cx)
+            });
+            vcx.run_until_parked();
+            assert_eq!(state.read_with(&vcx, |s, _| s.screen), Screen::Main);
+        }
+        for text in [TextSize::Default, TextSize::Larger] {
+            state.update(&mut vcx, |s, cx| {
+                s.update_settings(cx, |st| st.text_size = text)
+            });
+            for (w, h) in [(600., 520.), (820., 520.)] {
+                vcx.simulate_resize(size(px(w), px(h)));
+                let mut heights = Vec::new();
+                for message in ["Vault updated", LOCK_KEPT, joined.as_str()] {
+                    state.update(&mut vcx, |s, cx| s.show_toast(message.to_owned(), cx));
+                    frame(&mut vcx);
+                    let pill = vcx.debug_bounds("window-toast-pill").expect("toast drawn");
+                    let at = format!("{message:.20}: {unlocked} {text:?} {w}: {pill:?}");
+                    assert!(pill.left() >= px(m - 0.5), "{at}");
+                    assert!(pill.right() <= px(w - m + 0.5), "{at}");
+                    assert!((pill.bottom() - px(h - m)).abs() < px(0.5), "{at}");
+                    assert!(pill.top() > px(0.), "{at}");
+                    heights.push(pill.size.height);
+                }
+                // One line, then taller as it wraps: nothing is cut off.
+                assert!(heights[2] >= heights[0] * 2., "{heights:?}");
+                assert!(heights[2] > heights[1], "{heights:?}");
+            }
+        }
+    }
+}

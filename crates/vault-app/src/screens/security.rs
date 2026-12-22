@@ -370,8 +370,19 @@ fn row(label: &'static str, caption: Option<String>, control: AnyElement, cx: &A
                 // A long caption wraps instead of pushing the control out of the sheet.
                 .min_w_0()
                 .gap(px(2.))
-                .child(div().text_sm().child(label))
-                .when_some(caption, |col, c| col.child(ui::muted(c, cx).text_xs())),
+                .child(
+                    div()
+                        .text_sm()
+                        .debug_selector(move || format!("row-label {label}"))
+                        .child(label),
+                )
+                .when_some(caption, |col, c| {
+                    col.child(
+                        ui::muted(c, cx)
+                            .text_xs()
+                            .debug_selector(move || format!("row-caption {label}")),
+                    )
+                }),
         )
         .child(control)
 }
@@ -674,25 +685,33 @@ impl SecurityView {
             ))
             .child(ui::task_input(&self.confirm, busy))
             .child(
-                ui::v_flex()
-                    .gap(px(2.))
+                // Label and hint in the checkbox's text column, so the hint starts under
+                // the label's text at every text size, spaced like `row`'s label and
+                // caption (the checkbox's own label line is 1.25 high, `row`'s is phi).
+                Checkbox::new("replace-key")
+                    .debug_selector(move || format!("replace-key {replace_key}"))
+                    .accessibility_label(REPLACE_KEY_LABEL)
+                    .checked(replace_key)
+                    .disabled(busy)
+                    .clickable_when(!busy)
+                    .on_click(move |on, _, cx| {
+                        let on = *on;
+                        toggle.update(cx, |s, cx| s.set_replace_key(on, cx))
+                    })
                     .child(
-                        Checkbox::new("replace-key")
-                            .debug_selector(move || format!("replace-key {replace_key}"))
-                            .label(REPLACE_KEY_LABEL)
-                            .checked(replace_key)
-                            .disabled(busy)
-                            .clickable_when(!busy)
-                            .on_click(move |on, _, cx| {
-                                let on = *on;
-                                toggle.update(cx, |s, cx| s.set_replace_key(on, cx))
-                            }),
-                    )
-                    .child(
-                        ui::muted(REPLACE_KEY_HINT, cx)
-                            .text_xs()
-                            .pl(px(22.))
-                            .debug_selector(|| format!("replace-key-hint: {REPLACE_KEY_HINT}")),
+                        ui::v_flex()
+                            .gap(px(2.))
+                            .line_height(gpui::phi())
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .when(busy, |d| d.text_color(cx.theme().muted_foreground))
+                                    .debug_selector(|| "replace-key-label".into())
+                                    .child(REPLACE_KEY_LABEL),
+                            )
+                            .child(ui::muted(REPLACE_KEY_HINT, cx).text_xs().debug_selector(
+                                || format!("replace-key-hint: {REPLACE_KEY_HINT}"),
+                            )),
                     ),
             )
             .child(
@@ -1029,7 +1048,7 @@ impl Render for SecurityView {
 mod tests {
     use std::sync::Arc;
 
-    use gpui::{AppContext as _, Modifiers, TestAppContext, VisualTestContext};
+    use gpui::{AppContext as _, Modifiers, Pixels, TestAppContext, VisualTestContext};
     use gpui_component::Root;
     use vault_core::{KdfParams, Uuid};
     use vault_sync::{NoopHooks, SyncedVault};
@@ -1148,6 +1167,55 @@ mod tests {
         let hint: &'static str =
             Box::leak(format!("replace-key-hint: {REPLACE_KEY_HINT}").into_boxed_str());
         assert!(shown(hint, &mut vcx));
+    }
+
+    /// Owner report 2026-12-22: the "Also replace the vault key" hint starts under the
+    /// label's text (it was indented a fixed 22 px: 2 px short of the text at the
+    /// default size, 9 px at Larger), label and hint are spaced like `row`'s label and
+    /// caption, and the next block follows at the strip's 8 px gap.
+    #[gpui::test]
+    fn replace_key_hint_lines_up_with_its_label(cx: &mut TestAppContext) {
+        let hint: &'static str =
+            Box::leak(format!("replace-key-hint: {REPLACE_KEY_HINT}").into_boxed_str());
+        let old: &'static str =
+            Box::leak(format!("change-hint: {OLD_PASSWORD_HINT}").into_boxed_str());
+        // Root's rem 13, then the app's rem at the default size and at Larger.
+        for rem in [None, Some(16.), Some(16. * 1.3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_state, view, mut vcx) = window(dir.path(), cx);
+            if let Some(rem) = rem {
+                vcx.update(|w, cx| {
+                    gpui_component::Theme::global_mut(cx).font_size = px(rem);
+                    w.refresh();
+                });
+            }
+            open_form(&view, &mut vcx);
+            let b = |k: &'static str, vcx: &mut VisualTestContext| {
+                vcx.debug_bounds(k).unwrap_or_else(|| panic!("{k}"))
+            };
+            let rem = vcx.update(|w, _| w.rem_size());
+            let (boxed, label, hint) = (
+                b("replace-key false", &mut vcx),
+                b("replace-key-label", &mut vcx),
+                b(hint, &mut vcx),
+            );
+            let (row_label, row_caption) = (
+                b("row-label Encryption strength", &mut vcx),
+                b("row-caption Encryption strength", &mut vcx),
+            );
+            // Past the 1 rem box and the checkbox's 0.5 rem gap, hint under the label.
+            let near = |a: Pixels, b: Pixels| (a.as_f32() - b.as_f32()).abs() <= 0.5;
+            assert!(near(label.left() - boxed.left(), rem * 1.5), "{rem:?}");
+            assert_eq!(hint.left(), label.left(), "{rem:?}");
+            assert_eq!(label.size.height, row_label.size.height, "{rem:?}");
+            assert_eq!(hint.size.height, row_caption.size.height, "{rem:?}");
+            assert_eq!(
+                hint.top() - label.bottom(),
+                row_caption.top() - row_label.bottom(),
+                "{rem:?}"
+            );
+            assert_eq!(b(old, &mut vcx).top() - boxed.bottom(), px(8.), "{rem:?}");
+        }
     }
 
     /// How long each task's work waits on the fake clock.

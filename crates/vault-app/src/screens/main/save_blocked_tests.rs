@@ -1034,3 +1034,55 @@ fn moved_folder_strip_survives_the_watchers_own_event(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     strip_up(&state, &mut vcx, "after more ticks");
 }
+
+/// Owner report 2026-12-22: the sync banners start 12 px below the top of the detail
+/// column, in the title band or under the save-blocked strip; the item follows 12 px
+/// below them. Only the banners claim the mouse: the band beside and above them still
+/// moves the window.
+#[gpui::test]
+fn sync_banners_start_12_px_down_with_or_without_the_strip(cx: &mut TestAppContext) {
+    use gpui::point;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, _, mut vcx) = open(true, dir.path(), cx);
+    state.update(&mut vcx, |s, cx| {
+        s.sync.waiting_for_cloud = true;
+        s.sync.key_mismatch = true;
+        cx.notify();
+    });
+    frame(&mut vcx);
+    let gap = px(super::sync_banners::BANNER_TOP);
+    let banners = bounds("sync-banners", &mut vcx);
+    let detail = bounds("detail-column", &mut vcx);
+    assert!(near(detail.top(), px(0.)), "{detail:?}");
+    assert!(near(banners.top() - detail.top(), gap), "{banners:?}");
+    assert!(near(bounds("banner-cloud", &mut vcx).top(), banners.top()));
+    assert!(near(
+        bounds("detail-header", &mut vcx).top() - banners.bottom(),
+        gap
+    ));
+    // In the band: the banner is a control, its margins are empty band.
+    let band = bounds("window-drag-band", &mut vcx);
+    let on_box = point(banners.left() + px(20.), banners.top() + px(4.));
+    let above = point(banners.left() + px(20.), detail.top() + px(6.));
+    let beside = point(detail.left() + px(6.), banners.top() + px(4.));
+    for at in [on_box, above, beside] {
+        assert!(band.contains(&at), "{at:?} in {band:?}");
+    }
+    assert_eq!(super::tests::drags_from(on_box, &mut vcx), 0, "banner");
+    assert_eq!(super::tests::drags_from(above, &mut vcx), 1, "above it");
+    assert_eq!(super::tests::drags_from(beside, &mut vcx), 1, "beside it");
+
+    refuse_for_size(&state, &mut vcx);
+    let strip = bounds(BANNER, &mut vcx);
+    let detail = bounds("detail-column", &mut vcx);
+    assert!(
+        near(detail.top(), strip.bottom()),
+        "{detail:?} vs {strip:?}"
+    );
+    let banners = bounds("sync-banners", &mut vcx);
+    assert!(near(banners.top() - detail.top(), gap), "{banners:?}");
+    assert!(near(
+        bounds("detail-header", &mut vcx).top() - banners.bottom(),
+        gap
+    ));
+}

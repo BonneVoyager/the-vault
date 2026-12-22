@@ -700,7 +700,7 @@ impl Render for MainScreen {
                 el.child(column_handle(ColumnDrag::Sidebar))
             });
         // With the save-blocked strip, the detail starts below it and the band above
-        // stays empty (as with the sync banners).
+        // stays empty.
         let detail_column = ui::v_flex()
             .id("detail-slot")
             .debug_selector(|| "detail-slot".into())
@@ -1114,7 +1114,7 @@ mod tests {
     }
 
     /// Window drags started by pressing at `at` and moving 6 px with the button held.
-    fn drags_from(at: gpui::Point<Pixels>, vcx: &mut VisualTestContext) -> usize {
+    pub(super) fn drags_from(at: gpui::Point<Pixels>, vcx: &mut VisualTestContext) -> usize {
         use gpui::{Modifiers, MouseButton, point};
         let before = ui::window_moves();
         let to = at + point(px(6.), px(0.));

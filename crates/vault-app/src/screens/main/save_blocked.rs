@@ -131,11 +131,6 @@ fn strips(s: &AppState) -> Vec<Strip> {
     out
 }
 
-/// Whether any strip is up (the detail column then starts below them).
-pub(super) fn any(s: &AppState) -> bool {
-    s.save_blocked().is_some() || s.foreign_strip().is_some() || s.stale_strip()
-}
-
 /// Fill, bottom border and text colour of a strip of `tone`. Tints are made opaque over
 /// the window colour so the column divider beneath does not show through. Warning text
 /// is the foreground colour: the amber itself is far below 4.5:1 on a light tint.
