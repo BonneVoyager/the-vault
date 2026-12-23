@@ -543,15 +543,17 @@ fn a_manifest_entry_of_another_versions_shape_is_malformed() {
     let hash = [0xA5; 32];
     // Version 4, an entry with two elements (the shape of versions 1 to 3).
     for (name, bytes, v) in files_at_5() {
-        let two = reseal_entries(&bytes, |entries| {
-            entries[0].record_hash = None;
-            entries[0].extras_digest = None;
+        let two = reseal_entries_raw(&bytes, |entries| {
+            let Value::Array(parts) = &mut entries[0] else {
+                panic!("an entry is an array")
+            };
+            parts.truncate(2);
         });
         for (path, verdict) in verdicts(&two, &v) {
             assert!(malformed(&verdict), "{name}, two elements: {path}");
         }
         // The right shape with the wrong hash is not structural: the manifest is broken.
-        let wrong = reseal_entries(&bytes, |entries| entries[0].record_hash = Some(hash));
+        let wrong = reseal_entries(&bytes, |entries| entries[0].record_hash = hash);
         assert_refused(&wrong, &v, manifest(), &format!("{name}: wrong hash"));
         // And resealed as it was, it opens (the helper itself is sound).
         assert_opens(&reseal_entries(&bytes, |_| ()), &v, name);
@@ -572,7 +574,7 @@ fn a_manifest_entry_of_another_versions_shape_is_malformed() {
 fn a_three_element_entry_is_read_by_the_files_own_version() {
     let v = unlock(V5_FROM_V4_META).unwrap();
     let as_v3 = reseal_entries(V5_FROM_V4_META, |entries| {
-        entries[0].record_hash = entries[0].extras_digest.take();
+        entries[0].record_hash = entries[0].extras_digest.take().unwrap();
     });
     assert_refused(&as_v3, &v, manifest(), "v5 file, v3 meaning");
 }

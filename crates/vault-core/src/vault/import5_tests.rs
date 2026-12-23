@@ -13,7 +13,7 @@ use serde_json::json;
 use super::format5_tests::{state, titled};
 use super::write5_tests::{check, five, fresh};
 use super::*;
-use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for};
+use crate::format::{FORMAT_VERSION as V5, encode_item_plain_for};
 use crate::item::{Field, Rev};
 use crate::{CsvMapping, export_csv, import_1pux, import_csv};
 

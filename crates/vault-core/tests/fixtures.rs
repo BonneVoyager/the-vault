@@ -79,7 +79,7 @@
 //! `FORMAT_VERSION` is 3: no CBOR shape changes, but the manifest AAD's `header_digest`
 //! covers the whole header (so `created_at` and unknown header keys are bound), the AAD
 //! also binds the manifest record's unknown keys, and each manifest entry carries a digest
-//! of its item record's unknown plaintext keys (01 §4, `format::PLAINTEXT_BINDING_VERSION`).
+//! of its item record's unknown plaintext keys (01 §4).
 //! **Every `v2-*.vault` above is frozen** like the v1 ones: a plain save keeps them at
 //! version 2 with the v1.1 binding, `upgrade_format` moves them to 3, and their
 //! regenerators are historical (`v2_regenerators_are_historical`).
@@ -105,7 +105,7 @@
 //!
 //! `FORMAT_VERSION` is 4: a manifest entry carries `record_hash = SHA-256(nonce || ct)` of
 //! its record in third place, and the digest of the record's unknown plaintext keys, when
-//! it has any, in fourth (01 §4, `format::RECORD_HASH_VERSION`). **Every `v3-*.vault` above
+//! it has any, in fourth (01 §4, `format::record_hash`). **Every `v3-*.vault` above
 //! is frozen**: a plain save keeps them at version 3 with two- and three-element entries,
 //! `upgrade_format` moves them to 4, and `regenerate_v3_basic_fixture` is historical too.
 //!
@@ -445,7 +445,7 @@ fn assert_v4_manifest_entries(bytes: &[u8]) -> usize {
         hasher.update(record.nonce);
         hasher.update(&record.ct);
         let expected: [u8; 32] = hasher.finalize().into();
-        assert_eq!(entry.record_hash, Some(expected), "record_hash");
+        assert_eq!(entry.record_hash, expected, "record_hash");
         assert_eq!(entry.extras_digest.is_some(), !record.extras.is_empty());
     }
     entries.iter().filter(|e| e.extras_digest.is_some()).count()
@@ -593,7 +593,7 @@ fn v5_basic_opens_with_ids_a_lineage_and_an_attachment_marker() {
     assert_eq!(header.created_at, 1_700_000_000);
     assert_eq!(header.slots_modified_at, Some(1_700_000_000_000));
     assert_eq!(header.slots_device_id, Some(device()));
-    assert!(header.extras.is_empty() && header.digest().is_some());
+    assert!(header.extras.is_empty());
     let file = VaultFile::parse(&bytes).unwrap();
     assert_eq!(file.items.len(), 2);
     assert!(file.items.iter().all(|r| r.extras.is_empty()));
@@ -1055,22 +1055,23 @@ fn every_fixture_in_the_directory_opens() {
             stamped(name),
             "{name}: committed stamp"
         );
-        assert_eq!(
-            file.header.digest().is_some(),
-            stamped(name) || named_version >= 3,
-            "{name}: digest-bound iff stamped (v1/v2) or version 3 and up"
-        );
-        // The manifest entry shape is the file's version's, in the committed file and in
-        // what this build saves from it (01 §4): a hash per record from version 4 on,
-        // none below.
+        // Every header has a digest, stamped or not: the SHA-256 of its bytes, canonical
+        // in every fixture. (`Header::digest` returns it outright since 2026-12-23; until
+        // then this row read "digest-bound iff stamped (v1/v2) or version 3 and up".)
+        let header_len = u32::from_be_bytes(bytes[6..10].try_into().unwrap()) as usize;
+        let stored = <sha2::Sha256 as sha2::Digest>::digest(&bytes[10..10 + header_len]);
+        assert_eq!(file.header.digest()[..], stored[..], "{name}: digest");
+        // The manifest entry shape, in the committed file and in what this build saves
+        // from it (01 §4): a hash per record. `manifest_entries` reads with the crate's
+        // decoder, which refuses an entry without one, and `ManifestEntry` cannot hold
+        // one (until 2026-12-23 this row read "record hashes iff version 4").
         let key = common::manifest_key(&bytes);
         for saved in [bytes.clone(), vault.serialize()] {
             let entries = common::manifest_entries(&key, &saved);
-            assert!(
-                entries
-                    .iter()
-                    .all(|e| e.record_hash.is_some() == (named_version >= 4)),
-                "{name}: record hashes iff version 4"
+            assert_eq!(
+                entries.len(),
+                file.items.len(),
+                "{name}: an entry per record"
             );
         }
         // Item extras (encrypted) survive a save by this build. A save never changes the

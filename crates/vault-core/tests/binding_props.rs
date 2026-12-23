@@ -77,8 +77,10 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
     /// `record_hash` is SHA-256 of the nonce followed by the ciphertext (computed here with
-    /// the `sha2` crate directly), absent below version 4, and moved by any one bit of
-    /// either input.
+    /// the `sha2` crate directly) and moved by any one bit of either input. It takes no
+    /// version (until 2026-12-23, package 12b of the removal of formats 1 to 4, it took
+    /// one, which changed nothing since package 11e and before that made it absent below
+    /// version 4).
     #[test]
     fn record_hash_is_sha256_of_nonce_then_ct(
         nonce in any::<[u8; 24]>(),
@@ -88,22 +90,19 @@ proptest! {
         let mut input = nonce.to_vec();
         input.extend_from_slice(&ct);
         let expected: [u8; DIGEST_LEN] = Sha256::digest(&input).into();
-        prop_assert_eq!(record_hash(4, &nonce, &ct), Some(expected));
-        for v in [1u16, 2, 3] {
-            prop_assert_eq!(record_hash(v, &nonce, &ct), None);
-        }
+        prop_assert_eq!(record_hash(&nonce, &ct), expected);
         let bit = bit % (input.len() * 8);
         let (mut n2, mut ct2) = (nonce, ct.clone());
         match bit / 8 {
             i if i < 24 => n2[i] ^= 1 << (bit % 8),
             i => ct2[i - 24] ^= 1 << (bit % 8),
         }
-        prop_assert_ne!(record_hash(4, &n2, &ct2), Some(expected));
+        prop_assert_ne!(record_hash(&n2, &ct2), expected);
         // The split between the two inputs is fixed: one byte more of ciphertext is
         // another record.
         let mut longer = ct.clone();
         longer.push(0);
-        prop_assert_ne!(record_hash(4, &nonce, &longer), Some(expected));
+        prop_assert_ne!(record_hash(&nonce, &longer), expected);
     }
 
     /// `extras_digest` is insensitive to the order entries were read in.
@@ -117,26 +116,19 @@ proptest! {
             shuffled.swap(i, j);
         }
         prop_assert_eq!(extras_digest(&shuffled), extras_digest(&e));
-        for v in [3u16, 4] {
-            prop_assert_eq!(item_record_digest(v, &shuffled), item_record_digest(v, &e));
-            prop_assert_eq!(manifest_record_digest(v, &shuffled), manifest_record_digest(v, &e));
-        }
+        prop_assert_eq!(item_record_digest(&shuffled), item_record_digest(&e));
+        prop_assert_eq!(manifest_record_digest(&shuffled), manifest_record_digest(&e));
     }
 
-    /// Two maps have the same digest iff they have the same canonical content; the
-    /// version gates hold for every map.
+    /// Two maps have the same digest iff they have the same canonical content; the two
+    /// helpers take no version (until 2026-12-23 they took one, and both were once absent
+    /// below version 3).
     #[test]
     fn extras_digest_separates_different_maps(a in extras(), b in extras()) {
         let same = canonical(&a) == canonical(&b);
         prop_assert_eq!(extras_digest(&a) == extras_digest(&b), same);
-        for v in [1u16, 2] {
-            prop_assert_eq!(item_record_digest(v, &a), None);
-            prop_assert_eq!(manifest_record_digest(v, &a), None);
-        }
-        for v in [3u16, 4] {
-            prop_assert_eq!(item_record_digest(v, &a).is_some(), !a.is_empty());
-            prop_assert_eq!(manifest_record_digest(v, &a), Some(extras_digest(&a)));
-        }
+        prop_assert_eq!(item_record_digest(&a).is_some(), !a.is_empty());
+        prop_assert_eq!(manifest_record_digest(&a), extras_digest(&a));
         // Dropping or adding one entry always changes the digest.
         if let Some((k, v)) = a.first() {
             let mut without = a.clone();

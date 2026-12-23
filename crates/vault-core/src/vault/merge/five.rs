@@ -1,6 +1,6 @@
 //! The format 5 item merge (`docs/format-5-design.md` §4): what two copies of one item
 //! become. The format 4 merge the parent module held beside it was removed on 2026-12-23
-//! (no vault below [`VALUE_ID_VERSION`] is read any more).
+//! (no vault below [`FORMAT_VERSION`] is read any more).
 //!
 //! Against 03 §5 as that merge implemented it:
 //!
@@ -65,7 +65,7 @@ use super::{
 };
 use crate::crypto::Keys;
 use crate::error::VaultError;
-use crate::format::{self, Header, VALUE_ID_VERSION};
+use crate::format::{self, FORMAT_VERSION, Header};
 use crate::item::{AttachmentRef, Extras, Field, HistoryEntry, Item, Millis, Rev};
 use crate::vault::{
     ATTACHMENT_TOMBSTONE_CAP, FIELD_TOMBSTONE_CAP, HISTORY_CAP, LINEAGE_CAP, UnlockedVault, lineage,
@@ -285,7 +285,7 @@ fn item_order(ours: &Item, theirs: &Item) -> Ordering {
         if item_eq(ours, theirs) && ours.created_at == theirs.created_at {
             return Ordering::Equal;
         }
-        let bytes = |item| format::encode_item_plain_for(VALUE_ID_VERSION, item);
+        let bytes = |item| format::encode_item_plain_for(FORMAT_VERSION, item);
         bytes(ours).as_slice().cmp(bytes(theirs).as_slice())
     })
 }

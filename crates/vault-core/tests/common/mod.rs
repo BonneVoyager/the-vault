@@ -616,12 +616,7 @@ pub fn file_with_record_keys(v: &UnlockedVault, id: Uuid, keys: &[(&str, u64)]) 
             })
             .collect();
     };
-    let bytes = v.serialize();
-    if v.header().format_version >= vault_core::format::PLAINTEXT_BINDING_VERSION {
-        rewrite_with_key(&bytes, plant)
-    } else {
-        rewrite(&bytes, plant)
-    }
+    rewrite_with_key(&v.serialize(), plant)
 }
 
 /// [`file_with_record_keys`] reopened as `device`. There is no API that sets these keys, so
@@ -679,6 +674,28 @@ pub fn reseal_entries(
     file.to_bytes()
 }
 
+/// [`reseal_entries`] for a manifest that `ManifestEntry` cannot spell (an entry without
+/// its record hash; the member is no longer optional since 2026-12-23): `edit` gets the
+/// payload this file calls for as CBOR, one array per entry, sorted by id.
+pub fn reseal_entries_raw(bytes: &[u8], edit: impl FnOnce(&mut Vec<ciborium::Value>)) -> Vec<u8> {
+    use ciborium::Value;
+    let mut file = VaultFile::parse(bytes).expect("parse for rewrite");
+    let key = manifest_key(bytes);
+    let (nonce, ct) = seal_manifest_payload(&key, &file, |entries| {
+        let plain = vault_core::format::encode_manifest_entries(entries);
+        let Ok(Value::Array(mut list)) = ciborium::from_reader(&plain[..]) else {
+            panic!("the payload is an array")
+        };
+        edit(&mut list);
+        let mut out = Vec::new();
+        ciborium::into_writer(&Value::Array(list), &mut out).unwrap();
+        out
+    });
+    file.manifest.nonce = nonce;
+    file.manifest.ct = ct;
+    file.to_bytes()
+}
+
 /// A fresh `(nonce, ct)` for the manifest record of `file`, sealed under `key` over what
 /// the file's version binds (01 §4), computed from `file` as parsed; `edit` may then
 /// change the entries ([`reseal_entries`]).
@@ -686,6 +703,19 @@ fn seal_manifest(
     key: &[u8; 32],
     file: &VaultFile,
     edit: impl FnOnce(&mut Vec<vault_core::format::ManifestEntry>),
+) -> ([u8; 24], Vec<u8>) {
+    seal_manifest_payload(key, file, |entries| {
+        edit(entries);
+        vault_core::format::encode_manifest_entries(entries)
+    })
+}
+
+/// [`seal_manifest`] over a payload the caller encodes from the entries
+/// ([`reseal_entries_raw`]).
+fn seal_manifest_payload(
+    key: &[u8; 32],
+    file: &VaultFile,
+    payload: impl FnOnce(&mut Vec<vault_core::format::ManifestEntry>) -> Vec<u8>,
 ) -> ([u8; 24], Vec<u8>) {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format::{self, ManifestEntry};
@@ -697,18 +727,18 @@ fn seal_manifest(
         .map(|r| ManifestEntry {
             id: r.id,
             modified_at: r.modified_at,
-            record_hash: format::record_hash(version, &r.nonce, &r.ct),
-            extras_digest: format::item_record_digest(version, &r.extras),
+            record_hash: format::record_hash(&r.nonce, &r.ct),
+            extras_digest: format::item_record_digest(&r.extras),
         })
         .collect();
     entries.sort_by_key(|e| e.id);
-    edit(&mut entries);
+    let plain = payload(&mut entries);
     let aad = format::manifest_aad(
         version,
         file.header.vault_id,
         u32::try_from(file.items.len()).unwrap(),
-        file.header.digest().as_ref(),
-        format::manifest_record_digest(version, &file.manifest.extras).as_ref(),
+        &file.header.digest(),
+        &format::manifest_record_digest(&file.manifest.extras),
     );
     let mut nonce = [0u8; 24];
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
@@ -717,7 +747,7 @@ fn seal_manifest(
         .encrypt(
             chacha20poly1305::XNonce::from_slice(&nonce),
             Payload {
-                msg: &format::encode_manifest_entries(&entries),
+                msg: &plain,
                 aad: &aad,
             },
         )
@@ -788,7 +818,7 @@ pub fn vault_key_with(bytes: &[u8], password: &SecretString) -> zeroize::Zeroizi
 
 /// The decrypted manifest entries of the file in `bytes` (`key` from [`manifest_key`]):
 /// `extras_digest` is present iff the manifest vouches for record-level unknown keys of
-/// that record (01 §4, from version 3), `record_hash` in every entry from version 4 on.
+/// that record (01 §4), `record_hash` in every entry.
 pub fn manifest_entries(key: &[u8; 32], bytes: &[u8]) -> Vec<vault_core::format::ManifestEntry> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format;
@@ -799,8 +829,8 @@ pub fn manifest_entries(key: &[u8; 32], bytes: &[u8]) -> Vec<vault_core::format:
         version,
         file.header.vault_id,
         u32::try_from(file.items.len()).unwrap(),
-        file.header.digest().as_ref(),
-        format::manifest_record_digest(version, &file.manifest.extras).as_ref(),
+        &file.header.digest(),
+        &format::manifest_record_digest(&file.manifest.extras),
     );
     let plain = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
         .unwrap()

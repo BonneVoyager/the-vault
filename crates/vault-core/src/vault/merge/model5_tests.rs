@@ -13,7 +13,7 @@ use secrecy::ExposeSecret;
 use uuid::Uuid;
 
 use super::{five, model5};
-use crate::format::{VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain_for};
+use crate::format::{FORMAT_VERSION as V5, decode_item_plain, encode_item_plain_for};
 use crate::item::{Field, FieldKind, FieldTombstone, HistoryEntry, HistoryTombstone, Item, Rev};
 use crate::vault::fleet5::{Fleet, copy, steps};
 use crate::vault::format5_tests::secret;

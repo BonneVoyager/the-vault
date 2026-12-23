@@ -34,9 +34,10 @@ use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
 use vault_core::attachment::new_ref;
-use vault_core::format::{VALUE_ID_VERSION, encode_item_plain_for};
+use vault_core::format::encode_item_plain_for;
 use vault_core::{
-    Field, FieldKind, Item, LockedVault, SecretString, UnlockedVault, Uuid, VaultKeyHandle,
+    FORMAT_VERSION, Field, FieldKind, Item, LockedVault, SecretString, UnlockedVault, Uuid,
+    VaultKeyHandle,
 };
 
 const BASE: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v5-twin-base.vault");
@@ -270,7 +271,7 @@ fn check_serialization(v: &UnlockedVault, now: u64) {
 /// Laws 1 and 2 of the format 5 merge on the pair as it stands. `assert!`, never
 /// `assert_eq!`: the payloads at 5 carry ids, which are not printed.
 fn laws_at_5(a: &UnlockedVault, b: &UnlockedVault) {
-    let at = |v: &UnlockedVault| v.header().format_version >= VALUE_ID_VERSION;
+    let at = |v: &UnlockedVault| v.header().format_version == FORMAT_VERSION;
     assert!(at(a) && at(b), "both sides at format 5");
     let (mut x, mut y) = (copy(a), copy(b));
     x.merge_from(b).expect("same vault");

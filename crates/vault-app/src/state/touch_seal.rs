@@ -30,7 +30,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ciborium::Value;
 use crossbeam_channel::Receiver;
 use serde::{Deserialize, Serialize};
-use vault_core::format::{RECORD_HASH_VERSION, record_hash};
+use vault_core::format::record_hash;
 use vault_core::{SlotKind, UnlockedVault, Uuid};
 use vault_sync::{SyncEvent, SyncedVault};
 
@@ -107,7 +107,7 @@ pub fn encode(m: &PolicyMessage) -> Vec<u8> {
 pub fn salt_sha256(salt: &[u8; 32]) -> [u8; 32] {
     let (head, tail) = salt.split_at(24);
     let head: &[u8; 24] = head.try_into().expect("24 of 32 bytes");
-    record_hash(RECORD_HASH_VERSION, head, tail).expect("hashed from version 4 on")
+    record_hash(head, tail)
 }
 
 /// The ids of `v`'s `password` slots, sorted.

@@ -20,7 +20,7 @@ mod common;
 
 use ciborium::Value;
 use common::*;
-use vault_core::format::{PLAINTEXT_BINDING_VERSION, VaultFile};
+use vault_core::format::VaultFile;
 use vault_core::{
     ExposeSecret, FORMAT_VERSION, KdfParams, LockedVault, TamperKind, UnlockedVault, Uuid,
     VaultError,
@@ -68,7 +68,6 @@ fn saved_v5_bytes() -> Vec<u8> {
 #[test]
 fn version_constants() {
     assert_eq!(FORMAT_VERSION, 5);
-    assert_eq!(PLAINTEXT_BINDING_VERSION, 3);
     assert_eq!(new_vault().header().format_version, FORMAT_VERSION);
 }
 
@@ -145,14 +144,10 @@ fn stripping_or_moving_the_header_stamp_in_a_v5_file_is_tampered_manifest() {
             f.header.slots_modified_at = None;
             f.header.slots_device_id = None;
         });
-        assert!(
-            VaultFile::parse(&stripped)
-                .unwrap()
-                .header
-                .digest()
-                .is_some(),
-            "from version 3 a file is digest-bound even without a stamp, so the strip cannot evade the check"
-        );
+        // A header without a stamp has a digest like any other (the rule since version 3;
+        // `Header::digest` returns it outright since 2026-12-23), so the strip cannot evade
+        // the check.
+        assert!(VaultFile::parse(&stripped).is_ok());
         assert_eq!(unlock(&stripped).unwrap_err(), manifest(), "{name}");
         let raised = rewrite(&bytes, |f| {
             f.header.slots_modified_at = Some(f.header.slots_modified_at.unwrap() + 1);

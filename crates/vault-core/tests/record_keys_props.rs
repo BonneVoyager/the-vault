@@ -232,8 +232,10 @@ fn same_item(a: &Item, b: &Item) -> bool {
     item_eq(a, b) && a.created_at == b.created_at
 }
 
+/// Whether the vault's file binds its plaintext unknown keys: every file this build holds
+/// (format 5; the constant that named version 3 as the first went on 2026-12-23).
 fn bound(v: &UnlockedVault) -> bool {
-    v.header().format_version >= vault_core::format::PLAINTEXT_BINDING_VERSION
+    v.header().format_version == vault_core::FORMAT_VERSION
 }
 
 /// The canonical bytes of each record's unknown keys in a written file (empty map: none).
@@ -265,25 +267,9 @@ fn no_stamp_decreased(
 
 /// Invariant C: a version 3 file vouches for no key that a pre-3 file carried. The planted
 /// keys are the ones named `evil`; the manifest must hold a digest for exactly the records
-/// that carry keys, so nothing is bound out of sight either. And a file saved below
-/// version 3 carries no unknown plaintext key at all: its device dropped them at unlock
-/// and no merge hands it any while it stays below 3.
+/// that carry keys, so nothing is bound out of sight either.
 fn no_unbound_key_is_bound(bytes: &[u8]) -> Result<(), TestCaseError> {
     let file = VaultFile::parse(bytes).unwrap();
-    if file.header.format_version < vault_core::format::PLAINTEXT_BINDING_VERSION {
-        let slots = file.header.slots.iter().filter_map(|s| s.as_key());
-        let held = file.header.extras.len()
-            + file.header.kdf_extras.len()
-            + file.manifest.extras.len()
-            + slots.map(|s| s.extras.len()).sum::<usize>()
-            + file.items.iter().map(|r| r.extras.len()).sum::<usize>();
-        prop_assert_eq!(
-            held,
-            0,
-            "unknown plaintext key in a file saved below version 3"
-        );
-        return Ok(());
-    }
     let evil = |keys: &[(Value, Value)]| keys.iter().any(|(k, _)| k.as_text() == Some("evil"));
     prop_assert!(
         !evil(&file.header.extras),

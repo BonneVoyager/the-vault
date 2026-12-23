@@ -863,7 +863,7 @@ fn resealed_at(fx: &Fx, index: usize, plain: &[u8], stamp: Option<Millis>) -> Ve
     r.ct = seal(&fx.item_key, &r.nonce, &aad, plain);
     let mut entries = format::decode_manifest_for(V5, &manifest).unwrap();
     let e = entries.iter_mut().find(|e| e.id == r.id).unwrap();
-    e.record_hash = format::record_hash(V5, &r.nonce, &r.ct);
+    e.record_hash = format::record_hash(&r.nonce, &r.ct);
     e.modified_at = r.modified_at;
     let m = format::encode_manifest_entries(&entries);
     let n = u32::try_from(file.items.len()).unwrap();
@@ -1298,7 +1298,7 @@ fn record_level_keys_through_a_merge_and_a_restore_at_5() {
         *v = Value::Text("another record-level value".into());
     }
     let mut entries = format::decode_manifest_for(V5, &manifest).unwrap();
-    entries[0].extras_digest = format::item_record_digest(V5, &file.items[0].extras);
+    entries[0].extras_digest = format::item_record_digest(&file.items[0].extras);
     let plain = format::encode_manifest_entries(&entries);
     let n = u32::try_from(file.items.len()).unwrap();
     let vault_id = file.header.vault_id;

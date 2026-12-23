@@ -411,7 +411,7 @@ pub(super) mod tests {
     use secrecy::{ExposeSecret, SecretString};
 
     use super::*;
-    use crate::format::{VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain_for};
+    use crate::format::{FORMAT_VERSION as V5, decode_item_plain, encode_item_plain_for};
     use crate::item::{Field, FieldKind};
 
     const MAX: Millis = u64::MAX;

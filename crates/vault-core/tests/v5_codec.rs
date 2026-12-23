@@ -3,10 +3,10 @@
 //! nothing here touches a vault (files at 5: `tests/fixtures.rs` and the in-crate tests).
 
 use ciborium::Value;
-use vault_core::format::{VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain_for};
+use vault_core::format::{decode_item_plain, encode_item_plain_for};
 use vault_core::{
-    AttachmentTombstone, Extras, Field, FieldKind, HistoryEntry, HistoryTombstone, Item, Rev,
-    SecretString, Uuid, VaultError,
+    AttachmentTombstone, Extras, FORMAT_VERSION as V5, Field, FieldKind, HistoryEntry,
+    HistoryTombstone, Item, Rev, SecretString, Uuid, VaultError,
 };
 
 const FIELD: Uuid = Uuid::from_u128(0xF1);
@@ -149,7 +149,7 @@ fn a_bad_id_or_list_at_5_is_malformed_and_the_message_carries_no_id() {
     let cases = [
         // A field without `id` at 5 (review of the pins, 2026-12-22, mutant M15: the arm
         // that refuses it is the one the removal of formats 1 to 4 rewrites).
-        ("field: missing key \"id\" (format version 2)", "fields.0.id", None),
+        ("field: missing key \"id\"", "fields.0.id", None),
         ("field: missing key \"rev\"", "fields.0.rev", None),
         ("field.rev: expected bytes", "fields.0.rev", null()),
         ("field.rev: expected bytes", "fields.0.rev", text("a1a1")),

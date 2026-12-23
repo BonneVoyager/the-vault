@@ -7,7 +7,7 @@ use super::format5_tests::{open, pw, secret, state, titled};
 use super::merge::item_eq;
 use super::write5_tests::five;
 use super::*;
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 use crate::item::{Extras, Field, FieldKind};
 use crate::kdf::KdfParams;
 

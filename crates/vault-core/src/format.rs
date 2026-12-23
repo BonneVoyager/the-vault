@@ -43,41 +43,38 @@
 //! reader does not look for it, so an old file's `kind` entry is an ordinary unknown key that
 //! lands in `Item::extras` and is re-emitted verbatim; the writer never adds one.
 //!
-//! # Format version 2 (field identity, FI-1)
+//! # One format: version 5
 //!
-//! Fields carry a required `id` (`bytes(16)`); a version 1 file's fields get deterministic
-//! derived ids on read ([`Field::derived_id`]) and explicit ones on the next save. The
-//! version in the prefix is otherwise unchanged by a save (see [`FORMAT_VERSION`]).
+//! This module reads and writes format version 5 and nothing else (since 2026-12-23;
+//! [`MIN_FORMAT_VERSION`]). Every shape below is the only one; the version each rule came
+//! in with is named for the record, not as a condition:
 //!
-//! # Format version 3 (every plaintext byte is authenticated, I-04)
+//! - **Field identity** (version 2, FI-1): every field carries a required `id`
+//!   (`bytes(16)`).
+//! - **Every plaintext byte is authenticated** (version 3, I-04): the `header_digest` in
+//!   the manifest AAD covers the **whole** header map (`vault_id`, `created_at`, `kdf`,
+//!   `slots`, the stamp keys, `key_epoch` and every unknown key), the manifest AAD also
+//!   carries a digest of the manifest record's own unknown plaintext keys, and each
+//!   manifest entry carries a digest of its item record's unknown plaintext keys (omitted
+//!   for a record without unknown keys, so the manifest does not grow). See
+//!   [`Header::digest`], [`manifest_aad`], [`ManifestEntry`] and [`extras_digest`].
+//! - **Every manifest entry binds its record's bytes** (version 4, M-06): an entry carries
+//!   `record_hash = SHA-256(nonce || ct)` of its item record as its third element
+//!   ([`record_hash`]); the digest of the record's unknown plaintext keys, when there are
+//!   any, is the fourth. The header carries `key_epoch` ([`Header::key_epoch`]).
+//! - **Every value and history entry has an id** (version 5, `docs/format-5-design.md`
+//!   §3): a field carries `rev` and may carry `prior`, a history entry carries `rev`, an
+//!   item may carry `removed_history_ids` ([`encode_item_plain_for`]).
 //!
-//! Nothing in the CBOR shapes changes. What changes is what the manifest vouches for
-//! ([`PLAINTEXT_BINDING_VERSION`]): the `header_digest` in the manifest AAD covers the
-//! **whole** header map (`vault_id`, `created_at`, `kdf`, `slots`, the stamp keys and every
-//! unknown key) instead of only `kdf`/`slots`/stamp, the manifest AAD also carries a digest
-//! of the manifest record's own unknown plaintext keys, and each manifest entry carries a
-//! digest of its item record's unknown plaintext keys (`[id, modified_at, digest]`; the
-//! digest is omitted for a record without unknown keys, so the manifest does not grow).
-//! See [`Header::digest`], [`manifest_aad`], [`ManifestEntry`] and [`extras_digest`].
-//!
-//! # Format version 4 (every manifest entry binds its record's bytes, M-06)
-//!
-//! One shape changes: a manifest entry carries `record_hash = SHA-256(nonce || ct)` of its
-//! item record as its third element ([`RECORD_HASH_VERSION`], [`record_hash`]); the digest
-//! of the record's unknown plaintext keys, when there are any, moves to a fourth. Everything
-//! version 3 binds is bound the same way. See [`ManifestEntry`] for why the three-element
-//! entries of versions 3 and 4 cannot be taken for one another.
-//!
-//! # Format version 5 (every value and history entry has an id)
-//!
-//! Only the encrypted item payload changes ([`VALUE_ID_VERSION`],
-//! `docs/format-5-design.md` §3): a field carries `rev` and may carry `prior`, a history
-//! entry carries `rev`, an item may carry `removed_history_ids`. Every plaintext shape is
-//! the version 4 one, and the version number 5 is in every AAD as for each earlier bump.
-//! The payload of a file below 5 is written without any of the three
-//! ([`encode_item_plain_for`]).
+//! The version number is in every AAD ([`slot_aad`], [`item_aad`], [`manifest_aad`]), as
+//! the value the caller passes: those functions bind whatever they are given. The
+//! functions that decode or encode a shape for a version ([`Header::from_bytes`],
+//! [`Header::from_value`], [`decode_item_plain`], [`decode_manifest_for`],
+//! [`encode_item_plain_for`]) know that one shape and refuse any other version, each as
+//! its own doc says, so that no format 5 bytes are read or written under another label
+//! unnoticed.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
 use ciborium::Value;
@@ -110,70 +107,38 @@ pub const MAGIC: [u8; 4] = *b"RVLT";
 ///
 /// **Version 2 (FI-1, 2026-10-31):** every field carries a stable `id` (`bytes(16)`,
 /// required) and items may carry `removed_fields` tombstones; history entries may carry a
-/// `field_id`. The writer emits all three shapes regardless of the file's version, so a
-/// version 1 file saved by this build is still version 1 (older builds keep the new keys as
-/// extras) and only gains ids on disk; it is **not** silently relabelled as a newer version,
-/// because the prefix version is bound into every slot AAD (01 §2) and re-wrapping an
-/// `enclave` slot needs a KEK the core does not hold.
+/// `field_id`. While version 1 was read, the writer emitted all three shapes whatever the
+/// file's version, so a version 1 file saved then stayed version 1 and only gained ids on
+/// disk; a save never relabelled a file, because the prefix version is bound into every
+/// slot AAD (01 §2) and re-wrapping an `enclave` slot needs a KEK the core does not hold.
 ///
 /// **Version 3 (security review 2026-11-26 I-04, 2026-11-27):** every plaintext byte of the
-/// file is authenticated, see [`PLAINTEXT_BINDING_VERSION`]. Nothing in the CBOR shapes
-/// changes, so a version 1 or 2 file reads exactly as before and a plain save keeps its
-/// version (and its weaker, version-dependent binding). New vaults start at version 3;
+/// file is bound into an AEAD tag: the manifest AAD carries [`Header::digest`] over the
+/// **whole** canonical header map and [`extras_digest`] of the manifest record's own
+/// unknown plaintext keys, and every manifest entry carries [`extras_digest`] of its item
+/// record's unknown plaintext keys when the record has any
+/// ([`ManifestEntry::extras_digest`]). `magic` and `format_version` stay outside the
+/// digest: the version is already in every AAD and the magic is fixed. Nothing in the CBOR
+/// shapes changed. New vaults started at version 3;
 /// `UnlockedVault::upgrade_format` moved an older file up explicitly (01 §9) until it
 /// was removed on 2026-12-23.
 ///
 /// **Version 4 (security review 2026-11-28 M-06, 2026-11-30):** every manifest entry also
-/// carries a hash of its record's stored bytes, see [`RECORD_HASH_VERSION`]. A version 1, 2
-/// or 3 file reads exactly as before and a plain save keeps its version and its entry
-/// shape. New vaults started at version 4 until 2026-12-19.
+/// carries a hash of its record's stored bytes ([`record_hash`]), and the header carries
+/// `key_epoch` ([`Header::key_epoch`]). New vaults started at version 4 until 2026-12-19.
 ///
 /// **Version 5 (`docs/format-5-design.md`, 2026-12-19):** every value a field holds and
-/// every history entry carries an id of its own, see [`VALUE_ID_VERSION`]. The change is
-/// inside the encrypted item payload only; header, slots, manifest and records keep their
-/// version 4 shapes, with 5 in every AAD. A version 1 to 4 file reads exactly as before, a
-/// plain save keeps its version, its payload shape and its merge rules, and
-/// `upgrade_format` moves it up (ids of existing data are derived, nothing is restamped).
-/// New vaults start at version 5. A build from before this version refuses such a file
-/// with `UnsupportedVersion(5)`.
+/// every history entry carries an id of its own (`rev`, `prior`, `removed_history_ids`).
+/// The change is inside the encrypted item payload only; header, slots, manifest and
+/// records keep their version 4 shapes, with 5 in every AAD. New vaults start at version
+/// 5. A build from before this version refuses such a file with `UnsupportedVersion(5)`.
+///
+/// Since 2026-12-23 this is also the only version this build reads
+/// ([`MIN_FORMAT_VERSION`]) and the only one this module holds shapes for: the constants
+/// that named the version each rule above started at (`PLAINTEXT_BINDING_VERSION`,
+/// `KEY_EPOCH_VERSION`, `RECORD_HASH_VERSION`, `VALUE_ID_VERSION`) went with the code
+/// they chose between.
 pub const FORMAT_VERSION: u16 = 5;
-/// From this format version on, every plaintext byte of the file is bound into an AEAD tag
-/// (security review 2026-11-26 I-04):
-///
-/// - the manifest AAD carries [`Header::digest`] over the **whole** canonical header map
-///   (`vault_id`, `created_at`, `kdf` with its unknown keys, every slot, the stamp keys and
-///   every unknown header key), unconditionally (no longer only for a stamped header);
-/// - the manifest AAD also carries [`extras_digest`] of the manifest record's own unknown
-///   plaintext keys;
-/// - every manifest entry carries [`extras_digest`] of its item record's unknown plaintext
-///   keys when the record has any ([`ManifestEntry::extras_digest`]).
-///
-/// Below this version the v1.1 rules apply: the header digest covers only `kdf`, `slots`
-/// and the stamp keys, and only when the header is stamped; record-level unknown keys are
-/// unauthenticated. `magic` and `format_version` stay outside the digest: the version is
-/// already in every AAD and the magic is fixed.
-pub const PLAINTEXT_BINDING_VERSION: u16 = 3;
-/// From this format version on, every manifest entry carries [`record_hash`] of its item
-/// record (01 §4 "Version 4"; security review 2026-11-28 M-06), so the manifest vouches for
-/// the record's stored bytes and not only for its `(id, modified_at)` pair: a record can be
-/// replaced only by itself. Below this version the pair alone identifies a record, and two
-/// devices that each merged a different version of the other's file both save `max + 1`
-/// with different content, either of which opens in place of the other.
-pub const RECORD_HASH_VERSION: u16 = 4;
-/// From this format version on the header carries `key_epoch` (01 §2), the number of times
-/// the vault key has been replaced; see [`Header::key_epoch`]. Below it the key does not
-/// exist: a header key of that name is an unknown key like any other and is never
-/// interpreted.
-pub const KEY_EPOCH_VERSION: u16 = 4;
-/// The format version from which every field value and every history entry carries an id
-/// of its own (`rev`, `prior`, `removed_history_ids`; `docs/format-5-design.md` §3).
-///
-/// Named apart from [`FORMAT_VERSION`] (equal to it since 2026-12-19) because it is a
-/// gate, not "the newest": a vault below it is still read, written and merged by the
-/// format 4 rules, with no id anywhere, and every `>= VALUE_ID_VERSION` in this crate
-/// chooses between those rules and the rules of the design. A later bump moves
-/// `FORMAT_VERSION` and leaves this where it is.
-pub const VALUE_ID_VERSION: u16 = 5;
 /// `magic(4) || format_version(2) || header_len(4)`.
 pub const PREFIX_LEN: usize = 10;
 /// The only KDF algorithm the format knows.
@@ -230,37 +195,32 @@ pub fn item_aad(
 /// AAD for the manifest record (01 §4):
 ///
 /// ```text
-/// vault_id(16) || item_count_be32(4) || format_version_be16(2) [|| header_digest(32) [|| manifest_record_digest(32)]]
+/// vault_id(16) || item_count_be32(4) || format_version_be16(2) || header_digest(32) || manifest_record_digest(32)
 /// ```
 ///
-/// `format_version` is the version from the file prefix; `item_count` is the number of
-/// `ItemRecord`s in the body (tombstones included). `header_digest` is [`Header::digest`]:
-/// from version 3 on ([`PLAINTEXT_BINDING_VERSION`]) always present, over the whole header;
-/// under versions 1 and 2 present only for a stamped header, over `kdf`/`slots`/stamp (v1.1).
-/// `record_digest` is [`manifest_record_digest`]: from version 3 on always present, the
-/// [`extras_digest`] of the manifest record's own unknown plaintext keys (the digest of an
-/// empty map when it has none, so the AAD of versions 3 and 4 has a fixed length of 86
-/// bytes, the same layout under both with the version in it); never
-/// present below version 3, where the AAD is 22 or 54 bytes. The AAD is not stored, so the
-/// fixed-size form costs nothing. Callers pass what the version-aware helpers return and
-/// never decide the version rule themselves.
+/// 86 bytes, always. `format_version` is the version from the file prefix; `item_count`
+/// is the number of `ItemRecord`s in the body (tombstones included). `header_digest` is
+/// [`Header::digest`], over the whole header. `record_digest` is
+/// [`manifest_record_digest`], the [`extras_digest`] of the manifest record's own unknown
+/// plaintext keys (the digest of an empty map when it has none). The AAD is not stored,
+/// so the fixed-size form costs nothing.
+///
+/// This function binds what it is given and decides nothing: the version is the caller's
+/// value. Both digests are required (the 22- and 54-byte AADs of the formats before
+/// version 3, which left one or both out, cannot be built with it since 2026-12-23).
 pub fn manifest_aad(
     format_version: u16,
     vault_id: Uuid,
     item_count: u32,
-    header_digest: Option<&[u8; DIGEST_LEN]>,
-    record_digest: Option<&[u8; DIGEST_LEN]>,
+    header_digest: &[u8; DIGEST_LEN],
+    record_digest: &[u8; DIGEST_LEN],
 ) -> Vec<u8> {
     let mut aad = Vec::with_capacity(16 + 4 + 2 + 2 * DIGEST_LEN);
     aad.extend_from_slice(vault_id.as_bytes());
     aad.extend_from_slice(&item_count.to_be_bytes());
     aad.extend_from_slice(&format_version.to_be_bytes());
-    if let Some(d) = header_digest {
-        aad.extend_from_slice(d);
-    }
-    if let Some(d) = record_digest {
-        aad.extend_from_slice(d);
-    }
+    aad.extend_from_slice(header_digest);
+    aad.extend_from_slice(record_digest);
     aad
 }
 
@@ -270,8 +230,8 @@ pub const DIGEST_LEN: usize = 32;
 pub const HEADER_DIGEST_LEN: usize = DIGEST_LEN;
 
 /// SHA-256 of the canonical CBOR encoding of `extras` as a map (`0xa0`, the empty map, when
-/// there are none). The binding of a record's unknown plaintext keys under version 3
-/// ([`PLAINTEXT_BINDING_VERSION`]): a manifest entry carries it for its item record
+/// there are none). The binding of a record's unknown plaintext keys (01 §4 "Version 3"):
+/// a manifest entry carries it for its item record
 /// ([`ManifestEntry::extras_digest`]) and the manifest AAD carries it for the manifest record
 /// ([`manifest_record_digest`]). Keys and values are hashed as this build's writer emits
 /// them (canonical re-encoding of the preserved entries, so entry order never matters).
@@ -281,49 +241,41 @@ pub fn extras_digest(extras: &Extras) -> [u8; DIGEST_LEN] {
 }
 
 /// The digest a manifest entry carries for an item record's unknown plaintext keys: `Some`
-/// only from [`PLAINTEXT_BINDING_VERSION`] on **and** when the record has such keys; a
-/// record without them has no such element (absence means "none", so the manifest does not
-/// grow for ordinary items). Always `None` below version 3 (such entries are two elements).
-pub fn item_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
-    has_item_record_digest(format_version, extras).then(|| extras_digest(extras))
+/// only when the record has such keys; a record without them has no such element (absence
+/// means "none", so the manifest does not grow for ordinary items). The `Option` is that
+/// fact of the format, not a version rule.
+pub fn item_record_digest(extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
+    has_item_record_digest(extras).then(|| extras_digest(extras))
 }
 
 /// Whether [`item_record_digest`] is `Some`: the one statement of when a manifest entry
 /// carries the element, read by the writer and by [`FileLen`], which needs to know that
 /// the 32 bytes are there without hashing anything.
-fn has_item_record_digest(format_version: u16, extras: &Extras) -> bool {
-    format_version >= PLAINTEXT_BINDING_VERSION && !extras.is_empty()
-}
-
-/// Whether [`record_hash`] is `Some` (see [`has_item_record_digest`]).
-fn has_record_hash(format_version: u16) -> bool {
-    format_version >= RECORD_HASH_VERSION
+fn has_item_record_digest(extras: &Extras) -> bool {
+    !extras.is_empty()
 }
 
 /// The digest the manifest AAD carries for the manifest record's own unknown plaintext keys:
-/// `Some` under [`PLAINTEXT_BINDING_VERSION`] whether or not there are any (the digest of the
-/// empty map otherwise, keeping the AAD fixed-size), `None` below.
-pub fn manifest_record_digest(format_version: u16, extras: &Extras) -> Option<[u8; DIGEST_LEN]> {
-    (format_version >= PLAINTEXT_BINDING_VERSION).then(|| extras_digest(extras))
+/// [`extras_digest`] of them, whether or not there are any (the digest of the empty map
+/// otherwise, keeping the AAD fixed-size).
+pub fn manifest_record_digest(extras: &Extras) -> [u8; DIGEST_LEN] {
+    extras_digest(extras)
 }
 
 /// `record_hash` of an item record (01 §4 "Version 4"): `SHA-256(nonce || ct)` over the
-/// bytes as stored, the 24-byte nonce followed by the ciphertext with its tag. `Some` from
-/// [`RECORD_HASH_VERSION`] on, `None` below (such entries carry no hash). The writer puts it
-/// into the record's manifest entry and every unlock path recomputes it from the record it
-/// read. Both inputs are public (they are in the file), so the comparison is an ordinary
-/// one; the secret-dependent check stays the AEAD tag of the manifest that carries it.
-pub fn record_hash(
-    format_version: u16,
-    nonce: &[u8; NONCE_LEN],
-    ct: &[u8],
-) -> Option<[u8; DIGEST_LEN]> {
-    has_record_hash(format_version).then(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(nonce);
-        hasher.update(ct);
-        hasher.finalize().into()
-    })
+/// bytes as stored, the 24-byte nonce followed by the ciphertext with its tag. The writer
+/// puts it into the record's manifest entry and every unlock path recomputes it from the
+/// record it read. Both inputs are public (they are in the file), so the comparison is an
+/// ordinary one; the secret-dependent check stays the AEAD tag of the manifest that
+/// carries it.
+///
+/// The file's version was never part of the hash. `vault-app` also calls this, as a plain
+/// SHA-256 over 24 + n bytes, for its Touch ID seal.
+pub fn record_hash(nonce: &[u8; NONCE_LEN], ct: &[u8]) -> [u8; DIGEST_LEN] {
+    let mut hasher = Sha256::new();
+    hasher.update(nonce);
+    hasher.update(ct);
+    hasher.finalize().into()
 }
 
 /// AAD for chunk `index` of an attachment blob (01 §4 "Attachments (v1.1)"):
@@ -536,8 +488,8 @@ fn build_map(known: Vec<(&str, Value)>, extras: &Extras) -> Value {
 
 /// [`build_map`] that also drops extras named like one of `reserved`: known keys this call
 /// happens not to write. A key the reader always interprets (a format 5 `prior`) must never
-/// be written from an unknown entry of that name, which an item read below
-/// [`VALUE_ID_VERSION`] may still carry.
+/// be written from an unknown entry of that name, which an item a caller built may carry
+/// (the reader takes the key and never leaves it among the unknown ones).
 fn build_map_reserving(known: Vec<(&str, Value)>, reserved: &[&str], extras: &Extras) -> Value {
     // Known values (which may be plaintext field values) are moved, never cloned.
     let mut known_keys: Vec<&str> = known.iter().map(|(k, _)| *k).collect();
@@ -1760,26 +1712,22 @@ pub struct Header {
     /// a missing id sorts below any present one. Written only when `Some` (set together with
     /// the stamp).
     pub slots_device_id: Option<Uuid>,
-    /// How many times the vault key has been replaced (01 §2 `key_epoch`, format version 4
-    /// only, [`KEY_EPOCH_VERSION`]). Every rotation adds 1, saturating, and the header
+    /// How many times the vault key has been replaced (01 §2 `key_epoch`, a header key
+    /// since format version 4). Every rotation adds 1, saturating, and the header
     /// merge ranks it right after `format_version` (03 §5), so a header from before a
     /// rotation never wins again.
     ///
-    /// Read and written only in a file at version 4 or later. There, absent reads as 0 and
+    /// Absent reads as 0 and
     /// 0 is written as absent, so absence is the **only** spelling of 0: an explicit
     /// `"key_epoch": 0` is `Malformed` (stricter reading of "writers omit it while it is
     /// 0"; a second spelling would be plaintext that the header digest, which hashes the
     /// re-encoded header, could not tell from the first), as is any value that is not a
     /// `u64`. The digest covers it like every header key ([`Header::digest`]).
     ///
-    /// Below version 4 this field is always 0 and is never written; a `key_epoch` key in
-    /// such a file is not read here: it stays in `extras` under that version's rules for
-    /// unknown keys (dropped at unlock below 3, preserved and digest-bound at 3). The
-    /// pre-scan (`scan`) lists the name as a known scalar in every version (it does not
-    /// know the version): the key must not count against the unknown-entry caps, or the
+    /// The pre-scan (`scan`) lists the name as a known scalar: the key must not count
+    /// against the unknown-entry caps, or the
     /// first rotation of a vault whose header sits at a cap would save a file this build
-    /// refuses to parse. The price is that a scalar under this name in a file below 4 is
-    /// bounded by the header cap instead of the unknown-entry caps.
+    /// refuses to parse.
     ///
     /// **Unauthenticated until unlock.** Like the rest of the header this is plaintext,
     /// and what [`crate::LockedVault::header`] shows of it is whatever the file says: only
@@ -1787,7 +1735,7 @@ pub struct Header {
     /// decided from the epoch of a locked file. An unlock in turn proves only that: the
     /// epoch is a count kept by whoever holds that file's key, not an order of events.
     pub key_epoch: u64,
-    /// Unknown top-level header keys. From [`KEY_EPOCH_VERSION`] on an entry named
+    /// Unknown top-level header keys. An entry named
     /// `key_epoch` here is never written (the name is the known key's, also while that is
     /// 0 and omitted).
     pub extras: Extras,
@@ -1830,49 +1778,31 @@ impl Header {
     /// unlock path, so a stripped, re-stamped, replaced or spliced header fails the manifest
     /// tag (`Tampered(Manifest)`): only a holder of the vault key can produce a header that
     /// verifies, which is what makes the header merge (03 §5) safe against a file-writing
-    /// attacker. The rule depends on `format_version`:
+    /// attacker.
     ///
-    /// - **Version 3 and up** ([`PLAINTEXT_BINDING_VERSION`]): always `Some`, the SHA-256 of
-    ///   [`Header::to_bytes`], i.e. of the **canonical re-encoding of the parsed header
-    ///   map**, which covers the whole of it: `vault_id`, `created_at`, `kdf` (with
-    ///   `kdf_extras`), every slot (opaque included, in order), `slots_modified_at` and
-    ///   `slots_device_id` when present, and every unknown header key. The input is *not*
-    ///   the raw bytes at offsets `10..10 + header_len`: the two coincide only for a
-    ///   canonical header (every file this build writes); a non-canonical header with the
-    ///   same content (keys in another order) has the same digest, so the digest binds
-    ///   content, not byte layout. The prefix (`magic`, `format_version`) is not included:
-    ///   the version is in every AAD already.
-    /// - **Versions 1 and 2** (v1.1 rule): `Some` only when `slots_modified_at` is `Some`,
-    ///   then `SHA-256(canonical CBOR of {"kdf": <kdf map>, "slots": [<slot maps in header
-    ///   order, opaque slots included>], "slots_modified_at": u64, "slots_device_id":
-    ///   bytes(16) if present})`; `vault_id`, `created_at` and header extras are not bound.
-    ///   Files without the stamp (every v1.0 file) keep the exact old 22-byte AAD.
+    /// The SHA-256 of
+    /// [`Header::to_bytes`], i.e. of the **canonical re-encoding of the parsed header
+    /// map**, which covers the whole of it: `vault_id`, `created_at`, `kdf` (with
+    /// `kdf_extras`), every slot (opaque included, in order), `slots_modified_at` and
+    /// `slots_device_id` when present, `key_epoch` when not 0, and every unknown header
+    /// key. The input is *not*
+    /// the raw bytes at offsets `10..10 + header_len`: the two coincide only for a
+    /// canonical header (every file this build writes); a non-canonical header with the
+    /// same content (keys in another order) has the same digest, so the digest binds
+    /// content, not byte layout. The prefix (`magic`, `format_version`) is not included:
+    /// the version is in every AAD already, so `format_version` does not enter the result.
     ///
-    /// Either way the input is built from the same values the writer emits and run through
+    /// The input is built from the same values the writer emits and run through
     /// the same canonicaliser, so the digest input equals what this build's writer puts on
     /// disk, and a reader recomputes it from the parsed header regardless of how the file
-    /// laid the map out.
-    pub fn digest(&self) -> Option<[u8; DIGEST_LEN]> {
-        if self.format_version >= PLAINTEXT_BINDING_VERSION {
-            return Some(Sha256::digest(self.to_bytes()).into());
-        }
-        let stamp = self.slots_modified_at?;
-        let mut entries = vec![
-            (text("kdf"), self.kdf_value()),
-            (
-                text("slots"),
-                Value::Array(self.slots.iter().map(Slot::to_value).collect()),
-            ),
-            (text("slots_modified_at"), Value::from(stamp)),
-        ];
-        if let Some(id) = self.slots_device_id {
-            entries.push((text("slots_device_id"), bytes(id.as_bytes())));
-        }
-        let input = encode(&canonicalize(Value::Map(entries)));
-        Some(Sha256::digest(&input).into())
+    /// laid the map out. Every header has one, stamped or not (below format version 3 an
+    /// unstamped header had none and a stamped one a narrower one).
+    pub fn digest(&self) -> [u8; DIGEST_LEN] {
+        Sha256::digest(self.to_bytes()).into()
     }
 
-    /// The header as a (not yet canonicalised) `Value`.
+    /// The header as a (not yet canonicalised) `Value`: the one header shape, whatever
+    /// `format_version` holds (the field is public; the version is not part of the map).
     pub fn to_value(&self) -> Value {
         let mut known = vec![
             ("vault_id", bytes(self.vault_id.as_bytes())),
@@ -1889,10 +1819,7 @@ impl Header {
         if let Some(by) = self.slots_device_id {
             known.push(("slots_device_id", bytes(by.as_bytes())));
         }
-        if self.format_version < KEY_EPOCH_VERSION {
-            return build_map(known, &self.extras);
-        }
-        // Version 4: the name is the known key's whether or not it is written (0 is
+        // The name is the known key's whether or not it is written (0 is
         // absent), so an unknown entry of that name can never be emitted in its place and
         // read back as an epoch.
         if self.key_epoch != 0 {
@@ -1911,7 +1838,20 @@ impl Header {
 
     /// Decode the header map. `format_version` is the value read from the file prefix; it is
     /// stored on the header so the AADs can bind it.
+    ///
+    /// The map is read as a format 5 header, the only shape this build knows. Any other
+    /// `format_version` is [`VaultError::UnsupportedVersion`] with that value, before the
+    /// map is looked at (until 2026-12-23 a version below 4 left `key_epoch` among the
+    /// unknown keys): a header of another version is never returned under its own label.
     pub fn from_value(value: Value, format_version: u16) -> Result<Self, VaultError> {
+        only_format_5(format_version)?;
+        Self::read(value, format_version)
+    }
+
+    /// [`Header::from_value`] behind its version check: for [`VaultFile::parse`], which
+    /// has refused every other label at the prefix, and the two public decoders, which
+    /// refuse it themselves.
+    fn read(value: Value, format_version: u16) -> Result<Self, VaultError> {
         let mut m = MapReader::new("header", value)?;
         let vault_id = as_uuid(m.required("vault_id")?, "header.vault_id")?;
         let created_at = as_u64(m.required("created_at")?, "header.created_at")?;
@@ -1953,9 +1893,9 @@ impl Header {
             return Err(malformed(format!("header.slots: duplicate slot id {dup}")));
         }
         // Optional (v1.1). Missing or `null` reads as "never stamped" (same for
-        // `slots_device_id` below): no digest is then bound into the manifest AAD, exactly as
-        // for a file that lacks the keys. Any other non-u64 / non-bytes(16) value is
-        // structural damage, like every other known key.
+        // `slots_device_id` below), exactly as for a file that lacks the keys; the header
+        // digest covers such a header like any other. Any other non-u64 / non-bytes(16)
+        // value is structural damage, like every other known key.
         let slots_modified_at = match m.take("slots_modified_at") {
             None | Some(Value::Null) => None,
             Some(v) => Some(as_u64(v, "header.slots_modified_at")?),
@@ -1964,18 +1904,13 @@ impl Header {
             None | Some(Value::Null) => None,
             Some(v) => Some(as_uuid(v, "header.slots_device_id")?),
         };
-        // Version 4 only (01 §2). Below it the key is not taken: it stays in the map and
-        // lands in `extras` like any unknown key, uninterpreted.
-        let key_epoch = if format_version < KEY_EPOCH_VERSION {
-            0
-        } else {
-            match m.take(KEY_EPOCH) {
-                None => 0,
-                Some(v) => match as_u64(v, "header.key_epoch")? {
-                    0 => return Err(malformed("header.key_epoch: 0 is written as absent")),
-                    epoch => epoch,
-                },
-            }
+        // 01 §2: absent is 0, and the only spelling of 0.
+        let key_epoch = match m.take(KEY_EPOCH) {
+            None => 0,
+            Some(v) => match as_u64(v, "header.key_epoch")? {
+                0 => return Err(malformed("header.key_epoch: 0 is written as absent")),
+                epoch => epoch,
+            },
         };
         Ok(Self {
             format_version,
@@ -1995,19 +1930,37 @@ impl Header {
     /// the pre-scan apply first: [`MAX_HEADER_LEN`], a definite-length map, and the
     /// unknown-entry caps ([`MAX_UNKNOWN_BYTES`], [`MAX_UNKNOWN_ITEMS`],
     /// [`MAX_UNKNOWN_DEPTH`]) on the header, its `kdf` map and each slot.
+    ///
+    /// A `format_version` other than 5 is [`VaultError::UnsupportedVersion`] with that
+    /// value, before a byte is read, as in [`Header::from_value`].
     pub fn from_bytes(bytes: &[u8], format_version: u16) -> Result<Self, VaultError> {
+        only_format_5(format_version)?;
         Self::from_bytes_bounded(bytes, format_version, &mut 0)
     }
 
     /// [`Header::from_bytes`] as part of a file: `file_items` carries the count for
-    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] on into the body.
+    /// [`MAX_UNKNOWN_ITEMS_PER_FILE`] on into the body. No version check of its own (see
+    /// `Header::read`).
     fn from_bytes_bounded(
         bytes: &[u8],
         format_version: u16,
         file_items: &mut usize,
     ) -> Result<Self, VaultError> {
         scan::header(bytes, file_items)?;
-        Self::from_value(decode_exact(bytes, "header")?, format_version)
+        Self::read(decode_exact(bytes, "header")?, format_version)
+    }
+}
+
+/// The one version whose shapes this module decodes and encodes. A function that takes the
+/// version of the file a payload belongs to calls this first, so that a caller holding
+/// another label gets [`VaultError::UnsupportedVersion`] with that label instead of
+/// format 5 data under it. [`VaultFile::parse`] makes the same refusal at the prefix (its
+/// range is [`MIN_FORMAT_VERSION`]`..=`[`FORMAT_VERSION`], the same single value).
+fn only_format_5(format_version: u16) -> Result<(), VaultError> {
+    if format_version == FORMAT_VERSION {
+        Ok(())
+    } else {
+        Err(VaultError::UnsupportedVersion(format_version))
     }
 }
 
@@ -2035,8 +1988,8 @@ pub struct ItemRecord {
     pub nonce: Nonce,
     /// `XChaCha20-Poly1305(CBOR(ItemPlain))` under `item_key`.
     pub ct: Vec<u8>,
-    /// Unknown record-level keys. Plaintext; from format version 3 on bound into the
-    /// manifest through [`ManifestEntry::extras_digest`], unauthenticated below that.
+    /// Unknown record-level keys. Plaintext; bound into the manifest through
+    /// [`ManifestEntry::extras_digest`] (the rule since format version 3).
     pub extras: Extras,
 }
 
@@ -2104,10 +2057,11 @@ impl ItemRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestRecord {
     pub nonce: Nonce,
-    /// `XChaCha20-Poly1305(CBOR([[id, modified_at], ...]))` under `manifest_key`.
+    /// `XChaCha20-Poly1305(CBOR([[id, modified_at, record_hash(, extras_digest)], ...]))`
+    /// under `manifest_key` ([`ManifestEntry`]).
     pub ct: Vec<u8>,
-    /// Unknown record-level keys. Plaintext; from format version 3 on bound into the
-    /// manifest AAD through [`manifest_record_digest`], unauthenticated below that.
+    /// Unknown record-level keys. Plaintext; bound into the manifest AAD through
+    /// [`manifest_record_digest`] (the rule since format version 3).
     pub extras: Extras,
 }
 
@@ -2273,8 +2227,9 @@ impl VaultFile {
 /// [`Header::to_bytes`], a record is the map [`ItemRecord::to_value`] and
 /// [`ManifestRecord::to_value`] build ([`item_record_value`], [`manifest_record_value`])
 /// encoded with an empty `ct`, a manifest entry is [`manifest_entry_value`], and whether an
-/// entry carries a hash or a digest is asked of the predicates the writer uses. So a key
-/// added to a record, an entry element added for a new version or a change to which
+/// entry carries a digest is asked of the predicate the writer uses (every entry carries
+/// a hash). So a key
+/// added to a record or a change to which
 /// unknown keys are written is measured without a change here. What is stated a second
 /// time, and only here, is arithmetic the format fixes:
 ///
@@ -2290,7 +2245,6 @@ impl VaultFile {
 /// `tests/serialized_len.rs` holds the property over every fixture and across the head
 /// boundaries.
 pub(crate) struct FileLen {
-    version: u16,
     header: usize,
     /// Item records measured so far.
     items: usize,
@@ -2301,10 +2255,9 @@ pub(crate) struct FileLen {
 }
 
 impl FileLen {
-    /// For a file written with `header` (its version decides the manifest entry shape).
+    /// For a file written with `header`.
     pub(crate) fn new(header: &Header) -> Self {
         Self {
-            version: header.format_version,
             header: header.to_bytes().len(),
             items: 0,
             records: 0,
@@ -2327,8 +2280,8 @@ impl FileLen {
         let entry = ManifestEntry {
             id,
             modified_at,
-            record_hash: has_record_hash(self.version).then_some([0; DIGEST_LEN]),
-            extras_digest: has_item_record_digest(self.version, extras).then_some([0; DIGEST_LEN]),
+            record_hash: [0; DIGEST_LEN],
+            extras_digest: has_item_record_digest(extras).then_some([0; DIGEST_LEN]),
         };
         self.entries += encode(&manifest_entry_value(&entry)).len();
         self.items += 1;
@@ -2443,19 +2396,16 @@ fn icon_from_value(value: Value) -> Result<ItemIcon, VaultError> {
     })
 }
 
-/// `Field` map (01 §4). `id` is always written (format version 2 shape, also into a version
-/// 1 file, where an older reader keeps it as an unknown key). `icon` is written only when
+/// `Field` map (01 §4). `id` is always written. `icon` is written only when
 /// the field has a non-empty one ([`Field::icon_name`]); without it the key is not reserved,
 /// so an `icon` entry in `extras` is emitted verbatim (the same rule as `removed_history`:
 /// the reader never produces such an extra, it is how tests write a `null` or a wrong type).
 ///
-/// From [`VALUE_ID_VERSION`] on the map also carries `rev` (`bytes(16)`) and, when the field
+/// The map also carries `rev` (`bytes(16)`) and, when the field
 /// has any, `prior` (`[[rev, stamp], ...]`, newest first by `(stamp, rev)`); both names are
-/// then the format's own and an extra of either name is never written (`rev` is always
-/// written, `prior` is reserved). Below it neither member is written, whatever the field
-/// holds.
-fn field_to_value(f: &Field, format_version: u16) -> Value {
-    let ids = format_version >= VALUE_ID_VERSION;
+/// the format's own and an extra of either name is never written (`rev` is always
+/// written, `prior` is reserved).
+fn field_to_value(f: &Field) -> Value {
     let mut known = vec![
         ("id", bytes(f.id.as_bytes())),
         ("name", text(&f.name)),
@@ -2467,35 +2417,32 @@ fn field_to_value(f: &Field, format_version: u16) -> Value {
     if let Some(icon) = f.icon_name() {
         known.push(("icon", text(icon)));
     }
-    if ids {
-        // A field without an id is written under the one the conversion to format 5 gives
-        // it: a payload at 5 always reads back. Never relied on, see `lineage::has_ids`.
-        let derived = || Rev::for_value(f.id, f.value.expose_secret());
-        let rev = f
-            .rev
-            .as_ref()
-            .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
-        known.push(("rev", rev));
-    }
+    // A field without an id is written under the one the conversion to format 5 gives
+    // it: a payload at 5 always reads back. Never relied on, see `lineage::has_ids`.
+    let derived = || Rev::for_value(f.id, f.value.expose_secret());
+    let rev = f
+        .rev
+        .as_ref()
+        .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
+    known.push(("rev", rev));
     // `prior` belongs to an id the field has: under the derived one above it starts empty.
-    if ids && f.rev.is_some() && !f.prior.is_empty() {
+    if f.rev.is_some() && !f.prior.is_empty() {
         let pairs = newest_first(&f.prior, |(rev, at)| (*at, rev))
             .into_iter()
             .map(|(rev, at)| Value::Array(vec![bytes(rev.as_bytes()), Value::from(*at)]));
         known.push(("prior", Value::Array(pairs.collect())));
     }
-    let reserved: &[&str] = if ids { &["prior"] } else { &[] };
-    build_map_reserving(known, reserved, &f.extras)
+    build_map_reserving(known, &["prior"], &f.extras)
 }
 
 /// The format 5 merge's tie-break between two copies of one field that carry the same `rev`
 /// at the same stamp (`docs/format-5-design.md` §4 "Field merge"): the canonical CBOR bytes
-/// of the field map exactly as the writer emits it at [`VALUE_ID_VERSION`], `rev` included,
+/// of the field map exactly as the writer emits it, `rev` included,
 /// with the `prior` entry left out. `prior` is unioned by every merge, so bytes that held it
 /// would make the winner depend on which copies had met before. Holds the plaintext value,
 /// hence zeroizing.
 pub(crate) fn field_tie_bytes(f: &Field) -> Zeroizing<Vec<u8>> {
-    let mut map = field_to_value(f, VALUE_ID_VERSION);
+    let mut map = field_to_value(f);
     if let Value::Map(entries) = &mut map {
         entries.retain(|(key, _)| key.as_text() != Some("prior"));
     }
@@ -2507,19 +2454,12 @@ pub(crate) fn canonical_bytes(v: Value) -> Vec<u8> {
     encode(&canonicalize(v))
 }
 
-/// Decode one field. The returned `bool` is `true` when the map carried an `id`; otherwise
-/// (allowed for `format_version == 1` only) `Field::id` is `Uuid::nil()` and the caller
-/// derives it, see [`decode_item_plain`]. A version 2 field without an `id`, and a
-/// present-but-not-16-bytes `id` under any version, is `Malformed`.
-fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), VaultError> {
+/// Decode one field. A field without an `id`, and a present-but-not-16-bytes `id`, is
+/// `Malformed`, like every other required key (until 2026-12-23 the text for a missing
+/// one ended in "(format version 2)", the version where the key became required).
+fn field_from_value(value: Value) -> Result<Field, VaultError> {
     let mut m = MapReader::sealed("field", value)?;
-    let id = match m.take("id") {
-        Some(v) => Some(as_uuid(v, "field.id")?),
-        None if format_version >= 2 => {
-            return Err(malformed("field: missing key \"id\" (format version 2)"));
-        }
-        None => None,
-    };
+    let id = as_uuid(m.required("id")?, "field.id")?;
     let name = as_text(m.required("name")?, "field.name")?;
     // Unknown kind strings (including the removed `"number"`) become `FieldKind::Other` +
     // `kind_raw` (01 §9); only a non-text `kind` is structural damage.
@@ -2531,34 +2471,25 @@ fn field_from_value(value: Value, format_version: u16) -> Result<(Field, bool), 
     let section = opt_text(m.take("section"), "field.section")?;
     // Missing, null and "" are all "no icon" (01 §4); any other non-text is structural.
     let icon = opt_text(m.take("icon"), "field.icon")?.filter(|s| !s.is_empty());
-    // From `VALUE_ID_VERSION` on `rev` is required and `prior` is read; below it neither
-    // key is taken, so both stay in `extras` like any unknown key and are never interpreted.
-    let (rev, prior) = if format_version >= VALUE_ID_VERSION {
-        let rev = as_rev(m.required("rev")?, "field.rev")?;
-        let prior = match m.take("prior") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(v) => prior_from_value(v)?,
-        };
-        (Some(rev), prior)
-    } else {
-        (None, Vec::new())
+    // `rev` is required and `prior` is read.
+    let rev = as_rev(m.required("rev")?, "field.rev")?;
+    let prior = match m.take("prior") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => prior_from_value(v)?,
     };
-    Ok((
-        Field {
-            id: id.unwrap_or(Uuid::nil()),
-            name,
-            kind,
-            kind_raw,
-            value,
-            modified_at,
-            section,
-            icon,
-            rev,
-            prior,
-            extras: m.finish()?,
-        },
-        id.is_some(),
-    ))
+    Ok(Field {
+        id,
+        name,
+        kind,
+        kind_raw,
+        value,
+        modified_at,
+        section,
+        icon,
+        rev: Some(rev),
+        prior,
+        extras: m.finish()?,
+    })
 }
 
 /// `Field.prior` (format 5): an array of `[rev, stamp]` pairs, read in the order given.
@@ -2577,59 +2508,14 @@ fn prior_from_value(value: Value) -> Result<Vec<(Rev, Millis)>, VaultError> {
         .collect()
 }
 
-/// By position, [`Field::derived_id`] of every decoded field that carries no id of its own
-/// (`false` in the pair) and the nil id, which the caller never reads, for one that does.
-/// The ordinal of a field is the number of earlier fields of the same name (01 §9), ids
-/// present or not, kept as one running count per name: one map update per field. The count
-/// used to be taken over the whole prefix again for every field, quadratic in the length of
-/// an item that only a key holder can write but that any supplied version 1 vault may hold
-/// (security scan 2026-12-05, finding 37). Names are compared as exact bytes, as before, so
-/// the ids are the same ones. Empty when every field has an id (every item of a version 2
-/// or later file): that path builds no map. The names are borrowed, never copied.
-fn derived_field_ids(decoded: &[(Field, bool)], item_id: Uuid) -> Vec<Uuid> {
-    if decoded.iter().all(|(_, explicit)| *explicit) {
-        return Vec::new();
-    }
-    let mut seen: HashMap<&str, usize> = HashMap::with_capacity(decoded.len());
-    decoded
-        .iter()
-        .map(|(field, explicit)| {
-            let earlier = seen.entry(field.name.as_str()).or_insert(0);
-            let ordinal = *earlier;
-            *earlier += 1;
-            if *explicit {
-                Uuid::nil()
-            } else {
-                Field::derived_id(item_id, &field.name, ordinal)
-            }
-        })
-        .collect()
-}
-
-/// Decode `item.fields`. Fields of a version 1 file that carry no `id` get
-/// [`Field::derived_id`] with the ordinal counted over *all* earlier fields of the same
-/// name in the array (ids present or not, so the ordinal of a given field never depends on
-/// which of its siblings were already migrated). Ids must then be unique within the item;
-/// a duplicate (two explicit ids, or an explicit id colliding with a derived one) is
+/// Decode `item.fields`. Every field carries its `id` ([`field_from_value`]); ids must be
+/// unique within the item: a duplicate is
 /// `Malformed` because every operation addresses fields by id.
-fn fields_from_value(
-    value: Value,
-    item_id: Uuid,
-    format_version: u16,
-) -> Result<Vec<Field>, VaultError> {
-    let decoded = as_array(value, "item.fields")?
+fn fields_from_value(value: Value) -> Result<Vec<Field>, VaultError> {
+    let fields = as_array(value, "item.fields")?
         .into_iter()
-        .map(|f| field_from_value(f, format_version))
+        .map(field_from_value)
         .collect::<Result<Vec<_>, _>>()?;
-    let derived = derived_field_ids(&decoded, item_id);
-    let mut fields = Vec::with_capacity(decoded.len());
-    for (i, (mut field, explicit)) in decoded.into_iter().enumerate() {
-        if !explicit {
-            // `derived` is empty only when every field is explicit.
-            field.id = derived[i];
-        }
-        fields.push(field);
-    }
     let mut seen = BTreeSet::new();
     if let Some(dup) = fields.iter().map(|f| f.id).find(|id| !seen.insert(*id)) {
         return Err(malformed(format!("item.fields: duplicate field id {dup}")));
@@ -2638,8 +2524,8 @@ fn fields_from_value(
 }
 
 /// `HistoryEntry` map (01 §4). `field_id` (format version 2) is written only when `Some`;
-/// `rev` always from [`VALUE_ID_VERSION`] on. `item_id` is the namespace of a derived id.
-fn history_to_value(h: &HistoryEntry, format_version: u16, item_id: Uuid) -> Value {
+/// `rev` always. `item_id` is the namespace of a derived id.
+fn history_to_value(h: &HistoryEntry, item_id: Uuid) -> Value {
     let mut entries = vec![
         (text("value"), text(h.value.expose_secret())),
         (text("replaced_at"), Value::from(h.replaced_at)),
@@ -2647,21 +2533,19 @@ fn history_to_value(h: &HistoryEntry, format_version: u16, item_id: Uuid) -> Val
     if let Some(id) = h.field_id {
         entries.push((text("field_id"), bytes(id.as_bytes())));
     }
-    if format_version >= VALUE_ID_VERSION {
-        // The same backstop as for a field; from the stamp as held, which nothing has
-        // clamped while the entry had no id (`lineage::normalize`).
-        let namespace = h.field_id.unwrap_or(item_id);
-        let derived = || Rev::for_entry(namespace, h.replaced_at, h.value.expose_secret());
-        let rev = h
-            .rev
-            .as_ref()
-            .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
-        entries.push((text("rev"), rev));
-    }
+    // The same backstop as for a field; from the stamp as held, which nothing has
+    // clamped while the entry had no id (`lineage::normalize`).
+    let namespace = h.field_id.unwrap_or(item_id);
+    let derived = || Rev::for_entry(namespace, h.replaced_at, h.value.expose_secret());
+    let rev = h
+        .rev
+        .as_ref()
+        .map_or_else(|| bytes(derived().as_bytes()), |r| bytes(r.as_bytes()));
+    entries.push((text("rev"), rev));
     Value::Map(entries)
 }
 
-fn history_from_value(value: Value, format_version: u16) -> Result<HistoryEntry, VaultError> {
+fn history_from_value(value: Value) -> Result<HistoryEntry, VaultError> {
     let mut m = MapReader::sealed("history", value)?;
     let value = SecretString::new(as_text(m.required("value")?, "history.value")?);
     let replaced_at = as_u64(m.required("replaced_at")?, "history.replaced_at")?;
@@ -2671,17 +2555,14 @@ fn history_from_value(value: Value, format_version: u16) -> Result<HistoryEntry,
         None | Some(Value::Null) => None,
         Some(v) => Some(as_uuid(v, "history.field_id")?),
     };
-    // Required from `VALUE_ID_VERSION` on; below it an unknown key like any other.
-    let rev = match format_version >= VALUE_ID_VERSION {
-        true => Some(as_rev(m.required("rev")?, "history.rev")?),
-        false => None,
-    };
+    // Required: an entry without its id is refused, never given one here.
+    let rev = as_rev(m.required("rev")?, "history.rev")?;
     // HistoryEntry has no extras slot; unknown keys here are dropped.
     Ok(HistoryEntry {
         value,
         replaced_at,
         field_id,
-        rev,
+        rev: Some(rev),
     })
 }
 
@@ -2728,23 +2609,11 @@ fn field_tombstone_from_value(value: Value) -> Result<FieldTombstone, VaultError
 /// are likewise written only when `Some`, as are the four per-attribute stamps
 /// `title_modified_at`, `favorite_modified_at`, `tags_modified_at`, `icon_modified_at`
 /// (`u64`, 2026-10-31). Every field carries its `id` and every history
-/// entry with a known field carries `field_id`, whatever the file's version. No `kind` key
+/// entry with a known field carries `field_id`. No `kind` key
 /// is written (removed 2026-10-30); one read from an older file is in `item.extras` and is
 /// re-emitted from there, unchanged.
 ///
-/// This is the payload of every format version **below [`VALUE_ID_VERSION`]**: no `rev`,
-/// `prior` or `removed_history_ids` is written, whatever the item holds.
-/// [`encode_item_plain_for`] writes the payload of
-/// a given version.
-pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
-    encode_item_plain_for(PRE_VALUE_ID, item)
-}
-
-/// A format version below [`VALUE_ID_VERSION`]; every one of them has the same payload.
-const PRE_VALUE_ID: u16 = VALUE_ID_VERSION - 1;
-
-/// [`encode_item_plain`] for a file at `format_version`. Below [`VALUE_ID_VERSION`] the
-/// output is exactly that function's. From it on (`docs/format-5-design.md` §3):
+/// What format 5 adds (`docs/format-5-design.md` §3):
 ///
 /// - every field writes its `rev` and a non-empty `prior`, every history entry its `rev`,
 ///   and the item a non-empty `removed_history_ids` (`[{ "rev", "removed_at" }]`);
@@ -2759,12 +2628,19 @@ const PRE_VALUE_ID: u16 = VALUE_ID_VERSION - 1;
 /// it, so the payload always decodes at this version. That is a backstop and nothing may
 /// rely on it: every item of a version 5 vault carries its ids in memory, which `serialize`
 /// asserts in debug builds (here it would be in the way of tools and tests).
+///
+/// `format_version` is the version of the file the payload is for and must be 5: the
+/// format 5 payload is the only one this build writes (until 2026-12-23 a version below 5
+/// selected the payload without ids, and `encode_item_plain` wrote that one outright).
+/// The function cannot fail, so another version is a caller's bug that a debug build
+/// stops with a panic; a release build writes the format 5 payload all the same, for a
+/// file whose label every parser refuses ([`VaultFile::parse`]).
 pub fn encode_item_plain_for(format_version: u16, item: &Item) -> Zeroizing<Vec<u8>> {
-    let ids = format_version >= VALUE_ID_VERSION;
-    let history: Vec<&HistoryEntry> = match ids {
-        true => newest_first(&item.history, history_order_key),
-        false => item.history.iter().collect(),
-    };
+    debug_assert_eq!(
+        format_version, FORMAT_VERSION,
+        "encode_item_plain_for: this build writes the format 5 payload only"
+    );
+    let history: Vec<&HistoryEntry> = newest_first(&item.history, history_order_key);
     // NOTE: the `ciborium::Value` tree built here holds plaintext field values and attachment
     // keys as ordinary `String`s / `Vec<u8>`s and cannot be zeroized; only the encoded output
     // is. Known entries are moved, not cloned, and `encode` allocates once, to keep the number
@@ -2783,19 +2659,14 @@ pub fn encode_item_plain_for(format_version: u16, item: &Item) -> Zeroizing<Vec<
         ),
         (
             "fields",
-            Value::Array(
-                item.fields
-                    .iter()
-                    .map(|f| field_to_value(f, format_version))
-                    .collect(),
-            ),
+            Value::Array(item.fields.iter().map(field_to_value).collect()),
         ),
         (
             "history",
             Value::Array(
                 history
                     .into_iter()
-                    .map(|h| history_to_value(h, format_version, item.id))
+                    .map(|h| history_to_value(h, item.id))
                     .collect(),
             ),
         ),
@@ -2832,11 +2703,8 @@ pub fn encode_item_plain_for(format_version: u16, item: &Item) -> Zeroizing<Vec<
         ));
     }
     if !item.removed_history.is_empty() {
-        // The legacy stamps: in memory order below format 5 (as ever), newest first from it.
-        let stamps: Vec<&Millis> = match ids {
-            true => newest_first(&item.removed_history, |stamp| *stamp),
-            false => item.removed_history.iter().collect(),
-        };
+        // The legacy stamps, newest first.
+        let stamps: Vec<&Millis> = newest_first(&item.removed_history, |stamp| *stamp);
         let stamps = stamps.into_iter().map(|stamp| Value::from(*stamp));
         known.push(("removed_history", Value::Array(stamps.collect())));
     }
@@ -2851,36 +2719,37 @@ pub fn encode_item_plain_for(format_version: u16, item: &Item) -> Zeroizing<Vec<
             ),
         ));
     }
-    if ids && !item.removed_history_ids.is_empty() {
+    if !item.removed_history_ids.is_empty() {
         let markers = newest_first(&item.removed_history_ids, |t| (t.removed_at, &t.rev));
         let markers = markers.into_iter().map(history_tombstone_to_value);
         known.push(("removed_history_ids", Value::Array(markers.collect())));
     }
-    let reserved: &[&str] = if ids { &["removed_history_ids"] } else { &[] };
-    let map = build_map_reserving(known, reserved, &item.extras);
+    let map = build_map_reserving(known, &["removed_history_ids"], &item.extras);
     Zeroizing::new(encode(&canonicalize(map)))
 }
 
 /// Decode a decrypted `ItemPlain`; `id` and `modified_at` come from the plaintext record and
-/// `format_version` from the file prefix (01 §9 "version 2 and migration"): under version 1
-/// a field without an `id` key gets [`Field::derived_id`] (see [`fields_from_value`]), under
-/// version 2 every field must carry one. Everything else reads the same under both.
+/// `format_version` from the file prefix. It must be 5: any other value is
+/// [`VaultError::UnsupportedVersion`] with that value, before the payload is looked at
+/// (until 2026-12-23 a version below 5 read the payload without value ids, and version 1
+/// derived missing field ids).
 ///
-/// From [`VALUE_ID_VERSION`] on every field and every history entry must carry `rev`
+/// Every field must carry its `id`, and every field and every history entry must carry `rev`
 /// (missing, `null` or not 16 bytes is `Malformed`), and `prior` and `removed_history_ids`
 /// are read; a wrong type anywhere inside them is `Malformed`. What is well-typed is then
 /// repaired, never refused ([`crate::vault::lineage::normalize`]): stamps past the item's
 /// or the field's own are clamped, and `prior`, `history` and the markers come back in
-/// their normal form, whatever order or surplus the file holds. Below that version none of the three names is interpreted: on a field and
-/// on the item they are unknown keys kept in `extras`, in a history entry they are dropped
-/// like every unknown key there. No message carries a byte of a `rev`.
+/// their normal form, whatever order or surplus the file holds. No message carries a byte
+/// of a `rev`.
 pub fn decode_item_plain(
     plain: &[u8],
     id: Uuid,
     modified_at: Millis,
     format_version: u16,
 ) -> Result<Item, VaultError> {
-    // NOTE: same limitation as `encode_item_plain`: the decoded `Value` tree is not zeroized.
+    only_format_5(format_version)?;
+    // NOTE: same limitation as `encode_item_plain_for`: the decoded `Value` tree is not
+    // zeroized.
     let mut m = MapReader::sealed("item", decode_exact(plain, "item")?)?;
     // `kind` is deliberately not taken: since 2026-10-30 it is an unknown key that stays in
     // `extras` (whatever its CBOR type) and round-trips verbatim.
@@ -2892,12 +2761,12 @@ pub fn decode_item_plain(
         .into_iter()
         .map(|t| as_text(t, "item.tags[]"))
         .collect::<Result<Vec<_>, _>>()?;
-    let fields = fields_from_value(m.required("fields")?, id, format_version)?;
+    let fields = fields_from_value(m.required("fields")?)?;
     let history = match m.take("history") {
         None | Some(Value::Null) => Vec::new(),
         Some(v) => as_array(v, "item.history")?
             .into_iter()
-            .map(|h| history_from_value(h, format_version))
+            .map(history_from_value)
             .collect::<Result<Vec<_>, _>>()?,
     };
     // Optional on read: a v1 writer always emits `[]`, but tolerate a missing or null key.
@@ -2927,16 +2796,12 @@ pub fn decode_item_plain(
             .map(|s| as_u64(s, "item.removed_history[]"))
             .collect::<Result<Vec<_>, _>>()?,
     };
-    // Format 5 only; below it the key is not taken and stays in `extras`.
-    let removed_history_ids = match format_version >= VALUE_ID_VERSION {
-        true => match m.take("removed_history_ids") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(v) => as_array(v, "item.removed_history_ids")?
-                .into_iter()
-                .map(history_tombstone_from_value)
-                .collect::<Result<Vec<_>, _>>()?,
-        },
-        false => Vec::new(),
+    let removed_history_ids = match m.take("removed_history_ids") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => as_array(v, "item.removed_history_ids")?
+            .into_iter()
+            .map(history_tombstone_from_value)
+            .collect::<Result<Vec<_>, _>>()?,
     };
     // Optional (format version 2; a version 1 file never has it, but the key is read under
     // any version): missing or null is "no removals".
@@ -2985,64 +2850,42 @@ pub fn decode_item_plain(
         modified_at,
         extras: m.finish()?,
     };
-    if format_version >= VALUE_ID_VERSION {
-        // Format 5 keeps its invariants by repairing what it reads, not by refusing it
-        // (design §6): stamps are clamped and the three lists brought to their normal form.
-        crate::vault::lineage::normalize(&mut item);
-    }
+    // Format 5 keeps its invariants by repairing what it reads, not by refusing it
+    // (design §6): stamps are clamped and the three lists brought to their normal form.
+    crate::vault::lineage::normalize(&mut item);
     Ok(item)
 }
 
 /// One entry of the manifest payload (01 §4): what the manifest vouches for about one item
-/// record. On disk, by the file's format version:
+/// record. On disk `[id, modified_at, record_hash]`, or `[id, modified_at, record_hash,
+/// extras_digest]` for a record with unknown plaintext keys (the shape since format version
+/// 4; the entries of versions 1 to 3, without the hash, are no longer read).
 ///
-/// - 1 and 2: `[id, modified_at]`;
-/// - 3: `[id, modified_at]`, or `[id, modified_at, extras_digest]` for a record with
-///   unknown plaintext keys;
-/// - 4 ([`RECORD_HASH_VERSION`]): `[id, modified_at, record_hash]`, or `[id, modified_at,
-///   record_hash, extras_digest]` for a record with unknown plaintext keys.
-///
-/// **The three-element entries of versions 3 and 4 look alike** (a 32-byte string in third
-/// place: `extras_digest` under 3, `record_hash` under 4). The file's version decides which
-/// it is, and nothing else can: the version is in the AAD of every slot, every item record
-/// and the manifest itself, so a manifest sealed under one version does not open under the
-/// other and a relabelled file opens nothing on any path. No entry is therefore ever read
-/// under the wrong rule. [`decode_manifest_for`] takes the version for that reason.
+/// [`decode_manifest_for`] takes the file's version because the version once decided how a
+/// three-element entry was read (its third element was the digest under version 3). It is
+/// still what vouches for the shape: the version is in the AAD of every slot, every item
+/// record and the manifest itself, so a manifest sealed under another version does not open
+/// under this one and a relabelled file opens nothing on any path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ManifestEntry {
     pub id: Uuid,
     pub modified_at: Millis,
-    /// [`record_hash`] of the record: `Some` in every entry of a file at
-    /// [`RECORD_HASH_VERSION`] or later, `None` in every entry below. A record whose stored
-    /// bytes hash to anything else is `Tampered(Manifest)` at unlock.
-    pub record_hash: Option<[u8; DIGEST_LEN]>,
+    /// [`record_hash`] of the record. Every entry has one ([`decode_manifest_for`]
+    /// refuses an entry without it, and since 2026-12-23 this type cannot spell one). A
+    /// record whose stored bytes hash to anything else is `Tampered(Manifest)` at unlock.
+    pub record_hash: [u8; DIGEST_LEN],
     /// [`item_record_digest`] of the record's unknown plaintext keys (`ItemRecord::extras`).
     /// `None` on disk means the record has none; the unlock check treats a record with
-    /// unknown keys but no digest (or vice versa) as `Tampered(Item(id))` from version 3 on.
+    /// unknown keys but no digest (or vice versa) as `Tampered(Item(id))`.
     pub extras_digest: Option<[u8; DIGEST_LEN]>,
 }
 
-/// Canonical CBOR of the manifest payload: `[[id, modified_at], ...]` in the order given,
-/// no hashes or digests (the version 1 and 2 shape; also what version 3 writes for records
-/// without unknown keys). Callers must pass pairs sorted by id (01 §4).
-pub fn encode_manifest(pairs: &[(Uuid, Millis)]) -> Vec<u8> {
-    let entries: Vec<ManifestEntry> = pairs
-        .iter()
-        .map(|&(id, modified_at)| ManifestEntry {
-            id,
-            modified_at,
-            record_hash: None,
-            extras_digest: None,
-        })
-        .collect();
-    encode_manifest_entries(&entries)
-}
-
 /// Canonical CBOR of the manifest payload, in the order given: per entry `id`,
-/// `modified_at`, then `record_hash` and `extras_digest`, each written only when `Some`.
-/// The shape is therefore the caller's: entries must be sorted by id (01 §4) and built for
-/// the file's version with [`record_hash`] and [`item_record_digest`], which return `None`
-/// exactly where that version has no such element.
+/// `modified_at`, `record_hash`, and then `extras_digest` when it is `Some`. The order and
+/// the content are the caller's: entries must be sorted by id (01 §4) and built with
+/// [`record_hash`] and [`item_record_digest`], which is `None` exactly for a record
+/// without unknown keys. Every payload this writes has the shape [`decode_manifest_for`]
+/// reads; a manifest of another shape (an entry without its hash) is built from raw CBOR.
 pub fn encode_manifest_entries(entries: &[ManifestEntry]) -> Vec<u8> {
     encode(&Value::Array(
         entries.iter().map(manifest_entry_value).collect(),
@@ -3052,40 +2895,31 @@ pub fn encode_manifest_entries(entries: &[ManifestEntry]) -> Vec<u8> {
 /// One entry of the manifest payload as [`encode_manifest_entries`] writes it; also what
 /// [`FileLen`] measures an entry with.
 fn manifest_entry_value(e: &ManifestEntry) -> Value {
-    let mut v = vec![bytes(e.id.as_bytes()), Value::from(e.modified_at)];
-    v.extend(e.record_hash.iter().map(|h| bytes(h)));
+    let mut v = vec![
+        bytes(e.id.as_bytes()),
+        Value::from(e.modified_at),
+        bytes(&e.record_hash),
+    ];
     v.extend(e.extras_digest.iter().map(|d| bytes(d)));
     Value::Array(v)
 }
 
-/// Decode a decrypted manifest payload of a file **below [`RECORD_HASH_VERSION`]**,
-/// preserving its order. Each entry is `[id, modified_at]` or `[id, modified_at,
-/// extras_digest]`; anything else, a fourth element included, is `Malformed`. The rule that
-/// versions 1 and 2 never carry the digest is enforced by the unlock check. Use
-/// [`decode_manifest_for`] when the file's version is known.
-pub fn decode_manifest(plain: &[u8]) -> Result<Vec<ManifestEntry>, VaultError> {
-    decode_manifest_shape(plain, false)
-}
-
-/// Decode a decrypted manifest payload of a file at `format_version`, preserving its order.
-/// From [`RECORD_HASH_VERSION`] on each entry is `[id, modified_at, record_hash]` or `[id,
-/// modified_at, record_hash, extras_digest]`; below it the shapes of [`decode_manifest`].
-/// An entry of any other shape for that version is `Malformed`: a version 4 entry without a
-/// hash, and a four-element entry in a file below 4. A three-element entry is read by the
-/// version's own rule (see [`ManifestEntry`] for why that is safe).
+/// Decode a decrypted manifest payload, preserving its order. Each entry is
+/// `[id, modified_at, record_hash]` or `[id, modified_at, record_hash, extras_digest]`;
+/// an entry of any other shape is `Malformed`: one without a hash, and one with a fifth
+/// element.
+///
+/// `format_version` is the version of the file the manifest came from and must be 5: any
+/// other value is [`VaultError::UnsupportedVersion`] with that value, before the payload is
+/// looked at (until 2026-12-23 a version below 4 read entries without a hash, and
+/// `decode_manifest` read those outright). See [`ManifestEntry`] for what the version
+/// still vouches for.
 pub fn decode_manifest_for(
     format_version: u16,
     plain: &[u8],
 ) -> Result<Vec<ManifestEntry>, VaultError> {
-    decode_manifest_shape(plain, format_version >= RECORD_HASH_VERSION)
-}
-
-fn decode_manifest_shape(plain: &[u8], hashed: bool) -> Result<Vec<ManifestEntry>, VaultError> {
-    let shape = if hashed {
-        "manifest[]: expected [id, modified_at, record_hash(, digest)]"
-    } else {
-        "manifest[]: expected [id, modified_at(, digest)]"
-    };
+    only_format_5(format_version)?;
+    let shape = "manifest[]: expected [id, modified_at, record_hash(, digest)]";
     as_array(decode_exact(plain, "manifest")?, "manifest")?
         .into_iter()
         .map(|entry| {
@@ -3093,14 +2927,9 @@ fn decode_manifest_shape(plain: &[u8], hashed: bool) -> Result<Vec<ManifestEntry
             let (Some(id), Some(m)) = (parts.next(), parts.next()) else {
                 return Err(malformed(shape));
             };
-            // Only a version 4 entry has a hash, always, in third place; below that the
-            // optional digest is read from the same position as it always was.
-            let record_hash = if hashed {
-                let h = parts.next().ok_or_else(|| malformed(shape))?;
-                Some(as_fixed::<DIGEST_LEN>(h, "manifest[].record_hash")?)
-            } else {
-                None
-            };
+            // Every entry has a hash, in third place.
+            let h = parts.next().ok_or_else(|| malformed(shape))?;
+            let record_hash = as_fixed::<DIGEST_LEN>(h, "manifest[].record_hash")?;
             let extras_digest = match (parts.next(), parts.next()) {
                 (None, _) => None,
                 (Some(d), None) => Some(as_fixed::<DIGEST_LEN>(d, "manifest[].digest")?),
@@ -3582,10 +3411,8 @@ mod tests {
         assert_eq!(err, malformed("item: duplicate map key"));
         type Decode = fn(Value) -> Result<(), VaultError>;
         let inner: [(&str, Decode); 6] = [
-            ("field", |v| field_from_value(v, FORMAT_VERSION).map(|_| ())),
-            ("history", |v| {
-                history_from_value(v, FORMAT_VERSION).map(|_| ())
-            }),
+            ("field", |v| field_from_value(v).map(|_| ())),
+            ("history", |v| history_from_value(v).map(|_| ())),
             ("attachment", |v| attachment_from_value(v).map(|_| ())),
             ("icon", |v| icon_from_value(v).map(|_| ())),
             ("removed_field", |v| {
@@ -3614,123 +3441,12 @@ mod tests {
         assert!(MapReader::new("x", dup).is_err());
     }
 
-    /// Versions 1 and 2 `header_digest` input: exactly {kdf, slots, slots_modified_at[,
-    /// slots_device_id]}, canonical, hashed with SHA-256; none without the stamp.
-    #[test]
-    fn header_digest_known_answer() {
-        let slot = KeySlot {
-            id: Uuid::from_u128(0x22),
-            kind: SlotKind::Password,
-            nonce: [7; NONCE_LEN],
-            wrapped_key: [9; WRAPPED_KEY_LEN],
-            created_at: 5,
-            extras: vec![(text("x"), Value::Bool(true))],
-        };
-        let mut header = Header {
-            format_version: 2,
-            vault_id: Uuid::from_u128(0x11),
-            created_at: 1,
-            kdf: KdfParams {
-                m_cost_kib: 8192,
-                t_cost: 1,
-                p_cost: 1,
-                salt: [3; 32],
-            },
-            kdf_extras: vec![(text("x_kdf"), Value::Integer(1.into()))],
-            slots: vec![
-                Slot::Key(slot),
-                Slot::Opaque(OpaqueSlot::new(Uuid::from_u128(0x33), "future", vec![]).unwrap()),
-            ],
-            slots_modified_at: None,
-            slots_device_id: None,
-            key_epoch: 0,
-            extras: vec![(text("x_header"), Value::Null)],
-        };
-        assert_eq!(header.digest(), None, "no stamp, no digest");
-
-        header.slots_modified_at = Some(1_700_000_000_000);
-        let Value::Map(full) = canonicalize(header.to_value()) else {
-            panic!()
-        };
-        let pick = |keys: &[&str]| {
-            Value::Map(
-                full.iter()
-                    .filter(|(k, _)| matches!(k, Value::Text(s) if keys.contains(&s.as_str())))
-                    .cloned()
-                    .collect(),
-            )
-        };
-        let expected = |v: Value| -> [u8; HEADER_DIGEST_LEN] {
-            Sha256::digest(encode(&canonicalize(v))).into()
-        };
-        assert_eq!(
-            header.digest().unwrap(),
-            expected(pick(&["kdf", "slots", "slots_modified_at"])),
-            "device id key absent when None"
-        );
-        assert_ne!(
-            header.digest().unwrap(),
-            expected(pick(&["kdf", "slots", "slots_modified_at", "vault_id"])),
-            "vault_id, created_at and header extras are not part of the digest"
-        );
-
-        header.slots_device_id = Some(Uuid::from_u128(0x44));
-        let Value::Map(full) = canonicalize(header.to_value()) else {
-            panic!()
-        };
-        let digest_with_id = header.digest().unwrap();
-        // Pinned vector (derived once, 2026-11-27): the v2 digest of exactly this header.
-        // Every stamped v1/v2 file's manifest AAD depends on this value, so a change to the
-        // canonicaliser, the slot/kdf encoding or the digest input would make every such
-        // file `Tampered(Manifest)`; this assertion turns that into a test failure first.
-        assert_eq!(
-            hex(&digest_with_id),
-            "5d9c9a97183bed1d72dc62c2c1d0ed29c7eb7b6084f6d757201dfd7d0186f94f",
-            "v2 header_digest known-answer vector moved"
-        );
-        assert_eq!(
-            digest_with_id,
-            expected(Value::Map(
-                full.iter()
-                    .filter(|(k, _)| matches!(k, Value::Text(s) if ["kdf", "slots", "slots_modified_at", "slots_device_id"].contains(&s.as_str())))
-                    .cloned()
-                    .collect()
-            ))
-        );
-        // Every bound input moves the digest.
-        let mut h = header.clone();
-        h.slots_modified_at = Some(1_700_000_000_001);
-        assert_ne!(h.digest().unwrap(), digest_with_id);
-        let mut h = header.clone();
-        h.kdf.t_cost = 2;
-        assert_ne!(h.digest().unwrap(), digest_with_id);
-        let mut h = header.clone();
-        h.slots.swap(0, 1);
-        assert_ne!(h.digest().unwrap(), digest_with_id, "slot order is bound");
-        let mut h = header.clone();
-        h.extras.clear();
-        assert_eq!(h.digest().unwrap(), digest_with_id, "header extras are not");
-        let mut h = header.clone();
-        h.created_at = 2;
-        assert_eq!(
-            h.digest().unwrap(),
-            digest_with_id,
-            "created_at is not (v2)"
-        );
-        let mut h = header.clone();
-        h.format_version = 1;
-        assert_eq!(
-            h.digest().unwrap(),
-            digest_with_id,
-            "same rule for v1 and v2"
-        );
-    }
-
-    /// Version 3 `header_digest`: SHA-256 of the whole canonical header map (the exact
-    /// bytes `to_bytes` writes), stamp or no stamp, and every key moves it.
+    /// `header_digest` (the rule since version 3): SHA-256 of the whole canonical header
+    /// map (the exact bytes `to_bytes` writes), stamp or no stamp, and every key moves it.
+    /// The header is built with the label 3 it was pinned under: the label is not in the
+    /// map and no longer chooses the rule (2026-12-23), which the rows at 5 below show.
     #[test]
     fn header_digest_v3_covers_the_whole_header() {
-        assert_eq!(PLAINTEXT_BINDING_VERSION, 3);
         let header = Header {
             format_version: 3,
             vault_id: Uuid::from_u128(0x11),
@@ -3755,7 +3471,7 @@ mod tests {
             key_epoch: 0,
             extras: vec![(text("x_header"), Value::Null)],
         };
-        let unstamped = header.digest().expect("v3: digest even without a stamp");
+        let unstamped = header.digest();
         let expected: [u8; DIGEST_LEN] = Sha256::digest(header.to_bytes()).into();
         assert_eq!(
             unstamped, expected,
@@ -3775,7 +3491,7 @@ mod tests {
         let moved = |f: &dyn Fn(&mut Header)| {
             let mut h = header.clone();
             f(&mut h);
-            let d = h.digest().unwrap();
+            let d = h.digest();
             let raw: [u8; DIGEST_LEN] = Sha256::digest(h.to_bytes()).into();
             assert_eq!(d, raw);
             d
@@ -3800,14 +3516,19 @@ mod tests {
             assert_ne!(*d, unstamped, "edit {i} moves the digest");
             assert!(all[..i].iter().all(|e| e != d), "edit {i} is distinct");
         }
-        // The version itself is not in the map, so the same header at version 2 (stamped)
-        // digests under the v1.1 rule instead: a different input, a different value.
-        let mut v2 = header.clone();
-        v2.format_version = 2;
-        v2.slots_modified_at = Some(1);
-        let mut v3 = header.clone();
-        v3.slots_modified_at = Some(1);
-        assert_ne!(v2.digest().unwrap(), v3.digest().unwrap());
+        // The version itself is not in the map and selects nothing: the same header under
+        // any label has the same digest and the same bytes (until 2026-12-23 a label below
+        // 3 chose the v1.1 digest, and one below 4 a header without `key_epoch`).
+        for label in [0, 1, 2, 4, 6, u16::MAX] {
+            let mut other = header.clone();
+            other.format_version = label;
+            other.slots_modified_at = Some(1);
+            other.key_epoch = 7;
+            let mut same = other.clone();
+            same.format_version = FORMAT_VERSION;
+            assert_eq!(other.digest(), same.digest(), "label {label}");
+            assert_eq!(other.to_bytes(), same.to_bytes(), "label {label}");
+        }
 
         // The rule at 5, which inherits it (2026-12-22, removal of formats 1 to 4, package
         // 4c): the version is not in the map and an epoch of 0 is not written, so the same
@@ -3815,11 +3536,11 @@ mod tests {
         // moves it.
         let mut five = header.clone();
         five.format_version = FORMAT_VERSION;
-        assert_eq!(five.digest(), Some(unstamped));
+        assert_eq!(five.digest(), unstamped);
         let at_five = |f: &dyn Fn(&mut Header)| {
             let mut h = five.clone();
             f(&mut h);
-            let d = h.digest().unwrap();
+            let d = h.digest();
             let raw: [u8; DIGEST_LEN] = Sha256::digest(h.to_bytes()).into();
             assert_eq!(d, raw);
             d
@@ -3838,12 +3559,11 @@ mod tests {
         }
     }
 
-    /// `key_epoch` (01 §2): read and written from version 4 on, 0 as absent; below that
-    /// the field is never written and a key of that name stays an unknown key. The version
-    /// 4 digest covers it.
+    /// `key_epoch` (01 §2, a header key since version 4): read and written, 0 as absent,
+    /// and an unknown entry of that name is never written in its place. The digest covers
+    /// it.
     #[test]
     fn key_epoch_is_a_header_key_from_version_4_only() {
-        assert_eq!(KEY_EPOCH_VERSION, 4);
         let header = |format_version: u16, key_epoch: u64, extras: Extras| Header {
             format_version,
             vault_id: Uuid::from_u128(0x11),
@@ -3883,9 +3603,19 @@ mod tests {
         assert_eq!(reread(&header(v, u64::MAX, Vec::new())).key_epoch, u64::MAX);
         assert_ne!(zero.digest(), seven.digest());
         assert_ne!(seven.digest(), header(v, 8, Vec::new()).digest());
-        // An explicit 0 and a non-integer are structural damage at version 4, and at 5.
+        // An explicit 0 and a non-integer are structural damage. The writer never emits
+        // either (an unknown entry of that name is dropped, under any label), so the entry
+        // is put into the map by hand.
         for bad in [Value::Integer(0.into()), Value::Null, text("1")] {
-            let bytes = header(3, 0, vec![(text(KEY_EPOCH), bad)]).to_bytes();
+            let unknown = header(v, 0, vec![(text(KEY_EPOCH), bad.clone())]);
+            assert!(!has_key(&unknown));
+            assert_eq!(reread(&unknown), zero);
+            let Value::Map(mut map) = zero.to_value() else {
+                panic!()
+            };
+            map.push((text(KEY_EPOCH), bad));
+            let bytes = encode(&canonicalize(Value::Map(map)));
+            assert!(bytes.windows(10).any(|w| w == b"ikey_epoch"));
             assert!(matches!(
                 Header::from_bytes(&bytes, FORMAT_VERSION),
                 Err(VaultError::Malformed(_))
@@ -4045,8 +3775,9 @@ mod tests {
     }
 
     /// `extras_digest`: SHA-256 of the canonical map; order-insensitive; the empty map is
-    /// `0xa0`. `item_record_digest` is absent for no extras or below version 3;
-    /// `manifest_record_digest` is present under version 3 even for no extras.
+    /// `0xa0`. `item_record_digest` is absent for no extras; `manifest_record_digest` is
+    /// the digest even for no extras. Neither takes a version (until 2026-12-23 each took
+    /// one, which below version 3 once made both `None`).
     #[test]
     fn extras_digest_known_answers_and_version_gates() {
         let empty: [u8; DIGEST_LEN] = Sha256::digest([0xa0u8]).into();
@@ -4067,49 +3798,29 @@ mod tests {
         let input = encode(&canonicalize(Value::Map(a.clone())));
         assert_eq!(extras_digest(&a), <[u8; 32]>::from(Sha256::digest(&input)));
 
-        for v in [1, 2] {
-            assert_eq!(item_record_digest(v, &a), None);
-            assert_eq!(manifest_record_digest(v, &a), None);
-            assert_eq!(manifest_record_digest(v, &Vec::new()), None);
-        }
-        assert_eq!(
-            item_record_digest(3, &Vec::new()),
-            None,
-            "absence means none"
-        );
-        assert_eq!(item_record_digest(3, &a), Some(extras_digest(&a)));
-        assert_eq!(manifest_record_digest(3, &Vec::new()), Some(empty));
-        assert_eq!(manifest_record_digest(3, &a), Some(extras_digest(&a)));
-        assert_eq!(item_record_digest(4, &a), Some(extras_digest(&a)), "and up");
-        // At 5 (the row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
-        let five = FORMAT_VERSION;
-        assert_eq!(item_record_digest(five, &Vec::new()), None);
-        assert_eq!(item_record_digest(five, &a), Some(extras_digest(&a)));
-        assert_eq!(manifest_record_digest(five, &Vec::new()), Some(empty));
-        assert_eq!(manifest_record_digest(five, &a), Some(extras_digest(&a)));
+        assert_eq!(item_record_digest(&Vec::new()), None, "absence means none");
+        assert_eq!(item_record_digest(&a), Some(extras_digest(&a)));
+        assert_eq!(manifest_record_digest(&Vec::new()), empty);
+        assert_eq!(manifest_record_digest(&a), extras_digest(&a));
     }
 
-    /// `record_hash`: SHA-256 of the nonce followed by the ciphertext, from version 4 on.
+    /// `record_hash`: SHA-256 of the nonce followed by the ciphertext. It takes no version
+    /// (until 2026-12-23 it took one, which below version 4 once made it `None`).
     #[test]
     fn record_hash_known_answer_and_version_gate() {
-        assert_eq!(RECORD_HASH_VERSION, 4);
         let (nonce, ct) = ([0x11u8; NONCE_LEN], [0x22u8; 40]);
-        for v in [1, 2, 3] {
-            assert_eq!(record_hash(v, &nonce, &ct), None);
-        }
         let mut input = nonce.to_vec();
         input.extend_from_slice(&ct);
         let expected: [u8; DIGEST_LEN] = Sha256::digest(&input).into();
-        assert_eq!(record_hash(4, &nonce, &ct), Some(expected));
-        assert_eq!(record_hash(5, &nonce, &ct), Some(expected), "and up");
+        assert_eq!(record_hash(&nonce, &ct), expected);
         // Pinned vector (derived once, 2026-11-29): SHA-256(24 x 0x11 || 40 x 0x22).
         assert_eq!(hex(&expected), RECORD_HASH_VECTOR);
         // Every input byte counts, and the boundary between the two is fixed by the
         // nonce's length (a byte cannot move from one to the other).
         let mut other = nonce;
         other[23] ^= 1;
-        assert_ne!(record_hash(4, &other, &ct), Some(expected));
-        assert_ne!(record_hash(4, &nonce, &ct[..39]), Some(expected));
+        assert_ne!(record_hash(&other, &ct), expected);
+        assert_ne!(record_hash(&nonce, &ct[..39]), expected);
     }
 
     /// The manifest entry shapes by version (01 §4): what each decoder accepts, what it
@@ -4211,8 +3922,8 @@ mod tests {
                 entries.push(ManifestEntry {
                     id,
                     modified_at,
-                    record_hash: record_hash(version, &record.nonce, &record.ct),
-                    extras_digest: item_record_digest(version, &record.extras),
+                    record_hash: record_hash(&record.nonce, &record.ct),
+                    extras_digest: item_record_digest(&record.extras),
                 });
                 items.push(record);
             }
@@ -4255,34 +3966,38 @@ mod tests {
     #[test]
     fn manifest_entry_shapes_by_version() {
         let (hash, digest) = ([0xA1; DIGEST_LEN], [0xB2; DIGEST_LEN]);
-        let entry = |record_hash, extras_digest| ManifestEntry {
+        let entry = |extras_digest| ManifestEntry {
             id: Uuid::from_u128(1),
             modified_at: 5,
-            record_hash,
+            record_hash: hash,
             extras_digest,
         };
-        let two = encode_manifest_entries(&[entry(None, None)]);
-        let three_v4 = encode_manifest_entries(&[entry(Some(hash), None)]);
-        let four = encode_manifest_entries(&[entry(Some(hash), Some(digest))]);
+        let raw = |parts: Vec<Value>| encode(&Value::Array(vec![Value::Array(parts)]));
+        let (id, at) = (bytes(&[1; 16]), Value::from(5u64));
+        // The pair of versions 1 to 3 is not an entry `ManifestEntry` can hold (2026-12-23,
+        // package 12b: the hash is no longer optional), so it is spelled as raw CBOR.
+        let two = raw(vec![id.clone(), at.clone()]);
+        let three_v4 = encode_manifest_entries(&[entry(None)]);
+        let four = encode_manifest_entries(&[entry(Some(digest))]);
+        // What the encoder writes for the two shapes, element by element.
+        let entry_id = bytes(Uuid::from_u128(1).as_bytes());
+        let elements = vec![entry_id, at.clone(), bytes(&hash)];
+        assert_eq!(three_v4, raw(elements.clone()));
+        assert_eq!(four, raw([elements, vec![bytes(&digest)]].concat()));
 
         // Version 4: three or four elements, nothing else. Version 5 inherits the shapes (the
         // row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
         let v = FORMAT_VERSION;
-        assert_eq!(
-            decode_manifest_for(v, &three_v4).unwrap(),
-            [entry(Some(hash), None)]
-        );
+        assert_eq!(decode_manifest_for(v, &three_v4).unwrap(), [entry(None)]);
         assert_eq!(
             decode_manifest_for(v, &four).unwrap(),
-            [entry(Some(hash), Some(digest))]
+            [entry(Some(digest))]
         );
         assert!(matches!(
             decode_manifest_for(v, &two),
             Err(VaultError::Malformed(_))
         ));
         // Wrong lengths and a fifth element are structural damage under version 4 too.
-        let raw = |parts: Vec<Value>| encode(&Value::Array(vec![Value::Array(parts)]));
-        let (id, at) = (bytes(&[1; 16]), Value::from(5u64));
         for bad in [
             raw(vec![id.clone(), at.clone(), bytes(&[0; 31])]),
             raw(vec![
@@ -4330,23 +4045,14 @@ mod tests {
         assert_eq!(&item_aad(4, vid, sid, 0x0102)[40..], &[0, 4]);
         assert_eq!(&item_aad(1, vid, sid, 0x0102)[40..], &[0, 1]);
 
-        // Versions 1 and 2: vault_id || item_count_be32 || version_be16 (22 bytes), plus
-        // header_digest(32) for stamped files only (54 bytes).
-        let aad = manifest_aad(2, vid, 3, None, None);
-        assert_eq!(aad.len(), 16 + 4 + 2);
-        assert_eq!(&aad[16..20], &[0, 0, 0, 3]);
-        assert_eq!(&aad[20..], &[0, 2]);
-        assert_eq!(&manifest_aad(1, vid, 3, None, None)[20..], &[0, 1]);
+        // vault_id || item_count_be32 || version_be16 || header_digest(32) ||
+        // manifest_record_digest(32), always 86 bytes, whatever version is bound. (The 22-
+        // and 54-byte AADs of versions 1 and 2, without one or both digests, were rows
+        // here until 2026-12-23; the function can no longer build them.)
         let digest = [0xAB; DIGEST_LEN];
-        let with = manifest_aad(2, vid, 3, Some(&digest), None);
-        assert_eq!(with.len(), 16 + 4 + 2 + 32);
-        assert_eq!(&with[..22], &aad[..]);
-        assert_eq!(&with[22..], &digest);
-        // Versions 3, 4 and 5: vault_id || item_count_be32 || version_be16 ||
-        // header_digest(32) || manifest_record_digest(32), always 86 bytes.
         let record = [0xCD; DIGEST_LEN];
-        for version in [3, 4, FORMAT_VERSION] {
-            let aad = manifest_aad(version, vid, 3, Some(&digest), Some(&record));
+        for version in [1, 2, 3, 4, FORMAT_VERSION] {
+            let aad = manifest_aad(version, vid, 3, &digest, &record);
             assert_eq!(aad.len(), 16 + 4 + 2 + 32 + 32);
             assert_eq!(&aad[..16], vid.as_bytes());
             assert_eq!(&aad[16..20], &[0, 0, 0, 3]);

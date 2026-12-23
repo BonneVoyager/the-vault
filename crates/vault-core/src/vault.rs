@@ -9,22 +9,21 @@
 //! 2. Every item record is decrypted with its AAD, in file order; the first tag failure ->
 //!    `Tampered(Item(id))`. This runs *before* the manifest check so that a record moved in from
 //!    another vault is reported as `Item`, not `Manifest`.
-//! 3. The manifest is decrypted with `item_count` and the `header_digest` of 01 §4 (for a
-//!    version 3 file over the whole header plus the manifest record's own unknown keys; for
-//!    a version 1 or 2 file only when stamped and only over `kdf`/`slots`/stamp) bound in
-//!    the AAD -> `Tampered(Manifest)`.
+//! 3. The manifest is decrypted with `item_count`, the `header_digest` of 01 §4 (over the
+//!    whole header, stamped or not) and the digest of the manifest record's own unknown
+//!    keys bound in the AAD -> `Tampered(Manifest)`.
 //! 4. The manifest entries must equal the records' `(id, modified_at)` sorted by id, exactly
 //!    (the manifest is required to already be in sorted order) -> `Tampered(Manifest)`.
-//!    From version 4 on each entry also carries `record_hash`, and a record whose stored
-//!    `nonce || ct` hashes to anything else -> `Tampered(Manifest)` as well (02 guarantee
-//!    6): the record authenticated, so it is a genuine record of this item at this stamp,
-//!    but not the one this manifest was written for. All hashes are compared before step 5.
-//!    An entry whose shape is not the file's version's is `Malformed`. Then, in every
-//!    version: entries whose ids are not strictly increasing (an id listed twice, which
-//!    only a key holder can seal) -> `Malformed("manifest: ids not strictly increasing")`.
-//! 5. From version 3 on: each entry's digest of the record's unknown plaintext keys must
-//!    match the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first
-//!    mismatch in id order.
+//!    Each entry also carries `record_hash`, and a record whose stored `nonce || ct`
+//!    hashes to anything else -> `Tampered(Manifest)` as well (02 guarantee 6): the record
+//!    authenticated, so it is a genuine record of this item at this stamp, but not the one
+//!    this manifest was written for. All hashes are compared before step 5. An entry of
+//!    another shape (without its hash, or with a fifth element) is `Malformed`. Then:
+//!    entries whose ids are not strictly increasing (an id listed twice, which only a key
+//!    holder can seal) -> `Malformed("manifest: ids not strictly increasing")`.
+//! 5. Each entry's digest of the record's unknown plaintext keys must match the record
+//!    (absent digest == no unknown keys) -> `Tampered(Item(id))`, first mismatch in id
+//!    order.
 //!
 //! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-5.
 //! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-5; because no
@@ -37,9 +36,10 @@
 //! re-encrypted on the next `serialize` because every item/manifest key derives from
 //! `vault_key` (01 §3). Each of them also stamps `header.slots_modified_at` with
 //! `max(now, previous + 1)` so the header merge (03 §5, [`UnlockedVault::merge_from`]) can
-//! tell which device's slot set is newer. `create` stamps too (01 §2), so only files written
-//! before v1.1 lack the stamp, and `serialize` stamps such a header (with 1) on its first
-//! save; `merge_from` never adopts a peer header that lacks it (L-02, 2026-11-26).
+//! tell which device's slot set is newer. `create` stamps too (01 §2), so only a file that
+//! has carried no stamp since before v1.1 lacks it, and `serialize` stamps such a header
+//! (with 1) on its first save; `merge_from` never adopts a peer header that lacks it (L-02,
+//! 2026-11-26).
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,7 +95,7 @@ pub use restore::{RestoreReport, RestoreSource};
 pub const HISTORY_CAP: usize = 10;
 /// Most `(rev, stamp)` pairs a field's lineage list holds ([`crate::Field::prior`], format 5
 /// design §3, owner decision 2026-12-12): the 32 greatest by `(stamp, rev)`. Applied by
-/// `lineage::normalize`, so on every read of an item at [`format::VALUE_ID_VERSION`].
+/// `lineage::normalize`, so on every read of an item.
 pub const LINEAGE_CAP: usize = 32;
 /// Target number of attachment removal markers (`removed_attachments`, 01 §4) per item,
 /// newest first. Same discipline as [`FIELD_TOMBSTONE_CAP`]: applied only inside the merge,
@@ -409,23 +409,17 @@ impl LockedVault {
         let item_count = u32::try_from(self.file.items.len())
             .map_err(|_| VaultError::Malformed("more than u32::MAX item records".into()))?;
         let manifest = &self.file.manifest;
-        // The header is bound into the manifest AAD (01 §4 `header_digest`; the whole header
-        // under version 3, `kdf`/`slots`/stamp of a stamped header below): a header that was
-        // stripped, re-stamped, replaced, spliced or (version 3) edited anywhere fails the
-        // manifest step as Tampered(Manifest) on every unlock path (`unlock_with_key`
-        // included; on a vault with no item records that path reports it as WrongPassword,
-        // see `key_unverified`). Version 3 also binds the manifest record's own unknown
-        // plaintext keys here. Computed once, up front: the same bytes serve the manifest
-        // step and, on the key path only, the probe run when the very first record fails.
+        // The header is bound into the manifest AAD (01 §4 `header_digest`, over the whole
+        // header): a header that was stripped, re-stamped, replaced, spliced or edited
+        // anywhere fails the manifest step as Tampered(Manifest) on every unlock path
+        // (`unlock_with_key` included; on a vault with no item records that path reports
+        // it as WrongPassword, see `key_unverified`). The manifest record's own unknown
+        // plaintext keys are bound here too. Computed once, up front: the same bytes serve
+        // the manifest step and, on the key path only, the probe run when the very first
+        // record fails.
         let digest = header.digest();
-        let record_digest = format::manifest_record_digest(version, &manifest.extras);
-        let aad_manifest = manifest_aad(
-            version,
-            vault_id,
-            item_count,
-            digest.as_ref(),
-            record_digest.as_ref(),
-        );
+        let record_digest = format::manifest_record_digest(&manifest.extras);
+        let aad_manifest = manifest_aad(version, vault_id, item_count, &digest, &record_digest);
         let open_manifest = || {
             crypto::open(
                 &keys.manifest_key,
@@ -447,8 +441,7 @@ impl LockedVault {
                     item_tag_failure(rec.id, probe)
                 })?;
             let item = format::decode_item_plain(&plain, rec.id, rec.modified_at, version)?;
-            // `None` below version 4, where no entry carries a hash.
-            let hash = format::record_hash(version, &rec.nonce, &rec.ct);
+            let hash = format::record_hash(&rec.nonce, &rec.ct);
             pairs.push((rec.id, rec.modified_at, hash));
             items.insert(rec.id, item);
             if !rec.extras.is_empty() {
@@ -462,11 +455,10 @@ impl LockedVault {
             VaultError::Tampered(TamperKind::Manifest)
         };
         let plain = open_manifest().ok_or(on_fail)?;
-        // The entry shape is the file's version's (01 §4): the third element of a version
-        // 3 entry is the digest of the record's unknown keys, that of a version 4 entry the
-        // record hash. Reading by the prefix version is safe because that version is in
-        // the AAD of the manifest just opened (and of every slot and record): a relabelled
-        // file never gets here.
+        // One entry shape (01 §4): the third element is the record hash (in a version 3
+        // entry, no longer read, it was the digest of the record's unknown keys). The
+        // prefix version is in the AAD of the manifest just opened (and of every slot and
+        // record), so a manifest sealed under another version never gets here.
         let expected = format::decode_manifest_for(version, &plain)?;
         pairs.sort_unstable();
         if expected.len() != pairs.len()
@@ -477,12 +469,12 @@ impl LockedVault {
         {
             return Err(VaultError::Tampered(TamperKind::Manifest));
         }
-        // Version 4 (01 §4, security review 2026-11-28 M-06): the pair alone does not
+        // The record hash (01 §4, security review 2026-11-28 M-06): the pair alone does not
         // identify a record, since two devices can each save a different one under the
         // same `(id, modified_at)`; the entry's hash of `nonce || ct` does. Every record
         // here has authenticated, so a mismatch is a genuine record of this item swapped in
-        // from another file: the manifest's promise is broken, not the record. Below
-        // version 4 both sides are `None`. Not a secret-dependent comparison: the hash
+        // from another file: the manifest's promise is broken, not the record. Not a
+        // secret-dependent comparison: the hash
         // input is the record as it lies in the file.
         if expected
             .iter()
@@ -491,7 +483,7 @@ impl LockedVault {
         {
             return Err(VaultError::Tampered(TamperKind::Manifest));
         }
-        // An id is listed once (01 §4; hardening review 2026-12-04, every version). The
+        // An id is listed once (01 §4; hardening review 2026-12-04). The
         // entries equal the records' sorted pairs at this point, so "not strictly
         // increasing" is exactly "one item id on two records". Every writer of this
         // project emits each id once (`serialize` walks a map keyed by id), and without
@@ -509,14 +501,14 @@ impl LockedVault {
                 "manifest: ids not strictly increasing".into(),
             ));
         }
-        // Version 3 and up (01 §4, I-04): the unknown plaintext keys of every item record are
+        // 01 §4 (I-04): the unknown plaintext keys of every item record are
         // vouched for by the manifest. An absent digest means "no unknown keys", so an
         // injected, altered or removed key is a mismatch and names the record. Checked after
         // the pair comparison so a dropped or rolled-back record still reports Manifest.
         for e in &expected {
             let actual = record_extras
                 .get(&e.id)
-                .and_then(|x| format::item_record_digest(version, x));
+                .and_then(format::item_record_digest);
             if actual != e.extras_digest {
                 return Err(VaultError::Tampered(TamperKind::Item(e.id)));
             }
@@ -589,9 +581,10 @@ impl UnlockedVault {
     /// [`UnlockedVault::create_with_created_at`] to record a real timestamp.
     ///
     /// The header is stamped at creation (01 §2): `slots_modified_at = max(created_at * 1000,
-    /// 1)` and `slots_device_id = device_id`, so every new vault carries the `header_digest`
-    /// binding (01 §4) from its first `serialize` and a by-hand edit of its slots or KDF is
-    /// `Tampered(Manifest)` on every unlock path. Only files written before v1.1 are unstamped.
+    /// 1)` and `slots_device_id = device_id`, so a header merge can adopt it (03 §5). Only a
+    /// file that has carried no stamp since before v1.1 is unstamped. The `header_digest`
+    /// binding (01 §4) holds for every header, stamped or not, from the first `serialize`:
+    /// a by-hand edit of the slots or the KDF is `Tampered(Manifest)` on every unlock path.
     /// New vaults are [`FORMAT_VERSION`] (5): the digest covers the whole header and every
     /// record's unknown plaintext keys are bound too, so any by-hand edit of the plaintext
     /// is `Tampered(Manifest)` (header, manifest record) or `Tampered(Item(id))` (item record),
@@ -642,8 +635,9 @@ impl UnlockedVault {
                 kdf,
                 kdf_extras: Vec::new(),
                 slots: vec![slot],
-                // 01 §2: stamped at creation so the header is digest-bound into the manifest
-                // AAD (01 §4) from the very first `serialize`. `created_at` is seconds; the
+                // 01 §2: stamped at creation (until format version 3 the stamp was what
+                // bound a header into the manifest AAD; the digest now covers every header
+                // and the stamp ranks it in the header merge). `created_at` is seconds; the
                 // stamp is millis; `max(.., 1)` keeps `create` (created_at 0) distinguishable
                 // from a never-stamped v1.0 header (`slots_stamp()` reads missing as 0).
                 slots_modified_at: Some(created_at.saturating_mul(1000).max(1)),
@@ -752,10 +746,10 @@ impl UnlockedVault {
     }
 
     /// How many times this vault's key has been replaced (01 §2 `key_epoch`): 0 for a new
-    /// vault, plus 1 (saturating) for every rotation made while the vault was at format
-    /// version 4 or later, on whichever device (the header merge carries the greater epoch
-    /// with its header and key, 03 §5). Always 0 below version 4, where the epoch counts
-    /// nothing and a header key of that name is not interpreted.
+    /// vault, plus 1 (saturating) for every rotation, on whichever device (the header merge
+    /// carries the greater epoch with its header and key, 03 §5). A rotation made while
+    /// the vault was below format version 4, by a build that read those versions, was not
+    /// counted, and the upgrade to this format kept the count as it was.
     pub fn key_epoch(&self) -> u64 {
         self.header.key_epoch
     }
@@ -1665,16 +1659,17 @@ impl UnlockedVault {
     }
 
     /// The header as [`UnlockedVault::serialize`] writes it: a header that carries no
-    /// `slots_modified_at` (a file written before v1.1 that never had a slot change) is
-    /// stamped here, on its first save, so the manifest binds it from then on (01 §4
-    /// `header_digest`; security review 2026-11-26 L-02). The stamp is `max(now, 0 + 1)`
+    /// `slots_modified_at` (a file that has had no slot change since before v1.1) is
+    /// stamped here, on its first save (security review 2026-11-26 L-02: below format
+    /// version 3 the stamp was what bound a header into the manifest; the `header_digest`
+    /// of 01 §4 now covers it either way). The stamp is `max(now, 0 + 1)`
     /// with `now = 0`, that is **1**, by the same [`stamp`] rule every slot mutation uses: the
     /// core has no clock, and a save that changes no slot must not outrank a genuine slot
     /// change made elsewhere, so the header gets the smallest stamp there is and loses every
-    /// header merge against a real change while still being digest-bound. The device id is
+    /// header merge against a real change. The device id is
     /// this vault's. The in-memory header is left as it was: `self.header` still reads as
-    /// unstamped, which is exactly what tells [`UnlockedVault::merge_from`] that no manifest
-    /// ever vouched for it; a re-unlock of the written file yields the stamped header, and a
+    /// unstamped, and [`UnlockedVault::merge_from`] never adopts such a header from a
+    /// peer; a re-unlock of the written file yields the stamped header, and a
     /// merge from that file adopts it (identical slots, same key, `header_updated`).
     /// [`UnlockedVault::create`] (`created_at = 0`) also stamps 1, indistinguishable from a
     /// legacy first save; harmless, since the two vaults differ in `vault_id` and never
@@ -1786,9 +1781,9 @@ impl UnlockedVault {
     /// mis-sized KEK is a caller bug, not a runtime condition: the caller generated it.
     ///
     /// **Also if the header already holds [`format::MAX_SLOTS`] slots.** That one is not a
-    /// caller bug: a file can arrive with its slot list full (anyone able to write a
-    /// never-stamped file below version 3 can fill it, and a session opened through a key
-    /// slot or with the vault key keeps what it finds), and this signature cannot say so.
+    /// caller bug: a vault can arrive with its slot list full (a holder of the vault key
+    /// can seal a header with that many, and every unlock keeps the slots it finds), and
+    /// this signature cannot say so.
     /// A slot past the cap would save a file this build refuses to parse, and returning
     /// an id for a slot that was not added would be a lie, so the call panics, changing
     /// nothing. Callers that must not panic use [`UnlockedVault::try_add_enclave_slot`].
@@ -1945,10 +1940,10 @@ impl UnlockedVault {
     ///   equal epochs fall through to the stamp, the device id and the slot-set bytes.
     /// - At `u64::MAX` the epoch no longer moves, and a header stamp at `u64::MAX` does not
     ///   either; the device id and the slot-set bytes then decide.
-    /// - A rotation made by a build from before format version 4 was not counted. Such a
-    ///   vault arrives at version 4 with epoch 0 and still loses to a pre-rotation copy
-    ///   that is upgraded with a later stamp; rotate once more when every device is on
-    ///   version 4.
+    /// - A rotation made by a build from before format version 4 was not counted, and the
+    ///   upgrade to this format kept the count. Such a vault sits at epoch 0 beside a
+    ///   pre-rotation copy of it that was upgraded too, and between the two the stamp
+    ///   decides, as for any equal epochs; rotate once more with this build to settle it.
     ///
     /// Callers must therefore not promise revocation while another device has not taken
     /// the rotated file, and a copy of an old file always opens with the old credentials.
@@ -2268,12 +2263,12 @@ impl UnlockedVault {
     /// an unknown kind and fields of an unknown kind are written back with their original
     /// kind string. A header without `slots_modified_at` is written stamped (see
     /// [`UnlockedVault::header_for_write`]), so every file this build saves is digest-bound.
-    /// The file keeps `header.format_version` and with it its manifest entry shape; from
-    /// version 3 on the manifest additionally records a digest of each item record's unknown
-    /// plaintext keys and its AAD one of the manifest record's (01 §4), and from version 4
-    /// on each entry carries the hash of the record just sealed
-    /// ([`format::RECORD_HASH_VERSION`]). All of it is recomputed here from what is in
-    /// memory, so a merge never needs to know about them. Never fails.
+    /// The file is written at `header.format_version`, which is [`FORMAT_VERSION`] for
+    /// every vault this build opens or creates. Each manifest entry carries the hash of
+    /// the record just sealed ([`format::record_hash`]) and, for a record with unknown
+    /// plaintext keys, a digest of them; the manifest AAD binds the header digest and a
+    /// digest of the manifest record's own unknown keys (01 §4). All of it is recomputed
+    /// here from what is in memory, so a merge never needs to know about them. Never fails.
     pub fn serialize(&self) -> Vec<u8> {
         let header = self.header_for_write();
         let vault_id = header.vault_id;
@@ -2289,8 +2284,8 @@ impl UnlockedVault {
             entries.push(format::ManifestEntry {
                 id: *id,
                 modified_at: item.modified_at,
-                record_hash: format::record_hash(version, &nonce, &ct),
-                extras_digest: format::item_record_digest(version, &extras),
+                record_hash: format::record_hash(&nonce, &ct),
+                extras_digest: format::item_record_digest(&extras),
             });
             records.push(ItemRecord {
                 id: *id,
@@ -2315,14 +2310,8 @@ impl UnlockedVault {
         let item_count = u32::try_from(records.len()).expect("more than u32::MAX items");
         let nonce = crypto::random_nonce();
         let digest = header.digest();
-        let record_digest = format::manifest_record_digest(version, &self.manifest_extras);
-        let aad = manifest_aad(
-            version,
-            vault_id,
-            item_count,
-            digest.as_ref(),
-            record_digest.as_ref(),
-        );
+        let record_digest = format::manifest_record_digest(&self.manifest_extras);
+        let aad = manifest_aad(version, vault_id, item_count, &digest, &record_digest);
         let ct = crypto::seal(
             &self.keys.manifest_key,
             &nonce,
@@ -2360,7 +2349,7 @@ impl UnlockedVault {
     /// keys that record carries, and the manifest in the entry shape of the vault's
     /// version. Each item's `ItemPlain` is encoded to learn its length and dropped at once
     /// (a buffer that is wiped on drop, one item at a time, as in `serialize`; the stated
-    /// limit of [`format::encode_item_plain`], that the value tree it encodes from is not
+    /// limit of [`format::encode_item_plain_for`], that the value tree it encodes from is not
     /// wiped, applies here as there). The framing is counted, never assumed: the length of
     /// a CBOR head depends on the length or count it states. See [`format::FileLen`] for
     /// what is the writer's own code and what is arithmetic, and `serialize`, which checks

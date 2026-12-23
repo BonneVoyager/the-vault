@@ -125,9 +125,8 @@ impl FieldKind {
 /// the value changes, the same one through a rename or a change of kind, section or icon. A
 /// history entry carries the `Rev` of the value it preserves, and that is its identity.
 ///
-/// **Handle it like a secret.** An id made for data written before
-/// [`crate::format::VALUE_ID_VERSION`] is derived from the value itself (UUIDv5), so a short
-/// PIN could be guessed from it. What the type guarantees is that it is never printed,
+/// **Handle it like a secret.** An id made for data written before format version 5 is
+/// derived from the value itself (UUIDv5), so a short PIN could be guessed from it. What the type guarantees is that it is never printed,
 /// logged or exported by accident: there is no `Display`, `Debug` prints no byte, there is
 /// no public accessor, and the bytes are wiped on drop. It is NOT a boundary against code
 /// in the same process: `Hash` feeds the bytes to the caller's hasher, `Ord` allows a
@@ -136,8 +135,8 @@ impl FieldKind {
 /// hashing are what callers get; none of them is constant-time, and none needs to be: a
 /// `Rev` is an identifier inside the item's ciphertext, never an authenticator.
 ///
-/// `None` wherever one is optional in every vault below
-/// [`crate::format::VALUE_ID_VERSION`].
+/// Where one is optional it is `None` only on a field or history entry a caller built
+/// that no vault has taken yet: everything read from a file carries its id.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Rev(Zeroizing<[u8; 16]>);
 
@@ -238,8 +237,9 @@ impl fmt::Debug for Rev {
 /// non-section match ASCII case-insensitively and never match an empty name.
 #[derive(Clone)]
 pub struct Field {
-    /// Stable identity, random v4 from [`Field::new`]. Written to the file always; a v1 file
-    /// without ids gets deterministic ones on read ([`Field::derived_id`]).
+    /// Stable identity, random v4 from [`Field::new`]. Written to the file always and
+    /// required on read; a field first written by a version 1 build, without an id, carries
+    /// the deterministic one of [`Field::derived_id`] since the file was upgraded.
     pub id: Uuid,
     /// Display label, e.g. `"username"`, `"password"`, `"totp"`. Not unique, may be empty.
     pub name: String,
@@ -260,13 +260,12 @@ pub struct Field {
     /// change). Part of the field: it travels with the field in a merge (03 §5) and a change
     /// to it alone restamps the field.
     pub icon: Option<String>,
-    /// The id of the current value (format 5 `rev`). `None` in every vault below
-    /// [`crate::format::VALUE_ID_VERSION`] and on a field a caller built that no vault has
-    /// taken yet. See [`Rev`] for how to handle it.
+    /// The id of the current value (format 5 `rev`). `None` only on a field a caller built
+    /// that no vault has taken yet. See [`Rev`] for how to handle it.
     pub rev: Option<Rev>,
     /// The values this one descends from or has beaten (format 5 `prior`): `(rev, stamp)`,
     /// newest first by `(stamp, rev)`, one pair per rev, at most
-    /// [`crate::vault::LINEAGE_CAP`]. Empty below [`crate::format::VALUE_ID_VERSION`].
+    /// [`crate::vault::LINEAGE_CAP`].
     pub prior: Vec<(Rev, Millis)>,
     /// Unknown keys preserved from the file (01 §9).
     pub extras: Extras,
@@ -315,9 +314,11 @@ impl Field {
     /// bytes `"field:" || name || ":" || ordinal`, where `ordinal` is the number of earlier
     /// fields in that item with the same name (so the first `username` is ordinal 0, a
     /// second one 1, ...), written as unpadded decimal ASCII. The name goes in as its UTF-8
-    /// bytes; an empty name yields `"field::0"`. The reader applies this only to fields
-    /// without an `id` key; the writer always emits ids, so a file saved by this build never
-    /// needs the derivation again.
+    /// bytes; an empty name yields `"field::0"`. The reader of versions 1 to 4 applied this
+    /// to fields without an `id` key and the writer always emitted ids, so every such field
+    /// carries this id explicitly in a format 5 file. This build's reader requires the key
+    /// and derives nothing (2026-12-23); the function stays as the statement of where
+    /// those ids come from, which the fixture tests hold the upgraded files against.
     pub fn derived_id(item_id: Uuid, name: &str, ordinal: usize) -> Uuid {
         let mut input = Vec::with_capacity(6 + name.len() + 1 + 20);
         input.extend_from_slice(b"field:");
@@ -364,14 +365,14 @@ pub struct HistoryEntry {
     /// the one with the id.
     pub field_id: Option<Uuid>,
     /// The id of the value this entry preserves, and the entry's identity (format 5 `rev`).
-    /// `None` in every vault below [`crate::format::VALUE_ID_VERSION`]. See [`Rev`].
+    /// `None` only on an entry a caller built that no vault has taken yet. See [`Rev`].
     pub rev: Option<Rev>,
 }
 
 impl HistoryEntry {
-    /// An entry without a [`HistoryEntry::rev`], the only shape below
-    /// [`crate::format::VALUE_ID_VERSION`]. Prefer this to a struct literal, which stops
-    /// compiling whenever the entry gains a member.
+    /// An entry without a [`HistoryEntry::rev`]: the vault gives it one when it takes the
+    /// item (`insert`, `update`). Prefer this to a struct literal, which stops compiling
+    /// whenever the entry gains a member.
     pub fn new(value: SecretString, replaced_at: Millis, field_id: Option<Uuid>) -> Self {
         Self {
             value,
@@ -394,8 +395,8 @@ impl fmt::Debug for HistoryEntry {
 }
 
 /// Removal marker for a history entry, by the entry's id (format 5 `removed_history_ids`).
-/// Replaces the stamps of [`Item::removed_history`] from
-/// [`crate::format::VALUE_ID_VERSION`] on, so that a deletion names one entry exactly. Never
+/// Replaces the stamps of [`Item::removed_history`], the markers of the formats before 5,
+/// so that a deletion names one entry exactly. Never
 /// holds the value, but the [`Rev`] can be derived from it, so `Debug` shows no byte of it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct HistoryTombstone {
@@ -582,16 +583,17 @@ pub struct Item {
     /// non-empty. Capped at [`crate::vault::ATTACHMENT_TOMBSTONE_CAP`] only by a merge (a
     /// local removal never drops a marker), so the list may be longer in between.
     pub removed_attachments: Vec<AttachmentTombstone>,
-    /// `replaced_at` stamps of history entries the user deleted (01 §4 `removed_history`),
-    /// newest first, deduplicated, capped at [`crate::vault::HISTORY_CAP`]. Never holds the
-    /// value. Written only when non-empty. Edit through
-    /// [`crate::UnlockedVault::remove_history_entry`] / `clear_history` so the item is
-    /// restamped; a merge drops every history entry whose stamp is in this list.
+    /// The removal markers of the formats before 5: `replaced_at` stamps of history
+    /// entries a user deleted then (01 §4 `removed_history`), newest first, deduplicated,
+    /// capped at [`crate::vault::HISTORY_CAP`]. Never holds the value. Written only when
+    /// non-empty. Nothing adds a stamp any more (a deletion writes
+    /// [`Item::removed_history_ids`]); a stamp held here keeps removing the entries it
+    /// removed then, wherever the item is brought to its normal form (`vault::lineage`).
     pub removed_history: Vec<Millis>,
     /// Removal markers for history entries by id (format 5 `removed_history_ids`), in the
-    /// normal form of `vault::lineage`. Not part of a vault below
-    /// [`crate::format::VALUE_ID_VERSION`]: nothing writes it there and the move to that
-    /// version starts it empty.
+    /// normal form of `vault::lineage`. Written by
+    /// [`crate::UnlockedVault::remove_history_entry`], `remove_history_entry_by_rev` and
+    /// `clear_history`, which restamp the item.
     pub removed_history_ids: Vec<HistoryTombstone>,
     /// Removal markers for fields (01 §4 `removed_fields`, format version 2), newest first,
     /// one per id. Written only when
@@ -760,8 +762,7 @@ impl Item {
     /// Both must match, so an entry that only borrows the id (planted or damaged) is an
     /// old value like any other. An entry that merely holds the same VALUE under another
     /// id is a record of an earlier use of it and is not current either. Always `false`
-    /// below [`crate::format::VALUE_ID_VERSION`], where nothing has an id: every entry
-    /// there is a past value, and stays one through the upgrade.
+    /// for an entry without an id.
     ///
     /// This is the one question about a [`Rev`] a caller has to ask; rows of a history
     /// list are told apart by [`HistoryEntry::rev`] itself (`Eq`, `Hash`), never shown.

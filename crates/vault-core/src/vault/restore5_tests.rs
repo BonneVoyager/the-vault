@@ -11,7 +11,7 @@ use super::merge5_tests::identical;
 use super::write5_tests::{check, field, five, fresh, history, marked, rev, values};
 use super::*;
 use crate::error::RestoreRefusal;
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 use crate::item::{Field, FieldKind, HistoryTombstone};
 
 const SAME: RestoreSource = RestoreSource::SameKey;

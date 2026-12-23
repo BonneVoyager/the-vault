@@ -366,11 +366,7 @@ fn headers_and_record_maps_reencode_byte_for_byte() {
             &fx.bytes,
             &format!("{name}: file after parse"),
         );
-        same(
-            &fx.file.header.digest().unwrap(),
-            &Sha256::digest(stored),
-            &name,
-        );
+        same(&fx.file.header.digest(), &Sha256::digest(stored), &name);
         let v = Fx::unlock(&fx.bytes);
         same(
             &v.header().to_bytes(),
@@ -452,14 +448,8 @@ fn aads_are_the_spec_constructions_and_bind_record_vault_and_version() {
                 &name,
             );
         }
-        let record_digest = format::manifest_record_digest(V5, &m.extras);
-        let crate_aad = format::manifest_aad(
-            V5,
-            h.vault_id,
-            n,
-            h.digest().as_ref(),
-            record_digest.as_ref(),
-        );
+        let record_digest = format::manifest_record_digest(&m.extras);
+        let crate_aad = format::manifest_aad(V5, h.vault_id, n, &h.digest(), &record_digest);
         let spec = spec_manifest_aad(h.vault_id, n, fx.header_bytes(), &m.extras);
         same(&crate_aad, &spec, &format!("{name}: manifest AAD"));
 
@@ -586,7 +576,7 @@ fn a_save_without_edits_changes_only_nonces_and_record_hashes() {
                     o.id
                 );
                 assert!(
-                    n.record_hash == format::record_hash(V5, &r.nonce, &r.ct),
+                    n.record_hash == format::record_hash(&r.nonce, &r.ct),
                     "{what}"
                 );
             }

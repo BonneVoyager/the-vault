@@ -16,7 +16,7 @@ use super::merge5_tests::identical;
 use super::write5_tests::{Op, apply};
 use super::*;
 use crate::crypto::{Key32, Keys};
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 use crate::item::{FieldKind, Rev};
 
 /// The file every device starts from, `v5-fleet.vault` (committed 2026-12-22, removal of

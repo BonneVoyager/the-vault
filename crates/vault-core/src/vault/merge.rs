@@ -107,9 +107,10 @@ impl UnlockedVault {
     /// rules. `other` is only read.
     ///
     /// **Header merge** (03 §5). A peer header without `slots_modified_at` is never adopted,
-    /// whatever the tuple below says (L-02, 2026-11-26): the stamp is what binds a header
-    /// into its manifest (01 §4), so only a stamped header of an [`UnlockedVault`] is known
-    /// to come from a holder of the vault key. Otherwise the winner is chosen by the tuple
+    /// whatever the tuple below says (L-02, 2026-11-26). The rule comes from the formats in
+    /// which the stamp was what bound a header into its manifest; the digest of 01 §4 now
+    /// covers every header, stamped or not, and the rule is kept as it was. Otherwise the
+    /// winner is chosen by the tuple
     /// `(format_version, key_epoch, slots_modified_at, slots_device_id, canonical CBOR of
     /// the slot set)`: if theirs is greater (the two versions are always equal, every vault
     /// in memory being at [`format::FORMAT_VERSION`]; a missing stamp reads as 0, a missing
@@ -125,8 +126,8 @@ impl UnlockedVault {
     /// `UnlockedVault`s always carry the same one. A password change, re-calibration, slot
     /// add/remove or key rotation on one device therefore survives the other device's next
     /// save instead of being reverted by it. Top-level header extras (unknown keys) are
-    /// adopted with the winning header (2026-11-27, I-04: from format version 3 on the
-    /// whole header is one authenticated unit); `vault_id` and `created_at` are never
+    /// adopted with the winning header (2026-11-27, I-04: the whole header is one
+    /// authenticated unit); `vault_id` and `created_at` are never
     /// touched. The next `serialize` seals every item and the manifest under the adopted
     /// key and binds the adopted header's digest (01 §4), so the manifest
     /// binding holds after adoption; the digests themselves are never merged, only
@@ -267,8 +268,8 @@ pub(crate) fn merge_created_at(ours: Option<Millis>, theirs: Option<Millis>) -> 
 }
 
 /// Canonical CBOR bytes of a record's unknown plaintext keys as a map: the bytes
-/// [`format::extras_digest`] hashes, so "equal" here is "same digest" under version 3 and
-/// entry order never matters. Plaintext on disk, hence no zeroizing.
+/// [`format::extras_digest`] hashes, so "equal" here is "same digest" and entry order
+/// never matters. Plaintext on disk, hence no zeroizing.
 fn record_keys_bytes(keys: &Extras) -> Vec<u8> {
     format::canonical_bytes(Value::Map(keys.clone()))
 }

@@ -16,6 +16,10 @@ pub enum VaultError {
     /// `format_version` is outside what this build reads: above `FORMAT_VERSION` (a newer
     /// build wrote the file), below `MIN_FORMAT_VERSION` (a previous format, no longer
     /// read), or 0 (never existed: damage). The value is the file's unauthenticated label.
+    /// The decoders of `format` that take the version of the file their input came from
+    /// (`Header::from_bytes`, `Header::from_value`, `decode_item_plain`,
+    /// `decode_manifest_for`) return it too, with the version they were given, for any
+    /// version but `FORMAT_VERSION` (2026-12-23).
     #[error("unsupported vault format version {0}")]
     UnsupportedVersion(u16),
     /// The byte string ends before the fixed prefix or the declared header does.
@@ -113,7 +117,7 @@ pub enum TamperKind {
     /// [`VaultError::Malformed`], so this variant is currently never produced by this crate.
     Header,
     /// The item record with this id failed its AEAD tag (modified, swapped between vaults,
-    /// or its plaintext `modified_at` was edited), or (format version 3) its unknown
+    /// or its plaintext `modified_at` was edited), or its unknown
     /// plaintext keys differ from what the manifest recorded for it (injected, altered or
     /// removed; 01 §4).
     Item(Uuid),

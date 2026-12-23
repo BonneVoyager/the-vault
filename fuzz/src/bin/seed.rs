@@ -7,10 +7,10 @@ use std::io::Write;
 use std::path::Path;
 use vault_core::attachment::seal;
 use vault_core::format::{
-    ManifestEntry, VALUE_ID_VERSION, VaultFile, encode_item_plain_for, encode_manifest_entries,
-    item_record_digest, record_hash,
+    ManifestEntry, VaultFile, encode_item_plain_for, encode_manifest_entries, item_record_digest,
+    record_hash,
 };
-use vault_core::{HistoryTombstone, LockedVault, Rev, SecretString};
+use vault_core::{FORMAT_VERSION, HistoryTombstone, LockedVault, Rev, SecretString};
 
 #[path = "../../fuzz_targets/common/attachment.rs"]
 mod fixed_attachment;
@@ -33,7 +33,7 @@ fn main() {
         }
         let bytes = std::fs::read(&p).unwrap();
         // 2026-12-23 (removal of formats 1 to 4, package 5c): fixtures below 5 give no seed.
-        if u16::from_be_bytes([bytes[4], bytes[5]]) < VALUE_ID_VERSION {
+        if u16::from_be_bytes([bytes[4], bytes[5]]) != FORMAT_VERSION {
             continue;
         }
         let locked = LockedVault::parse(&bytes).unwrap();
@@ -41,7 +41,7 @@ fn main() {
         let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();
         for (i, item) in v.items_including_deleted().enumerate() {
             // The item's own payload at 5 (2026-12-23, package 5c: was the payload below 5).
-            let out = encode_item_plain_for(VALUE_ID_VERSION, item).to_vec();
+            let out = encode_item_plain_for(FORMAT_VERSION, item).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}")), out).unwrap();
             // The same item as a format 5 payload, where every field and entry must carry
             // an id: placeholder ids, one lineage pair and one marker, so the fuzzer starts
@@ -59,21 +59,20 @@ fn main() {
                 rev: rev(200),
                 removed_at: five.modified_at,
             });
-            let out = encode_item_plain_for(VALUE_ID_VERSION, &five).to_vec();
+            let out = encode_item_plain_for(FORMAT_VERSION, &five).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}-v5")), out).unwrap();
         }
         // The manifest plaintext exactly as the file's version shapes it (01 section 4):
         // `[id, modified_at, record_hash(, extras_digest)]`, rebuilt from the stored records.
         let file = VaultFile::parse(&bytes).unwrap();
-        let version = file.header.format_version;
         let mut entries: Vec<ManifestEntry> = file
             .items
             .iter()
             .map(|r| ManifestEntry {
                 id: r.id,
                 modified_at: r.modified_at,
-                record_hash: record_hash(version, &r.nonce, &r.ct),
-                extras_digest: item_record_digest(version, &r.extras),
+                record_hash: record_hash(&r.nonce, &r.ct),
+                extras_digest: item_record_digest(&r.extras),
             })
             .collect();
         entries.sort_by_key(|e| e.id);

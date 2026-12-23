@@ -84,7 +84,8 @@ about 25 minutes). The owner committed 11b + 11c (`0664616`) while this package 
 work, so the patch is `git diff` against HEAD. Record at chat-scratch `f5-keep/pkg11d/`:
 `pkg11d.patch`, tools, statuses, campaign log, fuzz log tails.
 
-**Left for the `format.rs` package (11e):** constants `PLAINTEXT_BINDING_VERSION`,
+**DONE in 11e, see [[codec-gates-removal-11e-decisions]] (no parameter was dropped, so
+no call site below moved). The list as it stood:** constants `PLAINTEXT_BINDING_VERSION`,
 `RECORD_HASH_VERSION`, `KEY_EPOCH_VERSION` (gates at about 295-307, 1856, 1892, 1969,
 3080), `VALUE_ID_VERSION` gates (2458, 2536, 2650, 2675, 2763, 2931, 2988), the
 `format_version >= 2` field-id arm (2518), `PRE_VALUE_ID` (2744); pub functions with no

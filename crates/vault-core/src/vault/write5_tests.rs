@@ -13,7 +13,7 @@ use secrecy::ExposeSecret;
 use super::format5_tests::{open, pw, secret, state, titled};
 use super::lineage::tests::same;
 use super::*;
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 use crate::item::{Field, FieldKind, HistoryTombstone, Rev};
 
 /// The built vault of `format5_tests`, saved at 5: `login` holds a password (`p3`, entries

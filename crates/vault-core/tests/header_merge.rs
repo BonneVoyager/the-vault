@@ -700,7 +700,6 @@ fn fresh_vault_slot_tamper_is_caught_at_open() {
     let header = LockedVault::parse(&bytes).unwrap().header().clone();
     assert_eq!(header.slots_modified_at, Some(T1));
     assert_eq!(header.slots_device_id, Some(device()));
-    assert!(header.digest().is_some(), "fresh vault is digest-bound");
 
     // Password slot nonce flipped: the password path trips over the slot first (01 §7 says a
     // slot tag failure on a cleanly parsed header is `WrongPassword`), so it is reported as

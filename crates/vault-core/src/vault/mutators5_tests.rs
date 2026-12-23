@@ -13,7 +13,7 @@ use super::lineage::tests::same;
 use super::write5_tests::{five, settled};
 use super::*;
 use crate::attachment::new_ref;
-use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for};
+use crate::format::{FORMAT_VERSION as V5, encode_item_plain_for};
 use crate::kdf::KdfParams;
 
 /// The vault is in the normal form with every id, and its saved file, opened with the key

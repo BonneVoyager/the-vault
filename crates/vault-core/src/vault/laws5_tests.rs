@@ -13,7 +13,7 @@ use super::format5_tests::{secret, state};
 use super::lineage::tests::same;
 use super::merge5_tests::{cases, identical};
 use super::*;
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 
 /// The calls `write5_tests::apply` walks, a value written more often than anything else.
 pub(super) const ALL: &[u8] = &[

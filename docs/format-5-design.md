@@ -2,6 +2,8 @@
 
 Status: PROPOSAL, revision 3 of 2026-12-12 (revision 2 plus the text changes of the second security review: GO WITH CHANGES, no critical finding, four warnings settled in §3, §4, §6 and §8; the changed rules were then run in the prototype as variant "p4": every law revision 3 states passes, 40 of 40 probes pass in every merge order, and the one failing check became a stated limit in §8). History of the first two revisions: Revision 1 was attacked by the security reviewer (own model, 10 schedules, 44,000 random scripts) and prototyped by the crypto implementer (scratch crate, 17 laws at 6,000 cases each, 30 probes in every merge order). Revision 1 as written FAILED: it was not idempotent and did not close finding 46. This revision carries the changes both asked for; the prototype's last variant ("P3") is this text and passes every law except the two stated in §8. Nothing is built in the repository (as built: built 2026-12-15 to 2026-12-22, `FORMAT_VERSION = 5` since 2026-12-19; departures and additions in "Revision 4 — as built" at the end). It becomes spec text (01 §4, §9; 02; 03 §5; 05) only after the owner's go.
 
+Note on scope: where this document describes the upgrade, a merge across format versions, the format 4 merge or `StaleKeyEpoch`, it describes the build at commit `bc31ec9`. This build reads format 5 only and has none of them (01 §1, §9); the ids, rules and limits for what a format 5 file carries from an upgrade stay in force.
+
 Owner decisions of 2026-12-12, on revision 1: history limit ten per field; lineage window 32; the format 4 merge stays frozen beside the new one; the transitional limit accepted; nothing else rides on this bump. New points for the owner are in §9.
 
 ## 1. What it has to fix
@@ -85,7 +87,7 @@ Laws the implementation must be property-tested against (prototype wording): com
 - The names hashed are exact and pinned by a fixture vector: the history form is "h" ‖ `replaced_at` as u64 big-endian ‖ value; the field form is "v" ‖ value.
 - A format 5 file that breaks the invariant of §4 is clamped on read, not refused.
 - Transitional limit, accepted: a value deleted from history BEFORE the upgrade can return once from a device, or from any pre-upgrade file, that was not synced across the upgrade. A pre-upgrade file can also restamp an item once, through `prior` alone.
-- Rules by version: two format 4 copies merge by today's code, untouched; as soon as either side is format 5 the format 5 rules apply and the result is format 5 (as built: unless the merge is refused with `StaleKeyEpoch`, Revision 4 "Keys").
+- Rules by version: none. This build reads format 5 only (01 §1, §9) and has no format 4 merge and no mixed fleet.
 
 ## 7. What changes outside the format
 
@@ -141,7 +143,7 @@ Owner decisions of 2026-12-12, on revision 3: the field-removal replay limit of 
 
 ## Revision 4 — as built (2026-12-22)
 
-What the build (packages 1 to 6, 2026-12-15 to 2026-12-22) does where revision 3 says otherwise or says nothing. The code is the reference; each point names who decided and when, and the test that pins it where one exists (in-crate tests under `crates/vault-core/src/vault/`, integration tests under `crates/vault-core/tests/`). Owner decisions: 2026-12-18 "go with all recommended" (key-epoch refusal, later `deleted_at`, marker cap 256); 2026-12-19 (the §6 rule confirmed, a typed error, private `upgrade_format_to` kept, the law 16 limit accepted); 2026-12-21 (equal-epoch refusal, the upgrade stamp rule). Points marked "orchestrator" were decided during the build and announced to the owner, who confirmed them as built on 2026-12-22 ("go recommended"). The same day the owner accepted one limit in the app as stated (05 "Key mismatch across format versions"): a Mac that replaced the vault key without a password change and locks while an older-key file stands in its place has no path that keeps its key; its changes stay in the Unsaved edits copy and copy across after the key is replaced again.
+What the build (packages 1 to 6, 2026-12-15 to 2026-12-22) does where revision 3 says otherwise or says nothing. The code is the reference; each point names who decided and when, and the test that pins it where one exists (in-crate tests under `crates/vault-core/src/vault/`, integration tests under `crates/vault-core/tests/`). Owner decisions: 2026-12-18 "go with all recommended" (key-epoch refusal, later `deleted_at`, marker cap 256); 2026-12-19 (the §6 rule confirmed, a typed error, private `upgrade_format_to` kept, the law 16 limit accepted); 2026-12-21 (equal-epoch refusal, the upgrade stamp rule). Points marked "orchestrator" were decided during the build and announced to the owner, who confirmed them as built on 2026-12-22 ("go recommended"). The same day the owner accepted one limit in the app as stated (05 "A key taken from a copy", the lock notice): a Mac that replaced the vault key without a password change and locks while an older-key file stands in its place has no path that keeps its key; its changes stay in the Unsaved edits copy and copy across after the key is replaced again.
 
 **Order and types (orchestrator, 2026-12-15).** The write rules were built before the merge, and `FORMAT_VERSION` moved to 5 last (2026-12-19), together with the fixtures `v4-empty`, `v5-basic`, `v5-history`, `v5-meta`. A `rev` is an opaque `Rev` (redacted `Debug`, no `Display`, wiped on drop). A version 5 field or entry without `rev` is `Malformed`. The hashed names of §6 are pinned by vectors that a script outside the crate computes as well (`tests/fixtures/derived_ids.py`, `item::tests::derived_ids_match_the_python_script_vectors`). The reference model of the merge is kept in the repository as test-only code (`vault/merge/model5.rs`). The prototype was lost on 2026-12-18, and the laws of §5 were written again as property tests.
 
@@ -173,35 +175,24 @@ What the build (packages 1 to 6, 2026-12-15 to 2026-12-22) does where revision 3
   - Two tombstones at one stamp make a new record that is restamped +1 and can beat a third copy outright (`history_laws5_tests::two_tombstones_at_one_stamp_let_the_merge_order_decide_a_current_value`).
 - Restamp: an adopted record keeps theirs' stamp only when it is theirs' record at a strictly greater stamp. Any other changed result, and any two differing records at one stamp, goes to `max + 1` on both sides.
 - Before a stamp moves, an attribute without a stamp of its own is pinned at its copy's old `modified_at` (`five::raise`; `merge5_tests::an_attribute_without_a_stamp_keeps_the_stamp_it_had_when_the_item_moves`). Below 5 the frozen merge writes the effective stamp out instead.
-- A vault below 5 refuses a format 5 peer whose header has no stamp, with `Malformed` (`merge_from5_tests::an_older_vault_refuses_a_format_5_peer_whose_header_has_no_stamp`).
-- Public `UnlockedVault::merged_item` gives the merged item without merging. It does not check the key refusal. Public `merge::merge_items` stays the format 4 rules.
+- Public `UnlockedVault::merged_item` gives the merged item without merging.
 
-**Keys (owner, 2026-12-18, 2026-12-19, 2026-12-21).**
-
-- `merge_from` refuses with `VaultError::StaleKeyEpoch`, changing nothing, in two cases:
-  - the versions differ and the higher-version side has the lower `key_epoch` (`the_upgrade_of_a_device_on_the_old_key_cannot_undo_a_rotation`);
-  - the versions differ, the epochs are equal and the vault keys differ, compared by `local_state_tag` (`a_rotation_at_5_cannot_undo_a_later_password_change_made_at_4`).
-- The remedy is that the lower-version side upgrades; then the epoch, or the later stamp, decides. vault-sync does this in memory with the password the user entered (03 §5).
-- `upgrade_format` stamps the header at `slots_modified_at + 1` whatever the clock; an unstamped header gets 1 (`an_upgrade_stamps_one_past_the_header_stamp_whatever_the_clock`, `two_upgrades_of_one_file_at_different_clocks_end_on_one_header`).
-- Residuals:
-  - Two real changes 1 ms apart, the earlier made before its device's upgrade and the later after it, tie and fall to the device id (doc of `upgrade_format`; no test).
-  - A stale copy that makes a real slot change after a rotation by a pre-format-4 build still wins (`tests/rotate_with_password.rs::a_rotation_by_an_older_build_at_version_3_beats_a_stale_copy_upgraded_later`).
+**Keys (owner, 2026-12-18, 2026-12-19, 2026-12-21).** Between two format 5 files a higher `key_epoch` is adopted with its key whatever the stamps; equal epochs under different keys fall to the later header stamp, then the device id and the slot bytes, with no refusal; an unstamped peer header is never adopted (03 §5 "Key epoch").
 
 **Restore at 5 (orchestrator, 2026-12-18; the design was silent).**
 
-- The vault's own version decides. A backup at 5 into a vault below 5 is `UnsupportedVersion(5)`, with nothing changed.
 - A copy in the trash counts as held.
 - Into a stripped or absent copy, every field starts a new lineage, while entries and markers keep their ids. As a side effect, a stale device can then re-record an ancestor value once.
 - "Under a marker" is read on the union of the two copies, no marker cap applies, and a second restore of one backup moves stamps only (`restore5_tests`).
 
-**Other.** `Item::is_current_value` is public. The app hides such rows, and `remove_history_entry_by_rev` refuses exactly them. Private `upgrade_format_to` is kept for tests (owner, 2026-12-19). Struct growth lowered the CSV import cutoff to 57,456 two-field rows (measured; 02). The text in §8 is extended by the following limits, each pinned.
+**Other.** `Item::is_current_value` is public. The app hides such rows, and `remove_history_entry_by_rev` refuses exactly them. Struct growth lowered the CSV import cutoff to 57,456 two-field rows (measured; 02). The text in §8 is extended by the following limits, each pinned.
 
 **§8 additions (found by the laws and probes; in `history_laws5_tests` unless named).**
 - Tie winners at 5 are random: of two values at one stamp, the greater `rev` wins (`merge5_tests::at_one_stamp_the_greater_rev_wins_and_one_rev_falls_to_the_bytes_without_prior`).
 - A value beaten as text on one device lets the merge order decide whether it is recorded (`a_value_beaten_as_text_on_one_device_lets_the_merge_order_decide_its_record`, law 16).
 - A live copy between two deletions lets the merge order decide whether the item lives (`a_live_copy_between_two_deletions_lets_the_merge_order_decide_whether_it_lives`, law 15).
 - A purged tombstone comes back whole from an earlier file holding a record another device deleted (`a_purged_tombstone_comes_back_whole_from_an_earlier_file_with_a_deleted_record`, law 7).
-- A tombstone between two live copies lets the merge order decide a current value. Format 4 does the same (`a_tombstone_between_two_live_copies_lets_the_merge_order_decide_a_current_value`).
+- A tombstone between two live copies lets the merge order decide a current value. Pinned by `a_tombstone_between_two_live_copies_lets_the_merge_order_decide_a_current_value`.
 - A format 4 legacy stamp that sits on another field's record lets the merge order decide whether that value is recorded (`a_legacy_stamp_on_another_fields_record_lets_the_merge_order_decide`).
 - A conflict loser is cut when ten other entries of its field rank above it, so the order of merges can decide (`probes5_tests::row_3_a_conflict_loser_is_not_cut_by_ten_later_entries_of_the_same_merge`). With more than ten losers, which ten stay depends on order (`probes5_tests::row_6_eleven_losers_keep_ten_in_every_order`).
 - The purge has no production caller. It changes a record under its stamp, so a later merge with an unpurged copy restamps and brings the markers back. A record whose marker it dropped returns from an earlier file (`laws5_tests::after_the_purge_took_its_markers_a_deleted_record_returns_from_an_earlier_file`).
@@ -210,13 +201,11 @@ What the build (packages 1 to 6, 2026-12-15 to 2026-12-22) does where revision 3
 - A marker with a derived id is a hash of the deleted value. A key holder can therefore guess a deleted PIN from it until the marker leaves. With no purge caller, only the merge cap ever drops a marker.
 - Replay of pre-upgrade files was tested only for files a device descends from (law 14). A concurrent format 4 file holding an edit after a delete takes the item whole.
 - The field-removal replay limit also fires through a third device's later edit.
-- Inherited format 4 defects, left unfixed at 4 by decision or by default:
-  - An in-place attachment change through `update` makes two devices restamp each other for ever.
-  - A permanently deleted item can come back live: of two tombstones, the later-stamped wins with its own `deleted_at`.
-  - The purge changes a record under its stamp.
 - The `uuid` crate's SHA-1 state and returned id for a derived `rev` are not wiped; only the name buffer is.
 
 ## Release notes for the format 5 build
+
+These notes describe the build at commit `bc31ec9`, which upgraded older vaults to format 5. This build no longer upgrades: it reads format 5 only (01 §1, §9).
 
 - The first time you unlock with your master password after updating, Vault upgrades the vault to format 5. Unlocking with Touch ID does not upgrade it.
 - Update every Mac that syncs the vault before you change the master password, re-calibrate or replace the vault key. On a Mac still on the older build such a change can be undone when another Mac upgrades the vault: the vault then opens with the old password again.

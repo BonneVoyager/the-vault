@@ -388,8 +388,9 @@ fn vaults_at_5() -> Vec<(String, vault_core::UnlockedVault)> {
 /// - no public call changes a vault's version (`upgrade_format`, the one call that did,
 ///   was removed on 2026-12-23, and its test `upgrade_format_changes_nothing_at_5` with it);
 /// - `VaultFile::to_bytes`, the structural writer, writes whatever label its `header`
-///   field holds (the field is public and the writer checks nothing; it still writes the
-///   header as that version shaped it, without `key_epoch` below 4). It holds no key, so
+///   field holds (the field is public and the writer checks nothing; since 2026-12-23 it
+///   writes the one header shape under any label, `key_epoch` included, see
+///   `tests/codec_only_5.rs`). It holds no key, so
 ///   it seals nothing under the lower label, and the result is refused on the way back
 ///   in.
 #[test]

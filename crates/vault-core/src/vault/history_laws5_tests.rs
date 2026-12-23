@@ -16,7 +16,7 @@ use super::laws5_tests::{exempt, sound};
 use super::merge5_tests::{cases, identical};
 use super::write5_tests::{history, values};
 use super::*;
-use crate::format::VALUE_ID_VERSION as V5;
+use crate::format::FORMAT_VERSION as V5;
 use crate::item::{Field, FieldKind, ItemIcon, Rev};
 
 /// Writes (1, 2, with a value of the walk's own), the three history deletions (6, 7, 8),

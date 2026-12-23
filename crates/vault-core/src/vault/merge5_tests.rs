@@ -12,7 +12,7 @@ use super::merge::five::{merge_items, raise};
 use super::merge::item_eq;
 use super::write5_tests::{Op, apply, created, five, forged};
 use super::*;
-use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for, field_tie_bytes};
+use crate::format::{FORMAT_VERSION as V5, encode_item_plain_for, field_tie_bytes};
 use crate::item::{AttachmentTombstone, Field, FieldKind, FieldTombstone, HistoryTombstone, Rev};
 
 #[test]
