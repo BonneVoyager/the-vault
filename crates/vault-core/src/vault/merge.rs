@@ -489,10 +489,8 @@ pub fn item_eq(a: &Item, b: &Item) -> bool {
 
 /// The members format 5 adds, for two items whose fields and history already match one to
 /// one: every field's `rev` and `prior`, every history entry's `rev`, the id markers, each
-/// list in the order held. Below [`format::VALUE_ID_VERSION`] no item of a vault carries any
-/// of them (every write there ends in `lineage::forget_ids`), so there this is always true
-/// and [`item_eq`] is what it was. Its own clause, so that the two comparisons the frozen
-/// format 4 merge calls on its way (`field_eq`, `history_entry_eq`) stay as they are.
+/// list in the order held. Its own clause, beside the two comparisons of the members
+/// older than format 5 (`field_eq`, `history_entry_eq`).
 fn ids_eq(a: &Item, b: &Item) -> bool {
     let same_value_ids = |(x, y): (&Field, &Field)| x.rev == y.rev && x.prior == y.prior;
     a.removed_history_ids == b.removed_history_ids

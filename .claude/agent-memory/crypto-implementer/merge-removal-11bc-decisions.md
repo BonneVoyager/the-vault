@@ -36,7 +36,8 @@ alive.
 `cap_tombstones`; and `format::field_canonical_bytes` (its last caller was the frozen
 field tie-break; dead_code forces it).
 
-**Kept although named for deletion:**
+**Kept although named for deletion (state after 11d: see [[gates-removal-11d-decisions]]; `forget_ids`,
+`enter_version`, `drop_unbound_plaintext_keys` and the by-stamp branch of `set_field` are gone):**
 - `FieldIndex`: `five::merge_live` builds two per merge.
 - The `work` hook and `WORK`: `FieldIndex` calls `work` three times, and the helpers that
   stay were to stay byte for byte. Nothing has READ the counter since package 5a deleted

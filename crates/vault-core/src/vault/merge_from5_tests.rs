@@ -97,7 +97,7 @@ fn at_5_two_devices_write_the_same_records_whoever_merges_first() {
     assert!(!first.merge_from(&second).unwrap().changed());
 }
 
-/// [`an_older_vault_refuses_a_format_5_peer_whose_header_has_no_stamp`], its part between
+/// The former test `an_older_vault_refuses_a_format_5_peer_whose_header_has_no_stamp` (removed with formats 1 to 4), its part between
 /// two vaults at 5: ours keeps its header and takes the items; another vault (one made at
 /// 5, `write5_tests::created`) is refused as ever.
 #[test]
@@ -137,7 +137,7 @@ fn parted_at_5() -> (Vec<u8>, Vec<u8>) {
     (one.serialize(), two.serialize())
 }
 
-/// [`merged_item_is_what_merge_from_leaves_whatever_the_two_versions`], its case of two
+/// The former test `merged_item_is_what_merge_from_leaves_whatever_the_two_versions` (removed with formats 1 to 4), its case of two
 /// vaults at 5, parted at 5.
 #[test]
 fn at_5_merged_item_is_what_merge_from_leaves() {
@@ -158,7 +158,7 @@ fn at_5_merged_item_is_what_merge_from_leaves() {
     }
 }
 
-/// [`at_one_version_two_keys_at_equal_epochs_still_fall_to_the_later_stamp`], its case at 5.
+/// The former test `at_one_version_two_keys_at_equal_epochs_still_fall_to_the_later_stamp` (removed with formats 1 to 4), its case at 5.
 #[test]
 fn at_5_two_keys_at_equal_epochs_still_fall_to_the_later_stamp() {
     let bytes = five().0.serialize();
@@ -173,7 +173,7 @@ fn at_5_two_keys_at_equal_epochs_still_fall_to_the_later_stamp() {
     assert!(state(&b) == state(&a) && b.local_state_tag() == changed);
 }
 
-/// [`record_keys_and_the_report_follow_the_rules_of_the_frozen_path`], its part between
+/// The former test `record_keys_and_the_report_follow_the_rules_of_the_frozen_path` (removed with formats 1 to 4), its part between
 /// two vaults at 5, on the committed base (`login` live, an item only ours holds with a
 /// record-level key of ours on `login`, as the first part leaves them).
 #[test]

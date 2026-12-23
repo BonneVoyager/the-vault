@@ -24,8 +24,7 @@
 //!    only a key holder can seal) -> `Malformed("manifest: ids not strictly increasing")`.
 //! 5. From version 3 on: each entry's digest of the record's unknown plaintext keys must
 //!    match the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first
-//!    mismatch in id order. Below version 3 an entry with a digest is `Malformed` (no writer
-//!    emits one).
+//!    mismatch in id order.
 //!
 //! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-5.
 //! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-5; because no
@@ -88,6 +87,8 @@ pub use merge::MergeReport;
 mod restore;
 #[cfg(test)]
 mod restore5_tests;
+#[cfg(test)]
+mod review_1223_tests;
 pub use restore::{RestoreReport, RestoreSource};
 
 /// Maximum number of `history` entries kept per item (01 §4, 02 "set_field").
@@ -239,9 +240,6 @@ fn password_slots_verified_by(
 /// What a key rotation installs, built before the vault is touched
 /// (`UnlockedVault::stage_rotation`). No `Debug`: it holds the new vault key.
 struct Rotation {
-    /// The format version the slots are wrapped for: the vault's own from version 4 on,
-    /// [`FORMAT_VERSION`] for a vault below that (the rotation is then also the upgrade).
-    format_version: u16,
     /// The new slot set: `password` slots only, each wrapping `vault_key`.
     slots: Vec<Slot>,
     /// The header's new KDF params when the password changes with the key.
@@ -515,20 +513,13 @@ impl LockedVault {
         // vouched for by the manifest. An absent digest means "no unknown keys", so an
         // injected, altered or removed key is a mismatch and names the record. Checked after
         // the pair comparison so a dropped or rolled-back record still reports Manifest.
-        // Below version 3 no writer emits a digest: one present is structural damage.
-        if version >= format::PLAINTEXT_BINDING_VERSION {
-            for e in &expected {
-                let actual = record_extras
-                    .get(&e.id)
-                    .and_then(|x| format::item_record_digest(version, x));
-                if actual != e.extras_digest {
-                    return Err(VaultError::Tampered(TamperKind::Item(e.id)));
-                }
+        for e in &expected {
+            let actual = record_extras
+                .get(&e.id)
+                .and_then(|x| format::item_record_digest(version, x));
+            if actual != e.extras_digest {
+                return Err(VaultError::Tampered(TamperKind::Item(e.id)));
             }
-        } else if expected.iter().any(|e| e.extras_digest.is_some()) {
-            return Err(VaultError::Malformed(format!(
-                "manifest: record digest in a version {version} file"
-            )));
         }
 
         Ok(UnlockedVault {
@@ -798,13 +789,10 @@ impl UnlockedVault {
         self.items.get(&id)
     }
 
-    /// Insert (or replace, if the id already exists) an item, restamping it like every other
+    /// Insert an item, restamping it like every other
     /// mutation: `modified_at = max(item.modified_at, fields, deleted_at, now)` and
-    /// `device_id = self.device_id`. Replacing an existing id additionally requires
-    /// `modified_at > existing.modified_at` (never rolls back, always strictly advances) and
-    /// drops the old record's unknown plaintext extras, since the new body is not the record
-    /// they came with. A format 5 vault does not replace: an id it already holds is
-    /// refused (see [`UnlockedVault::try_insert`]; here that is a panic).
+    /// `device_id = self.device_id`. An insert does not replace: an id the vault already
+    /// holds is refused (see [`UnlockedVault::try_insert`]; here that is a panic).
     ///
     /// Field names need not be unique within an item and may be empty; fields are identified
     /// by [`crate::Field::id`], which **must** be unique within the item (the parser rejects
@@ -831,27 +819,22 @@ impl UnlockedVault {
     /// id held twice or a duplicate field id as `Malformed` instead of panicking. Nothing
     /// is inserted on error.
     ///
-    /// No format 5 id is taken from the caller (`lineage::settle_write`). Below format 5
-    /// `rev`, `prior`, entry ids and `removed_history_ids` are cleared. In a format 5 vault
+    /// No format 5 id is taken from the caller (`lineage::settle_write`):
     /// every field gets a fresh random `rev` and an empty `prior`, every carried history
     /// entry keeps its value under a fresh random id (the limit of ten per field applies,
     /// `replaced_at` is clamped to the item's stamp), and carried deletion markers and
     /// legacy `removed_history` stamps are dropped.
     ///
-    /// **A format 5 vault refuses an id it already holds**, live or tombstone, with
+    /// **An id the vault already holds is refused**, live or tombstone, with
     /// `Malformed("item .. is already in the vault ..")` and changes nothing (security
     /// review 2026-12-18): an insert never reads the stored item, so a replacement would
     /// start a new lineage and drop the item's deletion markers, and a clone taken before
     /// a deletion would bring the deleted value back. Change a stored item through
-    /// [`UnlockedVault::update`]. Below format 5 a replacement works as before.
+    /// [`UnlockedVault::update`].
     pub fn try_insert(&mut self, mut item: Item, now: Millis) -> Result<Uuid, VaultError> {
         let id = item.id;
-        let replaced = self.items.get(&id).map(|existing| existing.modified_at);
-        let version = self.header.format_version;
-        prepare_insert(&mut item, replaced, now, self.device_id, version)?;
-        if replaced.is_some() {
-            self.record_extras.remove(&id);
-        }
+        let held = self.items.contains_key(&id);
+        prepare_insert(&mut item, held, now, self.device_id)?;
         self.items.insert(id, item);
         Ok(id)
     }
@@ -910,8 +893,7 @@ impl UnlockedVault {
     /// `rev` and, for a field that was a password or PIN before the call, a history entry
     /// for the old value at the field's new stamp; deletion markers and legacy stamps stay
     /// as they were; a history entry `f` added or altered keeps its value under a fresh
-    /// id, one it removed is gone without a marker. Below format 5 whatever ids `f` left
-    /// are cleared, and a changed value records nothing (only `set_field` does there).
+    /// id, one it removed is gone without a marker.
     pub fn update<F: FnOnce(&mut Item)>(
         &mut self,
         id: Uuid,
@@ -1009,35 +991,23 @@ impl UnlockedVault {
     /// Replace the value of the field with id `field_id` and stamp it `stamp(now,
     /// field.modified_at)` (strictly advancing, see [`stamp`]). For a [`FieldKind::Password`]
     /// or [`FieldKind::Pin`] field (pin since 2026-11-15; one rule, `merge::keeps_history`)
-    /// the previous value is pushed onto `history` as `(value, replaced_at = that stamp,
-    /// field_id)`; history is kept newest-first and capped at [`HISTORY_CAP`]. Every
+    /// the previous value is recorded in `history` as `(value, replaced_at = that stamp,
+    /// field_id)` under its id; history is kept newest-first, the [`HISTORY_CAP`] newest
+    /// of each field. Every
     /// other kind, including a [`FieldKind::Section`] heading (allowed, though its value is
-    /// ignored), writes nothing to history. The stamp is advanced past any stamp in the
-    /// item's `removed_history` (a deleted entry's stamp, 03 §5: the new entry would be
-    /// dropped by the next merge) and past any `replaced_at` already in the item's
-    /// `history`, so every entry on an item carries a unique stamp and removing one never
-    /// removes another (two history-keeping fields saved with the same `now` would
-    /// otherwise share one). Only the latter is reachable under the monotone stamp rule;
-    /// the former needs a field timestamp moved back by hand through `update`. An entry a
-    /// merge makes for a conflict loser follows the same idea (03 §5, 2026-12-06): it is
-    /// recorded under the first free stamp from the losing field's `modified_at`, so it
-    /// never shares a stamp with an entry or a removal marker present at that merge. The
+    /// ignored), writes nothing to history. The
     /// item is restamped as in [`UnlockedVault::update`].
-    ///
-    /// # Errors
-    ///
-    /// `Malformed("unknown item ..")` if `id` is not in the vault; [`VaultError::FieldNotFound`]
-    /// if the item has no field with `field_id`. A missing field is not created
-    /// (interpretation: callers add fields through `update`). `Malformed("history stamps
-    /// .. exhausted ..")` if a history-keeping field's stamp walk would pass `u64::MAX`
-    /// (a peer file may carry such stamps); nothing is changed on error.
-    ///
-    /// # Format 5
     ///
     /// The stamp is `stamp(now, field.modified_at)` and no more: nothing is keyed by a
     /// stamp, so there is no walk to a free one and no exhaustion error. The value's id
     /// and the history entry follow `lineage::settle_write` (design §4 "Writes"); setting
     /// the value the field already has restamps it, keeps its `rev` and records nothing.
+    ///
+    /// # Errors
+    ///
+    /// `Malformed("unknown item ..")` if `id` is not in the vault; [`VaultError::FieldNotFound`]
+    /// if the item has no field with `field_id`. A missing field is not created
+    /// (interpretation: callers add fields through `update`). Nothing is changed on error.
     pub fn set_field(
         &mut self,
         id: Uuid,
@@ -1046,50 +1016,20 @@ impl UnlockedVault {
         now: Millis,
     ) -> Result<(), VaultError> {
         let device_id = self.device_id;
-        let version = self.header.format_version;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let item_floor = stamp(now, item.modified_at);
-        // Format 5 records the replaced value by its id, from the item as it was.
-        let before = (version >= format::VALUE_ID_VERSION).then(|| item.clone());
+        // The replaced value is recorded by its id, from the item as it was.
+        let before = item.clone();
         let field = item
             .fields
             .iter_mut()
             .find(|f| f.id == field_id)
             .ok_or(VaultError::FieldNotFound)?;
-        let mut at = stamp(now, field.modified_at);
-        let by_stamp = before.is_none() && merge::keeps_history(field.kind);
-        if by_stamp {
-            // Every history entry on an item gets a stamp of its own: `removed_history` is
-            // keyed by stamp alone (03 §5), so two entries sharing one would be removed
-            // together. Skip removed stamps and stamps already used by this item's history
-            // (two history-keeping fields saved with one `now`). A peer file may carry
-            // u64::MAX stamps, so the walk is checked: running out of range is an error,
-            // not a hang, and nothing has been changed yet at this point.
-            while item.removed_history.contains(&at)
-                || item.history.iter().any(|h| h.replaced_at == at)
-            {
-                at = at.checked_add(1).ok_or_else(|| {
-                    VaultError::Malformed(format!(
-                        "history stamps of item {id} exhausted at u64::MAX"
-                    ))
-                })?;
-            }
-        }
-        let previous = std::mem::replace(&mut field.value, value);
+        let at = stamp(now, field.modified_at);
+        field.value = value;
         field.modified_at = at;
-        if by_stamp {
-            item.history.push(HistoryEntry {
-                value: previous,
-                replaced_at: at,
-                field_id: Some(field_id),
-                rev: None,
-            });
-            merge::normalize_history(&mut item.history);
-        }
         restamp(item, item_floor, device_id);
-        if let Some(before) = &before {
-            lineage::settle_write(item, Some(before));
-        }
+        lineage::settle_write(item, Some(&before));
         Ok(())
     }
 
@@ -1136,7 +1076,7 @@ impl UnlockedVault {
     /// Markers are kept newest first, one per id, capped at [`FIELD_TOMBSTONE_CAP`] only by a
     /// merge that finds the field absent on both sides (never by a local removal), and
     /// purged by [`UnlockedVault::purge_tombstones_older_than`]. History entries that
-    /// mention the field are left alone. In a format 5 vault they then belong to no live
+    /// mention the field are left alone. They then belong to no live
     /// field and share one group of ten with the entries that name none (design §4, §8),
     /// so the oldest can leave here; the field's `prior` goes with it, no value is
     /// recorded and no history marker is written.
@@ -1151,7 +1091,6 @@ impl UnlockedVault {
         now: Millis,
     ) -> Result<(), VaultError> {
         let device_id = self.device_id;
-        let at_5 = self.header.format_version >= format::VALUE_ID_VERSION;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let idx = item
             .fields
@@ -1166,59 +1105,44 @@ impl UnlockedVault {
         });
         merge::normalize_field_tombstones(&mut item.removed_fields);
         restamp(item, floor, device_id);
-        if at_5 {
-            lineage::normalize(item);
-        }
+        lineage::normalize(item);
         Ok(())
     }
 
-    /// Delete the history entry (or entries) of item `id` stamped `replaced_at` and record the
-    /// stamp in `removed_history` (01 §4) so the deletion survives a merge with a peer that
-    /// still holds the entry (03 §5). The value is never recorded, only the stamp. A merge
-    /// can leave two entries with the same stamp (different values); the marker is keyed by
-    /// stamp alone, so they are removed together here too. The stamp list is kept newest
-    /// first, deduplicated, capped at [`HISTORY_CAP`] and purged by
-    /// [`UnlockedVault::purge_tombstones_older_than`]. The item is restamped like every
+    /// Delete the history entry (or entries) of item `id` stamped `replaced_at` so that the
+    /// deletion survives a merge with a peer that still holds the entry (03 §5). The value
+    /// is never recorded. The item is restamped like every
     /// other mutation (`modified_at = stamp(now, previous)`, `device_id = self.device_id`).
+    ///
+    /// Nothing is keyed by a stamp and several entries can share one, so this call
+    /// deletes every entry at `replaced_at`, each by a marker on its own id in
+    /// `removed_history_ids` (design §4 "Deletion", §6; `lineage::deletion_marks`), and
+    /// leaves an entry that is the current value of its live field. The markers are purged
+    /// by [`UnlockedVault::purge_tombstones_older_than`]. To delete one entry use
+    /// [`UnlockedVault::remove_history_entry_by_rev`].
     ///
     /// # Errors
     ///
     /// `Malformed("unknown item ..")` / `Malformed("unknown history entry ..")` if no history
-    /// entry carries `replaced_at`.
-    ///
-    /// # Format 5
-    ///
-    /// Nothing is keyed by a stamp there and several entries can share one, so this call
-    /// deletes every entry at `replaced_at`, each by a marker on its own id in
-    /// `removed_history_ids` (design §4 "Deletion", §6; `lineage::deletion_marks`), and
-    /// leaves an entry that is the current value of its live field. If nothing else is at
-    /// that stamp it fails with `Malformed(".. is the current value ..")` and changes
-    /// nothing. To delete one entry use [`UnlockedVault::remove_history_entry_by_rev`].
+    /// entry carries `replaced_at`; `Malformed(".. is the current value ..")` if the only
+    /// entries at that stamp are current values of their live fields. Nothing is changed
+    /// on error.
     pub fn remove_history_entry(
         &mut self,
         id: Uuid,
         replaced_at: Millis,
         now: Millis,
     ) -> Result<(), VaultError> {
-        let device_id = self.device_id;
-        let at_5 = self.header.format_version >= format::VALUE_ID_VERSION;
-        let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
+        let item = self.items.get(&id).ok_or_else(|| unknown_item(id))?;
         if !item.history.iter().any(|h| h.replaced_at == replaced_at) {
             return Err(VaultError::Malformed(format!(
                 "unknown history entry {replaced_at} on item {id}"
             )));
         }
-        if at_5 {
-            return match self.delete_history(id, now, |h| h.replaced_at == replaced_at)? {
-                true => Ok(()),
-                false => Err(current_value(id)),
-            };
+        match self.delete_history(id, now, |h| h.replaced_at == replaced_at)? {
+            true => Ok(()),
+            false => Err(current_value(id)),
         }
-        item.history.retain(|h| h.replaced_at != replaced_at);
-        item.removed_history.push(replaced_at);
-        merge::normalize_removed_history(&mut item.removed_history);
-        restamp(item, stamp(now, item.modified_at), device_id);
-        Ok(())
     }
 
     /// Delete the history entry of item `id` whose id is `rev` (format 5, design §4
@@ -1231,7 +1155,7 @@ impl UnlockedVault {
     /// # Errors
     ///
     /// `Malformed("unknown item ..")`; `Malformed("unknown history entry ..")` if no entry
-    /// has that id, which is every call below format 5; `Malformed(".. is the current
+    /// has that id; `Malformed(".. is the current
     /// value ..")` for an entry that is the current value of its live field. No message
     /// holds the id. Nothing is changed on error.
     pub fn remove_history_entry_by_rev(
@@ -1242,8 +1166,7 @@ impl UnlockedVault {
     ) -> Result<(), VaultError> {
         let named = |h: &HistoryEntry| h.rev.as_ref() == Some(rev);
         let item = self.items.get(&id).ok_or_else(|| unknown_item(id))?;
-        let below_5 = self.header.format_version < format::VALUE_ID_VERSION;
-        if below_5 || !item.history.iter().any(named) {
+        if !item.history.iter().any(named) {
             let what = format!("unknown history entry on item {id}");
             return Err(VaultError::Malformed(what));
         }
@@ -1253,7 +1176,7 @@ impl UnlockedVault {
         }
     }
 
-    /// The format 5 deletion behind the three history calls: mark every entry `pick`
+    /// The deletion behind the three history calls: mark every entry `pick`
     /// chooses that may be deleted, restamp the item, normal form. `Ok(false)`, with
     /// nothing changed and no restamp, when there is none.
     fn delete_history(
@@ -1273,17 +1196,11 @@ impl UnlockedVault {
         Ok(true)
     }
 
-    /// Delete every history entry of item `id` and record all their stamps in
-    /// `removed_history` (see [`UnlockedVault::remove_history_entry`]); the item is restamped.
+    /// Delete every history entry of item `id` (see
+    /// [`UnlockedVault::remove_history_entry`]); the item is restamped.
     /// An item with no history is left untouched (no restamp), so the call is idempotent.
     ///
-    /// The stamp list is capped at [`HISTORY_CAP`] (01 §4): the newest stamps win. When the
-    /// list already held stamps from earlier removals, the oldest ones fall off, and a peer
-    /// that still carries an entry with such a stamp can in theory bring it back at the next
-    /// merge. Accepted (lead decision 2026-10-29): history is itself capped at the same
-    /// number, so this only affects entries that were already deleted before.
-    ///
-    /// In a format 5 vault every entry is marked by its id instead, except one that is the
+    /// Every entry is marked by its id, except one that is the
     /// current value of its live field, which stays (design §4 "Deletion"); with nothing
     /// to delete the item is left untouched as well. The markers are not capped here.
     ///
@@ -1291,19 +1208,7 @@ impl UnlockedVault {
     ///
     /// `Malformed("unknown item ..")`.
     pub fn clear_history(&mut self, id: Uuid, now: Millis) -> Result<(), VaultError> {
-        if self.header.format_version >= format::VALUE_ID_VERSION {
-            return self.delete_history(id, now, |_| true).map(|_| ());
-        }
-        let device_id = self.device_id;
-        let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
-        if item.history.is_empty() {
-            return Ok(());
-        }
-        item.removed_history
-            .extend(item.history.drain(..).map(|h| h.replaced_at));
-        merge::normalize_removed_history(&mut item.removed_history);
-        restamp(item, stamp(now, item.modified_at), device_id);
-        Ok(())
+        self.delete_history(id, now, |_| true).map(|_| ())
     }
 
     /// Turn an item into a tombstone: `deleted_at = modified_at = stamp(now, modified_at)`
@@ -1744,144 +1649,6 @@ impl UnlockedVault {
         before - self.items.len()
     }
 
-    /// Everything an upgrade does to the vault besides wrapping the slots for the new
-    /// version: the drops, then the version itself. Infallible. `upgrade_format`, its
-    /// first caller, was removed on 2026-12-23 (no vault below [`FORMAT_VERSION`] can be
-    /// opened any more). One caller is left, not reachable for the same reason: a
-    /// rotation of a vault below version 4 ([`UnlockedVault::commit_rotation`]; the merge
-    /// that adopted a later version went the same day). It goes when that call is gone.
-    /// The caller installs slots wrapped for `version` and stamps the header.
-    fn enter_version(&mut self, version: u16) {
-        let from = self.header.format_version;
-        debug_assert!(from <= version);
-        if from < format::PLAINTEXT_BINDING_VERSION && version >= format::PLAINTEXT_BINDING_VERSION
-        {
-            // No unknown key of a pre-3 file is bound by the version 3 manifest (see
-            // `upgrade_format`); a stamp does not exempt the kdf and slot maps. Since
-            // 2026-11-28 the unlock has already dropped them, so this finds nothing in a
-            // vault that came from a file; it stays as the guard at the door of version 3.
-            self.drop_unbound_plaintext_keys();
-        }
-        // `key_epoch` exists from version 4 on and the move itself is not a rotation: the
-        // vault arrives there at epoch 0 (01 §2). A version 3 header may carry an unknown
-        // key of that name, bound by its manifest but never interpreted; it must not be
-        // read as an epoch from now on, so it is the one unknown key a version 3 vault
-        // loses here. (The writer would not emit it either, see `Header::to_value`;
-        // dropping it keeps the header in memory equal to the one a reader gets back.)
-        if from < format::KEY_EPOCH_VERSION && version >= format::KEY_EPOCH_VERSION {
-            self.header.key_epoch = 0;
-            self.header
-                .extras
-                .retain(|(k, _)| k.as_text() != Some(format::KEY_EPOCH));
-        }
-        // Format 5 (design §6): every value and history entry gets its id and the item its
-        // normal form. Ids of existing data are derived, never random, and no stamp moves.
-        if from < format::VALUE_ID_VERSION && version >= format::VALUE_ID_VERSION {
-            for item in self.items.values_mut() {
-                // Whatever ids a caller carried into memory are not this vault's state:
-                // its file never held them. The session converts what the file holds.
-                lineage::forget_ids(item);
-                lineage::enter_format_5(item);
-            }
-        }
-        self.header.format_version = version;
-    }
-
-    /// Drop every plaintext unknown key that a file below
-    /// [`format::PLAINTEXT_BINDING_VERSION`] carries outside an AEAD: the record-level keys
-    /// of every `ItemRecord` (live or tombstone), the `ManifestRecord`'s own, the header's
-    /// top-level ones, and the ones inside the `kdf` map and inside the slot maps of a
-    /// known kind. Nothing below version 3 proves a key holder chose them (not even a
-    /// header stamp).
-    ///
-    /// Until 2026-12-23 every unlock path called this for a pre-3 file (security review
-    /// 2026-11-28 L-26, L-27; extends the owner decision of 2026-11-27 from "never bound by
-    /// a version 3 manifest" to "never held by an open vault"), so such keys were neither
-    /// rewritten by a plain save, where they could grow the header without bound, nor
-    /// offered to a merge. No such file parses any more and that unlock step is gone; the
-    /// one caller left is [`UnlockedVault::enter_version`]. No writer of this project ever
-    /// emitted one below version 3.
-    ///
-    /// **Opaque slots** (an unknown slot `kind`, 01 §2) go by whether anything vouches for
-    /// the header. Without `slots_modified_at` nothing does: the manifest of such a file
-    /// carries no `header_digest`, so anyone able to write the file can add a slot of a
-    /// made-up kind, with any entries and of any size, and this build would carry it through
-    /// every save. Those are dropped here too. With the stamp, the slot set is inside the
-    /// v1.1 digest and only a key holder can have written it: the opaque slots of a stamped
-    /// header stay verbatim and in position, as do all of a version 3 file. If the header
-    /// would be left without any slot (an unstamped file holding only opaque ones, opened
-    /// with the vault key), nothing is removed, because the parser refuses an empty slot
-    /// list and a save must always parse. A newer build's unlock method enrolled into a
-    /// file that no v1.1 build ever saved is the legitimate loser of this rule; its owner
-    /// re-enrolls, as after `rotate_vault_key` or `upgrade_format`.
-    ///
-    /// Kept, deliberately:
-    ///
-    /// - every known key (`vault_id`, `created_at`, the stamp keys, the known `kdf` and
-    ///   slot keys);
-    /// - unknown keys inside the encrypted `ItemPlain`, which every version authenticates.
-    ///
-    /// A stamped pre-3 header has its `kdf` and slot maps under the v1.1 digest
-    /// ([`format::Header::digest`]), so dropping keys from them changes the digest input
-    /// while `(slots_modified_at, slots_device_id)` stays. That is sound: the writer
-    /// recomputes the digest from the header it writes, so the next save is self-consistent,
-    /// and a peer never sees the difference as a header change, because the header it
-    /// compares in [`UnlockedVault::merge_from`] went through this same drop when the peer
-    /// file was unlocked (equal tuples keep ours, no `header_updated`, no write-back).
-    fn drop_unbound_plaintext_keys(&mut self) {
-        self.record_extras.clear();
-        self.manifest_extras.clear();
-        self.header.extras.clear();
-        self.header.kdf_extras.clear();
-        for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
-            slot.extras.clear();
-        }
-        // The parser requires one slot (01 §2): never write a header without any.
-        let unstamped = self.header.slots_modified_at.is_none();
-        if unstamped && self.header.slots.iter().any(|s| s.as_key().is_some()) {
-            self.header.slots.retain(|s| s.as_key().is_some());
-        }
-    }
-
-    /// Remove every `password` slot whose id is not in `verified`
-    /// ([`password_slots_verified_by`]); slots of every other kind are left alone and the
-    /// kept slots keep their order. The one place a `password` slot leaves a header
-    /// because nothing vouches for it (security review 2026-12-04 L-52). Callers and the
-    /// headers they apply it to:
-    ///
-    /// - until 2026-12-23 every unlock that opened a `password` slot, for a never-stamped
-    ///   header below version 3, and `upgrade_format`: both removed, since no file below
-    ///   [`FORMAT_VERSION`] parses any more;
-    /// - [`UnlockedVault::change_password`], the one caller left, and the
-    ///   three rotations (through [`UnlockedVault::stage_rotation`], which filters instead
-    ///   of calling this), for every header below version 3, stamped or not.
-    ///
-    /// Never for a header at version 3 or later: its manifest binds the whole slot set, so
-    /// only a key holder can have written any of it.
-    ///
-    /// Interpretation (the stricter reading of "from an unauthenticated header"): a stamp
-    /// below version 3 is treated as authentication at unlock, exactly as for opaque slots
-    /// ([`UnlockedVault::drop_unbound_plaintext_keys`]), and as no authentication wherever
-    /// the password slots are rewritten, exactly as for the unknown keys of the `kdf` and
-    /// slot maps (`upgrade_format`). At unlock a drop under a stamp would
-    /// make two devices hold different slot sets under one stamp, depending only on how
-    /// each was opened. At a rewrite the header gets a new stamp anyway, and every
-    /// rewrite leaves all password slots under one password, so an unverified slot that
-    /// was kept would come out wrapped under the verified password and indistinguishable
-    /// from a genuine one at the next upgrade.
-    ///
-    /// An empty `verified` set changes nothing: a header must never be left without a
-    /// password slot. No caller passes one (an unlock verified the slot it opened, and
-    /// `verify_password` fails on an empty set).
-    fn drop_unverified_password_slots(&mut self, verified: &BTreeSet<Uuid>) {
-        if verified.is_empty() {
-            return;
-        }
-        self.header
-            .slots
-            .retain(|s| !s.is_key_of(SlotKind::Password) || verified.contains(&s.id()));
-    }
-
     /// Plaintext `(id, kind)` of every key slot, in header order, opaque slots included (as
     /// [`SlotKind::Other`]).
     pub fn slots(&self) -> impl Iterator<Item = (Uuid, SlotKind)> + '_ {
@@ -1921,11 +1688,9 @@ impl UnlockedVault {
     }
 
     /// Derive the KEK for `password` under the header's current KDF params and prove it
-    /// unwraps at least one `password` slot **to the vault key this session runs on**.
-    /// Returns that KEK, so the caller can re-wrap under it, and the ids of the slots it
-    /// verified ([`password_slots_verified_by`]), which is what a rewrite of the slots of a
-    /// header below version 3 keeps ([`UnlockedVault::drop_unverified_password_slots`]).
-    /// One Argon2 run, as before.
+    /// unwraps at least one `password` slot **to the vault key this session runs on**
+    /// ([`password_slots_verified_by`]). Returns that KEK, so the caller can re-wrap under
+    /// it. One Argon2 run, as before.
     ///
     /// "To this vault key" is new with security review 2026-12-04 L-52 and holds for every
     /// version: until then a password counted as verified when its KEK opened any
@@ -1940,10 +1705,7 @@ impl UnlockedVault {
     /// `NoUsableSlot` if there is no password slot (before the KDF runs); `WrongPassword`
     /// if the KEK verifies none; `Malformed` if the header's KDF params are unusable
     /// (cannot happen for a vault this crate produced).
-    fn verify_password(
-        &self,
-        password: &SecretString,
-    ) -> Result<(crypto::Key32, BTreeSet<Uuid>), VaultError> {
+    fn verify_password(&self, password: &SecretString) -> Result<crypto::Key32, VaultError> {
         if password_slots(&self.header).next().is_none() {
             return Err(VaultError::NoUsableSlot);
         }
@@ -1952,7 +1714,7 @@ impl UnlockedVault {
         if verified.is_empty() {
             return Err(VaultError::WrongPassword);
         }
-        Ok((kek, verified))
+        Ok(kek)
     }
 
     /// Change the master password (01 §3): verify `old`, derive a new KEK from `new` under
@@ -1962,12 +1724,8 @@ impl UnlockedVault {
     /// not just the one `old` matched. Consequently, if the header holds several password
     /// slots (allowed by the format, not exposed by the v1 UI), all of them end up wrapped
     /// under `new`, and any other password that previously opened the vault stops working.
-    /// **Below version 3 only the `password` slots that `old` verifies are replaced and the
-    /// others are dropped** (security review 2026-12-04 L-52,
-    /// [`UnlockedVault::drop_unverified_password_slots`]): nothing binds the slot set of
-    /// such a file to a key holder's choice, and a slot replaced here would come out
-    /// wrapped under `new` like a genuine one. From version 3 on every password slot is
-    /// replaced, as before. Each replacement keeps its predecessor's `created_at`
+    /// Every password slot is replaced: the manifest binds the whole slot set, so only a
+    /// key holder can have written any of it. Each replacement keeps its predecessor's `created_at`
     /// and unknown extras (the core has no clock, and 01 §9 says writers preserve unknown
     /// keys). `enclave` and `recovery` slots are untouched: their KEKs are not
     /// password-derived. Opaque slots of an unknown kind (01 §9) are likewise untouched and
@@ -1990,14 +1748,11 @@ impl UnlockedVault {
         kdf: KdfParams,
         now: Millis,
     ) -> Result<(), VaultError> {
-        let (_old_kek, verified) = self.verify_password(old)?;
+        let _old_kek = self.verify_password(old)?;
         let new_kek = crypto::derive_kek(new, &kdf)?;
         let version = self.header.format_version;
         let vault_id = self.header.vault_id;
         // Nothing can fail from here on.
-        if version < format::PLAINTEXT_BINDING_VERSION {
-            self.drop_unverified_password_slots(&verified);
-        }
         for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
             if slot.kind != SlotKind::Password {
                 continue;
@@ -2170,22 +1925,8 @@ impl UnlockedVault {
     /// valid, independent vault under the old password and old enclave KEKs, and holds
     /// every item and every attachment key as of then.
     ///
-    /// **From below version 3 only the `password` slots that `password` verifies are
-    /// re-wrapped**; every other `password` slot is dropped with the enclave ones (security
-    /// review 2026-12-04 L-52, same rule and reasons as `upgrade_format`).
-    /// From version 3 on every password slot is re-wrapped, as before.
-    ///
-    /// **Below version 4 a rotation is also the upgrade** (security review of format 4, W1).
-    /// On a vault at format version 1, 2 or 3 this call first moves the vault to
-    /// [`FORMAT_VERSION`], exactly as `upgrade_format` did (the password
-    /// slots are wrapped under the new version's AAD, which a rotation does anyway; the
-    /// unknown plaintext keys of a file below 3 and a header key named `key_epoch` are
-    /// dropped; every item gets its format 5 ids), and then counts the rotation, all in the
-    /// one infallible commit: the result is [`FORMAT_VERSION`] at `key_epoch` 1, or nothing
-    /// changed. A vault at 4 or 5 keeps its version through a rotation. It costs no Argon2 run beyond the
-    /// rotation's own. Without it the rotated vault stayed at epoch 0, and a device still
-    /// holding the pre-rotation copy that upgraded later, under the old password, won the
-    /// header merge on its stamp and brought the old key back.
+    /// Every password slot is re-wrapped (the manifest binds the whole slot set), and the
+    /// vault keeps its format version through a rotation.
     ///
     /// **What the epoch does and does not give.** A rotation adds 1 to `key_epoch`
     /// ([`UnlockedVault::key_epoch`], saturating), which the header merge ranks before the
@@ -2234,9 +1975,8 @@ impl UnlockedVault {
     /// The fallible half of a key rotation; `self` is not touched. Verifies `old`, draws a
     /// fresh `vault_key` from `OsRng` and builds the slot set that wraps it: the header's
     /// `password` slots only, in header order (every other slot is dropped, see
-    /// [`UnlockedVault::rotate_vault_key`]), and from a header below version 3 only those
-    /// `old` verifies ([`UnlockedVault::verify_password`], security review 2026-12-04
-    /// L-52).
+    /// [`UnlockedVault::rotate_vault_key`]). `old` is verified by
+    /// [`UnlockedVault::verify_password`] (security review 2026-12-04 L-52).
     ///
     /// - `change = None`: each slot keeps its id, `created_at` and unknown keys and is
     ///   re-wrapped under the KEK of `old` with a FRESH nonce (the same KEK over a new
@@ -2247,8 +1987,7 @@ impl UnlockedVault {
     ///   `kdf.salt` must differ from the header's current salt (`Malformed("kdf salt must
     ///   be fresh")`, refused first).
     ///
-    /// The slots are wrapped for the vault's own version from 4 on and for
-    /// [`FORMAT_VERSION`] below it; the Argon2 counts are the same either way.
+    /// The slots are wrapped for the vault's own version.
     fn stage_rotation(
         &self,
         old: &SecretString,
@@ -2260,31 +1999,18 @@ impl UnlockedVault {
         if matches!(&change, Some((_, kdf)) if kdf.salt == self.header.kdf.salt) {
             return Err(VaultError::Malformed("kdf salt must be fresh".into()));
         }
-        let (old_kek, verified) = self.verify_password(old)?;
+        let old_kek = self.verify_password(old)?;
         let new_kek = match &change {
             Some((new, kdf)) => Some(crypto::derive_kek(new, kdf)?),
             None => None,
         };
         let vault_key = crypto::random_key();
-        // Below version 4 the rotation is also the upgrade (see `rotate_vault_key`): the
-        // slots are wrapped for the current version, under the KEKs derived above (an
-        // upgrade re-wraps under the same KEK, so it adds no Argon2 run), and a slot's
-        // unknown keys are carried only from a version that bound them.
-        let from = self.header.format_version;
-        let version = if from < format::KEY_EPOCH_VERSION {
-            FORMAT_VERSION
-        } else {
-            from
-        };
-        let keep_slot_keys = from >= format::PLAINTEXT_BINDING_VERSION;
-        // Likewise a `password` slot from below version 3 enters the new header only when
-        // `old` verified it (L-52, `drop_unverified_password_slots`); a header from
-        // version 3 on is bound whole by its manifest and keeps them all. `verified` is
-        // never empty, so neither is the new slot set.
-        let keep_every_slot = from >= format::PLAINTEXT_BINDING_VERSION;
+        // The header is bound whole by its manifest: every `password` slot enters the new
+        // header (`verify_password` found one, so the new slot set is never empty), and
+        // each keeps its unknown keys.
+        let version = self.header.format_version;
         let vault_id = self.header.vault_id;
         let slots = password_slots(&self.header)
-            .filter(|prev| keep_every_slot || verified.contains(&prev.id))
             .map(|prev| {
                 let mut slot = match &new_kek {
                     Some(kek) => {
@@ -2304,14 +2030,11 @@ impl UnlockedVault {
                         }
                     }
                 };
-                if keep_slot_keys {
-                    slot.extras = prev.extras.clone();
-                }
+                slot.extras = prev.extras.clone();
                 Slot::Key(slot)
             })
             .collect();
         Ok(Rotation {
-            format_version: version,
             slots,
             kdf: change.map(|(_, kdf)| kdf),
             vault_key,
@@ -2322,26 +2045,15 @@ impl UnlockedVault {
     /// built, count the rotation and stamp the header once. Dropping the previous `Keys`
     /// zeroizes the old vault key and its subkeys.
     ///
-    /// A vault below version 4 is moved to the version the slots were staged for first,
-    /// with everything `upgrade_format` applied ([`UnlockedVault::enter_version`]),
-    /// so every rotation leaves a vault that counts it.
-    ///
     /// The one place `key_epoch` moves (01 §2): plus 1, saturating at `u64::MAX`. All three
-    /// rotation entry points end here, and nothing else does. (The version test below can
-    /// no longer be false after the move; it stays so that no path could ever write an
-    /// epoch into a header below version 4.)
+    /// rotation entry points end here, and nothing else does.
     fn commit_rotation(&mut self, rotation: Rotation, now: Millis) {
-        if rotation.format_version != self.header.format_version {
-            self.enter_version(rotation.format_version);
-        }
         self.header.slots = rotation.slots;
         if let Some(kdf) = rotation.kdf {
             self.header.kdf = kdf;
         }
         self.keys = Keys::from_vault_key(rotation.vault_key, self.header.vault_id);
-        if self.header.format_version >= format::KEY_EPOCH_VERSION {
-            self.header.key_epoch = self.header.key_epoch.saturating_add(1);
-        }
+        self.header.key_epoch = self.header.key_epoch.saturating_add(1);
         self.bump_slots_stamp(now);
     }
 
@@ -2357,8 +2069,7 @@ impl UnlockedVault {
     /// `password` slot (new id and nonce, `created_at` and unknown keys carried over) per
     /// `password` slot the header had; `enclave`, `recovery` and opaque slots are dropped as
     /// a rotation drops them; `kdf` becomes the header's KDF params; the format version
-    /// is kept from version 4 on and becomes [`FORMAT_VERSION`] below it (the rotation is
-    /// then also the upgrade); the header is stamped once from `now`
+    /// is kept; the header is stamped once from `now`
     /// (the two calls would stamp it twice, one millisecond further). `new` may equal `old`:
     /// that is a rotation under a fresh salt, and the salt MUST be fresh: a `kdf` whose
     /// salt equals the header's current one is refused before any Argon2 run, because the
@@ -2373,9 +2084,8 @@ impl UnlockedVault {
     /// credentials and hold every item and every attachment key as of then; nothing here
     /// reaches them.
     ///
-    /// **Version and epoch** (see [`UnlockedVault::rotate_vault_key`] for both, and for
-    /// what the epoch does not give): a vault below format version 4 is moved to
-    /// [`FORMAT_VERSION`] by this call, in the same commit, and `key_epoch` goes up by 1,
+    /// **Epoch** (see [`UnlockedVault::rotate_vault_key`], also for
+    /// what the epoch does not give): `key_epoch` goes up by 1,
     /// so an honest device that has not seen the rotation loses the header merge whatever
     /// it does to its own slot set or version afterwards. That is not revocation: a holder
     /// of the old password and an old file is not bound by it, and callers must not
@@ -2596,16 +2306,11 @@ impl UnlockedVault {
         // one place this crate writes a manifest, and not inside the public encoder, which
         // tools and round-trip tests call with entry lists of any order.
         debug_assert!(entries.windows(2).all(|w| w[0].id < w[1].id));
-        // From format 5 on no item of a vault is without its ids; the encoder's derived
+        // No item of a vault is without its ids; the encoder's derived
         // id for a missing one is a backstop that a correct write path never reaches.
         debug_assert!(
-            version < format::VALUE_ID_VERSION || self.items.values().all(lineage::has_ids),
+            self.items.values().all(lineage::has_ids),
             "an item of a version 5 vault has a field or history entry without a rev"
-        );
-        // And below it none has one: every write there ends in `lineage::forget_ids`.
-        debug_assert!(
-            version >= format::VALUE_ID_VERSION || self.items.values().all(lineage::has_no_ids),
-            "an item of a vault below version 5 carries a rev, a prior or an id marker"
         );
         let item_count = u32::try_from(records.len()).expect("more than u32::MAX items");
         let nonce = crypto::random_nonce();
@@ -2681,10 +2386,7 @@ impl UnlockedVault {
     /// number, so the measurement need not use the very millisecond of the insert.
     ///
     /// An item of `extra` whose id is already in the vault, or appears earlier in
-    /// `extra`, is measured as what `try_insert` makes of it: a replacement of that item
-    /// (stamped past it, the replaced record's unknown plaintext keys dropped), not an
-    /// addition. So the result is exact for any `extra`, not only for fresh ids. In a
-    /// format 5 vault such an item is the error `try_insert` returns for it.
+    /// `extra`, is the error `try_insert` returns for it.
     ///
     /// Each item of `extra` is cloned in turn (the clone is what the insert rules are run
     /// on), encoded to learn its length and dropped before the next: secret values are
@@ -2693,13 +2395,9 @@ impl UnlockedVault {
     pub fn serialized_len_with(&self, extra: &[Item], now: Millis) -> Result<usize, VaultError> {
         let mut pending: BTreeMap<Uuid, Measured> = BTreeMap::new();
         for item in extra {
-            let replaced = match pending.get(&item.id) {
-                Some(earlier) => Some(earlier.modified_at),
-                None => self.items.get(&item.id).map(|stored| stored.modified_at),
-            };
+            let held = pending.contains_key(&item.id) || self.items.contains_key(&item.id);
             let mut item = item.clone();
-            let version = self.header.format_version;
-            prepare_insert(&mut item, replaced, now, self.device_id, version)?;
+            prepare_insert(&mut item, held, now, self.device_id)?;
             let measured = Measured {
                 modified_at: item.modified_at,
                 plain_len: format::encode_item_plain_for(self.header.format_version, &item).len(),
@@ -2710,7 +2408,8 @@ impl UnlockedVault {
     }
 
     /// The length of the file `serialize` would write if the items in `pending` had been
-    /// inserted (each replacing a stored item of the same id). Follows `serialize` step
+    /// inserted (none is under an id the vault holds: `prepare_insert` refused those,
+    /// which the caller, `serialized_len_with`, guarantees). Follows `serialize` step
     /// for step with lengths in place of bytes; the order of the records does not matter
     /// to a length.
     fn measure(&self, pending: &BTreeMap<Uuid, Measured>) -> usize {
@@ -2718,20 +2417,15 @@ impl UnlockedVault {
         let mut len = format::FileLen::new(&header);
         let none = Extras::new();
         for (id, item) in &self.items {
-            if pending.contains_key(id) {
-                continue;
-            }
             let extras = self.record_extras.get(id).unwrap_or(&none);
             let plain_len = format::encode_item_plain_for(header.format_version, item).len();
             len.item(*id, item.modified_at, extras, plain_len);
         }
         for (id, item) in pending {
-            // `try_insert` drops the record keys of an item it replaces; under an id that
-            // is new to the vault, `serialize` writes whatever is held for that id.
-            let extras = match self.items.contains_key(id) {
-                true => &none,
-                false => self.record_extras.get(id).unwrap_or(&none),
-            };
+            debug_assert!(!self.items.contains_key(id));
+            // Under an id that is new to the vault, `serialize` writes whatever is held
+            // for that id.
+            let extras = self.record_extras.get(id).unwrap_or(&none);
             len.item(*id, item.modified_at, extras, item.plain_len);
         }
         len.finish(&self.manifest_extras)
@@ -2739,21 +2433,19 @@ impl UnlockedVault {
 }
 
 /// Everything [`UnlockedVault::try_insert`] does to an item before it stores it: the three
-/// checks, then the normalisations, the re-added-field rule and the stamps. `replaced` is
-/// the `modified_at` of the item now stored under that id, if there is one; `version` is
-/// the vault's, and decides what becomes of carried ids (`lineage::settle_write`: none is
-/// trusted). At format 5 an id the vault already holds is refused before anything else
-/// (see [`UnlockedVault::try_insert`]). On an error `item` is untouched. Shared with
+/// checks, then the normalisations, the re-added-field rule and the stamps. `held` says
+/// whether an item is now stored under that id: an id the vault already holds is refused
+/// before anything else (see [`UnlockedVault::try_insert`]). No carried id is trusted
+/// (`lineage::settle_write`). On an error `item` is untouched. Shared with
 /// [`UnlockedVault::serialized_len_with`], which runs it on a copy to learn what would be
 /// stored, so the two can never disagree about it.
 fn prepare_insert(
     item: &mut Item,
-    replaced: Option<Millis>,
+    held: bool,
     now: Millis,
     device_id: Uuid,
-    version: u16,
 ) -> Result<(), VaultError> {
-    if version >= format::VALUE_ID_VERSION && replaced.is_some() {
+    if held {
         let what = "is already in the vault; change it through update";
         return Err(VaultError::Malformed(format!("item {} {what}", item.id)));
     }
@@ -2765,10 +2457,6 @@ fn prepare_insert(
     merge::normalize_removed_history(&mut item.removed_history);
     reconcile_field_tombstones(item, now);
     merge::normalize_field_tombstones(&mut item.removed_fields);
-    let mut floor = now;
-    if let Some(existing) = replaced {
-        floor = floor.max(existing.saturating_add(1));
-    }
     // Per-attribute stamps (01 §4): a caller-built item carries none; they start at the
     // final item stamp. Explicit ones (e.g. a clone of a stored item) are kept.
     let unset = [
@@ -2777,7 +2465,7 @@ fn prepare_insert(
         item.tags_modified_at.is_none(),
         item.icon_modified_at.is_none(),
     ];
-    restamp(item, floor, device_id);
+    restamp(item, now, device_id);
     let at = item.modified_at;
     for (was_unset, stamp) in unset.into_iter().zip([
         &mut item.title_modified_at,

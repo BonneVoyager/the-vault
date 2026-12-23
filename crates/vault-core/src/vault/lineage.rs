@@ -221,19 +221,6 @@ pub(crate) fn settle_restore(item: &mut Item, ours: Option<&Item>) {
     normalize(item);
 }
 
-/// Take every format 5 id off `item`. Below format 5 the ids are not part of an item's
-/// state (no file holds them), but memory can: a field or entry copied whole from
-/// somewhere that had them. Whoever takes an item out of a pre-5 vault into format 5 calls
-/// this first and [`enter_format_5`] second, so that a session and its own saved file
-/// convert to the same bytes (design §6: two upgrades of one state are equal).
-pub(crate) fn forget_ids(item: &mut Item) {
-    for field in &mut item.fields {
-        (field.rev, field.prior) = (None, Vec::new());
-    }
-    item.history.iter_mut().for_each(|entry| entry.rev = None);
-    item.removed_history_ids.clear();
-}
-
 /// Whether every field and every history entry of `item` carries its id, as every item of
 /// a version 5 vault must: [`enter_format_5`] and each write assign them, nothing removes
 /// them.
@@ -296,8 +283,9 @@ pub(crate) fn remove_marked(item: &mut Item, revs: Vec<Rev>) {
     normalize(item);
 }
 
-/// Whether `item` carries no format 5 id, pair or marker, as every item of a vault below
-/// format 5 must: each write there ends in [`forget_ids`].
+/// Whether `item` carries no format 5 id, pair or marker, as an item an importer built
+/// does before `insert` gives it its ids. Test tool: no vault holds such an item.
+#[cfg(test)]
 pub(crate) fn has_no_ids(item: &Item) -> bool {
     let bare = |f: &Field| f.rev.is_none() && f.prior.is_empty();
     item.removed_history_ids.is_empty()

@@ -99,6 +99,11 @@ impl UnlockedVault {
         if self.header.vault_id != other.header.vault_id {
             return Err(VaultError::Malformed("vault_id mismatch".into()));
         }
+        // Every vault is at `FORMAT_VERSION` (the parsers refuse any other label), so the
+        // adoption below copies no version. A build that reads two versions must carry or
+        // enter the peer's version here before it takes slots wrapped under that version's
+        // AAD (security review 2026-12-23, I5).
+        debug_assert_eq!(self.header.format_version, other.header.format_version);
         let mut report = MergeReport::default();
         if peer_header_wins(&self.header, &other.header) {
             // The peer's header whole, with the key its slots wrap.
