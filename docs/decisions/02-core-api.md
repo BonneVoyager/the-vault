@@ -96,6 +96,7 @@ History taken out of `specs/02-core-api.md`. Format and rules: `README.md` in th
 - **2026-12-12** · The app's editor and the CLI refuse a typed tag over the same 256 bytes (`item::MAX_TAG_LEN`, `item::tag_fits`).
 - **2026-12-12** · The 1PUX `fieldType` is matched trimmed and without regard to case. Until then it had to be exactly `"P"`.
 - **2026-12-19** · The two-field CSV limit was measured again: 57,456 rows of `a,b,c,,,` are accepted and one more is refused. It was near 63 000 before the format 5 members grew `Item`, `Field` and `HistoryEntry`.
+- **2026-12-23** · owner decision 2026-12-23; spec aligned to code · The rule on import error text read "never includes dependency parser errors or secret values". That holds for 1PUX (fixed texts only) but not for CSV: `ImportError::Csv` carries the `csv` crate's message, which reaches the app's "Import failed" toast and the CLI's error output. The message names positions only (record, line, field, byte), so the rule now says what is guaranteed for both importers (no secret values, no file content) and keeps the stricter 1PUX half. The alternative, a fixed text for CSV, was not taken: the position helps the user find the bad row. Covered by `import_errors_never_carry_secret_text`.
 
 ## Behavioural guarantees (write tests for each)
 

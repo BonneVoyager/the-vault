@@ -362,7 +362,9 @@ There is no KeePass (KDBX) import; a KeePass user exports to CSV and imports tha
 - **Repeated keys.** A repeated JSON key takes its last value and the earlier value's charges and counts are released first, so a repeated list never holds two lists' worth. A repeated `items`, `vaults` or `accounts` also drops the items already converted from the earlier list.
 - **Password history** keeps the ten newest entries as it streams.
 - **Accepted edges:** because text is charged twice while an item converts, an import within about one item's size of the budget can be refused although its result would fit.
-- **Errors.** Error text never includes dependency parser errors or secret values.
+- **Errors.** No import error text, CSV or 1PUX, includes secret values or content of the imported file.
+  - 1PUX errors are fixed texts and never carry the ZIP or JSON parser's message.
+  - A CSV parse failure (`ImportError::Csv`) carries the `csv` crate's message, which names positions only (record, line, field, byte).
 - **Zeroizing.** The 1PUX parser's transient and unprotected allocations are not guaranteed to be zeroized.
 
 ## Behavioural guarantees (write tests for each)

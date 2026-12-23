@@ -67,7 +67,7 @@ Design (per vault, keyed by `vault_id`):
 
 Policy, enforced by `vault-app`, not here:
 - **When the master password is required.** Master password required after reboot (detect via boot time), after 7 days, and after 5 failed Touch ID attempts.
-  - The failure counter resets only on a password unlock; creating a vault counts as a password unlock.
+  - The failure counter resets only at a password proof (the list is under "Authenticated policy entry" below); creating a vault is one.
   - If boot time cannot be read, require the password (fail closed).
   - A recorded last password unlock more than 5 minutes in the future (clock skew allowance) also requires the password: an edited policy entry or a corrected clock must not make the 7-day and reboot rules pass forever.
 - **The policy entry is bound to the vault's key, not just its plaintext id.** It carries the vault's `local_state_tag` and is read, reset or removed only for a session whose unlocked vault reproduces that tag (rules in 05 §2.3 "This Mac's per-vault state"). So:
