@@ -1,4 +1,4 @@
-//! 03 §2 "Before-write hook (2026-11-07)": `SyncedVault::set_before_write`. Added 2026-11-08,
+//! 03 §2 "Before-write hook": `SyncedVault::set_before_write`. Added 2026-11-08,
 //! written from the spec before reading the source.
 use secrecy::ExposeSecret;
 use spec_checks::dev::*;

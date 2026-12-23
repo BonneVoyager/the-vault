@@ -174,7 +174,7 @@ fn fval(v: &UnlockedVault, item: Uuid, f: Uuid) -> String {
         .clone()
 }
 
-/// 03 §5 "name, kind, value, section and, since 2026-11-07, the field `icon` travel together with
+/// 03 §5 "name, kind, value, section and the field `icon` travel together with
 /// no per-attribute stamp, so a rename or an icon change is an edit and a newer edit by a peer that
 /// never saw the icon drops it"; tie → device id → canonical CBOR, converging in one round.
 #[test]

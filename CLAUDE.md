@@ -12,6 +12,7 @@ Native macOS password manager in Rust. Codename: **vault**. Specs live in `specs
 - Secrets are `secrecy::SecretString` / `SecretVec` or wrapped in `zeroize::Zeroizing`. Never `String` for passwords, keys, or TOTP secrets. Never log them, never `Debug`-print them.
 - Prefer small PR-sized changes. If a task needs more than ~400 lines of diff, stop and outline the split first.
 - When a spec is ambiguous, pick the simplest interpretation, implement it, and note the choice in the PR summary. Do not silently expand scope.
+- Specs say what holds now, in the present tense, with no dates or sources. When a spec changes, write the new rule as if it had always been so and add one dated entry to `docs/decisions/<spec file name>` saying what changed and why (format in `docs/decisions/README.md`).
 - Do not add dependencies without listing them and why; `deny.toml` (licences, sources, bans) must stay clean after any dependency change. Pin versions in `Cargo.toml` (`=x.y.z` for gpui and gpui-component; caret elsewhere).
 - After each major wave and before the owner commits it, remind the owner to run the `bug-hunter` agent (`.claude/agents/bug-hunter.md`): an independent spec-derived hunt that writes its checks before reading the code and reports to `docs/qa/`. It is slow and costly, so it never runs automatically; the orchestrator's checkpoint must end with "Bug hunt: run / not yet run for this wave".
 

@@ -27,7 +27,7 @@ Protects against:
 - Offline brute force of the master password (Argon2id, calibrated ≥ 500 ms on the user's machine)
 - Tampering with the vault file: modified items, swapped items between vaults, deleted or rolled-back individual items, a replaced or re-stamped header (per-item AEAD with AAD + encrypted manifest + header digest). Replacing the WHOLE file with an older complete copy is NOT detected (no external freshness anchor); the old copy is itself authentic and opens. Accepted limit.
 - Casual clipboard snooping (concealed pasteboard type, current-host-only so nothing reaches Universal Clipboard, auto-clear)
-- Weak or reused item passwords (local audit: weak < 36 bits (spec aligned to code 2026-11-19; eased 2026-11-17, 05 §2.1), reused across items; master password minimum 50 bits)
+- Weak or reused item passwords (local audit: weak < 36 bits (05 §2.1), reused across items; master password minimum 50 bits)
 
 Does **not** protect against:
 
@@ -72,7 +72,7 @@ Rules of dependency: `vault-core` depends on nothing in the workspace. `vault-sy
 | Merge | Field-level last-write-wins + tombstones | Good enough for one user on 2–3 devices; no CRDT library |
 | UI | gpui + gpui-component, pinned versions | GPU-rendered, own widgets, closest to 1Password look without a webview |
 | Unlock factors | Master password (required). Touch ID convenience unlock via Secure Enclave (phase 4). Passkey unlock via the WebAuthn PRF extension (after phase 5, macOS 15). Hardware keys and key files: dropped. | Scope |
-| Forward compatibility | Readers preserve unknown slot kinds, item kinds, field kinds, and map keys (`01` §9) | A build opens a file of its own format that a newer build only extended with optional keys or new enum strings. This build reads format 5 only (owner decision of 2026-12-22: "We don't need to support old format nor keep legacy code"): it refuses a file labelled 1 to 4 as a previous format version that is no longer supported, never writing over it, and upgrades nothing; `bc31ec9` is the last build that reads and upgrades 1 to 4 (01 §1, §9, 03 §3, 05 §2.2) |
+| Forward compatibility | Readers preserve unknown slot kinds, item kinds, field kinds, and map keys (`01` §9) | A build opens a file of its own format that a newer build only extended with optional keys or new enum strings. This build reads format 5 only: it refuses a file labelled 1 to 4 as a previous format version that is no longer supported, never writing over it, and upgrades nothing; `bc31ec9` is the last build that reads and upgrades 1 to 4 (01 §1, §9, 03 §3, 05 §2.2) |
 
 ## Phases and acceptance criteria
 
@@ -81,8 +81,33 @@ Rules of dependency: `vault-core` depends on nothing in the workspace. `vault-sy
 - Round-trip test: create → add 100 items → serialize → parse → unlock → equal
 - Tamper tests: flip a byte in header, in item ciphertext, in manifest, drop an item, swap an item into another vault — all must fail with the right error
 - KDF calibration function works
-- `vault-cli`: `init`, `add`, `get`, `list`, `rm`, `totp`, `gen`, `export`, `import --format csv`; later dev-tool additions: `attach`, `edit` (title, favorite, tags, icon, set/add/remove fields; command-line values are visible in process listings, `--set-env` for secrets: a new field it names is created as a password field, a name a same-command `--add` declares is filled instead of doubled, by `--set` too, and a `--set` and a `--set-env` naming one field in one command are refused before any change; a `--set-env` into an existing or declared field that is not a password field is carried out and prints `warning: field "<name>" is not a password field; its value will be shown` on stderr after the save; a variable whose value is not valid UTF-8 is refused by name, for `--set-env` and `--password-env`; security scan 2026-12-05 finding 35, owner decision 2026-12-07, bug hunt 2026-12-07 N-3) and `sync` (start the watcher, poll until the queue is empty, absorb conflict copies, save only if something changed; fails with "not converged" if any problem was reported (spec aligned to code 2026-11-19)), both added 2026-10-31 for the sync lab; `VAULT_DEVICE_ID` overrides the stored device id for one process; concurrent CLI edits of one item from several processes are last-writer-wins per attribute and callers serialise them (03 §5, 2026-11-08); every mutating command except `sync` (which has its own report) prints each sync error raised by its save, such as a refused or failed backup snapshot (03 §4), to stderr as a one-line `warning: …` without changing the exit code, which only a failed save makes non-zero (2026-11-22); `vault init --kdf-test-params` is hidden from `--help` and requires `VAULT_DEV_KDF=1`, opening a vault whose KDF is below the recommended floor (02 `below_recommended`) prints a one-line warning on stderr, and `vault export` syncs its output to disk and removes a partial file on a failed write (security review 2026-11-26 L-20, L-25); `vault attach get` decrypts into a hidden private temp beside the target (`.vault-attach-<16 hex>.tmp`) and gives the file its name, without replacing anything, only after the whole attachment has authenticated, and a later CLI write into that folder removes such a temp left by a killed run once it is 10 minutes old (security scan 2026-12-05 finding 59, 2026-12-07); since 2026-12-12 an existing target, a dangling symlink included, is refused before the attachment is opened, the published file carries the macOS quarantine mark (04 §4c), the folder is synced after publishing, and on a volume without hard links the target is created exclusive and empty and filled from the authenticated temp (a reader can see it partly written, never unauthenticated; a failed copy removes it); `add` and `edit` refuse a tag longer than 256 bytes (`tag is longer than 256 bytes`) before any change; an item argument that parses as a full UUID is only ever an id (a deleted item's id gives `item <uuid> is deleted`, an unknown one the not-found error, never a title lookup), and an id prefix that matches a deleted item's id is reported as deleted, or as ambiguous when a live item also matches by title or prefix (security scan 2026-12-05 finding 71); card numbers in default output follow the app's card rule (05 §2.3: non-sensitive kinds only; card tag or the legacy `kind: card` extra)
+- `vault-cli`: `init`, `add`, `get`, `list`, `rm`, `totp`, `gen`, `export`, `import --format csv`, and the dev-tool commands `attach`, `edit` and `sync` (rules under "CLI rules" below)
 - Format fixture `tests/fixtures/v5-basic.vault` committed with its password in the test (01 §8)
+
+#### CLI rules
+
+- **`edit`** changes title, favorite, tags and icon, and sets, adds and removes fields.
+  - Command-line values are visible in process listings; `--set-env` takes a secret from an environment variable instead.
+  - A new field that `--set-env` names is created as a password field.
+  - A name that a same-command `--add` declares is filled instead of doubled, by `--set` too.
+  - A `--set` and a `--set-env` naming one field in one command are refused before any change.
+  - A `--set-env` into an existing or declared field that is not a password field is carried out and prints `warning: field "<name>" is not a password field; its value will be shown` on stderr after the save.
+  - A variable whose value is not valid UTF-8 is refused by name, for `--set-env` and `--password-env`.
+- **`sync`** starts the watcher, polls until the queue is empty, absorbs conflict copies and saves only if something changed. It fails with "not converged" if any problem was reported.
+- **Device id.** `VAULT_DEVICE_ID` overrides the stored device id for one process.
+- **Concurrent edits.** Concurrent CLI edits of one item from several processes are last-writer-wins per attribute, and callers serialise them (03 §5).
+- **Sync errors on save.** Every mutating command except `sync` (which has its own report) prints each sync error raised by its save, such as a refused or failed backup snapshot (03 §4), to stderr as a one-line `warning: …`. This does not change the exit code, which only a failed save makes non-zero.
+- **KDF.** `vault init --kdf-test-params` is hidden from `--help` and requires `VAULT_DEV_KDF=1`. Opening a vault whose KDF is below the recommended floor (02 `below_recommended`) prints a one-line warning on stderr.
+- **`export`** syncs its output to disk and removes a partial file on a failed write.
+- **`attach get`**
+  - It decrypts into a hidden private temp beside the target (`.vault-attach-<16 hex>.tmp`) and gives the file its name, without replacing anything, only after the whole attachment has authenticated.
+  - A later CLI write into that folder removes such a temp left by a killed run once it is 10 minutes old.
+  - An existing target, a dangling symlink included, is refused before the attachment is opened.
+  - The published file carries the macOS quarantine mark (04 §4c), and the folder is synced after publishing.
+  - On a volume without hard links the target is created exclusive and empty and filled from the authenticated temp (a reader can see it partly written, never unauthenticated; a failed copy removes it).
+- **Tags.** `add` and `edit` refuse a tag longer than 256 bytes (`tag is longer than 256 bytes`) before any change.
+- **Item arguments.** An item argument that parses as a full UUID is only ever an id: a deleted item's id gives `item <uuid> is deleted`, an unknown one the not-found error, never a title lookup. An id prefix that matches a deleted item's id is reported as deleted, or as ambiguous when a live item also matches by title or prefix.
+- **Card numbers** in default output follow the app's card rule (05 §2.3: non-sensitive kinds only; card tag or the legacy `kind: card` extra).
 
 ### Phase 2 — app skeleton
 - Unlock screen, three-column layout, item list with search, item detail, edit, password generator, TOTP code with countdown
@@ -105,14 +130,27 @@ Rules of dependency: `vault-core` depends on nothing in the workspace. `vault-sy
 ### Phase 5 — polish
 - Empty states, animations, drag-to-reorder, icons/favicons (bundled, no network), onboarding
 
-## Testing roadmap (future considerations, noted 2026-10-30, not scheduled)
+## Testing roadmap (future considerations, not scheduled)
 
 Unit tests plus diff-based code and security review missed two cross-device defects that an independent spec-derived bug hunt found. Beyond the manual `bug-hunter` agent, the following would add independent lenses, in order of value:
 
 1. **Continuous integration**: a macOS job on every push running `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, plus a nightly long job for the items below. Nothing runs today unless someone runs it.
-2. **Property tests for the merge laws** — DONE 2026-11-01 (`vault-core/tests/merge_props.rs`, `proptest`): over random edit scripts on 2–3 devices: commutativity (content equal after one exchange with `modified_at` within 1 ms, fully equal after two: the 03 §5 "+1 bump" is one-sided by construction), idempotence, convergence of N devices within N rounds (N+1 when the `removed_fields` cap fires), `modified_at` never decreases and attribute/field stamps never decrease while an item stays live (a tombstone win replaces the item wholesale), guarantee 9 incl. resurrection. Both high-severity external findings were violations of these laws.
-3. **Fuzzing the parsers** (`cargo-fuzz`) — DONE 2026-11-19 for the vault file format, inner payload and the 1PUX importer (`fuzz/fuzz_targets/`: `vault_parse`, `inner_payload`, `import_1pux`; the `import_kdbx` target went with KeePass import on 2026-11-29; since the same day `vault_parse` also asserts that an accepted file re-parses after `VaultFile::to_bytes()` and is a fixpoint on the second write, `inner_payload` decodes under every version from 5 up to `FORMAT_VERSION`, and a new `vault_unlock_key` target patches format 5 fixtures and unlocks them with their real keys, requiring serialise, parse and unlock to succeed again with equal items whenever the patched file opens (security review 2026-11-28 I-23)); fixed time budget per wave; extended 2026-11-27 (security review 2026-11-26 I-12) with `import_csv`, `totp_uri`, `attachment_blob` and `export_csv_roundtrip`; seeds are committed under `fuzz/seeds/<target>/` (byte-identical from `fuzz/seed.sh`, which copies them into the gitignored `corpus/`); QR decoding is not fuzzed (ImageIO on the main thread). Added 2026-12-11 (security review 2026-12-11 I-40): `vault_unlock_password` patches the plaintext header of format 5 fixtures and splices slots in, then unlocks by password, the path the key-path targets miss, and requires the same items and a serialisation that opens again; `merge_pair` runs random mutation scripts on two copies of a format 5 fixture (`v5-twin-base`) with clocks that can run backwards and requires convergence within the rounds the property tests allow for same-stamp ties, a fixpoint after it, and results that serialise and open again; a pair must also merge to equal items in both directions and the result must not change when merged with either input again (the format 5 laws). Restore is still not fuzzed.
+2. **Property tests for the merge laws** — done (`proptest`). Over random edit scripts on fleets of devices with skewed, sometimes backwards-running clocks:
+   - the laws of the format 5 item merge (`docs/format-5-design.md` §5; in-crate, `vault-core/src/vault/laws5_tests.rs`): a merge is commutative to the byte and idempotent, and every step leaves a sound file; N devices are equal after N rounds and silent from then on; a pair of id and stamp never names two records on one device; a replay of an earlier file changes nothing;
+   - the history laws (in-crate, `history_laws5_tests.rs`): no value is lost, a deleted entry never returns, merge orders agree, and a replay over a full history evicts nothing;
+   - the two-merge law (02 guarantee 6) and the convergence of headers and keys under random rotations (`vault-core/tests/merge_props.rs`).
+
+   Both high-severity external findings were violations of merge laws.
+3. **Fuzzing the parsers** (`cargo-fuzz`) — done for the vault file format, the inner payload, the importers and the merge. Targets are in `fuzz/fuzz_targets/`:
+   - `vault_parse`: the vault file format. It also asserts that an accepted file re-parses after `VaultFile::to_bytes()` and is a fixpoint on the second write.
+   - `inner_payload`: decodes under every version from 5 up to `FORMAT_VERSION`.
+   - `vault_unlock_key`: patches format 5 fixtures and unlocks them with their real keys, requiring serialise, parse and unlock to succeed again with equal items whenever the patched file opens.
+   - `vault_unlock_password`: patches the plaintext header of format 5 fixtures and splices slots in, then unlocks by password (the path the key-path targets miss), and requires the same items and a serialisation that opens again.
+   - `merge_pair`: runs random mutation scripts on two copies of a format 5 fixture (`v5-twin-base`) with clocks that can run backwards. It requires convergence within the rounds the property tests allow for same-stamp ties, a fixpoint after it, and results that serialise and open again. A pair must also merge to equal items in both directions, and the result must not change when merged with either input again (the format 5 laws).
+   - `import_1pux`, `import_1pux_json`, `import_csv`, `totp_uri`, `attachment_blob`, `export_csv_roundtrip`.
+
+   Each wave gets a fixed time budget. Seeds are committed under `fuzz/seeds/<target>/` (byte-identical from `fuzz/seed.sh`, which copies them into the gitignored `corpus/`). Not fuzzed: QR decoding (ImageIO on the main thread) and restore.
 4. **Multi-device simulation** in vault-sync: randomised interleavings of edits, saves, locks and conflict copies of both shapes, compared against a reference model.
 5. **Mutation testing** (`cargo-mutants`) on vault-core and vault-sync per wave, listing tests that do not bite.
-6. **Spec traceability** — DONE 2026-11-01 (`docs/spec-traceability.md`, 464 rules, 7 without a test as of the 2026-12-07 refresh (220 and 4 on 2026-11-01); refresh it when a spec section or test file changes): a table mapping every guarantee in 02 and 03 to a named test.
+6. **Spec traceability** — done (`docs/spec-traceability.md`): a table mapping every guarantee in 02 and 03 to a named test. Refresh it when a spec section or test file changes.
 7. **Golden screenshots**: compare headless renders of each screen against stored images to catch visual regressions.

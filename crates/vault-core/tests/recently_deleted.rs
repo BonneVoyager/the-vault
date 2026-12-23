@@ -1,4 +1,4 @@
-//! Recently Deleted (02-core-api.md "Recently Deleted (2026-11-03)", 03-sync.md §5 "both
+//! Recently Deleted (02-core-api.md "Recently Deleted", 03-sync.md §5 "both
 //! tombstones" row, 01-vault-format.md §4 `deleted_at`): `delete` keeps content, `recover`,
 //! `delete_permanently`, `expire_deleted`, `deleted_items`, `Item::has_content`, and how a
 //! strip or a recovery propagates through the merge.

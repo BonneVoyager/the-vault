@@ -263,7 +263,7 @@ fn g6a_random_scripts_follow_the_restamp_rule() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §5 "symmetric rule 2026-11-26": the same item edited differently on two devices at the same
+/// 03 §5 "symmetric rule": the same item edited differently on two devices at the same
 /// stamp; A merges B and B merges A from the pre-merge states. Both sides restamp to `max + 1`
 /// (theirs' record at a stamp equal to ours is not adopted verbatim) and hold equal content.
 #[test]

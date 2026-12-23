@@ -75,7 +75,7 @@ fn fields(v: &UnlockedVault, id: Uuid) -> Vec<(Uuid, String, String)> {
         .unwrap_or_default()
 }
 
-/// 03 §5 "Field-level merge, keyed by field.id (2026-10-31; never by name)". Replaces the
+/// 03 §5 "Field-level merge, keyed by `field.id` (never by name)". Replaces the
 /// name-keyed rule: two devices that each add a field called "pin" keep BOTH fields.
 #[test]
 fn mi01_same_name_added_on_two_devices_both_kept() {

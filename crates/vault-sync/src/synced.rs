@@ -2086,7 +2086,7 @@ impl SyncedVault {
         }
     }
 
-    /// The `key_epoch` (01 §7) of `vault.bin` as last read or written: during a key mismatch,
+    /// The `key_epoch` (01 §2) of `vault.bin` as last read or written: during a key mismatch,
     /// the file our key does not open. Unauthenticated plaintext: a UI hint only.
     pub fn disk_key_epoch(&self) -> u64 {
         self.locked.header().key_epoch
