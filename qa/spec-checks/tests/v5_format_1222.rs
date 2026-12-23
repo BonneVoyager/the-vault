@@ -1,8 +1,8 @@
 //! Format version 5 (2026-12-22, format 5 package 7b): checks of the format 5 rules written from
 //! `docs/format-5-design.md` (revision 3, approved; §2 to §8), 01 §1, §7, §9, 02 (`upgrade_format`,
 //! `try_insert`, `is_current_value`, `remove_history_entry_by_rev`, the merge refusal
-//! `StaleKeyEpoch`, `restore_content_from`), 03 §4 restore, §5 "Key epoch", "Two passwords",
-//! "Upgrade stamp", and the owner decisions recorded with them (two tombstones merge to the later
+//! `StaleKeyEpoch`, `restore_content_from`), 03 §4 restore, §5 "Key epoch" (and two rules of
+//! files below 5, removed with them on 2026-12-23), and the owner decisions recorded with them (two tombstones merge to the later
 //! `deleted_at`; an attachment both sides hold is the item winner's copy; the §6 rule that a
 //! pre-upgrade record of a deleted value is dropped). Public APIs only: vault-core, vault-sync,
 //! the `vault` CLI; the independent decoder of `src/lib.rs` reads ids out of a file to prove
@@ -195,7 +195,7 @@ fn shows_an_id(out: &[u8], ids: &[Vec<u8>]) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Versions (01 §1, §9 "Version 5"; design §6 "Rules by version")
+// Versions (01 §1, §9 "Version 5 is the only format"; design §6 "Rules by version")
 // ---------------------------------------------------------------------------------------------
 
 /// 01 §1: new vaults are written at 5; the ledger's own decoder opens one (the version is in every

@@ -190,7 +190,7 @@ fn every_rotation_adds_one_and_nothing_else_moves_the_epoch() {
 /// unlock path. The slot does not notice (its AAD does not cover the epoch), which is why
 /// the password path gets as far as the manifest.
 #[test]
-fn the_epoch_is_bound_by_the_v4_header_digest() {
+fn the_epoch_is_bound_by_the_header_digest() {
     let mut rotated = new_vault();
     populate(&mut rotated, 2);
     rotated.rotate_vault_key(&pw(), T_NOW).unwrap();
@@ -220,7 +220,7 @@ fn the_epoch_is_bound_by_the_v4_header_digest() {
 /// re-encoded header could not tell apart. Anything that is not a `u64`, and a second
 /// `key_epoch` key, is `Malformed` like for every known header key.
 #[test]
-fn a_v4_header_spells_epoch_0_only_as_absent() {
+fn a_header_spells_epoch_0_only_as_absent() {
     let mut v = new_vault();
     populate(&mut v, 1);
     let at_0 = v.serialize();
@@ -265,7 +265,7 @@ fn a_v4_header_spells_epoch_0_only_as_absent() {
 /// key is not written: an unknown header entry of that name (the only way to hold one is
 /// `header_extras_mut`) is never emitted, so it cannot be read back as an epoch.
 #[test]
-fn an_unknown_entry_named_key_epoch_is_never_written_in_a_v4_header() {
+fn an_unknown_entry_named_key_epoch_is_never_written_in_a_header() {
     let mut v = new_vault();
     populate(&mut v, 1);
     v.header_extras_mut().push(epoch_key(5));

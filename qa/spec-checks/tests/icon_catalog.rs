@@ -203,7 +203,7 @@ fn ic03_item_icon_cloned_device_tie_converges() {
 fn logo_item(v: &UnlockedVault) -> Uuid {
     v.items()
         .find(|i| i.icon.as_ref().is_some_and(|c| c.kind == "logo"))
-        .expect("v1-icon.vault carries a logo icon (01 §9)")
+        .expect("v5-from-v1-icon.vault carries a logo icon (01 §9)")
         .id
 }
 

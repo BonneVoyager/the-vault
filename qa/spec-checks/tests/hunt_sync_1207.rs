@@ -1,6 +1,6 @@
 //! Bug hunt 2026-12-07, vault-sync. Written from the specs before reading the source.
 //!
-//! - 03 §8 `disk_format` (05 §2.2 "no Touch ID below the current format").
+//! - 03 §8 `disk_format` (05 §2.2 "Touch ID needs a known current format").
 //! - 03 §2 "User-chosen source files" (`open_user_file`, `read_user_file_capped`).
 //! - 03 §2 "Package folder identity" and `package_replaced()`.
 //! - 03 §4 "First snapshot at unlock", retention "holder displaces S" (finding 79), "Unsaved
@@ -141,14 +141,21 @@ fn hs7_01_disk_format_matrix() {
         b[4..6].copy_from_slice(&v.to_be_bytes());
         b
     };
+    // 2026-12-23 (package 12c): the two fixture rows read `v1-basic` and `v4-basic` until those
+    // were deleted; they are a format 5 file of another vault relabelled 1 and 4.
+    let other_vault = |v: u16| {
+        let mut b = fixture("v5-from-v1-basic.vault");
+        b[4..6].copy_from_slice(&v.to_be_bytes());
+        b
+    };
     let cases: Vec<(&str, Vec<u8>, String)> = vec![
-        ("v1 fixture", fixture("v1-basic.vault"), "Version(1)".into()),
+        ("other vault as 1", other_vault(1), "Version(1)".into()),
         // 2026-12-23 (package 7c; 03 §8 `disk_format`: "any u16 as read"): the label is reported as
         // the file claims it, also for 1 to 4, which this build no longer reads (the unlock card
         // uses it to say so, 05 §2.2).
         ("version 2", with_version(2), "Version(2)".into()),
         ("version 3", with_version(3), "Version(3)".into()),
-        ("v4 fixture", fixture("v4-basic.vault"), "Version(4)".into()),
+        ("other vault as 4", other_vault(4), "Version(4)".into()),
         ("version 4", with_version(4), "Version(4)".into()),
         ("version 0", with_version(0), "Version(0)".into()),
         ("version 9", with_version(9), "Version(9)".into()),

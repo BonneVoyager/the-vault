@@ -1048,34 +1048,9 @@ fn cf19_danger_pill_contrast_arithmetic() {
     );
 }
 
-/// 01 §4 (aligned 2026-11-21): "Files without the stamp (every v1.0 file and the unstamped
-/// fixtures, e.g. `v1-basic`, `v1-empty`; `v1-stamped`, `v1-icon`, `v1-meta`, `v2-basic`,
-/// `v2-field-icon`, `v2-meta` and `v2-trash-legacy` carry it)".
-#[test]
-fn cf20_fixture_stamp_sentence() {
-    let mut bad = vec![];
-    for n in ["v1-basic", "v1-empty"] {
-        let raw = split(&fixture(&format!("{n}.vault")));
-        if get(&raw.header, "slots_modified_at").is_some() {
-            bad.push(format!("{n} carries slots_modified_at"));
-        }
-    }
-    for n in [
-        "v1-stamped",
-        "v1-icon",
-        "v1-meta",
-        "v2-basic",
-        "v2-field-icon",
-        "v2-meta",
-        "v2-trash-legacy",
-    ] {
-        let raw = split(&fixture(&format!("{n}.vault")));
-        if get(&raw.header, "slots_modified_at").is_none() {
-            bad.push(format!("{n} lacks slots_modified_at"));
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
+// cf20 (01 §4 aligned 2026-11-21, which fixtures of formats 1 and 2 carry the header stamp) was
+// removed on 2026-12-23 (removal of formats 1 to 4, package 12c) with the nine files it read; the
+// stamps of the files at 5 are checked by `realign_1121` ra21.
 
 /// 03 §2 D-1: "every file the package opens (… conflict-copy sources) is opened with `O_NOFOLLOW`
 /// and must be a regular file after `fstat`; a symlink or special file is `UnsafePackageEntry`,

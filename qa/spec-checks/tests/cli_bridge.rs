@@ -246,7 +246,7 @@ fn b08_cli_add_sets_created_at() {
     assert_eq!(
         version_of(&std::fs::read(p.join("vault.bin")).unwrap()),
         // 2026-11-30, format 4 (01 §1: new vaults are written as 4).
-        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): as 5 since 2026-12-19.
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): as 5 since 2026-12-19.
         5,
         "init writes version 5"
     );

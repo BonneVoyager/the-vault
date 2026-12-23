@@ -33,7 +33,9 @@ cargo +nightly install cargo-fuzz --locked
 2026-12-23: exception to "keep every existing check" (removal of formats 1 to 4, package 5c). Owner, 2026-12-22: "We don't need to support old format nor keep legacy code. App will just say previous version is not supported."
 The targets keep every oracle that concerns format 5 and lose their legs below 5: `vault_parse` takes its keys from `v5-basic` and `v5-from-v4-basic` (was `v2-basic`, `v4-basic`); `vault_unlock_key` patches `v5-meta`, `v5-from-v4-basic` and `v5-history` (was `v3-basic`, `v4-basic`, `v5-history`); `vault_unlock_password` runs on six format 5 fixtures (was six version 1 and 2 fixtures) and drops its one oracle below 3 (a never-stamped header keeps only `password` slots); `inner_payload` decodes from version 5 only; `src/bin/seed.rs` builds the `dup-*` seeds from `v5-basic` and no seed from a fixture below 5. `merge_pair` was moved to 5 on 2026-12-22.
 
-2026-12-23, package 7a (`MIN_FORMAT_VERSION` = 5: versions 1 to 4 are refused at parse): `vault_parse` gained the oracle `label_rule`: for every input with the magic and the whole ten-byte prefix, a label other than 5 is `UnsupportedVersion` with that label and nothing else, and what parses is labelled 5. The seeds still hold the fixtures of formats 1 to 4, as refused inputs; no other target's oracle depended on an older file opening.
+2026-12-23, package 7a (`MIN_FORMAT_VERSION` = 5: versions 1 to 4 are refused at parse): `vault_parse` gained the oracle `label_rule`: for every input with the magic and the whole ten-byte prefix, a label other than 5 is `UnsupportedVersion` with that label and nothing else, and what parses is labelled 5. The seeds still held the fixtures of formats 1 to 4, as refused inputs, until package 12c; no other target's oracle depended on an older file opening.
+
+2026-12-23, package 12c: the 17 fixtures of formats 1 to 4 were deleted, with their copies in `seeds/vault_parse/` (`v1-*` to `v4-*`). Every vault seed is now at 5; `label_rule` can still meet the labels 1 to 4 through mutations of the prefix bytes, and `src/bin/seed.rs` no longer skips a fixture by its label.
 
 Not fuzzed: QR decoding in `vault-macos`. It needs ImageIO on the main thread and a GUI
 session, which a libFuzzer process does not have.
@@ -42,10 +44,10 @@ session, which a libFuzzer process does not have.
 
 The corpus is gitignored and rebuilt by `seed.sh` from the committed fixtures
 (`crates/vault-core/tests/fixtures`) and the committed `seeds/` folder: vault fixtures are
-copied, and `src/bin/seed.rs` decrypts the format 5 vaults into `inner_payload` seeds (each item plaintext at 5, the same item with placeholder ids, and the manifest plaintext rebuilt from its stored records, entries carrying the real `record_hash`; fixtures below 5 give no seed since 2026-12-23) and builds sample
+copied, and `src/bin/seed.rs` decrypts the format 5 vaults into `inner_payload` seeds (each item plaintext at 5, the same item with placeholder ids, and the manifest plaintext rebuilt from its stored records, entries carrying the real `record_hash`; every fixture is at 5 since 2026-12-23) and builds sample
 archives for `import_1pux`.
 
-`seeds/<target>/` holds the committed seeds of `vault_parse` (a copy of every `tests/fixtures/*.vault`, v1 to v5, made by `seed.sh`, and eight `dup-*.vault` files written by `src/bin/seed.rs` from `v5-basic.vault` (from `v3-basic.vault` until 2026-12-23), each repeating one known key: header `vault_id`, `kdf.alg`, a slot's `id`, an item record's `t` and `id`, the manifest record's `t`; three spell the key as an indefinite-length text), `vault_unlock_key` (an empty patch list and a one-byte patch), `import_csv` (a three-row CSV, stored as `.txt`
+`seeds/<target>/` holds the committed seeds of `vault_parse` (a copy of every `tests/fixtures/*.vault`, all at format 5 since 2026-12-23, made by `seed.sh`, and eight `dup-*.vault` files written by `src/bin/seed.rs` from `v5-basic.vault` (from `v3-basic.vault` until 2026-12-23), each repeating one known key: header `vault_id`, `kdf.alg`, a slot's `id`, an item record's `t` and `id`, the manifest record's `t`; three spell the key as an indefinite-length text), `vault_unlock_key` (an empty patch list and a one-byte patch), `import_csv` (a three-row CSV, stored as `.txt`
 because the root `.gitignore` excludes `*.csv`), `totp_uri` (two otpauth URIs, one with
 `period=60`), `attachment_blob` (one blob sealed under the fixed reference) and
 `export_csv_roundtrip` (one minimal login item, three mixed items). `src/bin/seed.rs` regenerates

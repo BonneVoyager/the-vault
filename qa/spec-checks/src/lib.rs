@@ -201,7 +201,7 @@ pub mod indep {
     }
     /// First format version whose manifest binds every plaintext byte (I-04).
     pub const BINDING_VERSION: u16 = 3;
-    /// 2026-11-30, format 4 (01 §4 "Version 4", security review 2026-11-28 M-06): first
+    /// 2026-11-30, format 4 (01 §4 "What the manifest binds", security review 2026-11-28 M-06): first
     /// version whose manifest entries carry `record_hash`.
     pub const RECORD_HASH_VERSION: u16 = 4;
     /// 01 §4 (v4): `record_hash = SHA-256(nonce || ct)` of an ItemRecord, over the bytes as
@@ -303,7 +303,7 @@ pub mod indep {
         Step(&'static str),
         /// v3: the item record's unknown keys do not match its manifest entry digest.
         ItemExtras(Vec<u8>),
-        /// 2026-11-30, format 4 (01 §4 "Version 4"): the record's `SHA-256(nonce || ct)`
+        /// 2026-11-30, format 4 (01 §4 "What the manifest binds"): the record's `SHA-256(nonce || ct)`
         /// differs from its entry's `record_hash`; maps to `Tampered(Manifest)`.
         RecordHash(Vec<u8>),
     }
@@ -419,7 +419,7 @@ pub mod indep {
         ))?;
         let manifest: Value = ciborium::from_reader(&pt[..]).unwrap();
         // 01 §4 entries: [id, modified_at]; v3 [id, modified_at(, extras_digest(32))];
-        // 2026-11-30, format 4 (01 §4 "Version 4"): v4 [id, modified_at, record_hash(32)(,
+        // 2026-11-30, format 4 (01 §4 "What the manifest binds"): v4 [id, modified_at, record_hash(32)(,
         // extras_digest(32))]; any other shape for the version is Malformed.
         let entries = manifest.as_array().expect("01 §4 manifest is an array");
         // (id, modified_at, record_hash, extras_digest)
@@ -950,7 +950,7 @@ pub fn fixture(name: &str) -> Vec<u8> {
 pub const FIXTURE_PW: &str = "correct horse battery staple";
 
 /// 2026-12-23 (removal of formats 1 to 4, package 4g): the committed format 5 fixtures named in
-/// 01 §9 "Version 5" and the list after it, all under [`FIXTURE_PW`]. A check of a rule format 5
+/// 01 §9 "Fixtures", all under [`FIXTURE_PW`]. A check of a rule format 5
 /// inherits from an older version runs on these (or on a vault created at 5), so that it keeps
 /// its independent check when the older fixtures are deleted.
 pub const V5_FIXTURES: [&str; 17] = [
@@ -1513,7 +1513,7 @@ pub mod w1129 {
 }
 
 // ---------------------------------------------------------------------------
-// 2026-11-30 additions (format 4, 01 §4 "Version 4", security review 2026-11-28 M-06): read and
+// 2026-11-30 additions (format 4, 01 §4 "What the manifest binds", security review 2026-11-28 M-06): read and
 // re-seal a file's manifest under a known vault key, so a check can write any entry shape (or a
 // stale hash or digest) under the key; the independent `local_state_tag`.
 // ---------------------------------------------------------------------------

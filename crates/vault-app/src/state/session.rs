@@ -62,8 +62,9 @@ pub enum CopyTarget {
 /// `entry` is an opaque tag of the id (a keyed hash under the same per-process random key,
 /// never stored, shown or logged; `Debug` leaves it out) and `nth` is 0, so two entries with
 /// equal stamps (two fields set in one save) are two keys, and a list that hides
-/// current-value entries cannot shift a rank. Below 5 `entry` is `None` and the key is as
-/// before.
+/// current-value entries cannot shift a rank. `entry` is `None` only for an entry without
+/// an id, which a vault at 5 does not hold (the files of formats 1 to 4 had none); the key
+/// then ranks by `nth` as above.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HistoryKey {
     pub replaced_at: u64,

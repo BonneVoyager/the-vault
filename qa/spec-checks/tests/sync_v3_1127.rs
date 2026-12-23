@@ -31,7 +31,7 @@ fn plus_item(b: &[u8], key: &[u8], title: &str, extras: Vec<(Value, Value)>) -> 
     let id = Uuid::new_v4();
     let ma = now_ms();
     let mut field = field_v(Some([5; 16]), "n", "text", "v", ma);
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): in a version 5 file every field carries the id of its value (`rev`, bytes(16),
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): in a version 5 file every field carries the id of its value (`rev`, bytes(16),
     // required; design §3). A writer of that version makes a random one.
     if version_of(b) >= 5 {
         set(
@@ -71,7 +71,7 @@ fn sv01_merge_of_records_with_unknown_keys_stays_openable() {
             r.extras = vec![(t("zz_shared"), t("x"))];
         }
     }
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // 2026-11-30, format 4 (01 §1, §9 "Formats 1 to 4"; security review 2026-11-28 M-06 / owner decision):
     // the newer writer writes the file's own (current) version.
     let theirs_b = seal_file(raw.version, &raw.header, &key, &recs, &[(t("zz_m"), i(2))]);
     let theirs = opens(&theirs_b).expect("newer-writer file opens");
@@ -136,7 +136,7 @@ fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
     let key = indep::open_file(&disk, PW).vault_key;
     let (recs, new_id) = plus_item(&disk, &key, "smuggled", vec![]);
     let raw = split(&disk);
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
+    // 2026-11-30, format 4 (01 §1, §9 "Formats 1 to 4"; security review 2026-11-28 M-06 / owner decision):
     // the copy keeps the primary's (current) version, so the forgery is the only defect.
     let good = seal_file(raw.version, &raw.header, &key, &recs, &[]);
     let r2 = split(&good);

@@ -2,7 +2,8 @@
 //!
 //! Scope: the waves since the 2026-12-05 hunt (c2e9aaa, 4a9120f, 57fbefe, a42dccf, 0878479).
 //!
-//! - 01 §2 "Other known kinds in a never-stamped file" (security scan 2026-12-05 finding 25).
+//! - 01 §2, other known slot kinds in a never-stamped file below version 3 (security scan
+//!   2026-12-05 finding 25; the rule went with formats 1 to 4 on 2026-12-23).
 //! - 02 import: 1PUX `fieldType` "P" username, typed card numbers outside the card rule, source
 //!   times clamped; CSV export's visible columns skip sensitive fields.
 //! - 02 `serialized_len` / `serialized_len_with`.

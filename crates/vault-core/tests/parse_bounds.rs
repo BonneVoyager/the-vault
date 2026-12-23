@@ -598,9 +598,9 @@ fn known_scalar_values_are_exempt_and_everything_else_is_counted() {
     );
 
     // An opaque slot: `id` and `kind` are its known keys, the rest is preserved and so
-    // counted. `v1-forward` carries one (three entries, about 90 bytes); so does a committed
-    // file at 5 into which a key holder put one of the same shape (the row at 5 since
-    // 2026-12-22, removal of formats 1 to 4, package 4c).
+    // counted. `v1-forward` carried one (three entries, about 90 bytes) until it was deleted
+    // on 2026-12-23; so does a committed file at 5 into which a key holder put one of the
+    // same shape (the row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
     let at_5 = rewrite_with_key(V5_FROM_V4_BASIC, |f| {
         let id = Uuid::from_u128(0x0505_0505);
         let entries = vec![(t("payload"), Value::Bytes(vec![7; 12]))];
@@ -1192,7 +1192,7 @@ fn fresh_kdf(salt: u8) -> KdfParams {
     kdf
 }
 
-/// The reviewer's case. A version 4 header that sits exactly at an unknown-entry cap
+/// The reviewer's case (format 4, kept at 5). A header that sits exactly at an unknown-entry cap
 /// (written by a holder of the vault key, as a newer build would) parses at epoch 0. The
 /// first rotation adds the known key `key_epoch` to it. While the pre-scan counted that key
 /// as an unknown entry, the save that followed was a file this build's own parser refused
@@ -1200,7 +1200,7 @@ fn fresh_kdf(salt: u8) -> KdfParams {
 /// known scalar for the pre-scan now, so the save parses and opens, with every unknown
 /// entry still in it.
 #[test]
-fn a_v4_header_at_an_unknown_entry_cap_still_parses_after_its_first_rotation() {
+fn a_header_at_an_unknown_entry_cap_still_parses_after_its_first_rotation() {
     let mut v = new_vault();
     populate(&mut v, 1);
     let base = v.serialize();
@@ -1640,20 +1640,13 @@ fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
     }
 }
 
-/// Exactly 256 slots, 255 of them worthless: the file parses, opens with the real
-/// password, and a plain save (the first stamp, where there is none), an upgrade, each
-/// rotation and a password change all write files that parse and open.
-///
-/// - Written without any key into the never-stamped fixture, as `password` slots or as
-///   `enclave` slots: the password unlock keeps the one slot it verified (security review
-///   2026-12-04 L-52 for the `password` slots, security scan 2026-12-05 finding 25 for the
-///   other known kinds; `tests/planted_slots.rs`), so every save is a small header.
-/// - Under a stamped version 1 header (a key holder's write, which is also what an older
-///   build's first save of the planted file left): the slot set is under the v1.1 digest,
-///   the unlock keeps all 256 and a save writes them back; what it cannot do is carry the
-///   header past the length cap: 256 such slots are under 40 KiB.
+/// Exactly 256 slots, 255 of them worthless, in a header a key holder wrote at 5: the file
+/// parses, opens with the real password, keeps all 256, and a plain save, each rotation
+/// and a password change all write files that parse and open; 256 such slots are under
+/// 40 KiB, so no save carries the header past the length cap. (Until 2026-12-23
+/// `..._opens_saves_upgrades_and_rotates`, with rows on files below 5.)
 #[test]
-fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
+fn a_vault_with_exactly_256_slots_opens_saves_and_rotates() {
     let cases = [
         // The row at 5 (2026-12-22, removal of formats 1 to 4, package 4c): a key holder's
         // header, which every unlock at 5 keeps whole.

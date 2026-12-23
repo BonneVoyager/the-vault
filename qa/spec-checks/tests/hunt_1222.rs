@@ -52,7 +52,7 @@ fn hentry(value: &str, at: u64, fid: Option<[u8; 16]>, rev: Option<Value>) -> Va
     }
     map(e)
 }
-/// 01 §9 "Version 5" / design §6: field form "v" || value under the field id.
+/// 01 §9 "What a format 5 file can still carry from an upgrade" / design §6: field form "v" || value under the field id.
 fn dv(fid: &[u8; 16], value: &str) -> Vec<u8> {
     let mut n = b"v".to_vec();
     n.extend_from_slice(value.as_bytes());
@@ -464,7 +464,7 @@ fn h22_c08a_a_value_without_or_with_a_bad_id_is_malformed() {
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
-/// 01 §9 "Version 5": "Every version 5 read brings each item to a normal form, which clamps and
+/// 01 §9 "Version 5 is the only format": "Every read brings each item to a normal form, which clamps and
 /// drops without refusing: `replaced_at`, `prior` stamps and `removed_at` are clamped to their
 /// item's or field's stamp; an entry under a marker of its item is dropped ...; the lists are put
 /// in order and cut (§4)"; 01 §4 `prior` "one pair per rev, never its own, newest first, at most

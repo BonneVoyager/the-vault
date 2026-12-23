@@ -310,6 +310,8 @@ fn refused<T>(result: Result<T, VaultError>, what: &str) -> bool {
 }
 
 const CURRENT: &str = "is the current value";
+/// The refusal of a stamp or an id that no entry of the item has (`vault.rs`).
+const UNKNOWN: &str = "unknown history entry";
 
 #[test]
 fn a_removed_field_leaves_its_entries_to_the_shared_group_of_ten() {
@@ -633,6 +635,13 @@ fn at_5_the_value_in_use_is_never_marked_and_its_own_entry_cannot_be_deleted() {
     assert!(refused(v.remove_history_entry(id, 30_000, 41_000), CURRENT));
     let by_rev = v.remove_history_entry_by_rev(id, twin.rev.as_ref().unwrap(), 41_000);
     assert!(refused(by_rev, CURRENT) && state(&v) == before);
+    // A stamp no entry carries and an id no entry has are refused as unknown, not by the
+    // current-value refusal a call with nothing to delete would reach.
+    assert!(!v.items[&id].history.iter().any(|h| h.replaced_at == 31_000));
+    assert!(refused(v.remove_history_entry(id, 31_000, 41_000), UNKNOWN));
+    assert!(!v.items[&id].history.iter().any(|h| h.rev == Some(forged())));
+    let by_rev = v.remove_history_entry_by_rev(id, &forged(), 41_000);
+    assert!(refused(by_rev, UNKNOWN) && state(&v) == before);
     v.clear_history(id, 42_000).unwrap();
     assert_eq!(values(&v, id, pass), ["p4"]);
     assert!(marked(&v, id).len() == 6 && v.items[&id].modified_at == 42_000);
@@ -648,6 +657,38 @@ fn at_5_the_value_in_use_is_never_marked_and_its_own_entry_cannot_be_deleted() {
     item.history.push(borrowed);
     v.remove_history_entry(id, 65_000, 80_000).unwrap();
     assert!(values(&check(&v), id, pass).is_empty());
+}
+
+/// The committed `v5-history.vault`: its login (`0x1D..`) holds a record imported without
+/// a `field_id` among the entries of its password and PIN, none of them a current value.
+static HISTORY: &[u8] = include_bytes!("../../tests/fixtures/v5-history.vault");
+
+/// `clear_history` deletes every entry except one that is the current value of its live
+/// field; a record that names no field is never one, so the imported record goes with the
+/// rest, by a marker, and stays gone through a save and a reopen.
+#[test]
+fn clear_history_deletes_an_entry_without_a_field_id_too() {
+    let mut v = open(HISTORY);
+    let id = Uuid::from_bytes([0x1D; 16]);
+    let unnamed = |item: &Item| item.history.iter().filter(|h| h.field_id.is_none()).count();
+    let current = |item: &Item| {
+        item.history
+            .iter()
+            .filter(|h| item.is_current_value(h))
+            .count()
+    };
+    let item = &v.items[&id];
+    assert!(item.history.len() == 4 && unnamed(item) == 1 && current(item) == 0);
+    let marks = marked(&v, id).len();
+
+    v.clear_history(id, 50_000).unwrap();
+    // Nothing is the current value of a live field, so nothing may stay.
+    let item = &v.items[&id];
+    assert!(item.history.is_empty() && marked(&v, id).len() > marks);
+    let back = check(&v);
+    let item = &back.items[&id];
+    assert!(item.history.is_empty() && unnamed(item) == 0);
+    assert!(marked(&back, id) == marked(&v, id));
 }
 
 /// [`the_public_query_is_true_for_exactly_the_entries_a_deletion_refuses`] from

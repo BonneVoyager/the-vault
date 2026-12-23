@@ -10,9 +10,10 @@
 //! `add_attachment`, then the item's record re-sealed with the extra copy by vault-core's
 //! own test helper `tests/common::reseal_item`: the decoder path a key holder's file takes;
 //! no writer of ours produces it) into the untracked `doubled-ref.vault/`; then upgraded to
-//! 5 by vault-core's `upgrade_format` as a user's vault was, blobs copied byte for byte
-//! (generator `regenerate_doubled_ref_5` in vault-core's `tests/fixtures_v5_provenance.rs`,
-//! needs the untracked source). The upgrade keeps the doubled reference;
+//! 5 by vault-core's former `upgrade_format` (removed 2026-12-23) as a user's vault was,
+//! blobs copied byte for byte (generator `regenerate_doubled_ref_5` in vault-core's
+//! `tests/fixtures_v5_provenance.rs`, deleted in commit `fbeb437`; it needed the untracked
+//! source, and this build cannot regenerate the file). The upgrade kept the doubled reference;
 //! [`fixture_holds_the_doubled_reference`] pins that the committed file holds it.
 
 use std::fs;

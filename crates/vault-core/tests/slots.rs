@@ -6,8 +6,10 @@ mod common;
 use common::*;
 use rand::RngCore;
 use rand::rngs::OsRng;
+use vault_core::format::VaultFile;
 use vault_core::{
-    KdfParams, LockedVault, SecretVec, SlotKind, TamperKind, UnlockedVault, Uuid, VaultError,
+    KdfParams, KeySlot, LockedVault, SecretVec, Slot, SlotKind, TamperKind, UnlockedVault, Uuid,
+    VaultError,
 };
 
 const NEW_PASSWORD: &str = "new password, same vault key";
@@ -239,6 +241,53 @@ fn change_password_replaces_slot_and_adopts_new_kdf_salt() {
     assert_eq!(locked.kdf_params().salt, params.salt);
     assert_eq!(locked.kdf_params(), &params);
     assert_vaults_eq(&v, &locked.unlock(&new_pw()).unwrap());
+}
+
+/// The committed `v5-meta.vault`: its password slot carries an unknown key (01 §9).
+const V5_META: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/v5-meta.vault");
+
+/// The one password slot of a parsed file.
+fn password_slot(file: &VaultFile) -> KeySlot {
+    let mut slots = file.header.slots.iter().filter_map(Slot::as_key);
+    let mut passwords = slots.by_ref().filter(|s| s.kind == SlotKind::Password);
+    let slot = passwords.next().expect("a password slot").clone();
+    assert!(passwords.next().is_none(), "one password slot");
+    slot
+}
+
+/// `change_password` replaces the password slot (new id, nonce and wrapped key) but hands
+/// the slot's unknown keys on to the replacement, as 01 §9 asks of every writer: on the
+/// committed `v5-meta.vault`, through a save and a parse.
+#[test]
+fn change_password_keeps_the_unknown_keys_of_a_password_slot() {
+    let bytes = std::fs::read(V5_META).unwrap();
+    let before = password_slot(&VaultFile::parse(&bytes).unwrap());
+    assert!(
+        !before.extras.is_empty(),
+        "the fixture's slot has unknown keys"
+    );
+
+    let mut v = unlock(&bytes).unwrap();
+    let now = v.header().slots_stamp() + 1;
+    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), now)
+        .unwrap();
+    let out = v.serialize();
+    let after = password_slot(&VaultFile::parse(&out).unwrap());
+
+    assert_eq!(after.extras, before.extras, "unknown slot keys kept");
+    assert!(after.id != before.id, "slot id replaced");
+    assert!(after.nonce != before.nonce, "slot nonce replaced");
+    assert!(
+        after.wrapped_key != before.wrapped_key,
+        "wrapped key replaced"
+    );
+    assert_eq!(after.created_at, before.created_at);
+    let locked = LockedVault::parse(&out).unwrap();
+    assert!(locked.unlock(&new_pw()).is_ok());
+    assert!(matches!(
+        locked.unlock(&pw()),
+        Err(VaultError::WrongPassword)
+    ));
 }
 
 #[test]

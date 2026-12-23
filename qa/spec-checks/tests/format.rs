@@ -44,7 +44,7 @@ fn f01_layout_matches_spec() {
     // "Vault format 2 ... is written for new vaults". (01 §1 still says "currently 1"; see report.)
     // 2026-11-30, format 4 (01 §1 "new vaults are written as 4 since 2026-11-30"; security
     // review 2026-11-28 M-06 / owner decision).
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): "new vaults are written as 5 since 2026-12-19".
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): "new vaults have been written as 5 since 2026-12-19".
     assert_eq!(
         raw.version, 5,
         "01 §9 new vaults are format_version 5 (2026-12-19)"
@@ -179,7 +179,7 @@ fn f03_parser_rejections() {
     m[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION + 1).to_be_bytes());
     assert!(matches!(
         LockedVault::parse(&m),
-        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): 5 is current, so the newer build's file is 6.
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): 5 is current, so the newer build's file is 6.
         Err(VaultError::UnsupportedVersion(6))
     ));
     let mut m = b.clone();
@@ -303,7 +303,7 @@ fn f06_drop_rollback_duplicate_reorder() {
         r.err()
     );
     // swap manifests between serializations of the same vault.
-    // 2026-11-30, format 4 (01 §4 "Version 4", security review 2026-11-28 M-06): a v4 entry
+    // 2026-11-30, format 4 (01 §4 "What the manifest binds", security review 2026-11-28 M-06): a v4 entry
     // carries SHA-256(nonce || ct) and every serialize draws fresh nonces, so another
     // serialize's manifest no longer matches these records: Tampered(Manifest). The old rule
     // (pairs alone, same content -> must unlock) still holds below 4: kept on a v3 file (the
@@ -311,7 +311,7 @@ fn f06_drop_rollback_duplicate_reorder() {
     let mut body = rn.body.clone();
     let n = body.len();
     let rn2 = split(&v.serialize());
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the manifest entry of 5 is the one of 4.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): the manifest entry of 5 is the one of 4.
     assert_eq!(rn.version, 5);
     body[n - 1] = rn2.body[n - 1].clone();
     let r = unlock(&join(rn.version, &rn.header, &body));
@@ -718,7 +718,7 @@ fn f15_slot_kinds() {
     let opaque = w1129::opaque_slot(9);
     // 2026-11-30, format 4 (01 §1): `v` serializes as 4 now; the v3 side is kept on the
     // committed v3-basic fixture.
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `v` serializes as 5 now; the label below is from when it was 4.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): `v` serializes as 5 now; the label below is from when it was 4.
     let v4 = v.serialize();
     assert_eq!(version_of(&v4), 5);
     for (label, base) in [("v4", v4)] {

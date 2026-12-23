@@ -316,17 +316,14 @@ fn same_password_is_a_rotation_with_a_fresh_salt() {
     );
 }
 
-/// A vault below format version 4 is moved to the current version (5 since 2026-12-19; it
-/// was 4) by a rotation, in the same step (security review of format 4, W1: the rotation
-/// must be counted, and `key_epoch` exists from version 4 on); a version 4 vault keeps its
-/// version, and so does one at 5 (the in-crate `mutators5_tests`). The move to 5 gives
-/// every value its id and changes no content, so the items are compared without ids. Until 2026-11-30 this test was
-/// `keeps_the_format_version_of_v1_v2_and_v3_files` and expected the version to stay,
-/// which is what left a rotated vault at epoch 0. Everything else it checked still holds:
-/// one password slot, one header bump, the items untouched, the new password alone opens
-/// the file, and the old header does not fit the new body.
+/// A rotation of a committed file at 5 keeps its version and counts the rotation in
+/// `key_epoch` (security review of format 4, W1): one password slot, one header bump, the
+/// items untouched, the new password alone opens the file, and the old header does not fit
+/// the new body. (Until 2026-12-23
+/// `moves_v1_v2_and_v3_files_to_the_current_version_and_keeps_the_version_of_a_v4_file`,
+/// when its rows below 5 moved a file to the current version in the same step.)
 #[test]
-fn moves_v1_v2_and_v3_files_to_the_current_version_and_keeps_the_version_of_a_v4_file() {
+fn a_rotation_keeps_the_version_of_a_file_at_5() {
     let fixtures: [(&[u8], u16); 2] = [
         (include_bytes!("fixtures/v5-basic.vault"), 5),
         (include_bytes!("fixtures/v5-history.vault"), 5),
@@ -801,7 +798,7 @@ fn a_rotation_at_5_keeps_every_bound_unknown_key() {
     }
 }
 
-/// From format version 4 on a rotation is a ratchet (01 §2 `key_epoch`, 03 §5 "Key
+/// A rotation is a ratchet (01 §2 `key_epoch`, 03 §5 "Key
 /// epoch"): the same script as above ends the other way round. The device that never saw
 /// the rotation changes its slot set later (it enrols Touch ID, or changes its password);
 /// that header has the later stamp and the lower epoch, so it loses on both sides. Its slot
@@ -809,7 +806,7 @@ fn a_rotation_at_5_keeps_every_bound_unknown_key() {
 /// nor anything the stale device set up opens the merged file from either side. Item edits
 /// made on the stale device are merged as ever.
 #[test]
-fn from_version_4_a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
+fn a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
     pre_rotation_header_with_a_later_stamp_loses(new_vault, FORMAT_VERSION);
 }
 

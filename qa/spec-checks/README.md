@@ -362,6 +362,23 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   changed. The upgraded format 5 files (`v5-from-*`, `v5-twin-*`) can no longer be made again from
   the old ones: the committed bytes are the source of truth, and the last build that can
   regenerate them is commit `bc31ec9`.
+- 2026-12-23 (removal of formats 1 to 4, package 12c): the 17 committed fixtures of formats 1 to 4
+  (`v1-*` to `v4-*` under `crates/vault-core/tests/fixtures/`, with the attachment folder of
+  `v1-attach`) were deleted; every fixture is at 5 (01 §9 "Fixtures"). Checks that used an old
+  file as "a file labelled 1 to 4" now relabel a format 5 file: `older_1223` o02 and o03 (every
+  committed fixture relabelled 1, 2, 3 and 4; each fixture must be labelled 5), `hunt_sync_1207`
+  hs7_01 (its two fixture rows: `v5-from-v1-basic` relabelled 1 and 4), `cli/run_all.sh` the
+  older-file loop (`v5-from-v1-basic`, `v5-from-v2-field-icon`, `v5-from-v3-meta`,
+  `v5-from-v4-basic` relabelled 1 to 4). Deleted: `conflicts_1121` cf20, whose subject was the
+  header stamp of nine fixtures of formats 1 and 2 (the stamps of the files at 5 stay checked by
+  `realign_1121` ra21). Comments that cited spec headings removed in the rewrite of the specs
+  (01 §4 "Version 3", "Version 4", 01 §9 "Version 2" to "Version 5", 01 §2 "Other known kinds in a
+  never-stamped file", 03 §5 "Two passwords", "Upgrade stamp", 05 §2.2 "no Touch ID below the
+  current format") now point to the headings that hold the rules ("What the manifest binds",
+  "Version 5 is the only format", "Fixtures", "Formats 1 to 4", "Touch ID needs a known current
+  format") or drop the cite where the rule is gone; quoted sentences quote the current text
+  (`binding_v3` bd06, `v4_format_1130` v4a to v4d, `realign_1121` ra21, `hunt_1222`, `format`).
+  The dated ledger files keep their names; their skips of fixtures below 5 now skip nothing.
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

@@ -170,7 +170,7 @@ fn sy01_rotate_key_reseals_and_deletes_old_blobs() {
         bad.push("vault key unchanged".into());
     }
     let file = std::fs::read(primary(&s.pkg)).unwrap();
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a vault created by this build is at 5 and a rotation keeps its version.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): a vault created by this build is at 5 and a rotation keeps its version.
     if version_of(&file) != 5 || epoch_of(&file) != Some(1) {
         bad.push(format!(
             "file version {} epoch {:?}",

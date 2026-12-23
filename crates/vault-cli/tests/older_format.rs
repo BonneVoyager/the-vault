@@ -1,8 +1,8 @@
 //! Removal of formats 1 to 4, package 7b: every command against a vault file labelled with a
-//! previous format version (a format 5 file relabelled 4, and the real format 4 and format 1
-//! fixtures) prints the one "no longer supported" line, exits non-zero and leaves every file
-//! of the package and the backups root byte for byte as it was. (The `upgrade` rows went with
-//! the command in package 9.)
+//! previous format version (a format 5 file relabelled 4, and two committed format 5 files of
+//! another vault relabelled 4 and 1) prints the one "no longer supported" line, exits
+//! non-zero and leaves every file of the package and the backups root byte for byte as it
+//! was. (The `upgrade` rows went with the command in package 9.)
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -11,10 +11,19 @@ use std::process::{Command, Output};
 
 const PW: &str = "correct horse battery staple";
 
-/// The real format 4 and format 1 fixtures (they stay in the repo until the fixture package
-/// deletes them; these rows go with them).
-const V4_BASIC: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v4-basic.vault");
-const V1_BASIC: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v1-basic.vault");
+/// Two committed format 5 files of another vault, relabelled 4 and 1 by the tests (until
+/// 2026-12-23 the genuine `v4-basic` and `v1-basic`, deleted with the files of formats 1 to
+/// 4).
+const V5_FROM_V4_BASIC: &[u8] =
+    include_bytes!("../../vault-core/tests/fixtures/v5-from-v4-basic.vault");
+const V5_FROM_V1_BASIC: &[u8] =
+    include_bytes!("../../vault-core/tests/fixtures/v5-from-v1-basic.vault");
+
+fn relabelled(bytes: &[u8], label: u16) -> Vec<u8> {
+    let mut b = bytes.to_vec();
+    b[4..6].copy_from_slice(&label.to_be_bytes());
+    b
+}
 
 fn backups_root(dir: &Path) -> PathBuf {
     dir.join("backups-root")
@@ -194,12 +203,16 @@ fn every_command_refuses_a_relabelled_file_and_writes_nothing() {
     every_command_refuses(None, "relabelled 4");
 }
 
+/// (Until 2026-12-23 `every_command_refuses_the_real_format_4_fixture_and_writes_nothing`.)
 #[test]
-fn every_command_refuses_the_real_format_4_fixture_and_writes_nothing() {
-    every_command_refuses(Some(V4_BASIC), "v4-basic");
+fn every_command_refuses_a_committed_file_relabelled_4_and_writes_nothing() {
+    let older = relabelled(V5_FROM_V4_BASIC, 4);
+    every_command_refuses(Some(&older), "v5-from-v4-basic relabelled 4");
 }
 
+/// (Until 2026-12-23 `every_command_refuses_the_real_format_1_fixture_and_writes_nothing`.)
 #[test]
-fn every_command_refuses_the_real_format_1_fixture_and_writes_nothing() {
-    every_command_refuses(Some(V1_BASIC), "v1-basic");
+fn every_command_refuses_a_committed_file_relabelled_1_and_writes_nothing() {
+    let older = relabelled(V5_FROM_V1_BASIC, 1);
+    every_command_refuses(Some(&older), "v5-from-v1-basic relabelled 1");
 }

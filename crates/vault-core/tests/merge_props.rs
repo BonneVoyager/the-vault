@@ -706,7 +706,7 @@ proptest! {
     ///
     /// On files at version 4 (the frozen merge) and at the current version, 5.
     #[test]
-    fn no_record_of_another_file_opens_in_a_file_from_v4_on_saved_after_two_merges(
+    fn no_record_of_another_file_opens_in_a_file_saved_after_two_merges(
         (n, skews, steps) in scenario(true),
         cut in 0usize..=30,
         stale in any::<[bool; 2]>(),

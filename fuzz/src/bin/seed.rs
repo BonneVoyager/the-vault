@@ -31,11 +31,9 @@ fn main() {
         if p.extension().and_then(|x| x.to_str()) != Some("vault") {
             continue;
         }
+        // Every fixture is at 5 (the files of formats 1 to 4, skipped here from package 5c on,
+        // were deleted on 2026-12-23, package 12c).
         let bytes = std::fs::read(&p).unwrap();
-        // 2026-12-23 (removal of formats 1 to 4, package 5c): fixtures below 5 give no seed.
-        if u16::from_be_bytes([bytes[4], bytes[5]]) != FORMAT_VERSION {
-            continue;
-        }
         let locked = LockedVault::parse(&bytes).unwrap();
         let v = locked.unlock(&pw).unwrap();
         let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();

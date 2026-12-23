@@ -230,7 +230,8 @@ pub const DIGEST_LEN: usize = 32;
 pub const HEADER_DIGEST_LEN: usize = DIGEST_LEN;
 
 /// SHA-256 of the canonical CBOR encoding of `extras` as a map (`0xa0`, the empty map, when
-/// there are none). The binding of a record's unknown plaintext keys (01 §4 "Version 3"):
+/// there are none). The binding of a record's unknown plaintext keys (01 §4 "What the
+/// manifest binds"):
 /// a manifest entry carries it for its item record
 /// ([`ManifestEntry::extras_digest`]) and the manifest AAD carries it for the manifest record
 /// ([`manifest_record_digest`]). Keys and values are hashed as this build's writer emits
@@ -262,10 +263,10 @@ pub fn manifest_record_digest(extras: &Extras) -> [u8; DIGEST_LEN] {
     extras_digest(extras)
 }
 
-/// `record_hash` of an item record (01 §4 "Version 4"): `SHA-256(nonce || ct)` over the
-/// bytes as stored, the 24-byte nonce followed by the ciphertext with its tag. The writer
-/// puts it into the record's manifest entry and every unlock path recomputes it from the
-/// record it read. Both inputs are public (they are in the file), so the comparison is an
+/// `record_hash` of an item record (01 §4 "What the manifest binds"): `SHA-256(nonce ||
+/// ct)` over the bytes as stored, the 24-byte nonce followed by the ciphertext with its
+/// tag. The writer puts it into the record's manifest entry and every unlock path
+/// recomputes it from the record it read. Both inputs are public (they are in the file), so the comparison is an
 /// ordinary one; the secret-dependent check stays the AEAD tag of the manifest that
 /// carries it.
 ///
@@ -761,20 +762,15 @@ pub const MAX_HEADER_LEN: usize = 1 << 20;
 /// (security review of format 4, second round).
 ///
 /// Why a count and not only [`MAX_HEADER_LEN`]: slots of a known kind are small (at most
-/// 149 bytes) and can survive an unlock of a file nothing authenticates. A password
-/// unlock of a never-stamped file below version 3 keeps only the `password` slots it
-/// verified and drops the `enclave` and `recovery` ones (security review 2026-12-04 L-52,
-/// security scan 2026-12-05 finding 25); an unlock through an `enclave` or `recovery`
-/// slot or with the vault key keeps every slot of a known kind, as does any unlock of a
-/// stamped header or of a version 3 or 4 file. Without a
-/// count, anyone able to write a never-stamped file below version 3 could fill its header
-/// to the length cap with about 7,400 worthless `password` slots; the file opened with the
-/// real password, and the next save (which adds the stamp), upgrade or rotation wrote a
-/// header a few dozen bytes over the cap, a file this build's own parser refused. With
-/// the count, what a vault opened from such a file can hold is 256 slots of a known kind
-/// and nothing unknown: 38,372 bytes with every known key at its widest, however the
-/// header is changed afterwards. 256 is far above any use (one password slot, one enclave
-/// slot per enrolled device).
+/// 149 bytes), so a header at the length cap could hold about 7,400 of them, and the next
+/// save (which may add the stamp) or rotation would write a header a few dozen bytes over
+/// the cap, a file this build's own parser refused. (The count came with formats below 3,
+/// where anyone able to write a never-stamped file could plant such slots; security review
+/// 2026-12-04 L-52, security scan 2026-12-05 finding 25. At 5 the manifest binds the whole
+/// header, so only a writer holding the vault key can.) With the count, what a vault opened
+/// from any file can hold is 256 slots of a known kind and nothing unknown: 38,372 bytes
+/// with every known key at its widest, however the header is changed afterwards. 256 is
+/// far above any use (one password slot, one enclave slot per enrolled device).
 pub const MAX_SLOTS: usize = 256;
 /// Room every header keeps for the keys this build knows: 64 KiB. Everything those keys can
 /// ever take is far less ([`MAX_SLOTS`] slots of a known kind and every other known key at
@@ -3446,7 +3442,7 @@ mod tests {
     /// The header is built with the label 3 it was pinned under: the label is not in the
     /// map and no longer chooses the rule (2026-12-23), which the rows at 5 below show.
     #[test]
-    fn header_digest_v3_covers_the_whole_header() {
+    fn header_digest_covers_the_whole_header() {
         let header = Header {
             format_version: 3,
             vault_id: Uuid::from_u128(0x11),
@@ -3563,7 +3559,7 @@ mod tests {
     /// and an unknown entry of that name is never written in its place. The digest covers
     /// it.
     #[test]
-    fn key_epoch_is_a_header_key_from_version_4_only() {
+    fn key_epoch_is_a_known_header_key() {
         let header = |format_version: u16, key_epoch: u64, extras: Extras| Header {
             format_version,
             vault_id: Uuid::from_u128(0x11),

@@ -303,14 +303,12 @@ fn a_created_at_carry_with_a_keys_difference_converges_on_the_winner_keys() {
     assert_eq!(items_changed(&o.merge_from(&on_disk(&t)).unwrap()), 0);
 }
 
-/// (g) Two version 3 files that share `(id, stamp)` and differ only in the record-level
-/// keys: the manifest entry's digest tells the two records apart, in both directions.
-///
-/// Runs on genuine version 3 files (the `v3-basic` fixture) since 2026-11-30. Under
-/// version 4 the same splice is caught one step earlier and reported as
-/// `Tampered(Manifest)`: the two records differ in their nonce and ciphertext as well, and
-/// the entry's `record_hash` is compared before the digest of the keys (01 §4). Changing
-/// the keys of a record *in place* is `Tampered(Item(id))` under both.
+/// (g) Two files at 5 that share `(id, stamp)` and differ only in the record-level keys:
+/// the splice is `Tampered(Manifest)`, in both directions, because the two records differ
+/// in their nonce and ciphertext as well and the entry's `record_hash` is compared before
+/// the digest of the keys (01 §4 "What the manifest binds"). Changing the keys of a record
+/// *in place* is `Tampered(Item(id))`. (In a version 3 file, which had no record hash, the
+/// digest alone told the two records apart; those rows went with formats 1 to 4.)
 #[test]
 fn splicing_a_record_with_other_keys_at_the_same_pair_is_tampered_item() {
     let (base, id, _) = base5();
@@ -338,10 +336,10 @@ fn splicing_a_record_with_other_keys_at_the_same_pair_is_tampered_item() {
 // Self-merge
 // ---------------------------------------------------------------------------------------
 
-/// Merging a vault with its own copy changes nothing, record-level keys included. The two
-/// fixtures that carry such a key still open; the one at 5 still writes it, the
-/// version 1 one no longer does (dropped at unlock, 2026-11-28). (The file at 5 is
-/// `v5-from-v3-meta` since 2026-12-22; until then it was `v3-meta` itself.)
+/// Merging a vault with its own copy changes nothing, record-level keys included. The
+/// committed file that carries such a key opens and still writes it. (The file is
+/// `v5-from-v3-meta` since 2026-12-22; until then it was `v3-meta` itself, beside a
+/// version 1 file whose key was dropped at unlock.)
 #[test]
 fn self_merge_is_a_no_op_with_record_level_keys() {
     for (name, bytes) in [("v5-from-v3-meta", V5_FROM_V3_META)] {

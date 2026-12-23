@@ -1,22 +1,13 @@
-//! Security review 2026-12-04 L-52: `password` slots that anyone able to write a file
-//! below format version 3 can add to its header (nothing there binds the slot set to a key
-//! holder's choice) are never carried into a header that is. Only the slots that the
-//! password actually used verifies stay: the KEK derived from it unwraps them, to the vault
-//! key the session runs on.
+//! Security review 2026-12-04 L-52 and security scan 2026-12-05 finding 25: slots that
+//! anyone able to write a never-stamped file below format version 3 could add to its
+//! header (nothing there bound the slot set to a key holder's choice) were dropped at a
+//! password unlock, and never carried into a header the manifest binds. Formats 1 to 4
+//! are no longer read (2026-12-23), and with them went the files where that could happen.
 //!
-//! - a never-stamped file: dropped at every unlock that opened a password slot;
-//! - every file below 3, stamped or not: dropped by `upgrade_format`, `change_password` and
-//!   the three rotations;
-//! - a session opened through a key slot keeps them (it can verify none and must not drop
-//!   the genuine one) and cannot move them into a version 3 or 4 header;
-//! - version 3 and 4 headers, which the manifest binds whole, keep every password slot.
-//!
-//! Security scan 2026-12-05 finding 25 (owner decision 2026-12-07): the same unlock, one
-//! that opened a password slot of a never-stamped file below version 3, also drops every
-//! slot of another known kind (`enclave`, `recovery`). A password verifies none of them,
-//! and the first save used to stamp the header and bind them (255 planted ones: a 36 KiB
-//! header no slot could be added to). An unlock through a key slot or with the vault key
-//! keeps them, a stamped header keeps them, version 3 and 4 keep them.
+//! What stays is the other half of the rule, at 5: the manifest binds the whole header, so
+//! every slot in it was written by a key holder, and every password, `enclave` and
+//! `recovery` slot stays through every unlock, a save, a password change and every
+//! rotation, whichever password authorised the call.
 
 mod common;
 
@@ -169,15 +160,6 @@ fn rewrites() -> [(&'static str, bool, Rewrite); 5] {
     ]
 }
 
-/// [`rewrites`] without `upgrade_format`: the calls a vault at 5 has (the upgrade is a
-/// no-op there and goes with formats 1 to 4).
-fn rewrites_at_5() -> Vec<(&'static str, bool, Rewrite)> {
-    let calls = rewrites().into_iter();
-    calls
-        .filter(|(call, ..)| *call != "upgrade_format")
-        .collect()
-}
-
 /// A swap for every reference the vault holds (I-35: a rotation's swap set is complete).
 fn complete_swaps(v: &UnlockedVault) -> Vec<(Uuid, Uuid, vault_core::AttachmentRef)> {
     v.attachment_refs()
@@ -202,7 +184,7 @@ impl Expose for SecretString {
 // Authenticated headers keep every password slot
 // ---------------------------------------------------------------------------------------
 
-/// A version 3 or 4 vault with two password slots under two passwords, the second put into
+/// A vault at 5 with two password slots under two passwords, the second put into
 /// the header by a key holder (the format allows several; no call adds one).
 fn two_password_slots(bytes: &[u8]) -> (Vec<u8>, SecretString) {
     let second = secret("the other password that also opens it");
@@ -244,7 +226,7 @@ fn version_5_headers_keep_every_password_slot() {
                 ids,
                 "{name}: save"
             );
-            for (call, _, rewrite) in rewrites_at_5() {
+            for (call, _, rewrite) in rewrites() {
                 let what = format!("{name}: {call}");
                 let mut v = open(&file, &by).unwrap();
                 let password = rewrite(&mut v, &by).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -268,7 +250,7 @@ fn version_5_headers_keep_every_password_slot() {
         let dead = rewrite_with_key(&bytes, |f| f.header.slots.push(random_slot(0x7C01)));
         let v = open(&dead, &pw()).unwrap();
         assert_eq!(v.slots().count(), 2, "{name}");
-        for (call, _, rewrite) in rewrites_at_5() {
+        for (call, _, rewrite) in rewrites() {
             let mut v = open(&dead, &pw()).unwrap();
             rewrite(&mut v, &pw()).unwrap();
             assert_eq!(v.slots().count(), 2, "{name}: {call}");

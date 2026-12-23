@@ -46,7 +46,8 @@ fn push_entry(m: &mut Value, e: (Value, Value)) {
     }
 }
 
-/// A file of `version` (1: the unstamped v1-empty base; 3: a fresh core-made vault) with one
+/// A file of `version` (a fresh core-made vault; until 2026-12-23 also 1: the unstamped
+/// `v1-empty` base, a fixture deleted that day) with one
 /// item, where the map at `site` carries `raw` (spelling `pairs` entries) appended after its
 /// canonical entries. `equiv` is what the raw entries parse to, used only where a digest covers
 /// the map (the v3 header), so that an accepted spelling is not reported as tampering.

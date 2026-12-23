@@ -8,8 +8,9 @@
 //! not count for the hourly rule); as a conflicted copy or sibling it is reported unreadable
 //! once per content and left in place.
 //!
-//! Each case runs on a format 5 file relabelled below 5 and, where it adds something, on the
-//! real format 4 and format 1 fixtures (another vault id: the label is judged first).
+//! Each case runs on a format 5 file relabelled below 5 and, where it adds something, on two
+//! committed format 5 files of another vault relabelled 4 and 1 (the label is judged first;
+//! until 2026-12-23 the genuine `v4-basic` and `v1-basic`, deleted that day).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -28,9 +29,11 @@ use vault_sync::{
     SyncEvent, SyncedVault, VAULT_FILE_NAME,
 };
 
-/// The real format 4 and format 1 fixtures (these rows go with them in a later package).
-const V4_BASIC: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v4-basic.vault");
-const V1_BASIC: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v1-basic.vault");
+/// Two committed format 5 files of another vault, relabelled 4 and 1 where they are used.
+const V5_FROM_V4_BASIC: &[u8] =
+    include_bytes!("../../vault-core/tests/fixtures/v5-from-v4-basic.vault");
+const V5_FROM_V1_BASIC: &[u8] =
+    include_bytes!("../../vault-core/tests/fixtures/v5-from-v1-basic.vault");
 
 const DEV_A: Uuid = Uuid::from_u128(0xA);
 const DEV_B: Uuid = Uuid::from_u128(0xB);
@@ -172,8 +175,14 @@ fn older_files(valid: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
     vec![
         ("relabelled 4", relabel(valid, 4)),
         ("relabelled 1", relabel(valid, 1)),
-        ("v4-basic", V4_BASIC.to_vec()),
-        ("v1-basic", V1_BASIC.to_vec()),
+        (
+            "v5-from-v4-basic relabelled 4",
+            relabel(V5_FROM_V4_BASIC, 4),
+        ),
+        (
+            "v5-from-v1-basic relabelled 1",
+            relabel(V5_FROM_V1_BASIC, 1),
+        ),
     ]
 }
 
@@ -213,7 +222,7 @@ fn fresh_open_reports_the_label_and_writes_nothing() {
 
 /// Watcher: the block is reported once per label, never as damage, the session keeps its
 /// unsaved edit, nothing is written; a valid file of this vault lifts it and the edit is
-/// saved. The real fixtures (another vault id) are blocked by their label, not as a foreign
+/// saved. The files of another vault are blocked by their label, not as a foreign
 /// vault.
 #[test]
 fn watcher_blocks_once_per_label_and_lifts_on_a_valid_file() {
@@ -229,7 +238,8 @@ fn watcher_blocks_once_per_label_and_lifts_on_a_valid_file() {
             .filter(|e| matches!(e, SyncEvent::SaveBlocked(_)))
             .collect::<Vec<_>>()
     };
-    // Each fixture follows a relabelled file with the same label: no second report for it.
+    // Each file of another vault follows a relabelled file with the same label: no second
+    // report for it.
     let files = older_files(&valid);
     for (what, older) in [&files[0], &files[2], &files[1], &files[3]] {
         let what = *what;
@@ -675,9 +685,10 @@ fn unreadable(seen: &[SyncEvent]) -> Vec<PathBuf> {
 }
 
 /// A conflicted copy inside the package (this vault, relabelled 4) and a sibling package
-/// holding the real format 4 fixture: each reported unreadable once per content, left in
-/// place byte for byte, never merged, never deleted, never offered as a key; unlocked, after
-/// a lock and a password unlock (which retries what needed a password), and after saves.
+/// holding a file of another vault relabelled 4: each reported unreadable once per content,
+/// left in place byte for byte, never merged, never deleted, never offered as a key;
+/// unlocked, after a lock and a password unlock (which retries what needed a password), and
+/// after saves.
 /// Across a lock and an unlock they are reported again exactly as a damaged copy is (the
 /// existing per-session rule; a damaged `vault 3.bin` is the control). New content
 /// (relabelled 3) is reported again.
@@ -700,7 +711,8 @@ fn older_conflict_copies_are_reported_once_and_left_alone() {
     let at = garbage.len() / 2;
     garbage.truncate(at);
     plant(&copy, &relabel(&b_bytes, 4));
-    plant(&bin(&sibling), V4_BASIC);
+    let other_vault = relabel(V5_FROM_V4_BASIC, 4);
+    plant(&bin(&sibling), &other_vault);
     plant(&damaged, &garbage);
     settle(&mut v);
     let seen = events(&rx);
@@ -724,7 +736,7 @@ fn older_conflict_copies_are_reported_once_and_left_alone() {
     );
     let check = |v: &SyncedVault, what: &str| {
         assert_eq!(fs::read(&copy).unwrap(), relabel(&b_bytes, 4), "{what}");
-        assert_eq!(fs::read(bin(&sibling)).unwrap(), V4_BASIC, "{what}");
+        assert_eq!(fs::read(bin(&sibling)).unwrap(), other_vault, "{what}");
         assert!(v.key_offers().is_empty(), "{what}");
     };
     check(&v, "first pass");

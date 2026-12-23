@@ -177,7 +177,7 @@ fn at_5_two_keys_at_equal_epochs_still_fall_to_the_later_stamp() {
 /// two vaults at 5, on the committed base (`login` live, an item only ours holds with a
 /// record-level key of ours on `login`, as the first part leaves them).
 #[test]
-fn at_5_record_keys_go_with_the_item_winner_and_the_report_counts_as_the_frozen_path() {
+fn at_5_record_keys_go_with_the_item_winner_and_the_report_counts_them() {
     const T: Millis = 9_100_000_000_000;
     let mut ours = five().0;
     let x = titled(&ours, "login").id;

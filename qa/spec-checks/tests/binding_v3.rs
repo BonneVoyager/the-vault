@@ -21,14 +21,14 @@ fn v3_with_item() -> (Vec<u8>, Uuid) {
     ));
     let id = v.insert(it, 1_000);
     let b = v.serialize();
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner
+    // 2026-11-30, format 4 (01 §1, §9 "Formats 1 to 4"; security review 2026-11-28 M-06 / owner
     // decision): new vaults are version 4, which binds the header exactly as 3 does.
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): new vaults are version 5, whose plaintext is bound exactly as at 4.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): new vaults are version 5, whose plaintext is bound exactly as at 4.
     assert_eq!(version_of(&b), 5, "01 §9: new vaults are version 5");
     (b, id)
 }
 
-/// 2026-11-30, format 4 (01 §4 "Version 4": "Everything else is as in version 3"): each I-04
+/// 2026-11-30, format 4 (01 §4 "What the manifest binds", the binding of 3 kept at 4): each I-04
 /// tamper is checked on a fresh (v4) vault and, where the v3 rule still holds, on the committed
 /// `v3-basic.vault` (first item record).
 /// 2026-12-23 (removal of formats 1 to 4, package 5c): the `v3-basic.vault` row removed.
@@ -131,9 +131,10 @@ fn bd04_unknown_manifest_record_key_injected_is_manifest_tamper() {
     }
 }
 
-/// 2026-12-23 (removal of formats 1 to 4, package 4g): bd06 at 5. 01 §9 "Version 5": "Header,
-/// key slots, manifest, record hashes and attachments are unchanged, with 5 in every AAD"; 01 §4
-/// "Version 4": an entry is `[id, modified_at, record_hash]` or, with record unknown keys,
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): bd06 at 5. 01 §9 "Version 5 is the only
+/// format": "Header, key slots, manifest, record hashes and attachments are as in §2 to §4, with
+/// 5 in every AAD, digest and record hash"; 01 §4 "What the manifest binds": an entry is
+/// `[id, modified_at, record_hash]` or, with record unknown keys,
 /// `[id, modified_at, record_hash, extras_digest]`; the manifest AAD carries both digests (86
 /// bytes). Every committed format 5 fixture opens with the independent opener (which checks the
 /// AADs at 5, the pairs, every record hash and every extras digest) and agrees with core on the

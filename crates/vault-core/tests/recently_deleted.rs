@@ -996,11 +996,11 @@ fn equal_stamp_tombstone_tie_is_the_documented_residual() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Legacy tombstones. `v2-trash-legacy.vault` holds what every tombstone was before
-// 2026-11-03: the lists emptied at delete time and `deleted_at == modified_at` (the old
-// `delete` stamped both at once). Under `is_trashed` such a shell is in the trash until the
-// first sweep restamps it. The fixture was written by `regenerate_trash_legacy_fixture`, which
-// reproduces that shape through `insert` (a tombstone inserted at its own stamp is not moved).
+// Legacy tombstones. `v2-trash-legacy.vault` (deleted 2026-12-23) held what every tombstone
+// was before 2026-11-03: the lists emptied at delete time and `deleted_at == modified_at`
+// (the old `delete` stamped both at once). Under `is_trashed` such a shell is in the trash
+// until the first sweep restamps it. The fixture was written by `regenerate_trash_legacy_fixture`, which
+// reproduced that shape through `insert` (a tombstone inserted at its own stamp is not moved).
 // Its successor at 5, `v5-from-v2-trash-legacy.vault`, holds the same shells.
 // ---------------------------------------------------------------------------------------------
 

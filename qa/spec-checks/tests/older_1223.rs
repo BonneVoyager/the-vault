@@ -182,36 +182,32 @@ fn package_with(dir: &Path, name: &str, bytes: &[u8]) -> PathBuf {
     pkg
 }
 
-/// 01 §1: each committed fixture labelled 1 to 4 (found by its version bytes), and the format 5
-/// fixtures relabelled to 0 to 4, 6 and 0xFFFF, are refused by the library (`parse`, `open`) with
-/// the label the file claims, and nothing is written to the package.
-#[test]
-fn o02_fixtures_labelled_1_to_4_are_refused_with_their_label_by_the_library() {
-    let mut cases: Vec<(String, Vec<u8>, u16)> = vec![];
+/// Every committed fixture relabelled 1, 2, 3 and 4 (until 2026-12-23 the committed fixtures
+/// labelled 1 to 4, deleted that day with package 12c; 01 §9 "Fixtures": every fixture is at 5).
+fn relabelled_fixtures() -> Vec<(String, Vec<u8>, u16)> {
     let labels = fixture_labels();
-    for (name, l) in &labels {
-        if (1..=4).contains(l) {
-            cases.push((
-                name.clone(),
-                std::fs::read(fixtures_dir().join(name)).unwrap(),
-                *l,
+    assert!(!labels.is_empty(), "no committed fixture found");
+    let mut out = vec![];
+    for (name, l) in labels {
+        assert_eq!(l, 5, "01 §9: {name} is labelled {l}");
+        let b = fixture(&name);
+        for older in OLDER {
+            out.push((
+                format!("{name} relabelled {older}"),
+                with_version(&b, older),
+                older,
             ));
         }
     }
-    eprintln!(
-        "INFO committed fixtures labelled 1 to 4: {}",
-        cases
-            .iter()
-            .map(|c| c.0.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    for l in OLDER {
-        assert!(
-            cases.iter().any(|c| c.2 == l),
-            "no committed fixture is labelled {l}; the relabelled rows below still run"
-        );
-    }
+    out
+}
+
+/// 01 §1: each committed fixture relabelled 1 to 4, and the format 5 fixtures relabelled to 0 to 4,
+/// 6 and 0xFFFF, are refused by the library (`parse`, `open`) with the label the file claims, and
+/// nothing is written to the package.
+#[test]
+fn o02_fixtures_labelled_1_to_4_are_refused_with_their_label_by_the_library() {
+    let mut cases = relabelled_fixtures();
     let v5 = fixture("v5-basic.vault");
     for l in [0u16, 1, 2, 3, 4, 6, 0xFFFF] {
         cases.push((format!("v5-basic relabelled {l}"), with_version(&v5, l), l));
@@ -265,9 +261,10 @@ fn run_cli(pkg: &Path, args: &[&str]) -> (i32, String) {
     )
 }
 
-/// 03 §3 "An older main file" (CLI sentence): every committed fixture labelled 1 to 4 and a format
-/// 5 fixture relabelled 1 to 4 make `vault list` print the one line naming the label the file
-/// claims and exit 1, with the file unchanged. Needs `cargo build -p vault-cli` first.
+/// 03 §3 "An older main file" (CLI sentence): every committed fixture relabelled 1 to 4 (until
+/// 2026-12-23 the committed fixtures labelled 1 to 4) and a format 5 fixture relabelled 1 to 4
+/// make `vault list` print the one line naming the label the file claims and exit 1, with the
+/// file unchanged. Needs `cargo build -p vault-cli` first.
 #[test]
 fn o03_cli_refuses_each_file_labelled_1_to_4_with_its_label() {
     assert!(
@@ -275,12 +272,7 @@ fn o03_cli_refuses_each_file_labelled_1_to_4_with_its_label() {
         "build the CLI first: cargo build -p vault-cli"
     );
     let d = tempdir();
-    let mut cases: Vec<(String, Vec<u8>, u16)> = vec![];
-    for (name, l) in fixture_labels() {
-        if (1..=4).contains(&l) {
-            cases.push((name.clone(), fixture(&name), l));
-        }
-    }
+    let mut cases = relabelled_fixtures();
     let v5 = fixture("v5-basic.vault");
     for l in OLDER {
         cases.push((format!("v5-basic relabelled {l}"), with_version(&v5, l), l));

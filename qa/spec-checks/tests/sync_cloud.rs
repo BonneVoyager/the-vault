@@ -40,7 +40,7 @@ fn v01_same_size_forged_mtime_detected() {
         a.s.start_watching().unwrap();
         std::thread::sleep(Duration::from_millis(700));
         // B writes a same-length value; the file length stays the same
-        // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a field value written at version 5 lengthens the item by one `prior` pair
+        // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): a field value written at version 5 lengthens the item by one `prior` pair
         // (design §3), so the same-length write is the title ("x" -> "y"), which has no lineage.
         let mut b = Dev::open(&pkg);
         b.s.edit(|v| v.update(id, now_ms() + 5, |it| it.title = "y".into()))

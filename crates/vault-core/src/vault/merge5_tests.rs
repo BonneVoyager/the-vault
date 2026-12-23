@@ -372,7 +372,7 @@ fn id_markers_are_capped_oldest_first_and_only_where_neither_side_holds_the_rev(
 /// the two caps drop, oldest first, only markers whose field or reference neither side
 /// holds, the item loser's copy counted.
 #[test]
-fn field_and_attachment_markers_keep_the_stamp_rule_and_the_caps_of_format_4() {
+fn field_and_attachment_markers_keep_the_stamp_rule_and_the_caps() {
     let (mut a, mut b, id, _) = two();
     let (x, y) = (a.items.get_mut(&id).unwrap(), b.items.get_mut(&id).unwrap());
     // A, the item winner, removed the text field and a reference under the same id, each
@@ -679,7 +679,7 @@ fn at_5_item_eq_sees_every_member_format_5_adds() {
 /// member by member (what the comparison held it to until 2026-12-22, every assertion of
 /// the original after it kept).
 #[test]
-fn at_5_what_format_5_leaves_alone_merges_as_the_frozen_rules_say() {
+fn at_5_what_format_5_leaves_alone_merges_as_written_out() {
     let mut base = five().0;
     let id = titled(&base, "login").id;
     let (pass, user) = (base.items[&id].fields[0].id, base.items[&id].fields[1].id);

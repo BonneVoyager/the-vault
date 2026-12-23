@@ -321,19 +321,20 @@ fn unopenable_file_is_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
 /// (verdict was "replaced by the backup after the confirm"). A file relabelled 4 is in a
 /// previous format: the fresh app shows the older-version card, offers no password field,
 /// no Touch ID and no restore link, and an attempt to start the flow anyway does nothing.
-/// The file and the owner's backups folder stay byte for byte; the same with the real
-/// format 4 fixture.
+/// The file and the owner's backups folder stay byte for byte; the same with a committed
+/// format 5 file of another vault relabelled 4 (until 2026-12-23 the genuine `v4-basic`).
 #[gpui::test]
 fn relabelled_file_is_refused_and_never_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
-    const V4_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-basic.vault");
+    const V5_FROM_V4_BASIC: &[u8] =
+        include_bytes!("../../../vault-core/tests/fixtures/v5-from-v4-basic.vault");
     for fixture in [false, true] {
         let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (path, _backup) = owner(dir.path(), local.path(), cx);
         let mut planted = std::fs::read(bin(&path)).unwrap();
-        planted[4..6].copy_from_slice(&4u16.to_be_bytes());
         if fixture {
-            planted = V4_BASIC.to_vec();
+            planted = V5_FROM_V4_BASIC.to_vec();
         }
+        planted[4..6].copy_from_slice(&4u16.to_be_bytes());
         std::fs::write(bin(&path), &planted).unwrap();
         let (pkg_before, local_before) = (tree(&path), tree(local.path()));
         let state = new_state(local.path(), cx);

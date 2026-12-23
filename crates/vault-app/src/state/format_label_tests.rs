@@ -161,26 +161,27 @@ fn lock_rereads_the_format_label(cx: &mut TestAppContext) {
     }
 }
 
-/// Package 7b: a file relabelled 4 while locked (and the real format 4 fixture) reads as
+/// Package 7b: a file relabelled 4 while locked (and a committed format 5 file of another
+/// vault relabelled 4; until 2026-12-23 the genuine `v4-basic`) reads as
 /// `Version(label)`: no Touch ID offer, hint or prompt, no upgrade line, nothing written;
 /// once vault-sync reports it, the card blocks with the older-version text. The valid file
 /// back and a fresh open: offered again.
 #[gpui::test]
 fn older_format_label_offers_no_touch_id_and_no_upgrade_line(cx: &mut TestAppContext) {
-    const V4_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-basic.vault");
+    const V5_FROM_V4_BASIC: &[u8] =
+        include_bytes!("../../../vault-core/tests/fixtures/v5-from-v4-basic.vault");
     for fixture in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let (state, bio, pkg) = with_touch_id(dir.path(), true, cx);
         state.read_with(cx, |s, _| assert_eq!(s.touch_policy(), Ok(())));
         let file = pkg.join(VAULT_FILE_NAME);
         let valid = std::fs::read(&file).unwrap();
-        let older = if fixture {
-            V4_BASIC.to_vec()
+        let mut older = if fixture {
+            V5_FROM_V4_BASIC.to_vec()
         } else {
-            let mut b = valid.clone();
-            b[4..6].copy_from_slice(&4u16.to_be_bytes());
-            b
+            valid.clone()
         };
+        older[4..6].copy_from_slice(&4u16.to_be_bytes());
         std::fs::write(&file, &older).unwrap();
         state.update(cx, |s, cx| {
             s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);

@@ -1,6 +1,6 @@
 //! Bug hunt 2026-11-30: corruption sweeps over version 4 files (every cut, every bit on the key
 //! path, header bits on the password path, hostile KDF parameters), the `Malformed` text bound
-//! (01 §7), record order and duplication, and the merge cases 01 §4 "Version 4" says the
+//! (01 §7), record order and duplication, and the merge cases 01 §4 "What the manifest binds" says the
 //! `record_hash` closes (bug hunt 2026-11-27 N7 three-device pair reuse, the `u64::MAX` saturation
 //! case). Written from the spec text before reading the source. A passing check shows the behaviour
 //! on these inputs only.
@@ -206,7 +206,7 @@ fn splice(into: &[u8], rec: Value, id: Uuid) -> Vec<u8> {
     join(raw.version, &raw.header, &body)
 }
 
-/// 01 §4 "Version 4": "This also closes the three-device pair reuse of bug hunt 2026-11-27 N7, the
+/// 01 §4 "What the manifest binds": "This also closes the three-device pair reuse of bug hunt 2026-11-27 N7, the
 /// same-millisecond case and the `u64::MAX` saturation case" ("a record can only be replaced by
 /// itself"). (1) Three devices: A and C each edit the item at the same millisecond as B, A merges
 /// B, C merges B: both end at the pair (id, max + 1) with different content; C's record spliced

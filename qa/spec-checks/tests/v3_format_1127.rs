@@ -1,4 +1,4 @@
-//! Bug hunt 2026-11-27: format version 3 (01 §4 "Version 3", §9), written from the spec text
+//! Bug hunt 2026-11-27: format version 3 (01 §4 "What the manifest binds", §9), written from the spec text
 //! before reading the source. Complements `binding_v3.rs` (added by the builders with the
 //! feature) with an independent writer that can put unknown keys on records, duplicate map keys,
 //! a full tamper map on both unlock paths, downgrade relabels and v3 corruption sweeps.
@@ -162,7 +162,8 @@ fn kind(r: &Result<UnlockedVault, VaultError>) -> String {
 /// are canonical (01 "All CBOR is canonical").
 #[test]
 fn v3a_header_digest_is_sha256_of_header_bytes() {
-    // 2026-11-30, format 4 (01 §4 "Version 4": "same `header_digest` over the whole header"):
+    // 2026-11-30, format 4 (01 §4 "What the manifest binds": "`header_digest` is SHA-256 of the canonical re-encoding of
+    // the whole parsed header map"):
     // pinned on a v3 file and on a current (v4) file.
     for ver in VERSIONS {
         v3a_case(ver);
@@ -207,7 +208,7 @@ fn v3a_case(ver: u16) {
 /// Key path: every one of them, KDF included, is `Tampered(Manifest)`.
 #[test]
 fn v3b_tamper_map_both_paths() {
-    // 2026-11-30, format 4 (01 §4 "Version 4": everything else as in version 3): the same
+    // 2026-11-30, format 4 (01 §4 "What the manifest binds": everything else as in version 3): the same
     // tamper map on a v3 file and on a current (v4) file; the edit keeps the file's version.
     for ver in VERSIONS {
         v3b_case(ver);
@@ -485,7 +486,7 @@ fn v3d_relabels() {
 /// is the same; the manifest-record key is `Tampered(Manifest)`.
 #[test]
 fn v3e_record_extras_written_by_a_newer_writer() {
-    // 2026-11-30, format 4 (01 §4 "Version 4": entry `[id, modified_at, record_hash,
+    // 2026-11-30, format 4 (01 §4 "What the manifest binds": entry `[id, modified_at, record_hash,
     // extras_digest]` when the record has unknown keys; record-level key edits in place stay
     // Tampered(Item(id)), as the hash covers only nonce || ct): pinned at 3 and at 4.
     for ver in VERSIONS {
@@ -646,7 +647,7 @@ fn v3e_case(want_ver: u16) {
 /// content; the manifest stays last (01 §1).
 #[test]
 fn v3g_record_order_is_neutral() {
-    // 2026-11-30, format 4 (01 §4 "Version 4": everything else as in version 3): at 3 and at 4,
+    // 2026-11-30, format 4 (01 §4 "What the manifest binds": everything else as in version 3): at 3 and at 4,
     // each file keeping its own version.
     for ver in VERSIONS {
         let (v, _) = core_vault_at(ver, 4, false);

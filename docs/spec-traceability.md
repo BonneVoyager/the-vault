@@ -2,6 +2,8 @@
 
 Maps every guarantee in `specs/02-core-api.md` and `specs/03-sync.md` to named tests (testing-roadmap item 6 in `specs/00-overview.md`). Last fully refreshed 2026-12-07 against both specs as of that date.
 
+**Stale since 2026-12-23.** This table predates format 5 and the removal of formats 1 to 4: rows about versions 1 to 4, the upgrade and a merge across versions describe rules and tests that no longer exist, and `core::v3_binding` / `core::v4_binding` are now `core::header_binding` / `core::record_binding`. It is refreshed with the spec rewrite; until then trust the specs and the tests, not this table.
+
 Test notation, all names grep-verified:
 - `core::<file>::<test>` is `crates/vault-core/tests/<file>.rs`. `core::src/<mod>::<test>` is a unit test in `crates/vault-core/src/`.
 - `sync::<file>::<test>` is `crates/vault-sync/tests/<file>.rs`. `sync::src/<mod>::<test>` is a unit test in `crates/vault-sync/src/`.

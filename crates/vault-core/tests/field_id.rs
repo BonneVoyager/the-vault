@@ -352,12 +352,12 @@ fn removed_fields_null_missing_and_bad_shapes() {
 }
 
 #[test]
-fn version_2_requires_field_ids_and_rejects_bad_or_duplicate_ones() {
+fn every_field_requires_an_id_and_bad_or_duplicate_ones_are_malformed() {
     let mut v = new_vault();
     let id = v.insert(sample_item(2, 10), 10);
     let item = v.get(id).unwrap();
 
-    // Missing id: Malformed under version 2, derived under version 1.
+    // Missing id: Malformed (ids were derived only in format 1, no longer read).
     let r = reencode(item, FORMAT_VERSION, |e| {
         edit_field(e, 1, |f| del_key(f, "id"))
     });
@@ -462,13 +462,15 @@ fn new_vaults_are_current_version_and_version_1_is_refused() {
     assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 5);
     assert!(unlock(&bytes).is_ok());
 
-    let v1: &[u8] = include_bytes!("fixtures/v1-basic.vault");
-    assert_eq!(&v1[4..6], &[0, 1], "a genuine version 1 file");
+    // `v1-basic` upgraded to 5, relabelled 1 (until 2026-12-23 the genuine `v1-basic`,
+    // deleted with the other files of formats 1 to 4).
+    let v1 = relabel(include_bytes!("fixtures/v5-from-v1-basic.vault"), 1);
+    assert_eq!(&v1[4..6], &[0, 1], "a file labelled 1");
     assert_eq!(
-        VaultFile::parse(v1).unwrap_err(),
+        VaultFile::parse(&v1).unwrap_err(),
         VaultError::UnsupportedVersion(1)
     );
-    assert_eq!(unlock(v1).unwrap_err(), VaultError::UnsupportedVersion(1));
+    assert_eq!(unlock(&v1).unwrap_err(), VaultError::UnsupportedVersion(1));
 }
 
 // -------------------------------------------------------------------------------------------

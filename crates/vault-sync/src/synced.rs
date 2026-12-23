@@ -645,9 +645,9 @@ impl SyncedVault {
                 }
                 if password_path && self.needs_password_unlock {
                     // Finding 25 residual (owner decision 2026-12-12): the key-slot session
-                    // holds the never-stamped header unfiltered; the password-opened copy
-                    // holds only what the password verified. Take that one, so the save it
-                    // unblocks never stamps an unverified slot.
+                    // runs on the never-stamped header; the password just opened the file's
+                    // copy of it. Fold the session into that verified copy, so the save it
+                    // unblocks writes what the password verified.
                     self.adopt_password_filtered(verified)?;
                 }
                 if password_path {
@@ -828,11 +828,13 @@ impl SyncedVault {
 
     /// A session opened through a key slot over a never-stamped header (L-02) whose password
     /// was just verified: `theirs` is the file this session last read, opened with that
-    /// password, so core dropped every slot of it the password does not verify (01 §2,
-    /// finding 25), the slot this session came in through included. It becomes the session's
-    /// vault with the session's items folded in (`merge_from` never adopts our unstamped
-    /// header), so unsaved edits survive and nothing came from disk that the session lacked.
-    /// Dirty only if it was, or the fold changed something.
+    /// password. At format 5 the manifest binds the whole header, so that copy holds every
+    /// slot the file holds and nothing is dropped (until 2026-12-23 a password unlock of a
+    /// never-stamped file below version 3 dropped every slot the password did not verify,
+    /// finding 25). It becomes the session's vault with the session's items folded in
+    /// (`merge_from` never adopts our unstamped header), so unsaved edits survive and nothing
+    /// came from disk that the session lacked. Dirty only if it was, or the fold changed
+    /// something.
     pub(super) fn adopt_password_filtered(
         &mut self,
         mut theirs: UnlockedVault,
@@ -848,7 +850,7 @@ impl SyncedVault {
         self.dirty = self.dirty || report.changed();
         tracing::warn!(
             dropped,
-            "password verified on a key-slot session of a never-stamped vault; keeping only the slots it verifies"
+            "password verified on a key-slot session of a never-stamped vault; the session is now the file's verified copy merged with it"
         );
         Ok(())
     }

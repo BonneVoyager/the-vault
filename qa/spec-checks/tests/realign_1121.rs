@@ -1218,8 +1218,8 @@ fn ra09_mutations_stamp_past_deleted_at_at_5() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// ra21 at 5: 01 §9 "Version 5" names the fixtures at 5 ("`v5-basic.vault`, `v5-history.vault`
-/// and `v5-meta.vault`" and the list of 2026-12-22), and of `v5-from-v1-basic.vault`: "header
+/// ra21 at 5: 01 §9 "Fixtures" names the fixtures at 5 (`v5-basic.vault`, `v5-history.vault`,
+/// `v5-meta.vault` and the list after them), and of `v5-from-v1-basic.vault`: "header
 /// stamped 1 (the source never was)". Every named file exists, is at version 5, opens with the
 /// fixture password, and carries `slots_modified_at`; that one's stamp is 1.
 #[test]

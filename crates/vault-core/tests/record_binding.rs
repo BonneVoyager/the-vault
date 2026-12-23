@@ -1,16 +1,16 @@
-//! Format version 4 (01 §4 "Version 4", security review 2026-11-28 M-06): every manifest
-//! entry carries `record_hash = SHA-256(nonce || ct)` of its record, so a record can be
-//! replaced only by its own bytes (02 guarantee 6 without resting on stamps).
+//! The binding of every record's bytes (01 §4 "What the manifest binds", security review
+//! 2026-11-28 M-06): every manifest entry carries `record_hash = SHA-256(nonce || ct)` of
+//! its record, so a record can be replaced only by its own bytes (02 guarantee 6 without
+//! resting on stamps). Format 4 brought it; format 5 binds the same.
 //!
-//! Below version 4 the manifest identifies a record by `(id, modified_at)` alone, and two
-//! records with different content can share a pair: after two devices each merged a
-//! different version of the other's file (M-06), on an item whose stamp is ahead of both
-//! clocks, across three devices (bug hunt 2026-11-27 N7), after two local edits in the same
-//! millisecond, and at `u64::MAX`. Each of those is a script below ([`Collision`]); every
-//! one is run on a version 4 vault, where the spliced file is `Tampered(Manifest)` on every
-//! unlock path, and on a version 3 vault, where it still opens. The second half is pinned
-//! on purpose: it is the documented reason for the version bump (02 guarantee 6 "in files
-//! below 4 that case remains open").
+//! Two records with different content can share an `(id, modified_at)` pair: after two
+//! devices each merged a different version of the other's file (M-06), on an item whose
+//! stamp is ahead of both clocks, across three devices (bug hunt 2026-11-27 N7), after two
+//! local edits in the same millisecond, and at `u64::MAX`. Each of those is a script below
+//! ([`Collision`]), run on a vault at 5, where the spliced file is `Tampered(Manifest)` on
+//! every unlock path. (Until 2026-12-22 each also ran on a version 3 vault, where the
+//! splice still opened: the reason for the bump to 4. This file was `tests/v4_binding.rs`
+//! until 2026-12-23.)
 //!
 //! Every verdict is taken on the password path and, with feature `sync`, on the vault-key
 //! path (`unlock_with_key`, what vault-sync's watcher uses).
@@ -25,11 +25,7 @@ use vault_core::{
     Uuid, VaultError,
 };
 
-/// Two genuine version 3 files. This build no longer reads them (2026-12-23): they are
-/// here as refused inputs, and relabelled 5 as files that parse and open nothing.
-const V3_BASIC: &[u8] = include_bytes!("fixtures/v3-basic.vault");
-const V3_META: &[u8] = include_bytes!("fixtures/v3-meta.vault");
-/// `v3-meta` upgraded to 5: the same vault and the same vault key.
+/// `v3-meta` upgraded to 5: one item, unknown keys at seven plaintext sites.
 const V5_FROM_V3_META: &[u8] = include_bytes!("fixtures/v5-from-v3-meta.vault");
 const V5_HISTORY: &[u8] = include_bytes!("fixtures/v5-history.vault");
 const V5_META: &[u8] = include_bytes!("fixtures/v5-meta.vault");
@@ -268,8 +264,8 @@ fn content(version: u16, item: &Item) -> Vec<u8> {
     encode_item_plain_for(version, &bare).to_vec()
 }
 
-/// Run `script` on a fresh version 4 vault and on a version 3 one, check that it produced
-/// what it promises (one pair, two contents), and then splice in both directions.
+/// Run `script` on a fresh vault at 5, check that it produced what it promises (one pair,
+/// two contents), and then splice in both directions.
 fn check_collision(name: &str, script: fn(UnlockedVault) -> Collision) {
     {
         let (version, base) = (FORMAT_VERSION, new_vault());
@@ -302,35 +298,36 @@ fn check_collision(name: &str, script: fn(UnlockedVault) -> Collision) {
 }
 
 #[test]
-fn m06_two_merges_of_different_versions_share_a_pair_v4_refuses_the_splice_v3_opens_it() {
+fn m06_two_merges_of_different_versions_share_a_pair_and_the_splice_is_refused() {
     check_collision("M-06", m06);
 }
 
 #[test]
-fn clock_ahead_item_collides_on_every_local_write_v4_refuses_the_splice() {
+fn clock_ahead_item_collides_on_every_local_write_and_the_splice_is_refused() {
     check_collision("clock ahead", clock_ahead);
 }
 
 #[test]
-fn n7_three_device_pair_reuse_v4_refuses_the_splice() {
+fn n7_three_device_pair_reuse_and_the_splice_is_refused() {
     check_collision("N7", three_devices);
 }
 
 #[test]
-fn same_millisecond_local_edits_v4_refuses_the_splice() {
+fn same_millisecond_local_edits_and_the_splice_is_refused() {
     check_collision("same millisecond", same_millisecond);
 }
 
 #[test]
-fn u64_max_saturation_v4_refuses_the_devices_own_earlier_record() {
+fn u64_max_saturation_refuses_the_devices_own_earlier_record() {
     check_collision("u64::MAX", saturated);
 }
 
 /// "A record can be replaced only by itself": even the same vault saved twice, with not a
 /// byte of content changed, yields records that do not fit each other's manifest (fresh
-/// nonces, so other hashes). On version 3 the two files' records are interchangeable.
+/// nonces, so other hashes). (In a version 3 file the two files' records were
+/// interchangeable.)
 #[test]
-fn a_record_of_a_second_save_of_the_same_vault_does_not_fit_the_first_under_v4() {
+fn a_record_of_a_second_save_of_the_same_vault_does_not_fit_the_first() {
     {
         let (_version, mut v) = (FORMAT_VERSION, new_vault());
         populate(&mut v, 2);
@@ -343,7 +340,7 @@ fn a_record_of_a_second_save_of_the_same_vault_does_not_fit_the_first_under_v4()
 }
 
 // ---------------------------------------------------------------------------------------
-// The tamper map of 02 (guarantees 4 to 7) and 01 §4, on version 4 files, on every path
+// The tamper map of 02 (guarantees 4 to 7) and 01 §4, on files at 5, on every path
 // ---------------------------------------------------------------------------------------
 
 /// A fresh vault with three items, saved, and the vault that wrote it. It is at the
@@ -495,7 +492,7 @@ fn every_tamper_kind_is_unchanged_on_version_5() {
 /// A slot edit on the password path trips over the slot first (01 §7: `WrongPassword`);
 /// the key path, which unwraps no slot, names the header.
 #[test]
-fn a_slot_edit_in_a_v4_file_is_wrong_password_by_password_and_manifest_by_key() {
+fn a_slot_edit_is_wrong_password_by_password_and_manifest_by_key() {
     let (bytes, v) = fresh();
     let tampered = rewrite(&bytes, |f| {
         f.header.slots[0].as_key_mut().unwrap().nonce[0] ^= 1;
@@ -588,14 +585,11 @@ fn a_three_element_entry_is_read_by_the_files_own_version() {
 /// (Until then a label of 1 to 4 parsed and the file was `WrongPassword` on both paths,
 /// by the rule below.)
 ///
-/// The other direction is still decided by the AADs: a genuine version 3 file relabelled 5
-/// parses (the plaintext shapes are the same) and is `WrongPassword` on the password path
-/// (the prefix version is in the AAD of every slot, and the slot fails first, 01 §7) and
-/// `WrongPassword` on the key path too: the first record fails, the manifest probe fails
-/// under the relabelled AAD, and "nothing authenticates under this key" is the 2026-11-21
-/// L1 rule. So the three-element entries of a version 3 manifest are never read with the
-/// meaning of version 5. The key tried on `v3-meta` is its own: `v5-from-v3-meta` is that
-/// file upgraded, and an upgrade keeps the vault key.
+/// The other direction (a genuine version 3 file relabelled 5: it parsed and was
+/// `WrongPassword` on both paths, the version being in every AAD) went with the files of
+/// formats 1 to 4 on 2026-12-23; the version in every AAD is pinned by the known-answer
+/// vectors of `tests/pins_v5_codec.rs`. The label 3 those files carried is tried on
+/// `v5-from-v3-meta`, the upgrade of `v3-meta`, with its own key.
 #[test]
 fn a_relabelled_file_opens_nothing_on_any_path() {
     let (fresh_bytes, fresh_vault) = fresh();
@@ -626,28 +620,12 @@ fn a_relabelled_file_opens_nothing_on_any_path() {
     }
 
     let upgraded = unlock(V5_FROM_V3_META).unwrap();
-    for (name, bytes) in [("v3-basic", V3_BASIC), ("v3-meta", V3_META)] {
-        assert_eq!(&bytes[4..6], &[0, 3], "{name}");
-        assert_refused(
-            bytes,
-            &upgraded,
-            VaultError::UnsupportedVersion(3),
-            &format!("{name} as it is"),
-        );
-        let relabelled = relabel(bytes, FORMAT_VERSION);
-        let locked = LockedVault::parse(&relabelled)
-            .unwrap_or_else(|e| panic!("{name} as {FORMAT_VERSION}: {e}"));
-        assert_eq!(locked.header().format_version, FORMAT_VERSION);
-        if name == "v3-meta" {
-            assert_eq!(locked.vault_id(), upgraded.header().vault_id, "{name}");
-        }
-        assert_refused(
-            &relabelled,
-            &upgraded,
-            VaultError::WrongPassword,
-            &format!("{name} relabelled {FORMAT_VERSION}"),
-        );
-    }
+    assert_refused(
+        &relabel(V5_FROM_V3_META, 3),
+        &upgraded,
+        VaultError::UnsupportedVersion(3),
+        "v5-from-v3-meta relabelled 3",
+    );
 }
 
 // ---------------------------------------------------------------------------------------

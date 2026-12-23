@@ -692,10 +692,10 @@ impl SyncedVault {
                 return;
             }
         }
-        let Some((mut opened, merged)) = self.open_conflict(path, path, kind, typed) else {
+        let Some((opened, merged)) = self.open_conflict(path, path, kind, typed) else {
             return;
         };
-        let Some(report) = self.merge_conflict(path, &mut opened, merged, None, typed) else {
+        let Some(report) = self.merge_conflict(path, &opened, merged, None, typed) else {
             return;
         };
         if kind == ConflictKind::Generic {
@@ -839,12 +839,12 @@ impl SyncedVault {
                 }
             }
         }
-        let Some((mut opened, merged)) = self.open_conflict(path, &inner, kind, typed) else {
+        let Some((opened, merged)) = self.open_conflict(path, &inner, kind, typed) else {
             return;
         };
         // The merge copies the blobs its result references from the package before it saves
         // (03 §6 step 4).
-        let Some(report) = self.merge_conflict(path, &mut opened, merged, Some(path), typed) else {
+        let Some(report) = self.merge_conflict(path, &opened, merged, Some(path), typed) else {
             return;
         };
         if kind == ConflictKind::Generic {
@@ -1114,7 +1114,7 @@ impl SyncedVault {
     fn merge_conflict(
         &mut self,
         path: &Path,
-        opened: &mut UnlockedVault,
+        opened: &UnlockedVault,
         hash: [u8; 32],
         package: Option<&Path>,
         typed: Option<Typed<'_>>,
@@ -2122,13 +2122,13 @@ mod tests {
     #[test]
     fn refused_conflict_merge_is_not_absorbed() {
         let (_dir, mut v) = rotated_package();
-        let mut stale = foreign_at_5();
+        let stale = foreign_at_5();
         let path = v.path.join("vault 2.bin");
         let before = state(v.vault().unwrap());
         let events = v.subscribe();
         for _ in 0..2 {
             assert!(
-                v.merge_conflict(&path, &mut stale, [7; 32], None, None)
+                v.merge_conflict(&path, &stale, [7; 32], None, None)
                     .is_none()
             );
             assert_eq!(state(v.vault().unwrap()), before);

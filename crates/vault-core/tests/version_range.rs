@@ -8,10 +8,13 @@
 //! (password, slot KEK, vault key) can be reached with such a file: no slot is tried, no
 //! key is derived, nothing is decoded past the ten prefix bytes.
 //!
-//! The committed fixtures `v1-*` to `v4-*` are the genuine older files; they stay in the
-//! folder as refused inputs until the package that removes them, which replaces
-//! [`every_committed_file_below_5_is_refused_on_every_entry_point`] and
-//! [`an_older_file_relabelled_5_parses_and_opens_nothing`] by their relabelled rows.
+//! Every committed fixture is at 5 (01 §9 "Fixtures"): the 17 genuine files of formats 1
+//! to 4 (`v1-*` to `v4-*`) were deleted on 2026-12-23 (removal of formats 1 to 4, package
+//! 12c), and the labels 1 to 4 are tried here on the files at 5, relabelled. With them went
+//! `an_older_file_relabelled_5_parses_and_opens_nothing` (a genuine older body under the
+//! label 5 parsed and opened nothing): what remains of it is that the version is bound
+//! into every AAD, pinned by the known-answer vectors of `tests/pins_v5_codec.rs` and by
+//! `format::tests::aad_layouts`.
 //!
 //! The order of the checks at the prefix (01 §1 "Versions read": the version is refused
 //! "right after the magic and the 10-byte prefix", a shorter file being `Truncated` and a
@@ -24,8 +27,6 @@
 //! the code: of a wrong magic and a file of 4 to 9 bytes, the magic is reported.)
 
 mod common;
-
-use std::collections::BTreeMap;
 
 use common::*;
 use vault_core::format::{MIN_FORMAT_VERSION, PREFIX_LEN, VaultFile};
@@ -50,11 +51,24 @@ fn fixtures() -> Vec<(String, u16, Vec<u8>)> {
     out
 }
 
-/// The fixtures labelled below 5: the genuine files of formats 1 to 4.
-fn older_fixtures() -> Vec<(String, u16, Vec<u8>)> {
-    let mut all = fixtures();
-    all.retain(|(_, label, _)| *label != FORMAT_VERSION);
-    all
+/// The labels of the four previous formats.
+const OLDER: [u16; 4] = [1, 2, 3, 4];
+
+/// Every committed fixture (all at 5) relabelled with each label 1 to 4: the files that
+/// stand where the genuine files of formats 1 to 4 stood until 2026-12-23.
+fn relabelled_fixtures() -> Vec<(String, u16, Vec<u8>)> {
+    let mut out = Vec::new();
+    for (name, label, bytes) in fixtures() {
+        assert_eq!(label, FORMAT_VERSION, "{name}");
+        for older in OLDER {
+            out.push((
+                format!("{name} relabelled {older}"),
+                older,
+                relabel(&bytes, older),
+            ));
+        }
+    }
+    out
 }
 
 fn refused(label: u16) -> VaultError {
@@ -168,86 +182,34 @@ fn the_accepted_range_is_exactly_5() {
     }
 }
 
-/// The genuine files of formats 1 to 4, found by their version bytes: each one is refused
-/// with its own label by both parsers and so by every unlock, and the refusal is about
-/// the label alone (the file's name, password, slots and contents play no part: nothing
-/// past the prefix is read, which [`the_prefix_is_checked_before_everything_after_it`]
-/// pins on the same files cut short and overwritten).
+/// Every label 1 to 4 on every committed file: each one is refused with that label by both
+/// parsers and so by every unlock, and the refusal is about the label alone (the file's
+/// name, password, slots and contents play no part: nothing past the prefix is read,
+/// which [`the_prefix_is_checked_before_everything_after_it`] pins on the same files cut
+/// short and overwritten). And no file in the folder is labelled anything but 5: each is
+/// named `v5-…` and is read.
+///
+/// (Until 2026-12-23 `every_committed_file_below_5_is_refused_on_every_entry_point`, on
+/// the 17 genuine files of formats 1 to 4, deleted that day.)
 #[test]
-fn every_committed_file_below_5_is_refused_on_every_entry_point() {
-    let older = older_fixtures();
-    let mut per_label = BTreeMap::<u16, usize>::new();
-    for (name, label, bytes) in &older {
-        // The name says what the prefix says.
-        let named: u16 = name
-            .strip_prefix('v')
-            .and_then(|r| r.split_once('-'))
-            .and_then(|(v, _)| v.parse().ok())
-            .unwrap_or_else(|| panic!("{name}: no version in the name"));
-        assert_eq!(named, *label, "{name}");
-        assert!((1..FORMAT_VERSION).contains(label), "{name}: label {label}");
-        *per_label.entry(*label).or_default() += 1;
+fn every_label_1_to_4_on_every_committed_file_is_refused_on_every_entry_point() {
+    let all = fixtures();
+    assert!(!all.is_empty());
+    for (name, label, bytes) in &all {
+        assert_eq!(
+            *label, FORMAT_VERSION,
+            "{name}: no fixture is labelled other than 5"
+        );
+        assert!(name.starts_with("v5-"), "{name}");
+        assert!(unlock(bytes).is_ok(), "{name}");
+    }
 
+    let relabelled = relabelled_fixtures();
+    assert_eq!(relabelled.len(), 4 * all.len());
+    for (name, label, bytes) in &relabelled {
+        assert_eq!(&bytes[4..6], &label.to_be_bytes(), "{name}");
         assert_refused_everywhere(bytes, *label, name);
     }
-    // Seven files at 1, four at 2, two at 3, four at 4: all 17 that were ever committed.
-    assert_eq!(
-        per_label.into_iter().collect::<Vec<_>>(),
-        [(1, 7), (2, 4), (3, 2), (4, 4)]
-    );
-    assert_eq!(older.len(), 17);
-
-    // Every other file in the folder is at 5 and is read.
-    for (name, label, bytes) in fixtures() {
-        if label == FORMAT_VERSION {
-            assert!(name.starts_with("v5-"), "{name}");
-            assert!(unlock(&bytes).is_ok(), "{name}");
-        }
-    }
-}
-
-/// The label is the only thing that keeps an older file out of the parser, and the AADs
-/// are what keeps it shut behind the parser: every one of the 17 older files relabelled 5
-/// parses (the plaintext layout never changed) and then opens nothing, because the prefix
-/// version is in the AAD of every slot (01 §2): the password that opened the file under
-/// its own label unwraps no slot, which is `WrongPassword` (01 §7). With feature `sync`
-/// the vault key does no better (every record and the manifest bind the label too); the
-/// key tried is the file's own where the folder holds the file's upgrade (`v5-from-<name>`,
-/// same vault id, and an upgrade keeps the key).
-///
-/// So relabelling is no way around the refusal: an older file is read by the last build
-/// that reads its format, or not at all.
-#[test]
-fn an_older_file_relabelled_5_parses_and_opens_nothing() {
-    let all = fixtures();
-    let mut own_key_tried = 0;
-    for (name, label, bytes) in older_fixtures() {
-        let relabelled = relabel(&bytes, FORMAT_VERSION);
-        let locked = LockedVault::parse(&relabelled)
-            .unwrap_or_else(|e| panic!("{name} relabelled {FORMAT_VERSION}: {e}"));
-        assert_eq!(locked.header().format_version, FORMAT_VERSION, "{name}");
-        assert_eq!(
-            locked.unlock(&pw()).unwrap_err(),
-            VaultError::WrongPassword,
-            "{name} (labelled {label}) relabelled {FORMAT_VERSION}: password"
-        );
-        let successor = format!("v5-from-{name}");
-        let Some((_, _, upgraded)) = all.iter().find(|(n, ..)| *n == successor) else {
-            continue;
-        };
-        let upgraded = unlock(upgraded).unwrap();
-        assert_eq!(locked.vault_id(), upgraded.header().vault_id, "{name}");
-        own_key_tried += 1;
-        #[cfg(feature = "sync")]
-        assert_eq!(
-            locked
-                .unlock_with_key(&upgraded.export_vault_key(), device())
-                .unwrap_err(),
-            VaultError::WrongPassword,
-            "{name} relabelled {FORMAT_VERSION}: its own vault key"
-        );
-    }
-    assert_eq!(own_key_tried, 9, "older files with an upgrade here");
 }
 
 /// The order of the checks (module doc, 01 §1). It is what makes the refusal of an older
@@ -311,10 +273,11 @@ fn the_prefix_is_checked_before_everything_after_it() {
     garbage.extend_from_slice(&[0xFF; 64]);
     assert!(matches!(parse(&garbage), VaultError::Malformed(_)));
 
-    // A genuine older file cut at every length, and with everything after its prefix
-    // overwritten: under ten bytes `Truncated` (`BadMagic` is impossible, the magic is
-    // right), from ten bytes on its label and nothing else.
-    for (name, label, bytes) in older_fixtures() {
+    // Every committed file relabelled 1 to 4 (until 2026-12-23 the genuine older files),
+    // cut at every length, and with everything after its prefix overwritten: under ten
+    // bytes `Truncated` (`BadMagic` is impossible, the magic is right), from ten bytes on
+    // its label and nothing else.
+    for (name, label, bytes) in relabelled_fixtures() {
         for len in 0..bytes.len() {
             let expected = match len < PREFIX_LEN {
                 true => VaultError::Truncated,

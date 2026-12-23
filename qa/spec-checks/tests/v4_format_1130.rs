@@ -1,6 +1,6 @@
 //! Format version 4 (2026-11-30; security review 2026-11-28 M-06, owner decision): new checks
-//! written from the spec text (01 §1, §2 `key_epoch`, §3 `local_state_tag`, §4 "Version 4", §9
-//! "Version 4"; 02 guarantee 6 and the `local_state_tag` / `key_epoch` signatures; 03 §5 header
+//! written from the spec text (01 §1, §2 `key_epoch`, §3 `local_state_tag`, §4 "What the manifest binds",
+//! §9 "Formats 1 to 4"; 02 guarantee 6 and the `local_state_tag` / `key_epoch` signatures; 03 §5 header
 //! tuple and "Key epoch"). Every binding is checked against vault-core and, where the ledger can
 //! compute it, against the independent opener and writer in `src/lib.rs`.
 use spec_checks::*;
@@ -48,9 +48,10 @@ fn record_pos(body: &[Value], id: &[u8]) -> usize {
         .unwrap()
 }
 
-/// 01 §4 "Version 4": "An entry is `[id, modified_at, record_hash]`, or `[id, modified_at,
-/// record_hash, extras_digest]` when the record has unknown keys, where `record_hash =
-/// SHA-256(nonce || ct)` of that ItemRecord, 32 bytes, over the bytes as stored." Core's entries
+/// 01 §4 "What the manifest binds": "Every entry binds the bytes of its record: `record_hash =
+/// SHA-256(nonce || ct)` of that ItemRecord, 32 bytes, over the bytes as stored; an entry has a
+/// fourth element, `extras_digest` of its ItemRecord's plaintext unknown keys, iff that record has
+/// any (absence means none)." Core's entries
 /// are checked against the ledger's own SHA-256 of each stored record; a ledger-written v4 file
 /// with record unknown keys has four-element entries and opens in core.
 #[test]
@@ -58,7 +59,7 @@ fn v4a_entry_shapes_and_record_hash() {
     use sha2::Digest;
     let (v, ids) = fresh(3);
     let b = v.serialize();
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): new vaults are written as 5; the entry shapes below are unchanged from 4.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): new vaults are written as 5; the entry shapes below are unchanged from 4.
     assert_eq!(version_of(&b), 5, "01 §1: new vaults are written as 5");
     let raw = split(&b);
     let key = indep::open_file(&b, FPW).vault_key;
@@ -96,7 +97,7 @@ fn v4a_entry_shapes_and_record_hash() {
         })
         .collect();
     recs[0].extras = vec![(t("zz_future"), t("x"))];
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the file is at the current version, 5, whose manifest entries are version 4's.
+    // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): the file is at the current version, 5, whose manifest entries are version 4's.
     let f = w1127::seal_file(raw.version, &raw_h, &key, &recs, &[]);
     let lens: Vec<usize> = w1130::entries(&f, &key)
         .iter()
@@ -115,9 +116,8 @@ fn v4a_entry_shapes_and_record_hash() {
     );
 }
 
-/// 01 §4 "Version 4": "an entry of any other shape in a version 4 file, or a
-/// four-element entry in a file below 4, is `Malformed`" (and 01 §4 v3: "a three-element entry in a
-/// version 1 or 2 file is `Malformed`"). Every entry is re-sealed under the key, so only the
+/// 01 §4 "What the manifest binds": "an entry of any other shape is `Malformed`" (until
+/// 2026-12-23 also a four-element entry below 4 and a three-element entry below 3). Every entry is re-sealed under the key, so only the
 /// shape is wrong; both unlock paths.
 #[test]
 fn v4b_wrong_entry_shapes_are_malformed() {
@@ -166,8 +166,8 @@ fn v4b_wrong_entry_shapes_are_malformed() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §4 "Version 4": "after every record has authenticated under the item key (a failure there
-/// is `Tampered(Item(id))` as before) and the `(id, modified_at)` pairs match, a record whose
+/// 01 §4 "What the manifest binds": "after every record has authenticated under the item key (a
+/// failure there is `Tampered(Item(id))`) and the `(id, modified_at)` pairs match, a record whose
 /// `record_hash` differs from its entry is `Tampered(Manifest)`". A record re-sealed under the
 /// item key (same id, stamp and plaintext, new nonce) authenticates and matches its pair; on v4 it
 /// is Tampered(Manifest) on both paths (independent opener: RecordHash); on a v3 file the same
@@ -232,10 +232,10 @@ fn v4c_reseal_under_item_key_is_manifest_tamper_v3_opens() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Security review 2026-11-28 M-06 reproduction (01 §4 "Version 4" "Why"; 02 guarantee 6 "a
-/// record can be replaced only by its own bytes, including after two devices merged different
-/// versions of each other's file at the same time and both stamped `max + 1` ... in files below 4
-/// that case remains open and is the reason for the bump"). A edits at 8 s and saves (A's first
+/// Security review 2026-11-28 M-06 reproduction (01 §4 "What the manifest binds", "Why the
+/// hash"; 02 guarantee 6 "a record can be replaced only by its own bytes, including after two
+/// devices merged different versions of each other's file at the same time and both stamped
+/// `max + 1`"). A edits at 8 s and saves (A's first
 /// file); B marks the item favourite at 10 s; A changes the item's password field at 9 s; A
 /// merges B's file, B merges A's first file; both stamp the item `max + 1` with different
 /// content (B never saw the 9 s change). B's record spliced into A's saved file: v4 →
@@ -306,7 +306,7 @@ fn v4d_m06_two_merges_splice() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 2026-12-23 (removal of formats 1 to 4, package 4g): v4g at 5. 01 §9 "Version 5": "A plain save
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): v4g at 5. 01 §9 "Version 5 is the only format": "A plain save
 /// keeps the file's version"; 01 §9 "a test opens every fixture in that directory with the
 /// current reader". Every committed format 5 fixture, given one more item and saved, stays at 5,
 /// re-opens in core, and passes the ledger's independent opener before and after the save.

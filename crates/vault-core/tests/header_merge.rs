@@ -564,12 +564,12 @@ fn key_rotation_on_b_is_adopted_together_with_its_key() {
     assert_vaults_eq(&a, &b);
 }
 
-/// The same script on a vault from version 4 on (here a new one): the rotation raised `key_epoch`, which ranks
+/// The same script on a new vault: the rotation raised `key_epoch`, which ranks
 /// before the stamp (03 §5 "Key epoch"), so A's later password change loses. A takes B's
 /// header and key, its own password no longer opens anything it saves, and B adopts
 /// nothing.
 #[test]
-fn from_version_4_a_remote_rotation_beats_a_later_local_password_change() {
+fn a_remote_rotation_beats_a_later_local_password_change() {
     let (a, b) = two_devices();
     assert_eq!(a.header().format_version, vault_core::FORMAT_VERSION);
     remote_rotation_beats_a_later_local_password_change(a, b);

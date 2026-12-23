@@ -1,20 +1,16 @@
-//! Format version 3 (security review 2026-11-26 I-04, 01 §4): every plaintext byte of the
-//! file is authenticated. The manifest AAD's `header_digest` covers the whole header map
-//! (`created_at` and unknown header keys included) plus the manifest record's own unknown
-//! keys, and each manifest entry carries a digest of its item record's unknown plaintext
-//! keys. A by-hand edit anywhere in the plaintext is therefore `Tampered(Manifest)` (header,
-//! manifest record) or `Tampered(Item(id))` (item record). Version 1 and 2 files keep the
-//! v1.1 binding until `upgrade_format` moves them up.
+//! Every plaintext byte of the file is authenticated (security review 2026-11-26 I-04, 01 §4
+//! "What the manifest binds"). The manifest AAD's `header_digest` covers the whole header
+//! map (`created_at` and unknown header keys included) plus the manifest record's own
+//! unknown keys, and each manifest entry carries a digest of its item record's unknown
+//! plaintext keys. A by-hand edit anywhere in the plaintext is therefore
+//! `Tampered(Manifest)` (header, manifest record) or `Tampered(Item(id))` (item record).
 //!
-//! Since 2026-11-30 new vaults are version 4, which binds everything version 3 binds the
-//! same way (and each record's bytes on top, `tests/v4_binding.rs`), and since 2026-12-19
-//! version 5, which binds the same plaintext. The tamper map of version 3 is the one format
-//! 5 inherits, so the tests of it run on a fresh file at 5 **and** on committed files at 5
-//! (2026-12-22, removal of formats 1 to 4, package 4a; until then the committed version 3
-//! fixtures): `v5-from-v3-meta` (unknown keys at every plaintext site, `v3-meta` upgraded),
+//! Format 3 brought this binding (until 2026-12-23 this file was `tests/v3_binding.rs`);
+//! format 4 added each record's bytes (`tests/record_binding.rs`) and format 5 binds the
+//! same plaintext. The tests run on a fresh file at 5 and on committed files at 5:
+//! `v5-from-v3-meta` (unknown keys at every plaintext site, `v3-meta` upgraded),
 //! `v5-from-v4-basic` (two items, none) and a file at 5 saved by this build
-//! ([`saved_v5_bytes`]). The tests of files below 5 as such (a version 1 or 2 file read and
-//! saved, the upgrade, a merge from below 3) still use those fixtures.
+//! ([`saved_v5_bytes`]).
 
 mod common;
 

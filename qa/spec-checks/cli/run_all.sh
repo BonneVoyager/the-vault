@@ -862,10 +862,8 @@ print("%06d"%((struct.unpack(">I",h[o:o+4])[0]&0x7fffffff)%1000000))')
 # version 2 file) removed; the two names below are used further on.
 FIXD="$ROOT/crates/vault-core/tests/fixtures"
 export FPW27="correct horse battery staple"
-# ---- 2026-11-30 format 4 (new checks c4-01..c4-04). 01 §1 "new vaults are written as 4";
-# 01 §9 "Version 3": "the CLI never upgrades on its own: a command on an older file leaves its
-# version alone and prints \"upgrade available (to 3): run `vault upgrade`\"" (the target is now 4,
-# 01 §9 "Version 4": "the CLI through `vault upgrade`").
+# ---- 2026-11-30 format 4 (new checks c4-01..c4-04). 01 §1 "new vaults are written as 4" (5
+# since 2026-12-19). The upgrade rows (`vault upgrade` and its hint) went with formats 1 to 4.
 fv4() { xxd -s 4 -l 2 -p "$1"; }
 export VAULT_FILE="$T/i4.vault"
 v init --kdf-test-params >/dev/null 2>&1
@@ -1423,8 +1421,9 @@ export VAULT_FILE="$T/main.vault"
 # command that opens a vault (all but `init`, which refuses an existing path, and `gen`): `this vault
 # uses format version <v>, which is no longer supported (this build reads version 5)`, and exits 1;
 # `vault sync` reports a save block as `save blocked: <that sentence>; not overwriting it`; nothing
-# is written." Files: a vault made at 5 and relabelled 1, 2, 3, 4, and the committed fixtures
-# labelled 1 to 4. Per file and command: the line (with the file's own label), exit code 1, no panic,
+# is written." Files: a vault made at 5 and relabelled 1, 2, 3, 4, and four committed format 5
+# fixtures of another vault relabelled 1, 2, 3, 4 (until 2026-12-23, package 12c: the committed
+# fixtures labelled 1 to 4, deleted that day). Per file and command: the line (with the file's own label), exit code 1, no panic,
 # `vault.bin` unchanged byte for byte, no `backups` or other entry added to the package (an empty
 # `.lock` is the open lock, not a write).
 export VAULT_FILE="$T/o23.vault"
@@ -1432,12 +1431,12 @@ v init --kdf-test-params >/dev/null 2>&1
 v add --title Old23 --username u >/dev/null 2>&1
 printf 'a,b\n1,2\n' >"$T/o23.csv"
 printf 'attach me' >"$T/o23.bin"
-older_case() {   # $1 = label (0001..0004), $2 = source vault.bin
+older_case() {   # $1 = label (0001..0004), $2 = source vault.bin (at 5, relabelled here)
   local lbl="$1" src="$2" dec cmd rc n=0 badn=0 detail=""
   dec=$((16#${lbl}))
   rm -rf "$T/o23x.vault"; mkdir -p "$T/o23x.vault"; chmod 700 "$T/o23x.vault"
   cp "$src" "$T/o23x.vault/vault.bin"
-  if [ "$src" = "$VAULT_FILE/vault.bin" ]; then printf "\\x${lbl:0:2}\\x${lbl:2:2}" | dd of="$T/o23x.vault/vault.bin" bs=1 seek=4 conv=notrunc 2>/dev/null; fi
+  printf "\\x${lbl:0:2}\\x${lbl:2:2}" | dd of="$T/o23x.vault/vault.bin" bs=1 seek=4 conv=notrunc 2>/dev/null
   [ "$(xxd -s 4 -l 2 -p "$T/o23x.vault/vault.bin")" = "$lbl" ] || { bad "older $lbl: setup" "label is $(xxd -s 4 -l 2 -p "$T/o23x.vault/vault.bin")"; return; }
   local before; before=$(shasum "$T/o23x.vault/vault.bin")
   local want="format version $dec, which is no longer supported (this build reads version 5)"
@@ -1458,8 +1457,8 @@ older_case() {   # $1 = label (0001..0004), $2 = source vault.bin
   if [ $badn -eq 0 ]; then ok "older $lbl ($(basename "$src")): $n commands print the line, exit 1, vault.bin unchanged, nothing added"; else bad "older $lbl ($(basename "$src"))" "$detail"; fi
 }
 for lbl in 0001 0002 0003 0004; do older_case "$lbl" "$VAULT_FILE/vault.bin"; done
-for fx in v1-basic v2-basic v3-basic v4-basic; do
-  case $fx in v1*) l=0001;; v2*) l=0002;; v3*) l=0003;; v4*) l=0004;; esac
+for fx in v5-from-v1-basic v5-from-v2-field-icon v5-from-v3-meta v5-from-v4-basic; do
+  case $fx in *-v1-*) l=0001;; *-v2-*) l=0002;; *-v3-*) l=0003;; *-v4-*) l=0004;; esac
   older_case "$l" "$FIXD/$fx.vault"
 done
 # `init` over an older file refuses (an existing path) and leaves it; `gen` needs no vault.
