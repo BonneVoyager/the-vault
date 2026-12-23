@@ -71,75 +71,21 @@ if [ $rc -ne 0 ] && grep -q "BADUTF" "$T/o" && [ "$(sum "$T/n.vault/vault.bin")"
 "$V" --vault "$T/n.vault" --password-env BADUTF list >"$T/o" 2>&1; rc=$?
 if [ $rc -ne 0 ] && grep -q "BADUTF" "$T/o" && ! LC_ALL=C grep -q $'\xff' "$T/o"; then ok "k03f non-UTF-8 --password-env refused by name"; else bad "k03f non-UTF-8 --password-env" "rc=$rc $(tail -1 "$T/o")"; fi
 
-# ---- k04 01 §9: "the CLI never upgrades on its own: a command on an older file leaves its version
-# alone and prints "upgrade available (to N): run `vault upgrade`"", N now 5; `vault upgrade` moves
-# it; a second run changes nothing; a wrong password changes nothing ----------------------------
-pk "$T/f4.vault" v4-basic.vault
-for cmd in "list" "get --reveal nothing-here" ; do
-  b0=$(sum "$T/f4.vault/vault.bin")
-  vf "$T/f4.vault" $cmd >"$T/o" 2>&1
-  if grep -qF 'upgrade available (to 5): run `vault upgrade`' "$T/o" && [ "$(sum "$T/f4.vault/vault.bin")" = "$b0" ]; then ok "k04a '$cmd' on v4: hint names 5, file unchanged"; else bad "k04a '$cmd' on v4" "$(grep -i upgrade "$T/o" | head -1)"; fi
-done
-vf "$T/f4.vault" add --title AddedAt4 >"$T/o" 2>&1
-[ "$(fv "$T/f4.vault/vault.bin")" = "0004" ] && ok "k04b add on v4 keeps 4" || bad "k04b add on v4" "v=$(fv "$T/f4.vault/vault.bin")"
-vf "$T/f4.vault" rm AddedAt4 >"$T/o" 2>&1
-[ "$(fv "$T/f4.vault/vault.bin")" = "0004" ] && ok "k04c rm on v4 keeps 4" || bad "k04c rm on v4" "v=$(fv "$T/f4.vault/vault.bin")"
-b0=$(sum "$T/f4.vault/vault.bin")
-WRONG="wrong horse battery staple" "$V" --vault "$T/f4.vault" --password-env WRONG upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-[ $rc -ne 0 ] && [ "$(sum "$T/f4.vault/vault.bin")" = "$b0" ] && ok "k04d upgrade with a wrong password: refused, file unchanged" || bad "k04d wrong-password upgrade" "rc=$rc"
-vf "$T/f4.vault" list >"$T/l4" 2>/dev/null
-vf "$T/f4.vault" upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-[ $rc -eq 0 ] && [ "$(fv "$T/f4.vault/vault.bin")" = "0005" ] && ok "k04e vault upgrade v4 -> 5" || bad "k04e upgrade" "rc=$rc $(tail -1 "$T/o")"
-vf "$T/f4.vault" list >"$T/l5" 2>/dev/null
-grep -v "upgrade available" "$T/l4" | grep -v "^warning" > "$T/l4b"; grep -v "^warning" "$T/l5" > "$T/l5b"
-cmp -s "$T/l4b" "$T/l5b" && ok "k04f list output equal before and after the upgrade" || bad "k04f list changed" "$(diff "$T/l4b" "$T/l5b" | head -4)"
-b1=$(sum "$T/f4.vault/vault.bin")
-vf "$T/f4.vault" upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-[ $rc -eq 0 ] && [ "$(sum "$T/f4.vault/vault.bin")" = "$b1" ] && ok "k04g second upgrade leaves the file byte for byte" || bad "k04g second upgrade" "rc=$rc changed=$([ "$(sum "$T/f4.vault/vault.bin")" = "$b1" ] && echo no || echo yes) $(tail -1 "$T/o")"
+# ---- k04 (`vault upgrade` and the upgrade hint on `v4-basic.vault`) removed 2026-12-23 (removal of
+# formats 1 to 4, package 5c); its rules at 5 follow.
+# ---- k04 at 5 (2026-12-23, removal of formats 1 to 4, package 4g): 01 §9 "A plain save keeps the
+# file's version" on the committed `v5-basic.vault`: no hint, add and rm keep 5 ------------------
+pk "$T/f5.vault" v5-basic.vault
+b0=$(sum "$T/f5.vault/vault.bin")
+vf "$T/f5.vault" list >"$T/o" 2>&1; rc=$?
+if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o" && [ "$(sum "$T/f5.vault/vault.bin")" = "$b0" ]; then ok "k04a5 list on v5: no hint, file unchanged"; else bad "k04a5 list on v5" "rc=$rc $(head -2 "$T/o")"; fi
+vf "$T/f5.vault" add --title AddedAt5 >"$T/o" 2>&1
+[ "$(fv "$T/f5.vault/vault.bin")" = "0005" ] && vf "$T/f5.vault" list 2>/dev/null | grep -q AddedAt5 && ok "k04b5 add on v5 keeps 5" || bad "k04b5 add on v5" "v=$(fv "$T/f5.vault/vault.bin") $(tail -1 "$T/o")"
+vf "$T/f5.vault" rm AddedAt5 >"$T/o" 2>&1
+[ "$(fv "$T/f5.vault/vault.bin")" = "0005" ] && ok "k04c5 rm on v5 keeps 5" || bad "k04c5 rm on v5" "v=$(fv "$T/f5.vault/vault.bin")"
 
-# ---- k05 01 §9 "Version 5": "as soon as either copy is at 5 the format 5 rules apply and the result
-# is at 5"; 03 §6 per-file and whole-package copies are merged and a provider's copy deleted -------
-# (a) a per-file copy at 4 (the other device still at 4) into a primary at 5
-pk "$T/m.vault" v4-empty.vault
-vf "$T/m.vault" add --title Base >"$T/o" 2>&1
-cp -R "$T/m.vault" "$T/other4.vault"
-vf "$T/other4.vault" add --title OnlyOn4 >"$T/o" 2>&1
-vf "$T/m.vault" upgrade --allow-weak >"$T/o" 2>&1
-vf "$T/m.vault" add --title OnlyOn5 >"$T/o" 2>&1
-cp "$T/other4.vault/vault.bin" "$T/m.vault/vault (Old Mac's conflicted copy 2026-12-22).bin"
-vf "$T/m.vault" sync >"$T/o" 2>&1; rc=$?
-vf "$T/m.vault" list >"$T/l" 2>&1
-if [ $rc -eq 0 ] && grep -q OnlyOn4 "$T/l" && grep -q OnlyOn5 "$T/l" && [ "$(fv "$T/m.vault/vault.bin")" = "0005" ] && ! ls "$T/m.vault" | grep -q conflicted; then ok "k05a per-file v4 copy into a v5 primary: merged, deleted, stays 5"; else bad "k05a v4 copy into v5" "rc=$rc v=$(fv "$T/m.vault/vault.bin") $(tail -2 "$T/o") / $(ls "$T/m.vault")"; fi
-# (b) a whole-package copy at 4 into the primary at 5
-vf "$T/other4.vault" add --title OnlyOn4b >"$T/o" 2>&1
-mv "$T/other4.vault" "$T/m 2.vault"
-vf "$T/m.vault" sync >"$T/o" 2>&1; rc=$?
-vf "$T/m.vault" list >"$T/l" 2>&1
-if [ $rc -eq 0 ] && grep -q OnlyOn4b "$T/l" && [ "$(fv "$T/m.vault/vault.bin")" = "0005" ] && [ ! -e "$T/m 2.vault" ]; then ok "k05b sibling package at 4 into a v5 primary: merged and removed"; else bad "k05b sibling v4 package" "rc=$rc $(tail -2 "$T/o") / exists=$([ -e "$T/m 2.vault" ] && echo yes || echo no)"; fi
-# (c) a copy at 5 into a primary still at 4: the primary ends at 5
-pk "$T/p.vault" v4-empty.vault
-vf "$T/p.vault" add --title P4 >"$T/o" 2>&1
-cp -R "$T/p.vault" "$T/p5.vault"
-vf "$T/p5.vault" upgrade --allow-weak >"$T/o" 2>&1
-vf "$T/p5.vault" add --title FromFive >"$T/o" 2>&1
-cp "$T/p5.vault/vault.bin" "$T/p.vault/vault 2.bin"
-vf "$T/p.vault" sync >"$T/o" 2>&1; rc=$?
-vf "$T/p.vault" list >"$T/l" 2>&1
-if [ $rc -eq 0 ] && grep -q FromFive "$T/l" && [ "$(fv "$T/p.vault/vault.bin")" = "0005" ] && [ ! -e "$T/p.vault/vault 2.bin" ]; then ok "k05c a v5 copy into a v4 primary: merged, primary now 5, copy deleted"; else bad "k05c v5 copy into v4" "rc=$rc v=$(fv "$T/p.vault/vault.bin") $(tail -2 "$T/o")"; fi
-
-# ---- k06 01 §4 attachments "unchanged" by format 5 (attachment_version constant): attach at 4,
-# upgrade, attach get returns the same bytes and the blob files are untouched -----------------
-pk "$T/a.vault" v4-empty.vault
-vf "$T/a.vault" add --title Att >"$T/o" 2>&1
-head -c 1500000 /dev/urandom > "$T/payload.bin"
-vf "$T/a.vault" attach add Att "$T/payload.bin" >"$T/o" 2>&1
-aid=$(vf "$T/a.vault" attach list Att 2>/dev/null | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -1)
-bsum=$(cd "$T/a.vault/attachments" && shasum *.bin | sort)
-vf "$T/a.vault" upgrade --allow-weak >"$T/o" 2>&1
-asum=$(cd "$T/a.vault/attachments" && shasum *.bin | sort)
-mkdir -p "$T/out"
-vf "$T/a.vault" attach get Att "$aid" "$T/out/p.bin" >"$T/o" 2>&1; rc=$?
-if [ -n "$aid" ] && [ $rc -eq 0 ] && cmp -s "$T/payload.bin" "$T/out/p.bin" && [ "$bsum" = "$asum" ] && [ "$(fv "$T/a.vault/vault.bin")" = "0005" ]; then ok "k06 attachment survives vault upgrade byte for byte"; else bad "k06 attachment across upgrade" "aid=$aid rc=$rc $(tail -1 "$T/o")"; fi
+# ---- k05 (copies at 4 into a primary at 5 and the reverse) and k06 (an attachment across `vault
+# upgrade`) removed 2026-12-23 (removal of formats 1 to 4, package 5c).
 
 # ---- k07 informational: what `get --reveal` shows of password history at 5 (05 "Not offered by the
 # CLI" is ambiguous about history) --------------------------------------------------------------

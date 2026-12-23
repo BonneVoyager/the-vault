@@ -10,25 +10,51 @@ use ciborium::Value;
 use proptest::prelude::*;
 use secrecy::ExposeSecret;
 
-use super::format5_tests::{open, pw, rich, secret, state, titled, upgraded};
+use super::format5_tests::{open, pw, secret, state, titled};
 use super::lineage::tests::same;
 use super::*;
 use crate::format::VALUE_ID_VERSION as V5;
 use crate::item::{Field, FieldKind, HistoryTombstone, Rev};
 
 /// The built vault of `format5_tests`, saved at 5: `login` holds a password (`p3`, entries
-/// `p2` and `p1`, one legacy stamp) and a text field; two more items are tombstones.
-static BASE: LazyLock<Vec<u8>> = LazyLock::new(|| upgraded(&RICH, 10_000).serialize());
-static RICH: LazyLock<Vec<u8>> = LazyLock::new(rich);
-
-/// The same vault as its format 4 file reads, before the upgrade.
-pub(super) fn four() -> UnlockedVault {
-    open(&RICH)
-}
+/// `p2` and `p1`, one legacy stamp) and a text field; two more items are tombstones. The
+/// committed `v5-rich.vault` since 2026-12-22 (removal of formats 1 to 4, package 4d; until
+/// then `upgraded(&RICH, 10_000).serialize()` per process; `format5_tests` shows the two
+/// hold the same vault while the upgrade exists).
+static BASE: &[u8] = include_bytes!("../../tests/fixtures/v5-rich.vault");
 
 /// That vault with the ids of `login`, of its password and of its text field.
 pub(super) fn five() -> (UnlockedVault, Uuid, Uuid, Uuid) {
-    let v = open(&BASE);
+    let v = open(BASE);
+    let login = titled(&v, "login");
+    let ids = (login.id, login.fields[0].id, login.fields[1].id);
+    (v, ids.0, ids.1, ids.2)
+}
+
+/// A vault made at 5 by `create`, with no past below 5 (2026-12-22, removal of formats 1 to
+/// 4, package 4a), saved: `login` holds a password set four times (`p3`, entries `p2`,
+/// `p1` and `p0`, every id a random one) and a text field. Nothing deleted, so no marker.
+static CREATED: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    let mut v = UnlockedVault::create(&pw(), KdfParams::for_tests(), Uuid::from_u128(0xD));
+    let mut login = Item::new("login", Uuid::nil(), 1_000);
+    let field = |name: &str, kind, value| Field::new(name, kind, secret(value), 1_000);
+    login.fields = vec![
+        field("password", FieldKind::Password, "p0"),
+        field("user", FieldKind::Text, "u"),
+    ];
+    let id = v.insert(login, 1_000);
+    for (now, value) in [(2_000, "p1"), (2_001, "p2"), (2_002, "p3")] {
+        v.set_field_named(id, "password", secret(value), now)
+            .unwrap();
+    }
+    assert!(v.header.format_version == V5 && v.items[&id].removed_history_ids.is_empty());
+    v.serialize()
+});
+
+/// [`five`] on the vault of [`CREATED`]: the ids of `login`, of its password and of its
+/// text field.
+pub(super) fn created() -> (UnlockedVault, Uuid, Uuid, Uuid) {
+    let v = open(&CREATED);
     let login = titled(&v, "login");
     let ids = (login.id, login.fields[0].id, login.fields[1].id);
     (v, ids.0, ids.1, ids.2)
@@ -248,61 +274,17 @@ fn carried() -> Item {
     item
 }
 
-#[test]
-fn insert_trusts_no_carried_id_and_below_5_no_id_is_state() {
-    let (mut v, login, pass, _) = five();
-    let id = v.insert(carried(), 20_000);
-    let item = v.items[&id].clone();
-    assert!(fresh(&item.fields[0].rev) && item.fields[0].prior.is_empty());
-    assert!(item.history.len() == 1 && fresh(&item.history[0].rev));
-    assert!(item.history[0].value.expose_secret() == "0000" && item.history[0].replaced_at == 900);
-    assert!(item.removed_history_ids.is_empty() && item.removed_history.is_empty());
-    // An id the vault holds, live or tombstone, is refused, by the insert and by its
-    // measurement (twice in one call too): a clone taken before a deletion would bring
-    // the deleted entry back and take the markers away.
-    let stale = v.items[&login].clone();
-    v.remove_history_entry(login, 2_001, 21_000).unwrap();
-    let before = state(&v);
-    let held = "is already in the vault";
-    let shell = Item {
-        id: titled(&v, "stripped").id,
-        ..carried()
-    };
-    assert!(refused(v.try_insert(stale.clone(), 22_000), held));
-    assert!(refused(v.try_insert(shell, 22_000), held));
-    assert!(refused(v.serialized_len_with(&[stale], 22_000), held));
-    let twice = carried();
-    assert!(refused(
-        v.serialized_len_with(&[twice.clone(), twice], 22_000),
-        held
-    ));
-    assert!(state(&v) == before && marked(&v, login).len() == 2);
-    assert_eq!(values(&check(&v), login, pass), ["p2"]);
-    // Below 5 the ids are not state: taken off by `insert` and by `update`, the legacy
-    // stamps kept as before, and the vault saves (the assertion in `serialize`).
-    let mut four = open(&rich());
-    let id = four.insert(carried(), 20_000);
-    assert!(lineage::has_no_ids(&four.items[&id]) && four.items[&id].removed_history == [900]);
-    four.update(id, 20_001, |i| *i = Item { id, ..carried() })
-        .unwrap();
-    let item = &four.items[&id];
-    assert!(lineage::has_no_ids(item) && item.history.len() == 1 && item.fields.len() == 1);
-    four.set_field_named(id, "pin", secret("5678"), 20_002)
-        .unwrap();
-    assert!(lineage::has_no_ids(&four.items[&id]) && four.items[&id].history.len() == 2);
-    assert_eq!(open(&four.serialize()).items[&id].history.len(), 2);
-}
-
+/// On a vault made at 5 ([`created`]) since 2026-12-22; until then on [`five`].
 #[test]
 fn the_lineage_keeps_the_32_newest_and_the_history_ten_of_a_field() {
-    let (mut v, id, pass, _) = five();
+    let (mut v, id, pass, _) = created();
     let name = |n: u64| format!("n{n}");
     let mut revs = Vec::new();
     for n in 0..33 {
         revs.push(rev(&field(&v, id, pass)));
         v.set_field(id, pass, secret(&name(n)), 20_000 + n).unwrap();
         if n == 10 {
-            // Eleven changes: thirteen values were replaced, the ten newest stay.
+            // Eleven changes: fourteen values were replaced, the ten newest stay.
             let newest: Vec<String> = (0..10).rev().map(name).collect();
             assert_eq!(values(&v, id, pass), newest);
         }
@@ -328,173 +310,6 @@ fn refused<T>(result: Result<T, VaultError>, what: &str) -> bool {
 }
 
 const CURRENT: &str = "is the current value";
-
-#[test]
-fn a_deleted_entry_is_marked_by_id_and_a_derived_one_by_the_field_form_too() {
-    let (mut v, id, pass, _) = five();
-    let (p2, p1) = (
-        history(&v, id, pass)[0].2.clone(),
-        history(&v, id, pass)[1].2.clone(),
-    );
-    v.remove_history_entry(id, 2_001, 20_000).unwrap();
-    // Its own id and the id a pre-upgrade file would give `p1` as that field's value, both
-    // at the item's new stamp.
-    let marks = marked(&v, id);
-    assert!(marks.len() == 2 && marks.contains(&(p1.clone(), 20_000)));
-    assert!(marks.contains(&(Rev::for_value(pass, "p1"), 20_000)));
-    assert!(v.items[&id].modified_at == 20_000);
-    assert_eq!(values(&v, id, pass), ["p2"]);
-    // By id: an id no entry has (or has any more) is unknown, and so is every id below 5.
-    assert!(
-        v.remove_history_entry_by_rev(id, &forged(), 30_000)
-            .is_err()
-    );
-    assert!(v.remove_history_entry_by_rev(id, &p1, 30_000).is_err());
-    let mut four = open(&rich());
-    assert!(four.remove_history_entry_by_rev(id, &p2, 30_000).is_err());
-    v.remove_history_entry_by_rev(id, &p2, 30_000).unwrap();
-    assert!(marked(&v, id).len() == 4 && values(&check(&v), id, pass).is_empty());
-    // The deleted value set again and replaced: it was in use again, so that use is
-    // recorded (under an id no marker names), and the two deleted records stay deleted.
-    v.set_field(id, pass, secret("p1"), 40_000).unwrap();
-    v.set_field(id, pass, secret("p9"), 50_000).unwrap();
-    let now = history(&v, id, pass);
-    assert_eq!(values(&v, id, pass), ["p1", "p3"]);
-    assert!(now[0].1 == 50_000 && fresh(&Some(now[0].2.clone())) && marked(&v, id).len() == 4);
-    assert_eq!(values(&check(&v), id, pass), ["p1", "p3"]);
-}
-
-#[test]
-fn the_value_in_use_is_never_marked_and_its_own_entry_cannot_be_deleted() {
-    // At 4 the same value set again leaves an entry of the value in use; its id is derived.
-    let mut v = open(&rich());
-    let (id, pass) = (titled(&v, "login").id, titled(&v, "login").fields[0].id);
-    v.set_field(id, pass, secret("p3"), 6_000).unwrap();
-    v.upgrade_format(&pw(), 10_000).unwrap();
-    let in_use = rev(&field(&v, id, pass));
-    v.remove_history_entry(id, 6_000, 20_000).unwrap();
-    // Only the entry's own id: the field form of `p3` is the id of the value in use.
-    assert!(marked(&v, id).len() == 1 && marked(&v, id)[0].0 != in_use);
-    assert_eq!(values(&v, id, pass), ["p2", "p1"]);
-    v.set_field(id, pass, secret("p4"), 30_000).unwrap();
-    assert!(history(&v, id, pass)[0] == ("p3".into(), 30_000, in_use));
-    // An entry with the rev AND the value of its live field (a merge can leave one), at
-    // the stamp of the `p3` entry: the stamp-keyed call deletes `p3` and leaves it, and
-    // refuses only when nothing else is at that stamp.
-    let item = v.items.get_mut(&id).unwrap();
-    let mut twin = HistoryEntry::new(secret("p4"), 30_000, Some(pass));
-    twin.rev = item.fields[0].rev.clone();
-    item.history.push(twin.clone());
-    lineage::normalize(item);
-    v.remove_history_entry(id, 30_000, 40_000).unwrap();
-    assert_eq!(values(&v, id, pass), ["p4", "p2", "p1"]);
-    let before = state(&v);
-    assert!(refused(v.remove_history_entry(id, 30_000, 41_000), CURRENT));
-    let by_rev = v.remove_history_entry_by_rev(id, twin.rev.as_ref().unwrap(), 41_000);
-    assert!(refused(by_rev, CURRENT) && state(&v) == before);
-    // `clear_history` leaves exactly that one, and with nothing else to delete does nothing.
-    v.clear_history(id, 42_000).unwrap();
-    assert_eq!(values(&v, id, pass), ["p4"]);
-    // One marker for `p3` (its id is the field form already), two each for `p2`, `p1`.
-    assert!(marked(&v, id).len() == 6 && v.items[&id].modified_at == 42_000);
-    let before = state(&check(&v));
-    v.clear_history(id, 50_000).unwrap();
-    assert!(state(&v) == before);
-    // Once the value is replaced the entry is an old value like any other.
-    v.set_field(id, pass, secret("p5"), 60_000).unwrap();
-    // Its id was made here, so there is no field form to mark.
-    v.remove_history_entry(id, 60_000, 70_000).unwrap();
-    assert!(marked(&v, id).len() == 7 && values(&check(&v), id, pass).is_empty());
-    // An entry that only borrows the rev of the value in use is not protected.
-    let item = v.items.get_mut(&id).unwrap();
-    let mut borrowed = HistoryEntry::new(secret("other"), 65_000, Some(pass));
-    borrowed.rev = item.fields[0].rev.clone();
-    item.history.push(borrowed);
-    v.remove_history_entry(id, 65_000, 80_000).unwrap();
-    assert!(values(&check(&v), id, pass).is_empty());
-}
-
-/// `Item::is_current_value`, the public form of the refusal: true for exactly the entries a
-/// deletion by id refuses as the value in use.
-#[test]
-fn the_public_query_is_true_for_exactly_the_entries_a_deletion_refuses() {
-    // The same value set again at 4 leaves a record of its earlier use: a past value
-    // there, through the upgrade and after it.
-    let mut v = open(&rich());
-    let login = titled(&v, "login");
-    let (id, pass, user) = (login.id, login.fields[0].id, login.fields[1].id);
-    v.set_field(id, pass, secret("p3"), 6_000).unwrap();
-    let current = |v: &UnlockedVault| -> usize {
-        let is = |h: &&HistoryEntry| v.items[&id].is_current_value(h);
-        v.items[&id].history.iter().filter(is).count()
-    };
-    assert!(current(&v) == 0 && v.items[&id].history.len() == 3);
-    v.upgrade_format(&pw(), 10_000).unwrap();
-    v.set_field(id, pass, secret("p4"), 30_000).unwrap();
-    assert!(current(&v) == 0 && v.items[&id].history.len() == 4);
-    // Any entry can be asked about: the field's id AND its value, of a field the item holds.
-    let own = v.items[&id].fields[0].rev.clone();
-    let with = |value: &str, field, rev: &Option<Rev>| HistoryEntry {
-        rev: rev.clone(),
-        ..HistoryEntry::new(secret(value), 29_000, field)
-    };
-    let (twin, other) = (with("p4", Some(pass), &own), Some(Rev::random()));
-    let not = [
-        with("other", Some(pass), &own), // borrows the id
-        with("p4", Some(pass), &other),  // the same value under another id
-        with("p4", Some(pass), &None),
-        with("p4", Some(user), &own), // names another field
-        with("p4", Some(Uuid::from_u128(1)), &own), // names a field the item does not hold
-        with("p4", None, &own),
-    ];
-    let item = v.items.get_mut(&id).unwrap();
-    assert!(item.is_current_value(&twin) && !not.iter().any(|h| item.is_current_value(h)));
-    // Held in the history (a merge can leave it there), it is the one entry of the item
-    // the query names and the one a deletion by id refuses.
-    item.history.push(twin);
-    lineage::normalize(item);
-    assert!(current(&v) == 1 && v.items[&id].history.len() == 5);
-    for entry in v.items[&id].history.clone() {
-        let mut copy = open(&v.serialize());
-        let deleted = copy.remove_history_entry_by_rev(id, entry.rev.as_ref().unwrap(), 40_000);
-        assert!(refused(deleted, CURRENT) == v.items[&id].is_current_value(&entry));
-    }
-    // Once the value is replaced, its entries are past values.
-    v.set_field(id, pass, secret("p5"), 50_000).unwrap();
-    assert_eq!(current(&check(&v)), 0);
-}
-
-#[test]
-fn a_derived_entry_without_a_field_is_marked_under_every_field_it_could_have_been_in() {
-    // Entries from before field ids existed: one of an old value, one of the value in use.
-    let mut v = open(&rich());
-    let login = titled(&v, "login");
-    let (id, pass, user) = (login.id, login.fields[0].id, login.fields[1].id);
-    let era = |value: &str, at| HistoryEntry::new(secret(value), at, None);
-    v.update(id, 6_000, |i| {
-        i.history.extend([era("old", 500), era("p3", 600)])
-    })
-    .unwrap();
-    v.upgrade_format(&pw(), 10_000).unwrap();
-    let own = Rev::for_entry(id, 500, "old");
-    v.remove_history_entry(id, 500, 20_000).unwrap();
-    // Its own id, and the id a pre-upgrade file whose password is still `old` would
-    // derive for that value; nothing for the text field, which keeps no history.
-    let marks: Vec<Rev> = marked(&v, id).into_iter().map(|m| m.0).collect();
-    assert!(
-        marks.len() == 2 && marks.contains(&own) && marks.contains(&Rev::for_value(pass, "old"))
-    );
-    assert!(!marks.contains(&Rev::for_value(user, "old")));
-    // The value the password holds now gets no field form: that is the id in use.
-    v.remove_history_entry(id, 600, 30_000).unwrap();
-    assert!(
-        marked(&v, id).len() == 3
-            && !marked(&v, id)
-                .iter()
-                .any(|m| Some(&m.0) == field(&v, id, pass).rev.as_ref())
-    );
-    assert_eq!(values(&check(&v), id, pass), ["p2", "p1"]);
-}
 
 #[test]
 fn a_removed_field_leaves_its_entries_to_the_shared_group_of_ten() {
@@ -688,4 +503,232 @@ proptest! {
         }
         check(&v);
     }
+}
+
+// Package 4d (2026-12-22): siblings at 5 of the tests above that wrote at 4 before they
+// upgraded, or read the format 4 build, where the rule holds at 5. A record a test wrote at
+// 4 is planted at 5 with the id the upgrade gives it ([`as_pre_upgrade`]);
+// `format5_tests::the_siblings_at_5_start_where_their_originals_stood` shows the start
+// states equal while the upgrade exists. The originals die with formats 1 to 4.
+
+/// What a record written below 5 is in a file at 5 (design §6): every entry of `id`
+/// holding `value` at `at` for a pair of `records` gets the history form of its field, or
+/// of the item for an entry of no field.
+pub(super) fn as_pre_upgrade(v: &mut UnlockedVault, id: Uuid, records: &[(&str, Millis)]) {
+    let item = v.items.get_mut(&id).unwrap();
+    for h in &mut item.history {
+        let value = h.value.expose_secret().clone();
+        if records.contains(&(value.as_str(), h.replaced_at)) {
+            let owner = h.field_id.unwrap_or(id);
+            h.rev = Some(Rev::for_entry(owner, h.replaced_at, &value));
+        }
+    }
+    lineage::normalize(item);
+}
+
+/// [`five`] after the password was set to the value it holds at 6,000 at format 4, which
+/// left a record of the value in use (a write at 5 records nothing): planted.
+pub(super) fn five_with_p3_set_again() -> (UnlockedVault, Uuid, Uuid, Uuid) {
+    let (mut v, id, pass, user) = five();
+    v.set_field(id, pass, secret("p3"), 6_000).unwrap();
+    let item = v.items.get_mut(&id).unwrap();
+    item.history
+        .push(HistoryEntry::new(secret("p3"), 6_000, Some(pass)));
+    as_pre_upgrade(&mut v, id, &[("p3", 6_000)]);
+    (v, id, pass, user)
+}
+
+/// [`five`] after two entries of no field (from before field ids) were added by an `update`
+/// at 6,000 at format 4: an old value at 500 and the current one at 600.
+pub(super) fn five_with_entries_of_no_field() -> (UnlockedVault, Uuid, Uuid, Uuid) {
+    let (mut v, id, pass, user) = five();
+    let era = |value: &str, at| HistoryEntry::new(secret(value), at, None);
+    v.update(id, 6_000, |i| {
+        i.history.extend([era("old", 500), era("p3", 600)])
+    })
+    .unwrap();
+    as_pre_upgrade(&mut v, id, &[("old", 500), ("p3", 600)]);
+    (v, id, pass, user)
+}
+
+/// [`insert_trusts_no_carried_id_and_below_5_no_id_is_state`], its part at 5.
+#[test]
+fn at_5_insert_trusts_no_carried_id() {
+    let (mut v, login, pass, _) = five();
+    let id = v.insert(carried(), 20_000);
+    let item = v.items[&id].clone();
+    assert!(fresh(&item.fields[0].rev) && item.fields[0].prior.is_empty());
+    assert!(item.history.len() == 1 && fresh(&item.history[0].rev));
+    assert!(item.history[0].value.expose_secret() == "0000" && item.history[0].replaced_at == 900);
+    assert!(item.removed_history_ids.is_empty() && item.removed_history.is_empty());
+    let stale = v.items[&login].clone();
+    v.remove_history_entry(login, 2_001, 21_000).unwrap();
+    let before = state(&v);
+    let held = "is already in the vault";
+    let shell = Item {
+        id: titled(&v, "stripped").id,
+        ..carried()
+    };
+    assert!(refused(v.try_insert(stale.clone(), 22_000), held));
+    assert!(refused(v.try_insert(shell, 22_000), held));
+    assert!(refused(v.serialized_len_with(&[stale], 22_000), held));
+    let twice = carried();
+    assert!(refused(
+        v.serialized_len_with(&[twice.clone(), twice], 22_000),
+        held
+    ));
+    assert!(state(&v) == before && marked(&v, login).len() == 2);
+    assert_eq!(values(&check(&v), login, pass), ["p2"]);
+}
+
+/// [`a_deleted_entry_is_marked_by_id_and_a_derived_one_by_the_field_form_too`] without its
+/// one call on the format 4 build.
+#[test]
+fn at_5_a_deleted_entry_is_marked_by_id_and_a_derived_one_by_the_field_form_too() {
+    let (mut v, id, pass, _) = five();
+    let (p2, p1) = (
+        history(&v, id, pass)[0].2.clone(),
+        history(&v, id, pass)[1].2.clone(),
+    );
+    v.remove_history_entry(id, 2_001, 20_000).unwrap();
+    let marks = marked(&v, id);
+    assert!(marks.len() == 2 && marks.contains(&(p1.clone(), 20_000)));
+    assert!(marks.contains(&(Rev::for_value(pass, "p1"), 20_000)));
+    assert!(v.items[&id].modified_at == 20_000);
+    assert_eq!(values(&v, id, pass), ["p2"]);
+    assert!(
+        v.remove_history_entry_by_rev(id, &forged(), 30_000)
+            .is_err()
+    );
+    assert!(v.remove_history_entry_by_rev(id, &p1, 30_000).is_err());
+    v.remove_history_entry_by_rev(id, &p2, 30_000).unwrap();
+    assert!(marked(&v, id).len() == 4 && values(&check(&v), id, pass).is_empty());
+    v.set_field(id, pass, secret("p1"), 40_000).unwrap();
+    v.set_field(id, pass, secret("p9"), 50_000).unwrap();
+    let now = history(&v, id, pass);
+    assert_eq!(values(&v, id, pass), ["p1", "p3"]);
+    assert!(now[0].1 == 50_000 && fresh(&Some(now[0].2.clone())) && marked(&v, id).len() == 4);
+    assert_eq!(values(&check(&v), id, pass), ["p1", "p3"]);
+}
+
+/// [`the_value_in_use_is_never_marked_and_its_own_entry_cannot_be_deleted`] from
+/// [`five_with_p3_set_again`].
+#[test]
+fn at_5_the_value_in_use_is_never_marked_and_its_own_entry_cannot_be_deleted() {
+    let (mut v, id, pass, _) = five_with_p3_set_again();
+    let in_use = rev(&field(&v, id, pass));
+    v.remove_history_entry(id, 6_000, 20_000).unwrap();
+    assert!(marked(&v, id).len() == 1 && marked(&v, id)[0].0 != in_use);
+    assert_eq!(values(&v, id, pass), ["p2", "p1"]);
+    v.set_field(id, pass, secret("p4"), 30_000).unwrap();
+    assert!(history(&v, id, pass)[0] == ("p3".into(), 30_000, in_use));
+    let item = v.items.get_mut(&id).unwrap();
+    let mut twin = HistoryEntry::new(secret("p4"), 30_000, Some(pass));
+    twin.rev = item.fields[0].rev.clone();
+    item.history.push(twin.clone());
+    lineage::normalize(item);
+    v.remove_history_entry(id, 30_000, 40_000).unwrap();
+    assert_eq!(values(&v, id, pass), ["p4", "p2", "p1"]);
+    let before = state(&v);
+    assert!(refused(v.remove_history_entry(id, 30_000, 41_000), CURRENT));
+    let by_rev = v.remove_history_entry_by_rev(id, twin.rev.as_ref().unwrap(), 41_000);
+    assert!(refused(by_rev, CURRENT) && state(&v) == before);
+    v.clear_history(id, 42_000).unwrap();
+    assert_eq!(values(&v, id, pass), ["p4"]);
+    assert!(marked(&v, id).len() == 6 && v.items[&id].modified_at == 42_000);
+    let before = state(&check(&v));
+    v.clear_history(id, 50_000).unwrap();
+    assert!(state(&v) == before);
+    v.set_field(id, pass, secret("p5"), 60_000).unwrap();
+    v.remove_history_entry(id, 60_000, 70_000).unwrap();
+    assert!(marked(&v, id).len() == 7 && values(&check(&v), id, pass).is_empty());
+    let item = v.items.get_mut(&id).unwrap();
+    let mut borrowed = HistoryEntry::new(secret("other"), 65_000, Some(pass));
+    borrowed.rev = item.fields[0].rev.clone();
+    item.history.push(borrowed);
+    v.remove_history_entry(id, 65_000, 80_000).unwrap();
+    assert!(values(&check(&v), id, pass).is_empty());
+}
+
+/// [`the_public_query_is_true_for_exactly_the_entries_a_deletion_refuses`] from
+/// [`five_with_p3_set_again`] (the assertion the original made at 4 is made there).
+#[test]
+fn at_5_the_public_query_is_true_for_exactly_the_entries_a_deletion_refuses() {
+    let (mut v, id, pass, user) = five_with_p3_set_again();
+    let current = |v: &UnlockedVault| -> usize {
+        let is = |h: &&HistoryEntry| v.items[&id].is_current_value(h);
+        v.items[&id].history.iter().filter(is).count()
+    };
+    assert!(current(&v) == 0 && v.items[&id].history.len() == 3);
+    v.set_field(id, pass, secret("p4"), 30_000).unwrap();
+    assert!(current(&v) == 0 && v.items[&id].history.len() == 4);
+    let own = v.items[&id].fields[0].rev.clone();
+    let with = |value: &str, field, rev: &Option<Rev>| HistoryEntry {
+        rev: rev.clone(),
+        ..HistoryEntry::new(secret(value), 29_000, field)
+    };
+    let (twin, other) = (with("p4", Some(pass), &own), Some(Rev::random()));
+    let not = [
+        with("other", Some(pass), &own),
+        with("p4", Some(pass), &other),
+        with("p4", Some(pass), &None),
+        with("p4", Some(user), &own),
+        with("p4", Some(Uuid::from_u128(1)), &own),
+        with("p4", None, &own),
+    ];
+    let item = v.items.get_mut(&id).unwrap();
+    assert!(item.is_current_value(&twin) && !not.iter().any(|h| item.is_current_value(h)));
+    item.history.push(twin);
+    lineage::normalize(item);
+    assert!(current(&v) == 1 && v.items[&id].history.len() == 5);
+    for entry in v.items[&id].history.clone() {
+        let mut copy = open(&v.serialize());
+        let deleted = copy.remove_history_entry_by_rev(id, entry.rev.as_ref().unwrap(), 40_000);
+        assert!(refused(deleted, CURRENT) == v.items[&id].is_current_value(&entry));
+    }
+    v.set_field(id, pass, secret("p5"), 50_000).unwrap();
+    assert_eq!(current(&check(&v)), 0);
+}
+
+/// [`a_derived_entry_without_a_field_is_marked_under_every_field_it_could_have_been_in`]
+/// from [`five_with_entries_of_no_field`].
+#[test]
+fn at_5_a_derived_entry_without_a_field_is_marked_under_every_field_it_could_have_been_in() {
+    let (mut v, id, pass, user) = five_with_entries_of_no_field();
+    let own = Rev::for_entry(id, 500, "old");
+    v.remove_history_entry(id, 500, 20_000).unwrap();
+    let marks: Vec<Rev> = marked(&v, id).into_iter().map(|m| m.0).collect();
+    assert!(
+        marks.len() == 2 && marks.contains(&own) && marks.contains(&Rev::for_value(pass, "old"))
+    );
+    assert!(!marks.contains(&Rev::for_value(user, "old")));
+    v.remove_history_entry(id, 600, 30_000).unwrap();
+    assert!(
+        marked(&v, id).len() == 3
+            && !marked(&v, id)
+                .iter()
+                .any(|m| Some(&m.0) == field(&v, id, pass).rev.as_ref())
+    );
+    assert_eq!(values(&check(&v), id, pass), ["p2", "p1"]);
+}
+
+/// `format5_tests::a_file_at_5_with_a_broken_invariant_is_repaired_on_read_not_refused`
+/// on the committed base instead of its upgrade made in the test (package 4d).
+#[test]
+fn at_5_a_file_with_a_broken_invariant_is_repaired_on_read_not_refused() {
+    let (mut v, ..) = five();
+    let login = v.items.values_mut().find(|i| i.title == "login").unwrap();
+    let (at, field_at) = (login.modified_at, login.fields[0].modified_at);
+    login.history[0].replaced_at = u64::MAX;
+    login.fields[0].prior.push((Rev::random(), u64::MAX));
+    let marker = HistoryTombstone {
+        rev: Rev::random(),
+        removed_at: u64::MAX,
+    };
+    login.removed_history_ids.push(marker);
+    let back = open(&v.serialize());
+    let login = titled(&back, "login");
+    assert!(login.history.len() == 2 && login.history.iter().all(|h| h.replaced_at <= at));
+    assert!(login.history[0].replaced_at == at && login.fields[0].prior[0].1 == field_at);
+    assert!(login.removed_history_ids[0].removed_at == at);
 }

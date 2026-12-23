@@ -833,12 +833,14 @@ impl AppState {
                     self.show_toast(save_blocked_message(&blocked, folder), cx);
                 }
                 self.raise_save_blocked(blocked);
-                // Locked, a newer version's file would otherwise go unnoticed: the next
-                // unlock opens the last readable copy and the strip is cleared by it. The
-                // unlock card says so instead (05 §2.2); `unlocked` and a vault switch
-                // clear it.
-                if self.locked && matches!(blocked, SaveBlocked::NewerVersion(_)) {
-                    self.unlock_blocked = Some(super::UnlockBlocked::NewerVersion);
+                // Locked, a newer (or no longer supported older) version's file would
+                // otherwise go unnoticed: the next unlock opens the last readable copy and
+                // the strip is cleared by it. The unlock card says so instead (05 §2.2);
+                // `unlocked` and a vault switch clear it.
+                if self.locked
+                    && let Some(card) = super::UnlockBlocked::from_save_blocked(blocked)
+                {
+                    self.unlock_blocked = Some(card);
                 }
             }
             // Both mean the cached key no longer opens the file on disk (a password change
@@ -2000,6 +2002,12 @@ pub(super) fn restored_message(name: &str, trashed: usize) -> String {
 pub const FOLDER_MOVED: &str = "Not saving: the vault's folder was moved, renamed or replaced. \
                                 Put it back to resume saving, or open it from its new place.";
 
+/// Status line and toast for [`SaveBlocked::OlderVersion`]: the file on disk says it is in a
+/// previous format this build no longer reads (an older build may), so it is left alone.
+pub const OLDER_VERSION_SAVE: &str = "Not saving: the vault file on disk is in a previous \
+                                      format version that is no longer supported. Vault will \
+                                      not overwrite it.";
+
 /// Status line and toast text for a refused save (03 §3); `folder`: a `ForeignVault` caused
 /// by the package folder ([`SyncedVault::package_replaced`]).
 fn save_blocked_message(blocked: &SaveBlocked, folder: bool) -> &'static str {
@@ -2008,6 +2016,7 @@ fn save_blocked_message(blocked: &SaveBlocked, folder: bool) -> &'static str {
         SaveBlocked::NewerVersion(_) => {
             "Not saving: a newer version of Vault wrote this vault. Update Vault to keep editing."
         }
+        SaveBlocked::OlderVersion(_) => OLDER_VERSION_SAVE,
         // Another vault put there and this vault's id altered look the same (owner
         // decision 2026-11-30, option A).
         SaveBlocked::ForeignVault => {
@@ -3941,5 +3950,40 @@ mod tests {
                 assert!(!s.autosave_pending);
             });
         }
+    }
+
+    /// Package 6: a file labelled with a format this build no longer reads, seen while
+    /// locked, blocks the unlock card with the older text; unlocked it raises the strip with
+    /// its own message (shown once, autosave stopped) and never the card.
+    #[gpui::test]
+    fn older_version_blocks_saving_and_the_locked_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _other, _) = two_devices(dir.path(), cx);
+        let blocked = SaveBlocked::OlderVersion(4);
+        assert_eq!(save_blocked_message(&blocked, false), OLDER_VERSION_SAVE);
+        assert_eq!(save_blocked_message(&blocked, true), OLDER_VERSION_SAVE);
+        state.update(cx, |s, cx| {
+            s.handle_sync_event(SyncEvent::SaveBlocked(blocked), cx);
+            assert_eq!(s.unlock_blocked, None, "unlocked: the strip only");
+            let notice = s.sync.save_blocked.as_ref().expect("strip");
+            assert_eq!(notice.message.as_ref(), OLDER_VERSION_SAVE);
+            assert!(!notice.offers_backups && !notice.offers_open_vault);
+            assert_eq!(
+                s.toast.as_ref().unwrap().message.as_ref(),
+                OLDER_VERSION_SAVE
+            );
+            assert_eq!(s.sync_status, SyncStatus::Error(OLDER_VERSION_SAVE.into()));
+            assert!(s.sync.save_failing);
+            s.toast = None;
+            s.handle_sync_event(SyncEvent::SaveBlocked(blocked), cx);
+            assert!(s.toast.is_none(), "repeats stay quiet");
+
+            s.lock(cx);
+            s.handle_sync_event(SyncEvent::SaveBlocked(blocked), cx);
+            assert_eq!(
+                s.unlock_blocked,
+                Some(super::super::UnlockBlocked::OlderVersion)
+            );
+        });
     }
 }

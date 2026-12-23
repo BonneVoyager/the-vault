@@ -1,7 +1,8 @@
-//! Password unlock of a mutated copy of a committed version 1 or 2 vault (security review
-//! 2026-12-11 I-40): the path `vault_parse` (zero KEK) and `vault_unlock_key` (formats 3 and 4)
-//! never reach, including the step that drops the slots of a never-stamped pre-3 header that
-//! this password did not verify (L-52, finding 25).
+//! Password unlock of a mutated copy of a committed format 5 vault (security review 2026-12-11
+//! I-40): the path `vault_parse` (zero KEK) and `vault_unlock_key` (the vault key) never reach.
+//! 2026-12-23 (removal of formats 1 to 4, package 5c): the bases were six version 1 and 2
+//! fixtures and one oracle was format 1 and 2 only (a never-stamped pre-3 header keeps only
+//! `password` slots, L-52, finding 25); the bases moved to format 5 fixtures and that oracle went.
 //!
 //! Input: byte 0 picks the fixture, byte 1 the number of splices, then 3 bytes per splice
 //! (slot to copy, kind and what to damage, new id byte) applied through `VaultFile` (an extra
@@ -12,24 +13,24 @@
 //! reproduces because the base is a committed file, not a fresh vault.
 //!
 //! `LockedVault::parse` and `unlock(password)` must never panic. When unlock succeeds:
-//! the items equal the fixture's; a header that had no `slots_modified_at` at version < 3 keeps
-//! only `password` slots; `serialize()` re-parses and re-unlocks with the password;
-//! `serialized_len()` equals `serialize().len()`. Error kinds are not asserted on.
+//! the items equal the fixture's (payloads of the vault's version, value ids included);
+//! `serialize()` re-parses and re-unlocks with the password; `serialized_len()` equals
+//! `serialize().len()`. Error kinds are not asserted on.
 #![no_main]
 
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use vault_core::format::{Slot, SlotKind, VaultFile, encode_item_plain};
+use vault_core::format::{Slot, SlotKind, VaultFile, encode_item_plain_for};
 use vault_core::{LockedVault, SecretString, Uuid};
 
 const BASES: [&[u8]; 6] = [
-    include_bytes!("../../crates/vault-core/tests/fixtures/v1-basic.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v1-forward.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v1-stamped.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v1-empty.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v2-basic.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v2-meta.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-basic.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-meta.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v1-basic.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v4-epoch.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v3-meta.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-history.vault"),
 ];
 const PASSWORD: &str = "correct horse battery staple";
 const MAX_SPLICES: usize = 4;
@@ -40,10 +41,18 @@ fn password() -> SecretString {
     SecretString::new(PASSWORD.to_owned())
 }
 
+/// Every item as the payload of the vault's own version (at 5 with its value ids).
 fn items_of(vault: &vault_core::UnlockedVault) -> Items {
+    let version = vault.header().format_version;
     let mut v: Items = vault
         .items_including_deleted()
-        .map(|i| (i.id, i.modified_at, encode_item_plain(i).to_vec()))
+        .map(|i| {
+            (
+                i.id,
+                i.modified_at,
+                encode_item_plain_for(version, i).to_vec(),
+            )
+        })
         .collect();
     v.sort();
     v
@@ -127,17 +136,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(locked) = LockedVault::parse(&bytes) else {
         return;
     };
-    let was_unstamped_legacy =
-        locked.header().slots_modified_at.is_none() && locked.header().format_version < 3;
     let Ok(unlocked) = locked.unlock(&password()) else {
         return;
     };
-    if was_unstamped_legacy {
-        assert!(
-            unlocked.slots().all(|(_, k)| k == SlotKind::Password),
-            "a non-password slot survived a password unlock of an unstamped pre-3 file"
-        );
-    }
     assert_eq!(items_of(&unlocked), expected()[idx], "items changed");
     let saved = unlocked.serialize();
     assert_eq!(unlocked.serialized_len(), saved.len(), "serialized_len");

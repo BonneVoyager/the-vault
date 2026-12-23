@@ -95,9 +95,13 @@ fn a_new_vault_is_at_epoch_0_and_writes_no_key() {
     let reopened = unlock(&bytes).unwrap();
     assert_eq!(reopened.key_epoch(), 0);
     assert_eq!(reopened.header(), v.header());
+    // The committed files at 5 since 2026-12-22 (removal of formats 1 to 4, package 4b):
+    // made at 5, and the two version 4 fixtures upgraded.
     for fixture in [
-        &include_bytes!("fixtures/v4-basic.vault")[..],
-        include_bytes!("fixtures/v4-meta.vault"),
+        &include_bytes!("fixtures/v5-basic.vault")[..],
+        include_bytes!("fixtures/v5-meta.vault"),
+        include_bytes!("fixtures/v5-from-v4-basic.vault"),
+        include_bytes!("fixtures/v5-from-v4-meta.vault"),
     ] {
         assert_eq!(raw_epoch(fixture), None);
         assert_eq!(unlock(fixture).unwrap().key_epoch(), 0);
@@ -125,13 +129,11 @@ fn every_rotation_adds_one_and_nothing_else_moves_the_epoch() {
         (reopened.key_epoch(), raw_epoch(&bytes))
     };
 
-    // What is not a rotation: a password change, slot changes, a (no-op) upgrade, and a
-    // rotation that fails.
+    // What is not a rotation: a password change, slot changes, and a rotation that fails.
     v.change_password(&pw(), &other_pw(), fresh_kdf(1), T_NOW)
         .unwrap();
     let slot = v.add_enclave_slot(&kek(), T_NOW + 1);
     v.remove_slot(slot, T_NOW + 2).unwrap();
-    v.upgrade_format(&other_pw(), T_NOW + 3).unwrap();
     assert_eq!(
         v.rotate_vault_key(&pw(), T_NOW + 4).unwrap_err(),
         VaultError::WrongPassword
@@ -181,81 +183,6 @@ fn every_rotation_adds_one_and_nothing_else_moves_the_epoch() {
     let copy = unlock(&v.serialize()).unwrap();
     assert!(!v.merge_from(&copy).unwrap().changed());
     assert_eq!(v.key_epoch(), 4);
-}
-
-/// Below version 4 the epoch does not exist: it reads 0, no key is written, and nothing
-/// but a rotation moves the vault off that (a password change, a slot change and a save
-/// keep the version). `upgrade_format` arrives at version 4 with epoch 0. A rotation does
-/// not leave such a vault below 4 either: it is the upgrade as well (security review of
-/// format 4, W1) and is counted, so the vault is at (4, 1) after the first one. Until
-/// 2026-11-30 a rotation there kept the version and counted nothing, which this test
-/// pinned as `below_version_4_a_rotation_counts_nothing_and_an_upgrade_starts_at_0`.
-#[test]
-fn below_version_4_there_is_no_epoch_an_upgrade_starts_at_0_and_a_rotation_at_1() {
-    let v2 = include_bytes!("fixtures/v2-basic.vault");
-    for (version, bytes) in [
-        (1u16, stamped_v1_bytes()),
-        (2, v2.to_vec()),
-        (3, v3_vault().serialize()),
-    ] {
-        let open = || {
-            let mut v = unlock(&bytes).unwrap();
-            v.set_device_id(device());
-            populate(&mut v, 1);
-            v.change_password(&pw(), &other_pw(), fresh_kdf(1), T_NOW)
-                .unwrap();
-            v.add_enclave_slot(&kek(), T_NOW + 1);
-            assert_eq!((v.header().format_version, v.key_epoch()), (version, 0));
-            let saved = v.serialize();
-            assert_eq!(&saved[4..6], &version.to_be_bytes());
-            assert_eq!(raw_epoch(&saved), None, "version {version}");
-            v
-        };
-
-        let mut upgraded = open();
-        upgraded.upgrade_format(&other_pw(), T_NOW + 3).unwrap();
-        assert_eq!(
-            (upgraded.header().format_version, upgraded.key_epoch()),
-            (vault_core::FORMAT_VERSION, 0)
-        );
-        assert_eq!(raw_epoch(&upgraded.serialize()), None, "version {version}");
-        upgraded.rotate_vault_key(&other_pw(), T_NOW + 4).unwrap();
-        assert_eq!(upgraded.key_epoch(), 1, "version {version}");
-
-        type Rotate = fn(&mut UnlockedVault) -> SecretString;
-        let rotations: [Rotate; 3] = [
-            |v| {
-                v.rotate_vault_key(&other_pw(), T_NOW + 3).unwrap();
-                other_pw()
-            },
-            |v| {
-                v.change_password_and_rotate(&other_pw(), &pw(), fresh_kdf(2), T_NOW + 3)
-                    .unwrap();
-                pw()
-            },
-            |v| {
-                v.replace_attachment_refs_and_rotate(&[], &other_pw(), None, None, T_NOW + 3)
-                    .unwrap();
-                other_pw()
-            },
-        ];
-        for rotate in rotations {
-            let mut v = open();
-            let password = rotate(&mut v);
-            let current = vault_core::FORMAT_VERSION;
-            assert_eq!((v.header().format_version, v.key_epoch()), (current, 1));
-            let saved = v.serialize();
-            assert_eq!(&saved[4..6], &current.to_be_bytes(), "version {version}");
-            assert_eq!(raw_epoch(&saved), Some(int(1)), "version {version}");
-            assert_eq!(unlock_with(&saved, &password).unwrap().key_epoch(), 1);
-            rotate_again(&mut v, &password);
-            assert_eq!(v.key_epoch(), 2, "version {version}: and on from there");
-        }
-    }
-}
-
-fn rotate_again(v: &mut UnlockedVault, password: &SecretString) {
-    v.rotate_vault_key(password, T_NOW + 100).unwrap();
 }
 
 /// The epoch is part of the header, and the version 4 manifest binds the whole header:
@@ -358,120 +285,6 @@ fn an_unknown_entry_named_key_epoch_is_never_written_in_a_v4_header() {
     let bytes = v.serialize();
     assert_eq!(raw_epoch(&bytes), Some(int(1)), "the count, not the entry");
     assert_eq!(unlock(&bytes).unwrap().key_epoch(), 1);
-}
-
-/// A version 3 file whose header carries a key named `key_epoch`, written by a holder of
-/// the vault key (so the version 3 manifest vouches for it): an unknown key like any
-/// other. It is preserved, bound, and never interpreted, whatever its value, for as long
-/// as the vault is at version 3; it has no say in the header merge. The move to version 4,
-/// where the name becomes a known key, drops it, by `upgrade_format` (the vault arrives at
-/// epoch 0) and by a rotation, which is also the upgrade (epoch 1).
-#[test]
-fn a_key_epoch_key_in_a_v3_file_is_preserved_and_never_interpreted() {
-    let base = v3_vault().serialize();
-    for (what, value) in [
-        ("7", int(7)),
-        ("0", int(0)),
-        ("text", Value::Text("soon".into())),
-    ] {
-        let entry = (Value::Text("key_epoch".into()), value.clone());
-        let bytes = rewrite_with_key(&base, |f| f.header.extras.push(entry.clone()));
-        assert_eq!(&bytes[4..6], &[0, 3]);
-        assert_eq!(raw_epoch(&bytes), Some(value.clone()), "{what}");
-        let file = VaultFile::parse(&bytes).unwrap();
-        assert_eq!(file.header.key_epoch, 0, "{what}: not read");
-        assert_eq!(file.header.extras, vec![entry.clone()], "{what}: kept");
-        assert_eq!(file.to_bytes(), bytes, "{what}: verbatim");
-
-        let mut v = unlock(&bytes).unwrap();
-        v.set_device_id(device());
-        assert_eq!(v.key_epoch(), 0, "{what}");
-        assert_eq!(v.header().extras, vec![entry.clone()], "{what}");
-        // Bound like every version 3 header key: an edit without the key is caught.
-        let edited = rewrite(&bytes, |f| f.header.extras[0].1 = int(8));
-        assert_refused(&edited, &v, manifest(), what);
-        let removed = rewrite(&bytes, |f| f.header.extras.clear());
-        assert_refused(&removed, &v, manifest(), what);
-
-        // A password change and a slot change leave the key alone and the vault at 3.
-        v.change_password(&pw(), &pw(), fresh_kdf(7), T_NOW)
-            .unwrap();
-        v.add_enclave_slot(&kek(), T_NOW);
-        assert_eq!(v.key_epoch(), 0, "{what}");
-        let saved = v.serialize();
-        assert_eq!(&saved[4..6], &[0, 3]);
-        assert_eq!(raw_epoch(&saved), Some(value.clone()), "{what}: untouched");
-        assert_eq!(unlock(&saved).unwrap().header().extras, vec![entry.clone()]);
-
-        // A rotation moves the vault past version 4, where the name is the known key's: the
-        // unknown entry goes and the epoch is the count of that one rotation, whatever
-        // the entry said.
-        let mut rotated = unlock(&saved).unwrap();
-        rotated.rotate_vault_key(&pw(), T_NOW + 1).unwrap();
-        assert_eq!(
-            (rotated.header().format_version, rotated.key_epoch()),
-            (vault_core::FORMAT_VERSION, 1)
-        );
-        assert!(rotated.header().extras.is_empty(), "{what}");
-        assert_eq!(raw_epoch(&rotated.serialize()), Some(int(1)), "{what}");
-
-        // The upgrade: past version 4, epoch 0, the unknown key gone; rotations count
-        // from here.
-        v.upgrade_format(&pw(), T_NOW + 1).unwrap();
-        assert_eq!(
-            (v.header().format_version, v.key_epoch()),
-            (vault_core::FORMAT_VERSION, 0)
-        );
-        assert!(v.header().extras.is_empty(), "{what}");
-        let upgraded = v.serialize();
-        assert_eq!(raw_epoch(&upgraded), None, "{what}");
-        assert_eq!(unlock(&upgraded).unwrap().header(), v.header());
-        v.rotate_vault_key(&pw(), T_NOW + 2).unwrap();
-        assert_eq!(v.key_epoch(), 1);
-        assert_eq!(raw_epoch(&v.serialize()), Some(int(1)));
-    }
-}
-
-/// The same key has no say in the header merge below version 4: a version 3 header with
-/// `key_epoch: 9` and an older stamp loses to a version 3 header with a later stamp, as
-/// last-writer-wins says, and its unknown key goes with it.
-#[test]
-fn a_key_epoch_key_in_a_v3_file_does_not_rank_in_the_header_merge() {
-    let base = v3_vault().serialize();
-    let with_key = rewrite_with_key(&base, |f| f.header.extras.push(epoch_key(9)));
-    let mut ours = unlock(&with_key).unwrap();
-    ours.set_device_id(device());
-    let mut peer = unlock(&base).unwrap();
-    peer.set_device_id(dev_b());
-    peer.add_enclave_slot(&kek(), T_NOW);
-    assert!(peer.header().slots_stamp() > ours.header().slots_stamp());
-
-    let report = ours.merge_from(&peer).unwrap();
-    assert!(report.header_updated, "the later stamp wins");
-    assert_eq!(ours.header(), peer.header());
-    assert_eq!(raw_epoch(&ours.serialize()), None);
-
-    // And the other way round ours (later stamp, no key) keeps its header.
-    let stale = unlock(&with_key).unwrap();
-    assert!(!peer.merge_from(&stale).unwrap().header_updated);
-}
-
-/// Below version 3 nothing binds a header key, so one planted there is dropped by the
-/// unlock like every unknown plaintext key of such a file; it is never an epoch.
-#[test]
-fn a_key_epoch_key_planted_below_version_3_is_dropped_at_unlock() {
-    let v2 = include_bytes!("fixtures/v2-basic.vault");
-    for (version, bytes) in [(1u16, stamped_v1_bytes()), (2, v2.to_vec())] {
-        let planted = rewrite(&bytes, |f| f.header.extras.push(epoch_key(5)));
-        assert_eq!(raw_epoch(&planted), Some(int(5)));
-        let mut v = unlock(&planted).unwrap_or_else(|e| panic!("version {version}: {e}"));
-        v.set_device_id(device());
-        assert_eq!(v.key_epoch(), 0);
-        assert!(v.header().extras.is_empty());
-        assert_eq!(raw_epoch(&v.serialize()), None);
-        v.upgrade_format(&pw(), T_NOW).unwrap();
-        assert_eq!(v.key_epoch(), 0, "version {version}: upgraded");
-    }
 }
 
 /// Two devices rotate without having seen each other. Both reach epoch 1, so the epoch

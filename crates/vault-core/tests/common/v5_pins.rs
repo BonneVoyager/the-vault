@@ -3,9 +3,12 @@
 //! plaintexts of a format 5 fixture reached through the spec, not the crate (01 §2 to §4),
 //! and the dump of an unlocked vault's normalised state. Included by `#[path]`, not through
 //! `tests/common/mod.rs`, which embeds fixtures below 5. Never prints a key, a value or a
-//! value id.
+//! value id. Review of the pins (2026-12-22): `Goldens` (every comparison always made, the
+//! labels compared checked against the table) replaced `golden`, and the dump covers the
+//! record-level and manifest-level keys.
 #![allow(dead_code)]
 
+use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
 
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -38,11 +41,91 @@ pub fn printing() -> bool {
     std::env::var_os("PINS_PRINT").is_some()
 }
 
-/// A golden comparison; skipped while the table is being regenerated.
-pub fn golden(actual: &str, expected: &str, what: &str) {
-    if !printing() {
-        assert_eq!(actual, expected, "{what}");
+/// The golden comparisons one test makes (review of the pins, 2026-12-22). Every label is
+/// compared ALWAYS, whatever the environment says; when the test ends without a panic,
+/// the labels it compared must be exactly the table's labels for it (`rows`), so a
+/// shortened case list or an orphan row fails, and so does any mismatch. With `print`
+/// set and `PINS_PRINT` in the environment each comparison also prints a table line and
+/// a mismatch is reported at the end of the test instead of at once (one run prints the
+/// whole table, and still fails). No variable turns a pin green.
+pub struct Goldens {
+    what: String,
+    rows: Vec<(String, String)>,
+    print: bool,
+    compared: BTreeSet<String>,
+    wrong: Vec<String>,
+}
+
+impl Goldens {
+    pub fn new(what: &str, rows: impl IntoIterator<Item = (String, String)>, print: bool) -> Self {
+        let rows: Vec<(String, String)> = rows.into_iter().collect();
+        let labels: BTreeSet<&String> = rows.iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            labels.len(),
+            rows.len(),
+            "{what}: a label twice in the table"
+        );
+        Goldens {
+            what: what.to_owned(),
+            rows,
+            print: print && printing(),
+            compared: BTreeSet::new(),
+            wrong: Vec::new(),
+        }
     }
+
+    pub fn check(&mut self, label: &str, actual: &str) {
+        if self.print {
+            println!("    ({label:?}, {actual:?}),");
+        }
+        let what = &self.what;
+        assert!(
+            self.compared.insert(label.to_owned()),
+            "{what}: {label} compared twice"
+        );
+        let expected = self.rows.iter().find(|(l, _)| l == label).map(|(_, v)| v);
+        if expected.is_some_and(|e| e == actual) {
+            return;
+        }
+        if self.print {
+            self.wrong.push(label.to_owned());
+            return;
+        }
+        let expected = expected.unwrap_or_else(|| panic!("{what}: no golden for {label}"));
+        assert_eq!(actual, expected, "{what}: {label}");
+    }
+}
+
+impl Drop for Goldens {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let what = &self.what;
+        assert!(
+            self.wrong.is_empty(),
+            "{what}: wrong goldens {:?}",
+            self.wrong
+        );
+        let table: BTreeSet<String> = self.rows.iter().map(|(l, _)| l.clone()).collect();
+        let missing: Vec<&String> = table.difference(&self.compared).collect();
+        assert!(
+            missing.is_empty(),
+            "{what}: table rows never compared: {missing:?}"
+        );
+    }
+}
+
+/// That `source` holds `#[test] fn {test}()` and that its body contains `call`: the test
+/// that owns a part of a golden table still exists, is still a test, and still compares.
+pub fn assert_owned_by_a_test(source: &str, test: &str, call: &str) {
+    let head = format!("#[test]\nfn {test}() {{\n");
+    let start = source
+        .find(&head)
+        .unwrap_or_else(|| panic!("no #[test] fn {test}"));
+    let body = &source[start + head.len()..];
+    let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    assert!(body.contains(call), "{test} does not call {call}");
 }
 
 // ---------------------------------------------------------------------------------------
@@ -348,18 +431,74 @@ pub fn dump_item(d: &mut Dump, i: &Item) {
     d.extras(&i.extras);
 }
 
-/// SHA-256 of: the header as `Header::to_bytes` writes it, the key epoch, then every item in
-/// the order given (id order for an unlocked vault).
+/// The plaintext unknown keys outside the item payloads (01 §4): each record map's
+/// (`ItemRecord::extras`, only records that have some, id order) and the manifest
+/// record's. An unlocked vault holds them but has no public accessor, so they are read
+/// back from what it saves (`of_vault`).
+#[derive(Default)]
+pub struct OuterKeys {
+    pub records: Vec<(Uuid, Extras)>,
+    pub manifest: Extras,
+}
+
+impl OuterKeys {
+    pub fn of_file(file: &VaultFile) -> OuterKeys {
+        let records = file.items.iter().filter(|r| !r.extras.is_empty());
+        let mut records: Vec<(Uuid, Extras)> = records.map(|r| (r.id, r.extras.clone())).collect();
+        records.sort_by_key(|(id, _)| *id);
+        OuterKeys {
+            records,
+            manifest: file.manifest.extras.clone(),
+        }
+    }
+
+    pub fn of_vault(v: &UnlockedVault) -> OuterKeys {
+        OuterKeys::of_file(&VaultFile::parse(&v.serialize()).unwrap())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.manifest.is_empty()
+    }
+}
+
+/// [`dump_hash_with`] without record-level or manifest-level keys.
 pub fn dump_hash<'a>(header: &Header, items: impl Iterator<Item = &'a Item>) -> String {
+    dump_hash_with(header, items, &OuterKeys::default())
+}
+
+/// SHA-256 of: the header as `Header::to_bytes` writes it, the key epoch, then every item in
+/// the order given (id order for an unlocked vault), then, only when there are any, the
+/// record-level keys (`u32` count, then per record its id and its keys) and the manifest
+/// record's keys. 2026-12-22: review of the pins, record-level and manifest-level keys
+/// added to the dump. The item part is self-delimiting, so a dump without keys is the
+/// dump of before (no literal of a vault without such keys moved) and one with keys can
+/// never equal one without.
+pub fn dump_hash_with<'a>(
+    header: &Header,
+    items: impl Iterator<Item = &'a Item>,
+    keys: &OuterKeys,
+) -> String {
     let mut d = Dump::default();
     d.bytes(&header.to_bytes());
     d.u64(header.key_epoch);
     let items: Vec<&Item> = items.collect();
     d.count(items.len());
     items.into_iter().for_each(|i| dump_item(&mut d, i));
+    if !keys.is_empty() {
+        d.count(keys.records.len());
+        for (id, extras) in &keys.records {
+            d.0.extend_from_slice(id.as_bytes());
+            d.extras(extras);
+        }
+        d.extras(&keys.manifest);
+    }
     sha(&d.0)
 }
 
 pub fn dump_vault(v: &UnlockedVault) -> String {
-    dump_hash(v.header(), v.items_including_deleted())
+    dump_hash_with(
+        v.header(),
+        v.items_including_deleted(),
+        &OuterKeys::of_vault(v),
+    )
 }

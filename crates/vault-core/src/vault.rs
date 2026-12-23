@@ -104,8 +104,6 @@ pub use merge::MergeReport;
 mod restore;
 #[cfg(test)]
 mod restore5_tests;
-#[cfg(test)]
-mod upgrade_laws5_tests;
 pub use restore::{RestoreReport, RestoreSource};
 
 /// Maximum number of `history` entries kept per item (01 §4, 02 "set_field").
@@ -3331,118 +3329,6 @@ mod tests {
     use crate::kdf::KdfParams;
     use secrecy::SecretString;
 
-    /// No unlock path yields a vault below version 3 that holds a plaintext unknown key
-    /// any more (unlock step 6), so the guards behind that rule can only be reached by
-    /// planting the keys on the struct. They must keep holding on their own: the merge gate
-    /// (a pre-3 peer's record-level keys are never read; ours are dropped when a version 3
-    /// header is adopted) and the drop in `upgrade_format`.
-    #[test]
-    fn the_guards_behind_the_unlock_drop_hold_for_a_hand_built_pre_v3_vault() {
-        let pw = SecretString::new("correct horse battery staple".into());
-        let evil = || vec![(ciborium::Value::Text("evil".into()), ciborium::Value::Null)];
-        let open = |bytes: &[u8], device: u128| {
-            let mut v = LockedVault::parse(bytes).unwrap().unlock(&pw).unwrap();
-            v.set_device_id(Uuid::from_u128(device));
-            v
-        };
-        let mut base = open(include_bytes!("../tests/fixtures/v1-empty.vault"), 0xA);
-        let id = base.insert(Item::new("shared", Uuid::nil(), 1_000), 1_000);
-        let v1 = base.serialize();
-        let planted_v1 = |device: u128| {
-            let mut v = open(&v1, device);
-            assert_eq!(v.header.format_version, 1);
-            v.record_extras.insert(id, evil());
-            v.manifest_extras = evil();
-            v.header.extras = evil();
-            v.header.kdf_extras = evil();
-            for slot in v.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
-                slot.extras = evil();
-            }
-            v
-        };
-        // The same vault past version 3: as the upgrade of a build before format 5 left
-        // it (4; against it the frozen format 4 merge runs) and as this build's does.
-        let upgraded_bytes = |target: u16| {
-            let mut v = open(&v1, 0xB);
-            v.upgrade_format_to(target, &pw).unwrap();
-            assert_eq!(v.header.format_version, target);
-            v.serialize()
-        };
-        let holds_none = |v: &UnlockedVault| {
-            v.record_extras.is_empty()
-                && v.manifest_extras.is_empty()
-                && v.header.extras.is_empty()
-                && v.header.kdf_extras.is_empty()
-                && v.header.slots.iter().all(|s| match s {
-                    Slot::Key(k) => k.extras.is_empty(),
-                    Slot::Opaque(_) => true,
-                })
-        };
-
-        for target in [4, FORMAT_VERSION] {
-            let v3_bytes = upgraded_bytes(target);
-            // The gate, ours at 3 or later: a shared id ties, the planted key neither wins
-            // nor restamps; an id only the peer holds arrives without its key.
-            let mut ours = open(&v3_bytes, 0xB);
-            let mut peer = planted_v1(0xC);
-            let report = ours.merge_from(&peer).unwrap();
-            assert!(!report.changed(), "{target}: {report:?}");
-            let extra = peer.insert(Item::new("peer only", Uuid::nil(), 2_000), 2_000);
-            peer.record_extras.insert(extra, evil());
-            assert_eq!(ours.merge_from(&peer).unwrap().added, 1, "{target}");
-            assert!(holds_none(&ours), "{target}");
-            assert!(LockedVault::parse(&ours.serialize()).is_ok(), "{target}");
-
-            // The gate, ours below 3 adopting a header from 3 on: ours' keys go in the
-            // same call.
-            let mut ours = planted_v1(0xC);
-            let report = ours.merge_from(&open(&v3_bytes, 0xB)).unwrap();
-            assert!(report.header_updated, "{target}");
-            assert_eq!(ours.header.format_version, target);
-            assert!(holds_none(&ours), "{target}");
-        }
-
-        // `upgrade_format` still drops whatever such a vault holds.
-        let mut ours = planted_v1(0xC);
-        ours.upgrade_format(&pw, 6_000).unwrap();
-        assert!(holds_none(&ours));
-        assert!(
-            LockedVault::parse(&ours.serialize())
-                .unwrap()
-                .unlock(&pw)
-                .is_ok()
-        );
-
-        // So does a rotation, which is the upgrade as well below version 4: the staged
-        // slots must not carry the old slots' unknown keys over the drop, and a failed one
-        // leaves everything, the planted keys included, where it was.
-        let new_pw = SecretString::new("another".into());
-        let mut kdf = KdfParams::for_tests();
-        kdf.salt = [0x5E; 32];
-        type Rotate = fn(&mut UnlockedVault, &SecretString, &SecretString, KdfParams);
-        let rotations: [Rotate; 3] = [
-            |v, old, _, _| v.rotate_vault_key(old, 6_000).unwrap(),
-            |v, old, new, kdf| v.change_password_and_rotate(old, new, kdf, 6_000).unwrap(),
-            |v, old, new, kdf| {
-                v.replace_attachment_refs_and_rotate(&[], old, Some(new), Some(kdf), 6_000)
-                    .unwrap()
-            },
-        ];
-        for rotate in rotations {
-            let mut ours = planted_v1(0xC);
-            assert!(ours.rotate_vault_key(&new_pw, 6_000).is_err());
-            assert_eq!(ours.header.format_version, 1);
-            assert!(!holds_none(&ours), "a failed rotation drops nothing");
-            rotate(&mut ours, &pw, &new_pw, kdf.clone());
-            assert_eq!(
-                (ours.header.format_version, ours.header.key_epoch),
-                (FORMAT_VERSION, 1)
-            );
-            assert!(holds_none(&ours));
-            assert!(LockedVault::parse(&ours.serialize()).is_ok());
-        }
-    }
-
     /// A tombstone a foreign file can carry (the parser does not enforce 01 §4's
     /// `modified_at >= deleted_at`): `deleted_at` ahead of `modified_at`. No public mutation
     /// produces it, so it is planted on the map directly. Security review 2026-11-06: such a
@@ -3512,47 +3398,5 @@ mod tests {
         let t = v.get(top).unwrap();
         assert_eq!((t.deleted_at, t.modified_at), (Some(u64::MAX), u64::MAX));
         assert!(t.is_trashed(), "documented residual on Item::is_trashed");
-    }
-
-    /// `drop_unverifiable_key_slots` on a header built by hand (security scan 2026-12-05
-    /// finding 25). What no unlock can show: with an empty verified set nothing is removed
-    /// (no unlock passes one), and the call owns the known non-password kinds only, so
-    /// `password` slots (verified or not: `drop_unverified_password_slots` owns those) and
-    /// opaque slots (`drop_unbound_plaintext_keys` owns those) stay, in their order.
-    #[test]
-    fn dropping_unverifiable_key_slots_takes_the_known_non_password_kinds_only() {
-        let pw = SecretString::new("correct horse battery staple".into());
-        let bytes = include_bytes!("../tests/fixtures/v1-empty.vault");
-        let mut v = LockedVault::parse(bytes).unwrap().unlock(&pw).unwrap();
-        let genuine = v.header.slots[0].id();
-        let key_slot = |id: u128, kind: SlotKind| {
-            Slot::Key(KeySlot {
-                id: Uuid::from_u128(id),
-                kind,
-                nonce: [0x5A; 24],
-                wrapped_key: [0xA5; 48],
-                created_at: 0,
-                extras: Vec::new(),
-            })
-        };
-        let opaque = format::OpaqueSlot::new(Uuid::from_u128(4), "future-kind", vec![]).unwrap();
-        v.header.slots.insert(0, key_slot(1, SlotKind::Enclave));
-        v.header.slots.push(key_slot(2, SlotKind::Recovery));
-        v.header.slots.push(key_slot(3, SlotKind::Password));
-        v.header.slots.push(Slot::Opaque(opaque));
-        v.header.slots.push(key_slot(5, SlotKind::Enclave));
-        let ids = |v: &UnlockedVault| v.slots().map(|(id, _)| id).collect::<Vec<_>>();
-        let all = ids(&v);
-        assert_eq!(all.len(), 6);
-
-        v.drop_unverifiable_key_slots(&BTreeSet::new());
-        assert_eq!(ids(&v), all, "an empty verified set changes nothing");
-
-        v.drop_unverifiable_key_slots(&BTreeSet::from([genuine]));
-        let kept = [genuine, Uuid::from_u128(3), Uuid::from_u128(4)];
-        assert_eq!(ids(&v), kept, "password and opaque slots, in header order");
-        // The save of what is left parses and opens with the password.
-        let saved = v.serialize();
-        assert!(LockedVault::parse(&saved).unwrap().unlock(&pw).is_ok());
     }
 }

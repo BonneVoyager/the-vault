@@ -673,3 +673,131 @@ fn restore_keeps_a_clean_vault_whose_saved_state_is_gone() {
         .unwrap();
     assert_eq!(titles_of(&preserved), ["later", "mail"]);
 }
+
+// Package 6 (removal of formats 1 to 4): a primary labelled with a previous format this
+// build no longer reads is blocked like a newer one, never treated as corruption. Labels
+// 1 to 4 still parse until `MIN_FORMAT_VERSION = 5`, so these run from package 7 on.
+
+/// A label below the formats this build reads (format 4).
+const OLDER: u16 = 4;
+
+fn older_version(bytes: &[u8]) -> Vec<u8> {
+    assert!(
+        vault_sync::is_older_format(OLDER),
+        "needs MIN_FORMAT_VERSION = 5"
+    );
+    with_version(bytes, OLDER)
+}
+
+#[test]
+#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+fn older_format_on_disk_blocks_save_and_lock_until_a_valid_file_returns() {
+    let (_dir, path, mut a, _b) = two_devices();
+    let valid = fs::read(&path).unwrap();
+    let older = older_version(&valid);
+    plant(&path, &older);
+
+    insert(&mut a, "from a");
+    let rx = a.subscribe();
+    assert!(matches!(
+        a.save(),
+        Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(OLDER)))
+    ));
+    assert_eq!(
+        fs::read(&path).unwrap(),
+        older,
+        "older file was overwritten"
+    );
+    let blocked = SyncEvent::SaveBlocked(SaveBlocked::OlderVersion(OLDER));
+    let seen = events(&rx);
+    assert_eq!(
+        seen.iter().filter(|e| **e == blocked).count(),
+        1,
+        "{seen:?}"
+    );
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, SyncEvent::Error(_) | SyncEvent::CorruptOnDisk)),
+        "{seen:?}"
+    );
+    assert!(matches!(a.save(), Err(SyncError::SaveBlocked(_))));
+    assert_eq!(events(&rx), [blocked]);
+
+    // Lock keeps the edit aside and leaves the file alone; the block outlives the unlock.
+    let _ = a.lock();
+    assert_eq!(unsaved_files(&a).len(), 1);
+    a.unlock(&pw()).unwrap();
+    assert_eq!(a.save_blocked(), Some(SaveBlocked::OlderVersion(OLDER)));
+    assert_eq!(fs::read(&path).unwrap(), older);
+
+    // A valid file of this vault returns: the next save lifts the block and writes. (The
+    // unlock opened the last readable copy; "from a" is in the Unsaved backup.)
+    plant(&path, &valid);
+    insert(&mut a, "later");
+    a.save().unwrap();
+    assert_eq!(a.save_blocked(), None);
+    assert_eq!(disk_titles(&path), ["later", "mail"]);
+}
+
+#[test]
+#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+fn older_format_seen_while_locked_still_blocks_after_unlock() {
+    let (_dir, path, mut a, _b) = two_devices();
+    let _ = a.lock();
+    let older = older_version(&fs::read(&path).unwrap());
+    plant(&path, &older);
+
+    a.unlock(&pw()).unwrap();
+    assert_eq!(titles(&a), ["mail"]);
+    insert(&mut a, "from a");
+    assert!(matches!(
+        a.save(),
+        Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(OLDER)))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), older);
+}
+
+#[test]
+#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+fn restore_refuses_to_replace_an_older_format_primary() {
+    let (_dir, path, mut a, _b) = two_devices();
+    let snap = latest_snapshot(&path);
+    let before = a.backups().unwrap().len();
+    let older = older_version(&fs::read(&path).unwrap());
+    plant(&path, &older);
+    assert!(matches!(
+        a.restore_from(&snap, &pw()),
+        Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(OLDER)))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), older);
+    assert_eq!(a.backups().unwrap().len(), before);
+
+    // The unlock card's restore: locked, replacing an unopenable file allowed.
+    let _ = a.lock();
+    assert!(matches!(
+        a.restore_from_with(&snap, &pw(), vault_sync::RestoreMode::ReplaceUnopenable),
+        Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(OLDER)))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), older);
+    assert!(
+        unsaved_files(&a)
+            .iter()
+            .all(|f| fs::read(f).unwrap() != older)
+    );
+}
+
+#[test]
+#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+fn opening_an_older_format_file_reports_its_version() {
+    let (_dir, path, _a, _b) = two_devices();
+    let older = older_version(&fs::read(&path).unwrap());
+    plant(&path, &older);
+    assert!(matches!(
+        SyncedVault::open(pkg(&path), Uuid::from_u128(0xC), Arc::new(NoopHooks)),
+        Err(SyncError::Vault(
+            vault_core::VaultError::UnsupportedVersion(OLDER)
+        ))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), older);
+}

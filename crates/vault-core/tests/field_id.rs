@@ -12,7 +12,7 @@ use vault_core::vault::FIELD_TOMBSTONE_CAP;
 use vault_core::vault::merge::item_eq;
 use vault_core::{
     ExposeSecret, FORMAT_VERSION, Field, FieldKind, FieldTombstone, HistoryEntry, Item,
-    LockedVault, SecretVec, UnlockedVault, Uuid, VaultError,
+    UnlockedVault, Uuid, VaultError,
 };
 
 type Entries = Vec<(Value, Value)>;
@@ -365,130 +365,37 @@ fn version_2_requires_field_ids_and_rejects_bad_or_duplicate_ones() {
         matches!(&r, Err(VaultError::Malformed(m)) if m.contains("id")),
         "{r:?}"
     );
-    let migrated = reencode(item, 1, |e| edit_field(e, 1, |f| del_key(f, "id"))).unwrap();
-    assert_eq!(
-        migrated.fields[1].id,
-        Field::derived_id(item.id, "password", 0),
-        "version 1: derived"
-    );
-    assert_eq!(
-        migrated.fields[0].id, item.fields[0].id,
-        "explicit ids are kept"
-    );
 
     // Null, wrong type or wrong length: Malformed under both versions.
-    for version in [1, FORMAT_VERSION] {
-        for (what, bad) in [
-            ("null", Value::Null),
-            ("text", t("not bytes")),
-            ("15 bytes", Value::Bytes(vec![7; 15])),
-            ("17 bytes", Value::Bytes(vec![7; 17])),
-        ] {
-            let r = reencode(item, version, |e| {
-                edit_field(e, 0, |f| set_key(f, "id", bad))
-            });
-            assert!(
-                matches!(r, Err(VaultError::Malformed(_))),
-                "version {version}, {what}"
-            );
-        }
-        // Two fields with the same id.
-        let dup = Value::Bytes(item.fields[0].id.as_bytes().to_vec());
+    let version = FORMAT_VERSION;
+    for (what, bad) in [
+        ("null", Value::Null),
+        ("text", t("not bytes")),
+        ("15 bytes", Value::Bytes(vec![7; 15])),
+        ("17 bytes", Value::Bytes(vec![7; 17])),
+    ] {
         let r = reencode(item, version, |e| {
-            edit_field(e, 1, |f| set_key(f, "id", dup))
+            edit_field(e, 0, |f| set_key(f, "id", bad))
         });
         assert!(
-            matches!(&r, Err(VaultError::Malformed(m)) if m.contains("duplicate field id")),
-            "version {version}: {r:?}"
+            matches!(r, Err(VaultError::Malformed(_))),
+            "version {version}, {what}"
         );
     }
-    // Under version 1 an explicit id that collides with a derived one is a duplicate too.
-    let derived = Value::Bytes(
-        Field::derived_id(item.id, "username", 0)
-            .as_bytes()
-            .to_vec(),
-    );
-    let r = reencode(item, 1, |e| {
-        edit_field(e, 0, |f| del_key(f, "id"));
-        edit_field(e, 2, |f| set_key(f, "id", derived));
+    // Two fields with the same id.
+    let dup = Value::Bytes(item.fields[0].id.as_bytes().to_vec());
+    let r = reencode(item, version, |e| {
+        edit_field(e, 1, |f| set_key(f, "id", dup))
     });
-    assert!(matches!(r, Err(VaultError::Malformed(_))));
+    assert!(
+        matches!(&r, Err(VaultError::Malformed(m)) if m.contains("duplicate field id")),
+        "version {version}: {r:?}"
+    );
 }
 
 // -------------------------------------------------------------------------------------------
 // version 1 migration
 // -------------------------------------------------------------------------------------------
-
-#[test]
-fn v1_migration_is_deterministic_and_matches_the_uuid_v5_formula() {
-    const BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
-    const META: &[u8] = include_bytes!("fixtures/v1-meta.vault");
-    const FORWARD: &[u8] = include_bytes!("fixtures/v1-forward.vault");
-    for (name, bytes) in [("basic", BASIC), ("meta", META), ("forward", FORWARD)] {
-        let first = unlock(bytes).unwrap();
-        let second = unlock(bytes).unwrap();
-        assert_vaults_eq(&first, &second);
-        assert_eq!(first.header().format_version, 1);
-        for item in first.items_including_deleted() {
-            assert!(!item.fields.is_empty(), "{name}: {} has fields", item.title);
-            for (i, f) in item.fields.iter().enumerate() {
-                let ordinal = item.fields[..i].iter().filter(|e| e.name == f.name).count();
-                let expected =
-                    Uuid::new_v5(&item.id, format!("field:{}:{ordinal}", f.name).as_bytes());
-                assert_eq!(f.id, expected, "{name}: {}/{}", item.title, f.name);
-                assert_eq!(f.id, Field::derived_id(item.id, &f.name, ordinal));
-                assert_eq!(f.id.get_version_num(), 5);
-            }
-        }
-        // A save writes the ids explicitly (still version 1) and a reload keeps them; a
-        // second device reading the original file agrees with the saved one.
-        let saved = first.serialize();
-        assert_eq!(&saved[4..6], &[0, 1], "{name}: a v1 file stays v1");
-        let reopened = unlock(&saved).unwrap();
-        assert_vaults_eq(&first, &reopened);
-        assert_vaults_eq(&second, &reopened);
-    }
-
-    // Ordinals: a hand-built v1 payload with three `username` fields (and one `Username`,
-    // which is a different name byte-wise) numbers them 0, 1, 2 / 0.
-    let mut item = Item::new("ordinals", device(), 5);
-    for (i, n) in ["username", "username", "Username", "username"]
-        .iter()
-        .enumerate()
-    {
-        item.fields
-            .push(Field::new(*n, FieldKind::Text, secret(format!("v{i}")), 5));
-    }
-    let migrated = reencode(&item, 1, |e| {
-        for i in 0..4 {
-            edit_field(e, i, |f| del_key(f, "id"));
-        }
-    })
-    .unwrap();
-    let got: Vec<Uuid> = migrated.fields.iter().map(|f| f.id).collect();
-    assert_eq!(
-        got,
-        [
-            Field::derived_id(item.id, "username", 0),
-            Field::derived_id(item.id, "username", 1),
-            Field::derived_id(item.id, "Username", 0),
-            Field::derived_id(item.id, "username", 2),
-        ]
-    );
-    // Mixed: an explicit id on field 1 still counts for field 3's ordinal.
-    let keep = item.fields[1].id;
-    let mixed = reencode(&item, 1, |e| {
-        for i in [0, 2, 3] {
-            edit_field(e, i, |f| del_key(f, "id"));
-        }
-    })
-    .unwrap();
-    assert_eq!(mixed.fields[1].id, keep);
-    assert_eq!(
-        mixed.fields[3].id,
-        Field::derived_id(item.id, "username", 2)
-    );
-}
 
 /// The version 1 derivation as the reader did it until 2026-12-06, kept as the oracle: for
 /// every field without an id, count the earlier fields of the same name over the whole
@@ -505,138 +412,38 @@ fn ids_by_prefix_count(item: Uuid, names: &[String], explicit: &[Option<Uuid>]) 
         .collect()
 }
 
-/// Finding 37: the running count per name gives every id-less field of a wide version 1
-/// item exactly the id the prefix count gave it. 6 000 fields: long runs of one name, names
-/// that differ only in case, in a trailing space or in normalisation form, the empty name,
-/// names holding the derivation's ":" separator,
-/// a few hundred names used once, and every eleventh field with an id of its own (which
-/// counts for the ordinals of the fields after it).
+/// The test above on the successors at 5 of the version 1 fixtures (`v5-from-v1-*`,
+/// 2026-12-22, removal of formats 1 to 4, package 4c): the upgrade wrote each derived field
+/// id into the file, and a file at 5 still holds the id the prefix count gives, so a copy of
+/// the vault from before the upgrade names the same fields.
 #[test]
-fn a_wide_version_1_item_gets_the_ids_the_prefix_count_gave() {
-    const FIELDS: usize = 6_000;
-    let pool = [
-        "username",
-        "Username",
-        "username ",
-        "",
-        "password",
-        "caf\u{e9}",
-        "cafe\u{301}",
-        "url",
-        // The derivation hashes "field:" || name || ":" || ordinal, so names that
-        // contain the separator, or end like another name's ordinal, are in the pool too.
-        "username:1",
-        "user:name",
-    ];
-    let mut item = Item::new("wide", device(), 5);
-    let mut names = Vec::with_capacity(FIELDS);
-    for i in 0..FIELDS {
-        // A deterministic scramble, so the names interleave instead of coming in blocks.
-        let pick = (i * 7 + i / 13) % 23;
-        let name = match pick {
-            0..=9 => pool[pick].to_owned(),
-            10..=19 => "username".to_owned(),
-            _ => format!("once-{i}"),
-        };
-        item.fields.push(Field::new(
-            name.as_str(),
-            FieldKind::Text,
-            secret(format!("v{i}")),
-            5,
-        ));
-        names.push(name);
-    }
-    let explicit: Vec<Option<Uuid>> = item
-        .fields
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (i % 11 == 3).then_some(f.id))
-        .collect();
-    let migrated = reencode(&item, 1, |e| {
-        for (i, id) in explicit.iter().enumerate() {
-            if id.is_none() {
-                edit_field(e, i, |f| del_key(f, "id"));
-            }
-        }
-    })
-    .unwrap();
-
-    let got: Vec<Uuid> = migrated.fields.iter().map(|f| f.id).collect();
-    let expected = ids_by_prefix_count(item.id, &names, &explicit);
-    assert_eq!(got.len(), FIELDS);
-    assert_eq!(got, expected);
-    // The oracle is not vacuous: the last `username` has a four-digit ordinal, the ids are
-    // all different, and the explicit ones are the fields' own.
-    let last = names.iter().rposition(|n| n == "username").unwrap();
-    let ordinal = names[..last].iter().filter(|n| *n == "username").count();
-    assert!(ordinal > 3_000, "{ordinal}");
-    assert_eq!(got[last], Field::derived_id(item.id, "username", ordinal));
-    assert_eq!(
-        got.iter().collect::<std::collections::BTreeSet<_>>().len(),
-        FIELDS
-    );
-    // "username:1" at ordinal 0 hashes "field:username:1:0", not the "field:username:1" of
-    // the second `username`.
-    let colon = names.iter().position(|n| n == "username:1").unwrap();
-    assert!(explicit[colon].is_none());
-    assert_eq!(got[colon], Field::derived_id(item.id, "username:1", 0));
-    assert_ne!(got[colon], Field::derived_id(item.id, "username", 1));
-    assert_eq!(got[3], item.fields[3].id);
-    assert_eq!(got[3].get_version_num(), 4);
-    assert_eq!(got[4].get_version_num(), 5);
-
-    // With no field carrying an id (what every version 1 file before field ids holds) the
-    // ordinals are the plain per-name positions.
-    let none = vec![None; FIELDS];
-    let all = reencode(&item, 1, |e| {
-        for i in 0..FIELDS {
-            edit_field(e, i, |f| del_key(f, "id"));
-        }
-    })
-    .unwrap();
-    let got: Vec<Uuid> = all.fields.iter().map(|f| f.id).collect();
-    assert_eq!(got, ids_by_prefix_count(item.id, &names, &none));
-
-    // The same payload under version 2 is refused as before: ids are required there.
-    let r = reencode(&item, 2, |e| {
-        edit_field(e, FIELDS - 1, |f| del_key(f, "id"))
-    });
-    assert!(matches!(r, Err(VaultError::Malformed(_))));
-}
-
-/// Finding 37, the committed files: every field of every version 1 fixture still has the id
-/// the prefix count gives it. That every one of them is derived is checked, not assumed:
-/// a derived id is a UUIDv5, an id a file carries is a random v4.
-#[test]
-fn every_version_1_fixture_keeps_its_field_ids() {
+fn every_upgraded_version_1_fixture_at_5_keeps_the_field_ids_of_its_source() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut checked = 0;
     let mut derived = 0;
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
-        if !name.starts_with("v1-") || !name.ends_with(".vault") {
+        if !name.starts_with("v5-from-v1-") || !name.ends_with(".vault") {
             continue;
         }
         let bytes = std::fs::read(&path).unwrap();
         let vault = unlock(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert_eq!(vault.header().format_version, 1, "{name}");
+        assert_eq!(vault.header().format_version, FORMAT_VERSION, "{name}");
         for item in vault.items_including_deleted() {
             let names: Vec<String> = item.fields.iter().map(|f| f.name.clone()).collect();
-            // No committed version 1 file carries field ids (they were all written before
-            // field ids existed, or by hand without them), so every one is derived.
             let none = vec![None; names.len()];
             let expected = ids_by_prefix_count(item.id, &names, &none);
             for (f, want) in item.fields.iter().zip(&expected) {
                 assert_eq!(f.id, *want, "{name}: {}/{}", item.title, f.name);
-                assert_eq!(f.id.get_version_num(), 5, "{name}: derived, not carried");
+                assert_eq!(f.id.get_version_num(), 5, "{name}: derived, not random");
                 derived += 1;
             }
             checked += 1;
         }
     }
-    assert!(checked >= 8, "items checked: {checked}");
-    assert!(derived >= 20, "fields checked: {derived}");
+    assert!(checked >= 7, "items checked: {checked}");
+    assert!(derived >= 15, "fields checked: {derived}");
 }
 
 #[test]
@@ -649,81 +456,6 @@ fn new_vaults_are_current_version_and_version_1_still_reads() {
     assert_eq!(&bytes[4..6], &[0, 5], "prefix version 5");
     assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 5);
     assert!(unlock(&bytes).is_ok());
-
-    // Version 1 still parses and unlocks; a save keeps it at 1; version 6 is refused.
-    let mut v1 = unstamped_vault();
-    assert_eq!(v1.header().format_version, 1);
-    let id = v1.insert(sample_item(3, 10), 10);
-    let again = v1.serialize();
-    assert_eq!(&again[4..6], &[0, 1]);
-    let re = unlock(&again).unwrap();
-    assert_eq!(re.header().format_version, 1);
-    assert_vaults_eq(&v1, &re);
-    assert_eq!(re.get(id).unwrap().fields.len(), 5);
-    let mut v6 = again.clone();
-    v6[5] = 6;
-    assert_eq!(
-        LockedVault::parse(&v6).unwrap_err(),
-        VaultError::UnsupportedVersion(6)
-    );
-}
-
-#[test]
-fn upgrade_format_rewraps_password_slots_drops_the_rest_and_is_idempotent() {
-    let mut v = unstamped_vault();
-    let id = v.insert(sample_item(4, 10), 10);
-    let ids: Vec<Uuid> = v.get(id).unwrap().fields.iter().map(|f| f.id).collect();
-    let kek = SecretVec::new(vec![0x42; 32]);
-    let enclave = v.add_enclave_slot(&kek, 20);
-    assert_eq!(v.slots().count(), 2);
-    let stamp_before = v.header().slots_stamp();
-
-    // Wrong password: untouched.
-    assert_eq!(
-        v.upgrade_format(&secret("nope"), 30).unwrap_err(),
-        VaultError::WrongPassword
-    );
-    assert_eq!(v.header().format_version, 1);
-    assert_eq!(v.slots().count(), 2);
-
-    v.upgrade_format(&pw(), 30).unwrap();
-    assert_eq!(v.header().format_version, FORMAT_VERSION);
-    assert_eq!(
-        v.slots().map(|(_, k)| k).collect::<Vec<_>>(),
-        [vault_core::SlotKind::Password],
-        "enclave slot dropped: its KEK cannot be re-wrapped under the new AAD"
-    );
-    assert!(v.header().slots_stamp() > stamp_before, "header stamped");
-    let bytes = v.serialize();
-    assert_eq!(&bytes[4..6], &FORMAT_VERSION.to_be_bytes());
-    let locked = LockedVault::parse(&bytes).unwrap();
-    assert_eq!(
-        locked.unlock(&secret("nope")).unwrap_err(),
-        VaultError::WrongPassword
-    );
-    assert!(matches!(
-        locked.unlock_with_kek(enclave, &kek).unwrap_err(),
-        VaultError::Malformed(_)
-    ));
-    let re = locked.unlock(&pw()).unwrap();
-    assert_eq!(re.header().format_version, FORMAT_VERSION);
-    assert_vaults_eq(&v, &re);
-    assert_eq!(
-        re.get(id)
-            .unwrap()
-            .fields
-            .iter()
-            .map(|f| f.id)
-            .collect::<Vec<_>>(),
-        ids,
-        "ids unchanged by the upgrade"
-    );
-
-    // Already current: no-op, no KDF, no stamp change (a wrong password is not even checked).
-    let stamp = v.header().slots_stamp();
-    v.upgrade_format(&secret("whatever"), 40).unwrap();
-    assert_eq!(v.header().slots_stamp(), stamp);
-    assert_eq!(new_vault().upgrade_format(&secret("x"), 1), Ok(()));
 }
 
 // -------------------------------------------------------------------------------------------
@@ -1344,49 +1076,4 @@ fn lost_entry(v: &UnlockedVault, id: Uuid) -> HistoryEntry {
     let history = &v.get(id).unwrap().history;
     let lost = history.iter().find(|h| h.value.expose_secret() == "from-A");
     lost.unwrap().clone()
-}
-
-/// The same two cases between copies below format 5, by the frozen rules: history is
-/// unioned by `(value, replaced_at)`, so the twin without a field id folds into the entry
-/// that has one, and a conflict loser is recorded one past its own field stamp.
-#[test]
-fn below_format_5_a_history_twin_dedupes_and_a_loser_is_stamped_past_its_field() {
-    let mut v = v4_vault();
-    let id = v.insert(sample_item(7, 1_000), 1_000);
-    let password = fid(&v, id, "password");
-    v.set_field(id, password, secret("pw-2"), 2_000).unwrap();
-    v.update(id, 2_000, twin).unwrap();
-    assert_eq!(
-        v.get(id).unwrap().history.len(),
-        3,
-        "update does not dedupe"
-    );
-    let (mut a, mut b) = (
-        unlock(&v.serialize()).unwrap(),
-        unlock(&v.serialize()).unwrap(),
-    );
-    a.set_device_id(dev_a());
-    b.set_device_id(dev_b());
-    converge(&mut a, &mut b);
-    let h = &a.get(id).unwrap().history;
-    assert_eq!(h.len(), 2, "merge dedupes on (value, replaced_at)");
-    assert_eq!(
-        h[0].field_id,
-        Some(password),
-        "the id-carrying twin survives"
-    );
-
-    let mut a = v4_vault();
-    a.set_device_id(dev_a());
-    let id = a.insert(sample_item(0, 1_000), 1_000);
-    let mut b = unlock(&a.serialize()).unwrap();
-    b.set_device_id(dev_b());
-    let password = fid(&a, id, "password");
-    a.set_field(id, password, secret("from-A"), 5_000).unwrap();
-    b.set_field(id, password, secret("from-B"), 6_000).unwrap();
-    converge(&mut a, &mut b);
-    let lost = lost_entry(&a, id);
-    // One past the loser's field stamp: 5_000 is used by the entry A's own change made
-    // (03 §5, finding 46b: a recorded loser never shares a stamp).
-    assert_eq!((lost.replaced_at, lost.field_id), (5_001, Some(password)));
 }

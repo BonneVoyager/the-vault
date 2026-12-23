@@ -168,10 +168,10 @@ fn a_lock_during_the_step_still_cleans_up(cx: &mut TestAppContext) {
 }
 
 /// The real unlock hold with a tick inside it, over a planted copy under another key: the
-/// unlock's events are still queued after its finish. Returns the copy's path.
+/// unlock's events are still queued after its finish. Returns the copy's path. Both Macs at
+/// 5 since package 4f (B was a stale upgrade to 5, A's copy at 4).
 fn held_unlock_with_offer(dir: &Path, cx: &mut TestAppContext) -> (Entity<AppState>, PathBuf) {
-    let (pa, mut a, pb, mut b) = two_macs(dir);
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+    let (pa, mut a, pb, mut b) = two_macs_at_5(dir);
     add(&mut b, "B1");
     later();
     a.edit(|v| v.rotate_vault_key(&pw(), now()))
@@ -253,13 +253,13 @@ fn not_now_holds_against_the_unlocks_own_queued_offer(cx: &mut TestAppContext) {
 /// and rewrote its password slots under the same password, so the accept also reports
 /// `PasswordChangedElsewhere`, which locks. The key change's cleanup runs all the same: the
 /// Keychain item goes, the local entry moves to the new key, and the next unlock (also at
-/// equal key epochs) shows no foreign strip.
+/// equal key epochs) shows no foreign strip. Both Macs at 5 since package 4f (B was a stale
+/// upgrade to 5, A's copy at 4).
 #[gpui::test]
 fn w2_accepting_a_copy_with_other_password_slots_still_cleans_up(cx: &mut TestAppContext) {
     for b_rotates in [false, true] {
         let dir = tempfile::tempdir().unwrap();
-        let (pa, mut a, pb, mut b) = two_macs(dir.path());
-        b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+        let (pa, mut a, pb, mut b) = two_macs_at_5(dir.path());
         if b_rotates {
             b.edit(|v| v.rotate_vault_key(&pw(), now()))
                 .unwrap()

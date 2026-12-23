@@ -18,13 +18,10 @@ use rand::{Rng, SeedableRng};
 use secrecy::ExposeSecret;
 use spec_checks::*;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use uuid::Uuid;
 use vault_core::*;
-use vault_sync::{BackupKind, NoopHooks, SyncError, SyncedVault};
 
 const P: &str = "ledger 1222 format five";
-const P2: &str = "ledger 1222 second password";
 const T0: u64 = 1_700_000_000_000;
 type V = UnlockedVault;
 
@@ -34,14 +31,6 @@ type V = UnlockedVault;
 
 fn v5() -> V {
     V::create(&pw(P), KdfParams::for_tests(), Uuid::new_v4())
-}
-/// A vault at version 4 under `P` (the committed empty v4 file; a password change keeps 4).
-fn v4() -> V {
-    let mut v = v4_vault(Uuid::new_v4());
-    let kdf = KdfParams::for_tests();
-    v.change_password(&pw(FIXTURE_PW), &pw(P), kdf, 1).unwrap();
-    assert_eq!(v.header().format_version, 4);
-    v
 }
 fn open(b: &[u8], p: &str) -> Result<V, VaultError> {
     LockedVault::parse(b).and_then(|l| l.unlock(&pw(p)))
@@ -84,10 +73,6 @@ fn login(v: &mut V) -> (Uuid, Uuid) {
 fn base(mut v: V) -> (V, Uuid, Uuid) {
     let (id, fid) = login(&mut v);
     (v, id, fid)
-}
-fn add(v: &mut V, title: &str, at: u64) -> Uuid {
-    let d = v.device_id();
-    v.insert(Item::new(title, d, at), at)
 }
 fn set(v: &mut V, id: Uuid, fid: Uuid, val: &str, at: u64) {
     v.set_field(id, fid, pw(val), at).unwrap();
@@ -157,10 +142,6 @@ fn ids(v: &V) -> Vec<(Ids, Vec<HistoryTombstone>)> {
     out.sort_by_key(|x| x.0.0);
     out
 }
-/// The value ids alone (fields and entries), for two devices that derived them independently.
-fn value_ids(v: &V) -> Vec<(FieldIds, Vec<Option<Rev>>)> {
-    ids(v).into_iter().map(|((_, _, f, h), _)| (f, h)).collect()
-}
 fn same(a: &V, b: &V) -> bool {
     snap_vault(a) == snap_vault(b) && ids(a) == ids(b)
 }
@@ -169,16 +150,6 @@ fn all_have_ids(v: &V) -> bool {
         i.fields.iter().all(|f| f.rev.is_some()) && i.history.iter().all(|h| h.rev.is_some())
     })
 }
-fn header_of(v: &V) -> (u16, u64, Option<u64>, [u8; 32]) {
-    let h = v.header();
-    (
-        h.format_version,
-        h.key_epoch,
-        h.slots_modified_at,
-        v.local_state_tag(),
-    )
-}
-
 /// Every value id a file holds (field `rev`, `prior` ids, entry `rev`, id markers), read by the
 /// ledger's own decoder, and how many fields and entries lack a 16-byte `rev`.
 fn ids_in_file(bytes: &[u8], password: &str) -> (Vec<Vec<u8>>, usize) {
@@ -238,102 +209,6 @@ fn f5_01_create_writes_version_5_with_an_id_on_every_value() {
     let (found, missing) = ids_in_file(&b, P);
     assert!(missing == 0 && found.len() >= 4, "missing {missing}");
     assert!(all_have_ids(&open(&b, P).unwrap()));
-}
-
-/// Design §6: only an explicit upgrade moves a file. A v4 file opens at 4; its writes, a plain
-/// save and a merge of two v4 copies keep 4 and carry no id; 02 `is_current_value` "always false
-/// below format 5"; `remove_history_entry_by_rev` is "unknown history entry" there; `try_insert`
-/// "in a vault below 5 .. REPLACES that item as before".
-#[test]
-fn f5_02_a_v4_file_keeps_version_4_and_its_rules_until_upgraded() {
-    let (mut u, id, fid) = base(open(&fixture("v4-basic.vault"), FIXTURE_PW).unwrap());
-    set(&mut u, id, fid, "p1", T0 + 1_000);
-    edit(&mut u, id, T0 + 2_000, |i| i.title = "renamed".into());
-    let b = u.serialize();
-    assert_eq!(version_of(&b), 4, "a plain save keeps 4");
-    let mut w = open(&b, FIXTURE_PW).unwrap();
-    let no_ids = w.items_including_deleted().all(|i| {
-        let f = i
-            .fields
-            .iter()
-            .all(|f| f.rev.is_none() && f.prior.is_empty());
-        f && i.history.iter().all(|h| h.rev.is_none()) && i.removed_history_ids.is_empty()
-    });
-    assert!(no_ids, "an id written below 5");
-    let it = w.get(id).unwrap();
-    let probe = HistoryEntry::new(pw("p1"), T0, Some(fid));
-    assert!(!it.is_current_value(&probe) && !it.history.iter().any(|h| it.is_current_value(h)));
-    assert!(malformed(w.remove_history_entry_by_rev(
-        id,
-        &Rev::random(),
-        T0 + 3_000
-    )));
-    let mut clone = w.get(id).unwrap().clone();
-    clone.title = "replaced".into();
-    w.try_insert(clone, T0 + 4_000)
-        .expect("below 5 an insert replaces");
-    assert_eq!(w.get(id).unwrap().title, "replaced");
-    let mut peer = copy_as(&w, dev(0x42));
-    edit(&mut peer, id, T0 + 5_000, |i| i.favorite = true);
-    w.merge_from(&fresh(&peer)).unwrap();
-    let ok = (w.header().format_version, version_of(&w.serialize())) == (4, 4);
-    assert!(ok, "a v4 merge or save left version 4");
-}
-
-/// 02 `upgrade_format`: to 5, "ids of existing values are derived, nothing is restamped"; design
-/// §6 "two Macs upgrading independently agree"; a second upgrade is a no-op; the saved file reads
-/// back equal. A fixture and a built v4 vault with history.
-#[test]
-fn f5_03_upgrade_derives_ids_restamps_nothing_and_two_upgrades_agree() {
-    let (mut h, id, fid) = base(v4());
-    for (k, x) in ["p1", "p2", "p3"].iter().enumerate() {
-        set(&mut h, id, fid, x, T0 + 1_000 * (k as u64 + 1));
-    }
-    let cases = [
-        ("v4-basic", fixture("v4-basic.vault"), FIXTURE_PW),
-        ("history", h.serialize(), P),
-    ];
-    for (n, bytes, p) in cases {
-        let (mut a, mut b) = (open(&bytes, p).unwrap(), open(&bytes, p).unwrap());
-        b.set_device_id(dev(0x0b));
-        let before = snap_vault(&a);
-        a.upgrade_format(&pw(p), u64::MAX / 4).unwrap();
-        b.upgrade_format(&pw(p), T0).unwrap();
-        assert_eq!(a.header().format_version, 5, "{n}");
-        assert!(snap_vault(&a) == before, "{n}: content or a stamp changed");
-        assert!(all_have_ids(&a), "{n}: a value without an id");
-        assert!(value_ids(&a) == value_ids(&b), "{n}: two upgrades differ");
-        let saved = a.serialize();
-        assert_eq!(version_of(&saved), 5, "{n}");
-        let r = open(&saved, p).unwrap();
-        assert!(same(&r, &a), "{n}: the saved file reads back different");
-        let h = header_of(&a);
-        a.upgrade_format(&pw(p), u64::MAX / 2).unwrap();
-        assert!(header_of(&a) == h && same(&a, &r), "{n}: second upgrade");
-    }
-}
-
-/// Design §6 "Rules by version": "as soon as either side is format 5 the format 5 rules apply and
-/// the result is format 5"; §5 "adoption by merge equals `upgrade_format`". A v4 copy merging its
-/// upgraded twin ends equal to it, ids included; the twin, merging the v4 copy, changes nothing.
-#[test]
-fn f5_04_a_merge_with_a_copy_at_5_upgrades_and_equals_upgrade_format() {
-    let (mut s, id, fid) = base(v4());
-    set(&mut s, id, fid, "p1", T0 + 1_000);
-    set(&mut s, id, fid, "p2", T0 + 2_000);
-    let (mut a, mut b) = (copy_as(&s, dev(0xa4)), copy_as(&s, dev(0xb4)));
-    b.upgrade_format(&pw(P), T0).unwrap();
-    let b = fresh(&b);
-    let r = a.merge_from(&fresh(&b)).unwrap();
-    assert!(r.header_updated && a.header().format_version == 5);
-    assert_eq!(version_of(&a.serialize()), 5);
-    let ok = snap_vault(&a) == snap_vault(&b);
-    assert!(ok, "content differs from the upgrade");
-    assert!(value_ids(&a) == value_ids(&b), "adoption derived other ids");
-    let mut b2 = fresh(&b);
-    let r = b2.merge_from(&copy_as(&s, dev(0xc4))).unwrap();
-    let ok = !r.changed() && same(&b2, &b);
-    assert!(ok, "the twin changed on its v4 copy");
 }
 
 /// 01 §1, §9: a reader refuses a version it does not know; this build knows 1 to 5.
@@ -444,19 +319,21 @@ fn f5_08_is_current_value_needs_the_field_its_rev_and_its_value() {
     }
 }
 
-/// Design §3 "A `rev` is never printed, logged, exported or shown"; 02 "`export_csv` know[s] no
-/// id". The export is the same before and after the upgrade and holds no id in any form.
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): f5_09 on a vault created at 5 (the upgrade
+/// half goes with formats 1 to 4). Design §3 "A `rev` is never printed, logged, exported or
+/// shown"; 02 "`export_csv` know[s] no id". Two value changes and one history deletion give
+/// value ids, `prior` pairs and a marker; the CSV export holds none of them in any spelling.
 #[test]
-fn f5_09_export_holds_no_id_and_is_unchanged_by_the_upgrade() {
-    let (mut v, id, fid) = base(v4());
+fn f5_09_export_holds_no_id_at_5() {
+    let (mut v, id, fid) = base(v5());
     set(&mut v, id, fid, "p1", T0 + 1_000);
-    let before = export_csv(&v).0.clone();
-    v.upgrade_format(&pw(P), T0).unwrap();
-    assert!(export_csv(&v).0 == before, "the upgrade changed the export");
     set(&mut v, id, fid, "p2", T0 + 2_000);
     del(&mut v, id, "p0", T0 + 3_000);
-    let (found, _) = ids_in_file(&v.serialize(), P);
-    assert!(found.len() >= 6, "setup: ids, prior pairs and markers");
+    let (found, missing) = ids_in_file(&v.serialize(), P);
+    assert!(
+        found.len() >= 5 && missing == 0,
+        "setup: ids, prior pairs and a marker"
+    );
     let ok = !shows_an_id(&export_csv(&v).0, &found);
     assert!(ok, "the export shows an id");
 }
@@ -615,51 +492,6 @@ fn f5_14_a_deletion_survives_three_devices() {
     }
     assert!(same(&d[0], &d[1]) && same(&d[1], &d[2]), "not converged");
     assert_eq!(d[2].get(id).unwrap().title, "B title");
-}
-
-/// Design §6: "Deleting an entry with a derived id also marks the field-form id of that value .. so
-/// a value deleted after the upgrade does not return from a pre-upgrade file": directly, in both
-/// directions (the stale side at 4 takes 5), and through a device that met the stale file at 4.
-#[test]
-fn f5_15_a_value_deleted_after_the_upgrade_does_not_return_from_a_pre_upgrade_file() {
-    let (mut s, id, fid) = base(v4());
-    set(&mut s, id, fid, "p1", T0 + 1_000);
-    set(&mut s, id, fid, "p2", T0 + 2_000);
-    let (mut a, stale) = (copy_as(&s, dev(0xa3)), copy_as(&s, dev(0xb3)));
-    let mut c = copy_as(&s, dev(0xc3));
-    edit(&mut c, id, T0 + 4_000, |i| i.title = "C".into());
-    c.merge_from(&fresh(&stale)).unwrap();
-    let ok = c.header().format_version == 4;
-    assert!(ok, "setup: C met the stale file at 4");
-    a.upgrade_format(&pw(P), T0).unwrap();
-    del(&mut a, id, "p1", T0 + 3_000);
-    for (n, v) in orders(&a, &stale).iter().chain(orders(&a, &c).iter()) {
-        assert_eq!(v.header().format_version, 5, "{n}");
-        assert!(!has(v, id, "p1"), "{n}: the deleted value is back");
-        assert!(has(v, id, "p0") && value(v, id, fid) == "p2", "{n}");
-    }
-}
-
-/// The §6 rule as built (owner decision 2026-12-19, `RULE 2026-12-19`): a pre-upgrade record of a
-/// value whose record was deleted at 5 is dropped, so the value does not return when BOTH devices
-/// replaced it at 4 at different stamps (two derived records of one value), also via a third.
-#[test]
-fn f5_16_a_pre_upgrade_record_of_a_deleted_value_is_dropped() {
-    let (s, id, fid) = base(v4());
-    let (mut a, mut b) = (copy_as(&s, dev(0xa6)), copy_as(&s, dev(0xb6)));
-    set(&mut a, id, fid, "p1", T0 + 1_000);
-    set(&mut b, id, fid, "p2", T0 + 2_000);
-    let mut c = copy_as(&b, dev(0xc6));
-    edit(&mut c, id, T0 + 2_500, |i| i.title = "C".into());
-    a.upgrade_format(&pw(P), T0).unwrap();
-    del(&mut a, id, "p0", T0 + 3_000);
-    for (n, v) in orders(&a, &b)
-        .iter()
-        .chain(orders(&a, &merged(&b, &c)).iter())
-    {
-        assert!(!has(v, id, "p0"), "{n}: the deleted value p0 is back");
-        assert!(value(v, id, fid) == "p2" && has(v, id, "p1"), "{n}");
-    }
 }
 
 /// Design §4 "History merge": "per field, the ten greatest .. stay" (owner decision 2026-12-12: ten
@@ -1187,42 +1019,6 @@ fn f5_33_insert_over_a_held_id_is_refused_at_5() {
 // Restore at 5 (design §4 "Restore"; 03 §4)
 // ---------------------------------------------------------------------------------------------
 
-/// 03 §4: "a format 4 backup into a vault at 5 restores, the vault and its file staying at 5"; the
-/// replaced value is recorded and every value has an id.
-#[test]
-fn f5_34_a_format_4_backup_restores_into_a_vault_at_5() {
-    let (s, id, fid) = base(v4());
-    let mut a = fresh(&s);
-    set(&mut a, id, fid, "p1", T0 + 1_000);
-    a.upgrade_format(&pw(P), T0).unwrap();
-    edit(&mut a, id, T0 + 2_000, |i| i.title = "after".into());
-    let b = fresh(&s);
-    assert_eq!(b.header().format_version, 4);
-    a.restore_content_from(&b, RestoreSource::SameKey, T0 + 3_000)
-        .unwrap();
-    let ok = (a.header().format_version, version_of(&a.serialize())) == (5, 5);
-    assert!(ok);
-    assert!(a.get(id).unwrap().title == "site" && value(&a, id, fid) == "p0");
-    let ok = has(&a, id, "p1") && all_have_ids(&a);
-    assert!(ok, "replaced value or ids");
-}
-
-/// 03 §4, design §6: a format 5 backup into a vault below 5 is `UnsupportedVersion(5)` and nothing
-/// changes.
-#[test]
-fn f5_35_a_format_5_backup_into_a_vault_at_4_is_refused() {
-    let (s, id, _) = base(v4());
-    let (mut a, mut b) = (fresh(&s), fresh(&s));
-    b.upgrade_format(&pw(P), T0).unwrap();
-    edit(&mut b, id, T0 + 1_000, |i| i.title = "from 5".into());
-    let (before, h) = (fresh(&a), header_of(&a));
-    let r = a.restore_content_from(&fresh(&b), RestoreSource::SameKey, T0 + 2_000);
-    assert!(matches!(r, Err(VaultError::UnsupportedVersion(5))));
-    let ok = same(&a, &before) && header_of(&a) == h;
-    assert!(ok, "a refused restore changed it");
-    assert_eq!(version_of(&a.serialize()), 4);
-}
-
 /// Design §4 "Restore": a restored field whose value differs gets a fresh `rev`, its `prior` holds
 /// the current rev, and the value it replaces is recorded as the newest entry
 /// (`replaced_at ≤ item.modified_at`).
@@ -1248,369 +1044,8 @@ fn f5_36_restore_at_5_records_the_replaced_value_under_a_fresh_rev() {
     assert!(it.history.iter().all(|h| h.replaced_at <= it.modified_at));
 }
 
-// ---------------------------------------------------------------------------------------------
-// Keys across versions (02 merge `StaleKeyEpoch`; 03 §5 "Key epoch", "Upgrade stamp")
-// ---------------------------------------------------------------------------------------------
-
-/// Two device copies of one v4 state with one item.
-fn twins() -> (V, V) {
-    pair(&base(v4()).0, 13)
-}
-fn reopen(v: &V, p: &str) -> V {
-    let mut x = open(&v.serialize(), p).unwrap();
-    x.set_device_id(v.device_id());
-    x
-}
-/// `into` (password `ip`) merges `from` (password `fp`), both fresh from unlock.
-fn merge_pw(into: &V, ip: &str, from: &V, fp: &str) -> Result<V, VaultError> {
-    let mut x = reopen(into, ip);
-    x.merge_from(&reopen(from, fp)).map(|_| x)
-}
-
-/// 02 `StaleKeyEpoch`: "when the two format versions differ and the vault at the newer one carries
-/// the lesser `key_epoch`" (A rotated at 4; B stale and upgraded), or "the two `key_epoch`s are
-/// equal and the two vaults run on different vault keys" (B upgraded and rotated; A changed
-/// password and key at 4); "in either direction; nothing is changed".
-#[test]
-fn f5_37_stale_key_epoch_in_the_two_documented_cases() {
-    for equal_epochs in [false, true] {
-        let (mut a, mut b) = twins();
-        b.upgrade_format(&pw(P), T0).unwrap();
-        let pa = if equal_epochs {
-            b.rotate_vault_key(&pw(P), T0 + 1_000).unwrap();
-            let kdf = KdfParams::for_tests();
-            a.change_password_and_rotate(&pw(P), &pw(P2), kdf, T0 + 2_000)
-                .unwrap();
-            P2
-        } else {
-            a.rotate_vault_key(&pw(P), T0 + 1_000).unwrap();
-            P
-        };
-        let want = if equal_epochs {
-            (4, 1, 5, 1)
-        } else {
-            (4, 1, 5, 0)
-        };
-        let got = (
-            a.header().format_version,
-            a.key_epoch(),
-            b.header().format_version,
-            b.key_epoch(),
-        );
-        assert_eq!(got, want, "setup");
-        for (into, ip, from, fp) in [(&a, pa, &b, P), (&b, P, &a, pa)] {
-            let mut x = reopen(into, ip);
-            let (h, before) = (header_of(&x), fresh(&x));
-            let r = x.merge_from(&reopen(from, fp));
-            let ok = matches!(r, Err(VaultError::StaleKeyEpoch));
-            assert!(ok, "equal {equal_epochs}");
-            let ok = header_of(&x) == h && same(&x, &before);
-            assert!(ok, "a refusal changed it");
-        }
-    }
-}
-
-/// 02: "the vault at the OLDER format version is upgraded first, then the merge goes through, by the
-/// epoch in the first case and by the ordinary header rule .. (later `slots_modified_at`) in the
-/// second"; 03 §5 "the later change wins in both orders". Both cases, both orders: every item, A's
-/// key (rotated, or changed later), A's password.
-#[test]
-fn f5_38_after_the_older_side_upgrades_the_later_key_wins_in_both_orders() {
-    for equal_epochs in [false, true] {
-        let (mut a, mut b) = twins();
-        b.upgrade_format(&pw(P), T0).unwrap();
-        let pa = if equal_epochs {
-            b.rotate_vault_key(&pw(P), T0 + 1_000).unwrap();
-            let kdf = KdfParams::for_tests();
-            a.change_password_and_rotate(&pw(P), &pw(P2), kdf, T0 + 2_000)
-                .unwrap();
-            P2
-        } else {
-            a.rotate_vault_key(&pw(P), T0 + 1_000).unwrap();
-            P
-        };
-        add(&mut a, "from A", T0 + 3_000);
-        add(&mut b, "from B", T0 + 3_000);
-        a.upgrade_format(&pw(pa), T0 + 9_000_000).unwrap();
-        let tag = a.local_state_tag();
-        for (n, x) in [
-            ("A<-B", merge_pw(&a, pa, &b, P)),
-            ("B<-A", merge_pw(&b, P, &a, pa)),
-        ] {
-            let x = x.expect(n);
-            let ok = x.local_state_tag() == tag;
-            assert!(ok, "{equal_epochs} {n}: not A's key");
-            let ok = titles(&x) == ["from A", "from B", "site"];
-            assert!(ok, "{equal_epochs} {n}");
-            let ok = open(&x.serialize(), pa).is_ok();
-            assert!(ok, "{equal_epochs} {n}: A's password");
-        }
-    }
-}
-
-/// 02 `upgrade_format` / 03 §5 "Upgrade stamp": the header is stamped at its own
-/// `slots_modified_at` + 1 whatever `now` is, so a real slot change made later elsewhere (a
-/// password change on a copy at 5) still wins, in both orders.
-#[test]
-fn f5_39_the_upgrade_stamps_one_past_the_old_stamp_whatever_now() {
-    let (mut a, mut b) = twins();
-    let s = a.header().slots_modified_at.expect("a stamped header");
-    a.upgrade_format(&pw(P), u64::MAX / 4).unwrap();
-    assert_eq!(a.header().slots_modified_at, Some(s + 1));
-    b.upgrade_format(&pw(P), T0).unwrap();
-    b.change_password(&pw(P), &pw(P2), KdfParams::for_tests(), s + 1_000)
-        .unwrap();
-    for (n, x) in [
-        ("A<-B", merge_pw(&a, P, &b, P2)),
-        ("B<-A", merge_pw(&b, P2, &a, P)),
-    ] {
-        let file = x.unwrap().serialize();
-        let ok = open(&file, P2).is_ok() && open(&file, P).is_err();
-        assert!(ok, "{n}: later change lost");
-    }
-}
-
-/// 02: "Two vaults on one key at two versions merge as before (the upgrade of a twin, a password or
-/// slot change without a rotation ...)": no refusal, the result is at 5 with both sides' items, on
-/// the one key.
-#[test]
-fn f5_40_mixed_versions_on_one_key_merge() {
-    let (mut a, mut b) = twins();
-    let tag = a.local_state_tag();
-    a.change_password(&pw(P), &pw(P2), KdfParams::for_tests(), T0 + 1_000)
-        .unwrap();
-    add(&mut a, "from A", T0 + 2_000);
-    b.upgrade_format(&pw(P), T0).unwrap();
-    add(&mut b, "from B", T0 + 2_000);
-    for (n, x) in [
-        ("A<-B", merge_pw(&a, P2, &b, P)),
-        ("B<-A", merge_pw(&b, P, &a, P2)),
-    ] {
-        let x = x.expect(n);
-        let ok = x.header().format_version == 5 && x.local_state_tag() == tag;
-        assert!(ok, "{n}");
-        assert_eq!(titles(&x), ["from A", "from B", "site"], "{n}");
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-// vault-sync (03 §3, §4, §5 "Key epoch", "Two passwords", §6)
-// ---------------------------------------------------------------------------------------------
-
 fn bin(pkg: &Path) -> PathBuf {
     pkg.join("vault.bin")
-}
-/// One Mac on its own copy of `file`, unlocked with `FIXTURE_PW`, backups in the test's dir.
-fn mac(dir: &Path, side: &str, d: Uuid, file: &[u8]) -> (PathBuf, SyncedVault) {
-    let pkg = dir.join(side).join("test.vault");
-    std::fs::create_dir_all(pkg.join("attachments")).unwrap();
-    std::fs::write(bin(&pkg), file).unwrap();
-    let mut v = SyncedVault::open(&pkg, d, Arc::new(NoopHooks)).unwrap();
-    v.set_backups_dir(Some(dir.join(format!("local-{side}"))));
-    v.unlock(&pw(FIXTURE_PW)).unwrap();
-    v.start_watching().unwrap();
-    (pkg, v)
-}
-fn stage(v: &mut SyncedVault, title: &str) {
-    let t = dev::now_ms();
-    v.edit(|x| x.insert(Item::new(title, Uuid::nil(), t), t))
-        .unwrap();
-}
-fn put(v: &mut SyncedVault, title: &str) {
-    stage(v, title);
-    v.save().unwrap();
-}
-fn sync_edit(v: &mut SyncedVault, f: impl FnOnce(&mut V) -> Result<(), VaultError>) {
-    v.edit(f).unwrap().unwrap();
-}
-fn up(v: &mut V) -> Result<(), VaultError> {
-    v.upgrade_format(&pw(FIXTURE_PW), dev::now_ms())
-}
-/// Two Macs on one version 4 file holding "A1".
-fn two_macs(dir: &Path) -> (PathBuf, SyncedVault, PathBuf, SyncedVault) {
-    let (pa, mut a) = mac(dir, "a", dev(0xa0), &fixture("v4-empty.vault"));
-    put(&mut a, "A1");
-    let (pb, b) = mac(dir, "b", dev(0xb0), &std::fs::read(bin(&pa)).unwrap());
-    (pa, a, pb, b)
-}
-/// The provider: `from`'s file lands in `to_pkg` as `name` (`vault.bin` replaces it); `to` reacts.
-fn deliver(from: &Path, to_pkg: &Path, to: &mut SyncedVault, name: &str) -> PathBuf {
-    let (dest, tmp) = (to_pkg.join(name), to_pkg.join(".delivery.tmp"));
-    std::fs::copy(bin(from), &tmp).unwrap();
-    std::fs::rename(&tmp, &dest).unwrap();
-    to.simulate_signal_overflow_for_tests();
-    while to.poll() > 0 {}
-    dest
-}
-fn s_titles(v: &SyncedVault) -> Vec<String> {
-    titles(v.vault().unwrap())
-}
-fn session(v: &SyncedVault) -> (u16, u64) {
-    let h = v.vault().unwrap().header();
-    (h.format_version, h.key_epoch)
-}
-fn on_disk(pkg: &Path) -> (u16, u64) {
-    let b = std::fs::read(bin(pkg)).unwrap();
-    let h = LockedVault::parse(&b).unwrap().header().clone();
-    (h.format_version, h.key_epoch)
-}
-fn tag(v: &SyncedVault) -> [u8; 32] {
-    v.vault().unwrap().local_state_tag()
-}
-
-/// 03 §5 "Across format versions": R1 (the stale upgrade replaces the rotated Mac's file) and R2
-/// (the rotated file replaces the stale upgrade's, which holds an unsaved edit): re-entering the
-/// password ends merged at 5 on the rotated key with every item; the other Mac follows.
-#[test]
-fn f5_41_sync_r1_and_r2_end_merged_on_the_rotated_key() {
-    for r1 in [true, false] {
-        let d = tempdir();
-        let (pa, mut a, pb, mut b) = two_macs(d.path());
-        sync_edit(&mut a, |v| {
-            v.rotate_vault_key(&pw(FIXTURE_PW), dev::now_ms())
-        });
-        put(&mut a, "A2");
-        sync_edit(&mut b, up);
-        put(&mut b, "B1");
-        assert!((on_disk(&pa), on_disk(&pb)) == ((4, 1), (5, 0)), "setup");
-        let rotated = tag(&a);
-        let mut want = vec!["A1", "A2", "B1"];
-        let (x, px, y, py) = match r1 {
-            true => (&mut a, &pa, &mut b, &pb),
-            false => {
-                stage(&mut b, "B2");
-                want.push("B2");
-                (&mut b, &pb, &mut a, &pa)
-            }
-        };
-        deliver(py, px, x, "vault.bin");
-        x.unlock(&pw(FIXTURE_PW))
-            .expect("re-entering the password merges");
-        let ok = s_titles(x) == want && session(x) == (5, 1) && tag(x) == rotated;
-        assert!(ok, "r1 {r1}");
-        x.save().unwrap();
-        assert_eq!(on_disk(px), (5, 1));
-        deliver(px, py, y, "vault.bin");
-        if r1 {
-            y.unlock(&pw(FIXTURE_PW))
-                .expect("the stale Mac re-unlocks on the rotated key");
-        }
-        let ok = s_titles(y) == want && session(y) == (5, 1) && tag(y) == rotated;
-        assert!(ok, "r1 {r1}");
-    }
-}
-
-/// 03 §5 "Two passwords": A changed password and key at 4; B's stale upgrade (old password) reaches
-/// A. A's own password upgrades A's session (`SessionUpgraded`) and the file's password then
-/// merges; the file's password first is `StaleKeyEpoch { upgraded: false }` and changes nothing.
-/// Both orders end on A's key and new password with every item.
-#[test]
-fn f5_42_sync_two_password_entries_end_on_the_later_change() {
-    for file_pw_first in [false, true] {
-        let d = tempdir();
-        let (pa, mut a, pb, mut b) = two_macs(d.path());
-        sync_edit(&mut b, up);
-        put(&mut b, "B1");
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        sync_edit(&mut a, |v| {
-            let (kdf, now) = (KdfParams::for_tests(), dev::now_ms());
-            v.change_password_and_rotate(&pw(FIXTURE_PW), &pw(P2), kdf, now)
-        });
-        put(&mut a, "A2");
-        let a_key = tag(&a);
-        deliver(&pb, &pa, &mut a, "vault.bin");
-        if file_pw_first {
-            let e = a.unlock(&pw(FIXTURE_PW)).unwrap_err();
-            let ok = matches!(e, SyncError::StaleKeyEpoch { upgraded: false });
-            assert!(ok, "{e}");
-            assert_eq!(session(&a), (4, 1), "the refusal changed the session");
-        }
-        let e = a.unlock(&pw(P2)).unwrap_err();
-        assert!(matches!(e, SyncError::SessionUpgraded), "{e}");
-        assert!(session(&a) == (5, 1) && tag(&a) == a_key);
-        a.unlock(&pw(FIXTURE_PW))
-            .expect("the file's password merges");
-        assert_eq!(s_titles(&a), ["A1", "A2", "B1"]);
-        assert!(session(&a) == (5, 1) && tag(&a) == a_key, "not A's key");
-        a.save().unwrap();
-        let file = std::fs::read(bin(&pa)).unwrap();
-        assert!(open(&file, P2).is_ok() && open(&file, FIXTURE_PW).is_err());
-    }
-}
-
-/// 03 §6, design §7 ("tests for a format 4 conflict copy absorbed into a format 5 vault"): a
-/// conflicted copy at the other version on our key is absorbed and deleted; a session at 5 stays
-/// 5, a session at 4 takes 5.
-#[test]
-fn f5_43_sync_a_conflict_copy_at_the_other_version_is_absorbed() {
-    for at_5 in [true, false] {
-        let d = tempdir();
-        let (pa, mut a, pb, mut b) = two_macs(d.path());
-        sync_edit(&mut b, up);
-        put(&mut b, "B1");
-        put(&mut a, "A2");
-        let (x, px, src) = if at_5 {
-            (&mut b, &pb, &pa)
-        } else {
-            (&mut a, &pa, &pb)
-        };
-        let copy = deliver(src, px, x, "vault 2.bin");
-        assert!(!copy.exists(), "session at 5 {at_5}: copy not absorbed");
-        assert_eq!(s_titles(x), ["A1", "A2", "B1"], "session at 5 {at_5}");
-        x.save().unwrap();
-        assert_eq!((session(x).0, on_disk(px).0), (5, 5), "session at 5 {at_5}");
-    }
-}
-
-/// 03 §4: a format 5 backup into a session below 5 is refused ("unsupported vault format version
-/// 5", "checked before any copy is written": the file and the backups folder unchanged); a format
-/// 4 backup into a session at 5 restores and the file stays at 5.
-#[test]
-fn f5_44_sync_restore_across_versions() {
-    let d = tempdir();
-    let (pa, mut a, pb, mut b) = two_macs(d.path());
-    let snap4 = a.backup_now().unwrap();
-    sync_edit(&mut b, up);
-    put(&mut b, "B1");
-    std::thread::sleep(std::time::Duration::from_millis(1_100)); // distinct backup names
-    let made = b.backup_now().unwrap();
-    let ver = |p: &Path| version_of(&std::fs::read(p).unwrap());
-    assert!(made.file_name() != snap4.file_name() && (ver(&snap4), ver(&made)) == (4, 5));
-    let (local, local_b) = (
-        a.backups_vault_dir().unwrap(),
-        b.backups_vault_dir().unwrap(),
-    );
-    let snap5 = local.join(made.file_name().unwrap());
-    std::fs::copy(&made, &snap5).unwrap();
-    let listing = |p: &Path| {
-        let mut l: Vec<_> = std::fs::read_dir(p)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        l.sort();
-        l
-    };
-    let (disk, listed) = (std::fs::read(bin(&pa)).unwrap(), listing(&local));
-    let e = a.restore_from(&snap5, &pw(FIXTURE_PW)).unwrap_err();
-    let ok = matches!(e, SyncError::Vault(VaultError::UnsupportedVersion(5)));
-    assert!(ok, "{e}");
-    assert_eq!(e.to_string(), "unsupported vault format version 5");
-    let ok = std::fs::read(bin(&pa)).unwrap() == disk && listing(&local) == listed;
-    assert!(ok, "written");
-    assert!(session(&a) == (4, 0) && !a.is_dirty());
-    let ok = a
-        .backups()
-        .unwrap()
-        .iter()
-        .all(|x| x.kind == BackupKind::Snapshot);
-    assert!(ok);
-    let snap4b = local_b.join(snap4.file_name().unwrap());
-    std::fs::copy(&snap4, &snap4b).unwrap();
-    put(&mut b, "B2");
-    b.restore_from(&snap4b, &pw(FIXTURE_PW))
-        .expect("a v4 backup restores at 5");
-    assert_eq!((session(&b).0, on_disk(&pb).0), (5, 5));
-    assert!(s_titles(&b).contains(&"A1".to_string()));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1635,32 +1070,6 @@ fn cli(pkg: &Path, password: &str, env: &[(&str, &str)], args: &[&str]) -> (i32,
     let mut s = out.stdout;
     s.extend_from_slice(&out.stderr);
     (out.status.code().unwrap_or(-1), s)
-}
-
-/// Design §6: "by `vault upgrade` in the CLI", and no other command upgrades (a list and an add on
-/// a v4 file keep 4); the upgrade keeps the content; a second run is a no-op.
-#[test]
-fn f5_45_cli_upgrade_takes_a_v4_fixture_to_5() {
-    let d = tempdir();
-    let pkg = d.path().join("u.vault");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(bin(&pkg), fixture("v4-basic.vault")).unwrap();
-    let run = |args: &[&str]| assert_eq!(cli(&pkg, FIXTURE_PW, &[], args).0, 0, "{args:?}");
-    run(&["list"]);
-    run(&["add", "--title", "at four", "--username", "u"]);
-    let at4 = std::fs::read(bin(&pkg)).unwrap();
-    assert_eq!(version_of(&at4), 4, "list or add upgraded the file");
-    run(&["upgrade", "--allow-weak"]);
-    let at5 = std::fs::read(bin(&pkg)).unwrap();
-    assert_eq!(version_of(&at5), 5);
-    let (u4, u5) = (
-        open(&at4, FIXTURE_PW).unwrap(),
-        open(&at5, FIXTURE_PW).unwrap(),
-    );
-    let ok = snap_vault(&u4) == snap_vault(&u5) && all_have_ids(&u5);
-    assert!(ok, "content or ids");
-    run(&["upgrade", "--allow-weak"]);
-    assert_eq!(version_of(&std::fs::read(bin(&pkg)).unwrap()), 5);
 }
 
 /// The CLI on a vault at 5 (init, add, edit, import, list, get, export): the file stays at 5, a

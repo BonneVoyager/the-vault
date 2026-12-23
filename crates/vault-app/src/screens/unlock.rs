@@ -44,9 +44,7 @@ const KEYHOLE_FADE: f32 = 0.6;
 pub(crate) const KEYHOLE_ORIGIN: (f32, f32) = (44., 44.);
 pub(crate) const KEYHOLE_SIZE: (f32, f32) = (34., 41.);
 
-use crate::state::{
-    AppState, Busy, ChooseIntent, NEWER_VERSION, Screen, TouchDenied, UnlockBlocked, UnlockFinish,
-};
+use crate::state::{AppState, Busy, ChooseIntent, Screen, TouchDenied, UnlockFinish};
 use crate::ui::{self, Clickable as _};
 
 #[path = "unlock_restore.rs"]
@@ -517,13 +515,14 @@ impl Render for UnlockScreen {
         if restoring {
             // The restore flow takes the controls' place (L-47).
             controls = controls.child(self.restore_controls(state, window, cx));
-        } else if blocked == Some(UnlockBlocked::NewerVersion) {
+        } else if let Some(blocked) = blocked {
+            // Newer (NEWER_VERSION) or no longer supported older (OLDER_VERSION) file.
             controls = controls.child(
                 div()
                     .w_full()
                     .text_center()
                     .debug_selector(|| "unlock-blocked".into())
-                    .child(NEWER_VERSION),
+                    .child(blocked.text()),
             );
         } else {
             controls = controls.child(password_field);
@@ -638,7 +637,9 @@ mod tests {
 
     use super::*;
     use crate::actions;
-    use crate::state::{MIN_UNLOCK_HOLD, UnlockRestoreStep};
+    use crate::state::{
+        MIN_UNLOCK_HOLD, NEWER_VERSION, OLDER_VERSION, UnlockBlocked, UnlockRestoreStep,
+    };
 
     const MS: Duration = Duration::from_millis(1);
 
@@ -1026,6 +1027,54 @@ mod tests {
             assert_eq!(s.screen, Screen::Choose);
             assert!(s.unlock_blocked.is_none());
         });
+    }
+
+    /// Package 6: a file labelled with a previous format, reported while locked, blocks the
+    /// card with the older text in the same place, keeping "Open another vault…".
+    #[gpui::test]
+    fn older_version_on_disk_while_locked_blocks_the_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, mut vcx) = open(dir.path(), cx);
+        state.update(&mut vcx, |s, cx| {
+            assert!(s.locked && s.unlock_blocked.is_none());
+            s.handle_sync_event(
+                vault_sync::SyncEvent::SaveBlocked(vault_sync::SaveBlocked::OlderVersion(4)),
+                cx,
+            );
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let blocked = state.read_with(&vcx, |s, _| s.unlock_blocked);
+        assert_eq!(blocked, Some(UnlockBlocked::OlderVersion));
+        assert_eq!(blocked.unwrap().text(), OLDER_VERSION);
+        assert_ne!(OLDER_VERSION, NEWER_VERSION);
+        assert!(
+            vcx.debug_bounds("unlock-blocked").is_some(),
+            "message shown"
+        );
+        for gone in ["unlock-password", "unlock-button", "unlock-touch-id"] {
+            assert!(vcx.debug_bounds(gone).is_none(), "{gone} hidden");
+        }
+        assert!(vcx.debug_bounds("unlock-switch").is_some());
+    }
+
+    /// After the switch, opening a file labelled 4 shows the older card, as a newer label
+    /// shows the newer one.
+    #[gpui::test]
+    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+    fn older_version_replaces_the_password_field(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let older = |b: &mut Vec<u8>| b[4..6].copy_from_slice(&4u16.to_be_bytes());
+        let (state, _, mut vcx) = open_patched(dir.path(), older, cx);
+        assert_eq!(
+            state.read_with(&vcx, |s, _| s.unlock_blocked),
+            Some(UnlockBlocked::OlderVersion)
+        );
+        assert!(vcx.debug_bounds("unlock-blocked").is_some());
+        for gone in ["unlock-password", "unlock-button", "unlock-touch-id"] {
+            assert!(vcx.debug_bounds(gone).is_none(), "{gone} hidden");
+        }
+        assert!(vcx.debug_bounds("unlock-switch").is_some());
     }
 
     /// Bug hunt 2026-11-21 N2: a newer version's file reported while locked blocks the

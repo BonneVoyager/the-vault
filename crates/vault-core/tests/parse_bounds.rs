@@ -24,9 +24,8 @@ mod common;
 use ciborium::Value;
 use common::*;
 use vault_core::format::{
-    HEADER_KNOWN_RESERVE, Header, MAX_HEADER_FOREIGN_BYTES, MAX_HEADER_LEN, MAX_SLOTS,
-    MAX_UNKNOWN_BYTES, MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_ITEMS, MAX_UNKNOWN_ITEMS_PER_FILE,
-    MIN_RECORD_LEN, VaultFile,
+    Header, MAX_HEADER_FOREIGN_BYTES, MAX_HEADER_LEN, MAX_SLOTS, MAX_UNKNOWN_BYTES,
+    MAX_UNKNOWN_DEPTH, MAX_UNKNOWN_ITEMS, MAX_UNKNOWN_ITEMS_PER_FILE, MIN_RECORD_LEN, VaultFile,
 };
 use vault_core::{
     Field, FieldKind, Item, KdfParams, KeySlot, LockedVault, OpaqueSlot, SecretString, SecretVec,
@@ -34,10 +33,10 @@ use vault_core::{
 };
 
 const FIXTURE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-const V1_BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
-const V1_FORWARD: &[u8] = include_bytes!("fixtures/v1-forward.vault");
-const V3_BASIC: &[u8] = include_bytes!("fixtures/v3-basic.vault");
-const V4_BASIC: &[u8] = include_bytes!("fixtures/v4-basic.vault");
+/// `v4-basic` upgraded to 5 (`tests/fixtures_v5.rs`): two items, one password slot, no
+/// unknown plaintext key. The row at 5 of every bound that was tested only on a file below 5
+/// (2026-12-22, removal of formats 1 to 4, package 4c).
+const V5_FROM_V4_BASIC: &[u8] = include_bytes!("fixtures/v5-from-v4-basic.vault");
 
 fn t(s: &str) -> Value {
     Value::Text(s.to_owned())
@@ -147,9 +146,8 @@ fn manifest_record(ct_len: usize) -> Value {
 // Header length
 // ---------------------------------------------------------------------------------------
 
-/// The unstamped fixture with its header padded to exactly `total` bytes by opaque slots,
-/// each holding one byte string inside the per-map cap.
-fn header_of(total: usize) -> Vec<u8> {
+/// [`header_of`] on the file `base`.
+fn header_of_in(base: &[u8], total: usize) -> Vec<u8> {
     let slot = |i: u8, pad: usize| {
         Value::Map(vec![
             (t("id"), Value::Bytes(vec![i; 16])),
@@ -158,7 +156,7 @@ fn header_of(total: usize) -> Vec<u8> {
         ])
     };
     let build = |last: usize| {
-        let mut raw = RawFile::read(unstamped_bytes());
+        let mut raw = RawFile::read(base);
         let slots = raw
             .header
             .iter_mut()
@@ -199,23 +197,18 @@ fn pad_slots(short: usize) -> Vec<Slot> {
         .collect()
 }
 
-/// The boundary of the header's size, as it stands since 2026-11-30 (security review of
-/// format 4, third round). Until then this test was
-/// `a_header_of_exactly_the_cap_parses_and_one_byte_more_is_malformed`: a header padded
-/// with unknown content to exactly the 1 MiB length cap parsed. It no longer does. A header
-/// may hold at most 983,040 bytes that are not known keys at known sizes
-/// (`MAX_HEADER_FOREIGN_BYTES`, the length cap less 64 KiB kept for the known keys): at
-/// exactly that it parses, one byte more is `Malformed`, and so is the old padded header.
-/// The length cap itself still stands and is checked first, but no header that parses
-/// reaches it any more: the longest is 983,040 bytes of unknown content plus the known
-/// keys.
+/// The bounds of the test above on a committed file at 5 ([`V5_FROM_V4_BASIC`]; 2026-12-22,
+/// removal of formats 1 to 4, package 4c), where they were tested on the unstamped version
+/// 1 fixture only. These are what `LockedVault::parse` decides, before any key: what an
+/// unlock of the padded file does is the version's (a key holder's header at the margin at
+/// 5: [`a_key_holders_header_at_the_margin_takes_every_growth_of_known_keys`]).
 #[test]
-fn a_header_of_unknown_content_parses_up_to_the_margin_and_not_at_the_length_cap() {
-    assert_eq!(MAX_HEADER_LEN, 1 << 20);
-    assert_eq!(HEADER_KNOWN_RESERVE, 64 * 1024);
-    assert_eq!(MAX_HEADER_FOREIGN_BYTES, 983_040);
+fn the_header_margin_and_length_cap_hold_on_a_file_at_5() {
+    let base = V5_FROM_V4_BASIC;
+    let version = u16::from_be_bytes([base[4], base[5]]);
+    assert_eq!(version, 5);
     let with = |slots: Vec<Slot>, more: Vec<(Value, Value)>| {
-        rewrite(unstamped_bytes(), |f| {
+        rewrite(base, |f| {
             f.header.slots.extend(slots);
             f.header.extras = more;
         })
@@ -228,15 +221,9 @@ fn a_header_of_unknown_content_parses_up_to_the_margin_and_not_at_the_length_cap
     assert_eq!(file.header.slots.len(), 16);
     assert!(header_len(&at) > MAX_HEADER_FOREIGN_BYTES);
     assert!(header_len(&at) < MAX_HEADER_FOREIGN_BYTES + 1_024);
-    // It is a real vault: the unstamped fixture, which still opens (the padding slots are
-    // opaque slots of a never-stamped header and are dropped by the unlock).
-    let v = unlock(&at).unwrap();
-    assert_eq!(v.slots().count(), 1);
-    assert!(header_len(&v.serialize()) < 1024);
-    assert!(Header::from_bytes(&at[10..10 + header_len(&at)], 1).is_ok());
+    assert!(Header::from_bytes(&at[10..10 + header_len(&at)], version).is_ok());
 
-    // One byte more, wherever it is: an unknown header entry of three bytes beside
-    // padding that is two short, and of two bytes beside padding that is one short.
+    // One byte more, wherever it is.
     let three = vec![(int(1), Value::Bytes(vec![0]))];
     let two = vec![(int(1), Value::Null)];
     assert_eq!(refused(&with(pad_slots(2), three)), margin);
@@ -244,10 +231,9 @@ fn a_header_of_unknown_content_parses_up_to_the_margin_and_not_at_the_length_cap
     accepted(&with(pad_slots(2), two));
     let over = with(pad_slots(1), vec![(int(1), Value::Bytes(vec![0]))]);
     assert!(matches!(
-        Header::from_bytes(&over[10..10 + header_len(&over)], 1),
+        Header::from_bytes(&over[10..10 + header_len(&over)], version),
         Err(VaultError::Malformed(_))
     ));
-    // In the `kdf` map and in a slot of a known kind it counts the same.
     let in_kdf = rewrite(&with(pad_slots(1), Vec::new()), |f| {
         f.header.kdf_extras = vec![(int(1), Value::Null)];
     });
@@ -257,27 +243,25 @@ fn a_header_of_unknown_content_parses_up_to_the_margin_and_not_at_the_length_cap
     });
     assert_eq!(refused(&in_slot), margin);
 
-    // What used to be the boundary: unknown content up to the length cap itself.
-    let at_cap = header_of(MAX_HEADER_LEN);
+    // Unknown content up to the length cap itself, and past it.
+    let at_cap = header_of_in(base, MAX_HEADER_LEN);
     assert_eq!(header_len(&at_cap), MAX_HEADER_LEN);
     let msg = refused(&at_cap);
     assert!(
         msg.ends_with("bytes of unknown content, more than the 983040 this build reads"),
         "{msg}"
     );
-    // Past the length cap the length is what is reported, before anything is walked.
-    let over = header_of(MAX_HEADER_LEN + 1);
+    let over = header_of_in(base, MAX_HEADER_LEN + 1);
     assert_eq!(
         refused(&over),
         "header: 1048577 bytes, more than the 1048576 this build reads"
     );
     let header = &over[10..10 + MAX_HEADER_LEN + 1];
     assert!(matches!(
-        Header::from_bytes(header, 1),
+        Header::from_bytes(header, version),
         Err(VaultError::Malformed(_))
     ));
-    // `header_len` past the end of the file is still `Truncated`, whatever it claims.
-    let mut lying = unstamped_bytes().to_vec();
+    let mut lying = base.to_vec();
     lying[6..10].copy_from_slice(&u32::MAX.to_be_bytes());
     assert_eq!(
         LockedVault::parse(&lying).unwrap_err(),
@@ -297,34 +281,33 @@ fn over_long_values_of_known_keys_count_toward_the_margin() {
         let id = Uuid::from_u128(0x9B00_0000);
         Slot::Opaque(OpaqueSlot::new(id, "pad", vec![(t(key), value)]).unwrap())
     };
-    for key in ["nonce", "wrapped_key", "created_at"] {
-        // Far past the 64 KiB cap of the slot's own map, and fine: a known scalar.
-        let fits = rewrite(unstamped_bytes(), |f| {
-            f.header.slots.push(slot_with(key, big(900_000)));
-        });
-        accepted(&fits);
-        let over = rewrite(unstamped_bytes(), |f| {
-            f.header.slots.push(slot_with(key, big(990_000)));
-        });
-        assert!(refused(&over).contains("bytes of unknown content"), "{key}");
-    }
-    let long_kind = |n: usize| {
-        rewrite(unstamped_bytes(), |f| {
-            let id = Uuid::from_u128(0x9B00_0001);
-            let slot = OpaqueSlot::new(id, "k".repeat(n), Vec::new()).unwrap();
-            f.header.slots.push(Slot::Opaque(slot));
-        })
-    };
-    accepted(&long_kind(900_000));
-    assert!(refused(&long_kind(990_000)).contains("bytes of unknown content"));
-    // `key_epoch` below version 4, where the typed parser keeps whatever it is.
-    for (name, bytes) in [("v1", V1_BASIC), ("v3", V3_BASIC)] {
-        let epoch = |n: usize| planted(bytes, &[RawSite::Header], &[(t("key_epoch"), big(n))]);
-        accepted(&epoch(900_000));
-        assert!(
-            refused(&epoch(990_000)).contains("bytes of unknown content"),
-            "{name}"
-        );
+    // On a committed file at 5 (the row at 5 since 2026-12-22, removal of formats 1 to 4,
+    // package 4c).
+    {
+        let base = V5_FROM_V4_BASIC;
+        let at = u16::from_be_bytes([base[4], base[5]]);
+        for key in ["nonce", "wrapped_key", "created_at"] {
+            // Far past the 64 KiB cap of the slot's own map, and fine: a known scalar.
+            let fits = rewrite(base, |f| {
+                f.header.slots.push(slot_with(key, big(900_000)));
+            });
+            accepted(&fits);
+            let over = rewrite(base, |f| {
+                f.header.slots.push(slot_with(key, big(990_000)));
+            });
+            let msg = refused(&over);
+            assert!(msg.contains("bytes of unknown content"), "v{at} {key}");
+        }
+        let long_kind = |n: usize| {
+            rewrite(base, |f| {
+                let id = Uuid::from_u128(0x9B00_0001);
+                let slot = OpaqueSlot::new(id, "k".repeat(n), Vec::new()).unwrap();
+                f.header.slots.push(Slot::Opaque(slot));
+            })
+        };
+        accepted(&long_kind(900_000));
+        let msg = refused(&long_kind(990_000));
+        assert!(msg.contains("bytes of unknown content"), "v{at}");
     }
 }
 
@@ -411,6 +394,8 @@ fn indefinite_length_at_the_top_levels_is_malformed_and_fine_further_in() {
         .filter(|p| p.extension().is_some_and(|x| x == "vault"))
         .collect();
     names.sort();
+    // The files labelled 5 only (removal of formats 1 to 4, package 5a).
+    names.retain(|p| std::fs::read(p).unwrap()[4..6] == vault_core::FORMAT_VERSION.to_be_bytes());
     assert!(names.len() >= 13);
     for path in names {
         let bytes = std::fs::read(&path).unwrap();
@@ -493,7 +478,7 @@ fn unknown_entries_of_one_map_are_capped_in_bytes_items_and_depth_at_every_site(
     );
     // Key, array and its elements: 2 + n items.
     let items = |n: usize| vec![(t("x"), Value::Array(vec![int(0); n]))];
-    for (name, bytes) in [("v1-basic", V1_BASIC), ("v3-basic", V3_BASIC)] {
+    for (name, bytes) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         for (site, ctx) in SITES {
             let what = format!("{name} {site:?}");
             let at = |entries: &[(Value, Value)]| planted(bytes, &[site], entries);
@@ -613,9 +598,25 @@ fn known_scalar_values_are_exempt_and_everything_else_is_counted() {
     );
 
     // An opaque slot: `id` and `kind` are its known keys, the rest is preserved and so
-    // counted. `v1-forward` carries one (three entries, about 90 bytes).
+    // counted. `v1-forward` carries one (three entries, about 90 bytes); so does a committed
+    // file at 5 into which a key holder put one of the same shape (the row at 5 since
+    // 2026-12-22, removal of formats 1 to 4, package 4c).
+    let at_5 = rewrite_with_key(V5_FROM_V4_BASIC, |f| {
+        let id = Uuid::from_u128(0x0505_0505);
+        let entries = vec![(t("payload"), Value::Bytes(vec![7; 12]))];
+        let slot = OpaqueSlot::new(id, "future-kind", entries).unwrap();
+        f.header.slots.insert(0, Slot::Opaque(slot));
+    });
+    assert!(unlock(&at_5).is_ok());
+    {
+        let base = &at_5;
+        opaque_slot_entries_are_counted(base);
+    }
+}
+
+fn opaque_slot_entries_are_counted(base: &[u8]) {
     let opaque_with = |pad: usize| {
-        let mut raw = RawFile::read(V1_FORWARD);
+        let mut raw = RawFile::read(base);
         let slots = raw
             .header
             .iter_mut()
@@ -677,9 +678,18 @@ fn unknown_keys_inside_the_encrypted_item_are_not_capped() {
 #[test]
 fn the_unknown_entries_of_a_whole_file_are_capped_in_items() {
     assert_eq!(MAX_UNKNOWN_ITEMS_PER_FILE, 256 * MAX_UNKNOWN_ITEMS);
+    // An empty vault at 5 (the row at 5 since 2026-12-22, removal of formats 1 to 4,
+    // package 4c).
+    {
+        let base = new_vault().serialize();
+        the_unknown_entries_of_this_file_are_capped_in_items(&base);
+    }
+}
+
+fn the_unknown_entries_of_this_file_are_capped_in_items(base: &[u8]) {
     let full = vec![(t("x"), Value::Array(vec![int(0); MAX_UNKNOWN_ITEMS - 2]))];
     let build = |one_more: bool| {
-        let mut raw = RawFile::read(unstamped_bytes());
+        let mut raw = RawFile::read(base);
         assert_eq!(raw.body.len(), 1, "the empty fixture: manifest only");
         for i in 0..252 {
             raw.body.insert(0, item_record(i, 17, &[]));
@@ -741,7 +751,7 @@ fn the_hostile_shapes_are_refused_by_the_walk_before_anything_is_decoded() {
         ("a map with descending keys", big_map),
         ("arrays nested 100,000 deep", vec![0x81; 100_000]),
     ];
-    for (name, clean) in [("v1-basic", V1_BASIC), ("v3-basic", V3_BASIC)] {
+    for (name, clean) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         // L-28: the body itself is the array of one-byte items.
         let l28 = with_body(clean, &shapes[0].1);
         assert!(refused(&l28).ends_with("records declared in 2000000 bytes"));
@@ -873,6 +883,8 @@ fn a_known_key_a_second_time_in_its_map_is_refused_by_the_walk_in_every_fixture(
         .filter(|p| p.extension().is_some_and(|x| x == "vault"))
         .collect();
     paths.sort();
+    // The files labelled 5 only (removal of formats 1 to 4, package 5a).
+    paths.retain(|p| std::fs::read(p).unwrap()[4..6] == vault_core::FORMAT_VERSION.to_be_bytes());
     assert!(paths.len() >= 16);
     for path in paths {
         let bytes = std::fs::read(&path).unwrap();
@@ -913,7 +925,7 @@ fn a_known_key_a_second_time_in_its_map_is_refused_by_the_walk_in_every_fixture(
 /// duplicate key, which the walk leaves to the typed parser (its text, not the walk's).
 #[test]
 fn the_same_name_in_two_different_maps_is_not_a_repeat() {
-    for (name, bytes) in [("v1-basic", V1_BASIC), ("v3-basic", V3_BASIC)] {
+    for (name, bytes) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         for (site, ctx, own) in KNOWN {
             let elsewhere: std::collections::BTreeSet<&str> = KNOWN
                 .iter()
@@ -955,7 +967,7 @@ fn the_same_name_in_two_different_maps_is_not_a_repeat() {
 #[test]
 fn a_map_of_repeated_known_keys_is_refused_by_the_walk_before_anything_is_decoded() {
     const N: usize = 1_000_000;
-    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+    for (name, clean) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         let raw = RawFile::read(clean);
         let manifest = raw.body.last().unwrap().clone();
         let with_records = |records: Vec<Value>| {
@@ -1029,7 +1041,7 @@ fn a_map_of_repeated_known_keys_is_refused_by_the_walk_before_anything_is_decode
 /// refused before the decoder sees them, and a small one is the typed parser's.
 #[test]
 fn a_body_element_that_is_not_a_map_is_counted_whole_as_unknown_data() {
-    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+    for (name, clean) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         let raw = RawFile::read(clean);
         let with_first = |element: &[u8]| {
             let mut raw = raw.clone();
@@ -1067,7 +1079,7 @@ fn a_body_element_that_is_not_a_map_is_counted_whole_as_unknown_data() {
 fn in_a_record_only_the_ciphertext_is_exempt_at_any_size() {
     const MIB: usize = 1 << 20;
     let over = "record: unknown entries exceed 65536 bytes";
-    for (name, clean) in [("v1-basic", V1_BASIC), ("v4-basic", V4_BASIC)] {
+    for (name, clean) in [("v5-from-v4-basic", V5_FROM_V4_BASIC)] {
         let manifest = RawFile::read(clean).body.len() - 1;
         assert!(manifest > 0, "{name}: an item record");
         // A megabyte of ciphertext parses, as ever (it would fail to decrypt).
@@ -1233,38 +1245,28 @@ fn a_v4_header_at_an_unknown_entry_cap_still_parses_after_its_first_rotation() {
 #[test]
 fn key_epoch_is_a_known_scalar_for_the_pre_scan_in_every_version() {
     let epoch = |value: Value| vec![(t("key_epoch"), value)];
-    for (name, bytes) in [("v1-basic", V1_BASIC), ("v3-basic", V3_BASIC)] {
+    // At 5, where the header reads it (the row at 5 since 2026-12-22, removal of formats 1
+    // to 4, package 4c): exempt from the caps of the header beside a full set of unknown
+    // entries, a container under the name counted like one, and the name nothing special
+    // in the other maps.
+    let bytes = V5_FROM_V4_BASIC;
+    let mut full = at_item_cap();
+    full.extend(epoch(int(7)));
+    let file = accepted(&planted(bytes, &[RawSite::Header], &full));
+    assert_eq!(file.header.key_epoch, 7, "read at 5");
+    assert_eq!(file.header.extras.len(), full.len() - 1, "the rest kept");
+    let mut full = at_item_cap();
+    full.extend(epoch(Value::Array(vec![int(1)])));
+    assert_eq!(
+        refused(&planted(bytes, &[RawSite::Header], &full)),
+        "header: unknown entries exceed 4096 items"
+    );
+    for site in [RawSite::Kdf, RawSite::Slots, RawSite::ItemRecords] {
         let mut full = at_item_cap();
         full.extend(epoch(int(7)));
-        let file = accepted(&planted(bytes, &[RawSite::Header], &full));
-        assert_eq!(file.header.key_epoch, 0, "{name}: not read below 4");
-        assert_eq!(file.header.extras.len(), full.len(), "{name}: kept");
-        let mut full = at_byte_cap();
-        full.extend(epoch(Value::Bytes(vec![0; 100_000])));
-        accepted(&planted(bytes, &[RawSite::Header], &full));
-        // A container under the name is unknown data.
-        let mut full = at_item_cap();
-        full.extend(epoch(Value::Array(vec![int(1)])));
-        assert_eq!(
-            refused(&planted(bytes, &[RawSite::Header], &full)),
-            "header: unknown entries exceed 4096 items",
-            "{name}"
-        );
-        // Elsewhere the name is nothing special.
-        for site in [RawSite::Kdf, RawSite::Slots, RawSite::ItemRecords] {
-            let mut full = at_item_cap();
-            full.extend(epoch(int(7)));
-            assert!(
-                refused(&planted(bytes, &[site], &full)).contains("exceed 4096 items"),
-                "{name} {site:?}"
-            );
-        }
+        let msg = refused(&planted(bytes, &[site], &full));
+        assert!(msg.contains("exceed 4096 items"), "v5 {site:?}");
     }
-    // Below version 3 the unlock drops it with the other plaintext unknown keys.
-    let planted_v1 = planted(V1_BASIC, &[RawSite::Header], &epoch(int(7)));
-    let v = unlock(&planted_v1).unwrap();
-    assert!(v.header().extras.is_empty());
-    assert_eq!(v.key_epoch(), 0);
 }
 
 /// A vault whose every plaintext map sits at an unknown-entry cap: the header and the
@@ -1376,7 +1378,7 @@ fn file_at_the_caps(base: &[u8], flip: bool, full_slots: bool, margin: bool) -> 
 #[test]
 fn every_header_mutation_of_a_vault_at_the_caps_saves_a_file_that_parses() {
     type Call = fn(&mut UnlockedVault, &SecretString, u64) -> SecretString;
-    let calls: [(&str, Call); 10] = [
+    let calls: [(&str, Call); 9] = [
         ("plain save", |_, p, _| p.clone()),
         ("insert", |v, p, now| {
             v.insert(sample_item(77, now), now);
@@ -1425,10 +1427,6 @@ fn every_header_mutation_of_a_vault_at_the_caps_saves_a_file_that_parses() {
                 .unwrap();
             p.clone()
         }),
-        ("upgrade_format", |v, p, now| {
-            v.upgrade_format(p, now).unwrap();
-            p.clone()
-        }),
         ("merge of a peer with a newer header", |v, p, now| {
             let mut peer = LockedVault::parse(&v.serialize())
                 .unwrap()
@@ -1446,18 +1444,7 @@ fn every_header_mutation_of_a_vault_at_the_caps_saves_a_file_that_parses() {
     ];
     let mut fresh = new_vault();
     populate(&mut fresh, 1);
-    let mut v3 = v3_vault();
-    populate(&mut v3, 1);
-    let mut stamped_v1 = unlock(&stamped_v1_bytes()).unwrap();
-    stamped_v1.set_device_id(device());
-    populate(&mut stamped_v1, 1);
-    let bases: [(&str, Vec<u8>); 5] = [
-        ("v1 never stamped", V1_BASIC.to_vec()),
-        ("v1 stamped", stamped_v1.serialize()),
-        ("v2", include_bytes!("fixtures/v2-basic.vault").to_vec()),
-        ("v3", v3.serialize()),
-        ("v4", fresh.serialize()),
-    ];
+    let bases: [(&str, Vec<u8>); 1] = [("v4", fresh.serialize())];
     let check = |v: &UnlockedVault, password: &SecretString, items: usize, ctx: &str| {
         let saved = v.serialize();
         accepted(&saved);
@@ -1575,15 +1562,12 @@ fn with_slots(bytes: &[u8], total: usize, kind: SlotKind) -> Vec<u8> {
     })
 }
 
-/// A STAMPED version 1 file with one item whose header a holder of the vault key filled
-/// with garbage slots of `kind` up to `total`: the slot set is under the v1.1 digest, so a
-/// password unlock keeps all of it. (The same slots planted into a never-stamped file are
-/// dropped by that unlock, `tests/planted_slots.rs`.) This is the header an older build's
-/// blind first save of a planted file leaves, and the way to an open vault below version
-/// 3 whose slot list is full.
-fn stamped_v1_with_slots(total: usize, kind: SlotKind) -> Vec<u8> {
-    let mut v = unlock(&stamped_v1_bytes()).unwrap();
-    v.set_device_id(device());
+/// [`stamped_v1_with_slots`] at 5 (2026-12-22, removal of formats 1 to 4, package 4c): a
+/// vault created at 5 with one item, whose header a holder of the vault key filled with
+/// garbage slots of `kind` up to `total`. The manifest vouches for the slot set, so every
+/// unlock keeps all of it.
+fn v5_with_slots(total: usize, kind: SlotKind) -> Vec<u8> {
+    let mut v = new_vault();
     populate(&mut v, 1);
     let bytes = rewrite_with_key(&v.serialize(), |f| {
         for i in f.header.slots.len()..total {
@@ -1591,7 +1575,8 @@ fn stamped_v1_with_slots(total: usize, kind: SlotKind) -> Vec<u8> {
         }
     });
     let header = accepted(&bytes).header;
-    assert!(header.format_version == 1 && header.slots_modified_at.is_some());
+    assert_eq!(header.format_version, vault_core::FORMAT_VERSION);
+    assert_eq!(header.slots.len(), total);
     bytes
 }
 
@@ -1605,27 +1590,10 @@ fn stamped_v1_with_slots(total: usize, kind: SlotKind) -> Vec<u8> {
 fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
     assert_eq!(MAX_SLOTS, 256);
     let over = "header.slots: more than 256 slots";
-    // As many 141-byte slots as fit under the length cap (the reviewer counted 7,435).
-    let one = header_len(&with_slots(V1_BASIC, 2, SlotKind::Password)) - header_len(V1_BASIC);
-    let fit = 1 + (MAX_HEADER_LEN - header_len(V1_BASIC) - 8) / one;
-    assert!((7_400..7_450).contains(&fit), "{fit} slots of {one} bytes");
-    let reviewers = with_slots(V1_BASIC, fit, SlotKind::Password);
-    let len = header_len(&reviewers);
-    assert!(
-        (MAX_HEADER_LEN - 200..=MAX_HEADER_LEN).contains(&len),
-        "the header is at the length cap, not over it: {len}"
-    );
-    assert_eq!(refused(&reviewers), over);
 
     let mut fresh = new_vault();
     populate(&mut fresh, 1);
-    let v2 = include_bytes!("fixtures/v2-basic.vault");
-    for (name, bytes) in [
-        ("v1", V1_BASIC.to_vec()),
-        ("v2", v2.to_vec()),
-        ("v3", V3_BASIC.to_vec()),
-        ("v4", fresh.serialize()),
-    ] {
+    for (name, bytes) in [("v4", fresh.serialize())] {
         for kind in [
             SlotKind::Password,
             SlotKind::Enclave,
@@ -1653,18 +1621,22 @@ fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
         }
     }
     // The count is of array elements, whatever they are and however the array is spelled:
-    // 257 integers, and an indefinite-length array of 257 slots.
-    let stray = rewrite_raw(V1_BASIC, |header, _| {
-        let slots = header.iter_mut().find(|(k, _)| *k == t("slots")).unwrap();
-        slots.1 = Value::Array(vec![int(0); 257]);
-    });
-    assert_eq!(refused(&stray), over);
-    let mut raw = RawFile::read(&with_slots(V1_BASIC, 257, SlotKind::Enclave));
-    let slots = raw.header.iter_mut().find(|(k, _)| *k == t("slots"));
-    let slots = slots.unwrap();
-    slots.1 = wild(slots.1.clone());
-    for seed in 0..40 {
-        assert_eq!(refused(&raw.to_bytes_spelled(seed)), over, "seed {seed}");
+    // 257 integers, and an indefinite-length array of 257 slots. On a committed file at 5
+    // as well (the row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
+    {
+        let base = V5_FROM_V4_BASIC;
+        let stray = rewrite_raw(base, |header, _| {
+            let slots = header.iter_mut().find(|(k, _)| *k == t("slots")).unwrap();
+            slots.1 = Value::Array(vec![int(0); 257]);
+        });
+        assert_eq!(refused(&stray), over);
+        let mut raw = RawFile::read(&with_slots(base, 257, SlotKind::Enclave));
+        let slots = raw.header.iter_mut().find(|(k, _)| *k == t("slots"));
+        let slots = slots.unwrap();
+        slots.1 = wild(slots.1.clone());
+        for seed in 0..40 {
+            assert_eq!(refused(&raw.to_bytes_spelled(seed)), over, "seed {seed}");
+        }
     }
 }
 
@@ -1683,19 +1655,11 @@ fn a_header_with_more_than_256_slots_is_malformed_in_every_version() {
 #[test]
 fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
     let cases = [
+        // The row at 5 (2026-12-22, removal of formats 1 to 4, package 4c): a key holder's
+        // header, which every unlock at 5 keeps whole.
         (
-            "never stamped, password slots",
-            with_slots(V1_BASIC, MAX_SLOTS, SlotKind::Password),
-            1,
-        ),
-        (
-            "never stamped, enclave slots",
-            with_slots(V1_BASIC, MAX_SLOTS, SlotKind::Enclave),
-            1,
-        ),
-        (
-            "stamped, enclave slots",
-            stamped_v1_with_slots(MAX_SLOTS, SlotKind::Enclave),
+            "at 5, enclave slots",
+            v5_with_slots(MAX_SLOTS, SlotKind::Enclave),
             MAX_SLOTS,
         ),
     ];
@@ -1709,12 +1673,8 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
         };
         let items = open().items_including_deleted().count();
         type Call = fn(&mut UnlockedVault) -> SecretString;
-        let calls: [(&str, Call); 6] = [
+        let calls: [(&str, Call); 5] = [
             ("plain save", |_| pw()),
-            ("upgrade_format", |v| {
-                v.upgrade_format(&pw(), 1_800_000_000_000).unwrap();
-                pw()
-            }),
             ("rotate_vault_key", |v| {
                 v.rotate_vault_key(&pw(), 1_800_000_000_000).unwrap();
                 pw()
@@ -1743,10 +1703,6 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
             let file = accepted(&saved);
             assert!(file.header.slots.len() <= MAX_SLOTS, "{ctx}");
             assert!(header_len(&saved) < 40_000, "{ctx}: {}", header_len(&saved));
-            if kept == 1 {
-                assert_eq!(file.header.slots.len(), 1, "{ctx}");
-                assert!(header_len(&saved) < 400, "{ctx}: {}", header_len(&saved));
-            }
             let reopened = LockedVault::parse(&saved)
                 .unwrap()
                 .unlock(&password)
@@ -1759,12 +1715,14 @@ fn a_vault_with_exactly_256_slots_opens_saves_upgrades_and_rotates() {
 /// The one call that adds a slot stops at the cap. `try_add_enclave_slot` fills a header
 /// up to 256 and then returns `Malformed`, changing nothing (no slot, no stamp); after a
 /// slot is removed it adds again. Every save on the way parses. The 254 slots it starts
-/// from are under a stamped header, which an unlock keeps (planted into a never-stamped
-/// file they are gone after a password unlock, and the add simply succeeds).
+/// from are a key holder's, which an unlock keeps (planted into a never-stamped file they
+/// are gone after a password unlock, and the add simply succeeds). On a vault at 5
+/// ([`v5_with_slots`]) since 2026-12-22 (removal of formats 1 to 4, package 4c); until then
+/// on a stamped version 1 file ([`stamped_v1_with_slots`]).
 #[test]
 fn try_add_enclave_slot_refuses_the_257th_slot_and_changes_nothing() {
     let kek = SecretVec::new(vec![0x3C; 32]);
-    let mut v = unlock(&stamped_v1_with_slots(254, SlotKind::Enclave)).unwrap();
+    let mut v = unlock(&v5_with_slots(254, SlotKind::Enclave)).unwrap();
     assert_eq!(v.slots().count(), 254);
     v.set_device_id(device());
     let a = v.try_add_enclave_slot(&kek, 1_800_000_000_000).unwrap();
@@ -1811,9 +1769,10 @@ fn try_add_enclave_slot_refuses_the_257th_slot_and_changes_nothing() {
 #[test]
 #[should_panic(expected = "header.slots: more than 256 slots")]
 fn add_enclave_slot_panics_at_the_slot_cap() {
-    // A stamped header: the unlock keeps the full slot list (a failure of this setup has
-    // another message and fails the test).
-    let mut v = unlock(&stamped_v1_with_slots(MAX_SLOTS, SlotKind::Enclave)).unwrap();
+    // A key holder's header at 5: the unlock keeps the full slot list (a failure of this
+    // setup has another message and fails the test). On [`v5_with_slots`] since 2026-12-22
+    // (removal of formats 1 to 4, package 4c); until then on a stamped version 1 file.
+    let mut v = unlock(&v5_with_slots(MAX_SLOTS, SlotKind::Enclave)).unwrap();
     assert_eq!(v.slots().count(), MAX_SLOTS, "the header is full");
     v.add_enclave_slot(&SecretVec::new(vec![0x3C; 32]), 1_800_000_000_000);
 }
@@ -1885,54 +1844,4 @@ fn a_key_holders_header_at_the_margin_takes_every_growth_of_known_keys() {
     peer.try_add_enclave_slot(&kek, 1_900_000_000_000).unwrap();
     assert!(ours.merge_from(&peer).unwrap().header_updated);
     accepted(&ours.serialize());
-}
-
-/// The other former residual: a never-stamped file below version 3 whose header holds no
-/// slot of a known kind at all. Anyone can write that header; no password or KEK opens
-/// it, but a caller holding the vault key does (`unlock_with_key`), and that unlock keeps
-/// the opaque slots, since a header needs one slot. Its unknown content is under the
-/// margin like any header's, so the first save, which adds the stamp, parses; the same
-/// file filled to the old boundary, ten bytes short of the length cap, is `Malformed`.
-#[cfg(feature = "sync")]
-#[test]
-fn an_unstamped_header_of_only_opaque_slots_opened_by_key_saves_a_file_that_parses() {
-    let key = unlock(V1_BASIC).unwrap().export_vault_key();
-    let only_opaque = |slots: Vec<Slot>| rewrite(V1_BASIC, |f| f.header.slots = slots);
-    let at_margin = only_opaque(pad_slots(0));
-    let locked = LockedVault::parse(&at_margin).unwrap();
-    assert_eq!(locked.header().slots_modified_at, None);
-    assert_eq!(
-        locked.unlock(&pw()).unwrap_err(),
-        VaultError::NoUsableSlot,
-        "no credential opens it"
-    );
-    let mut v = locked.unlock_with_key(&key, device()).unwrap();
-    assert_eq!(v.slots().count(), 15, "kept: there is no other slot");
-    let saved = v.serialize();
-    let file = accepted(&saved);
-    assert_eq!(
-        file.header.slots_modified_at,
-        Some(1),
-        "the first-save stamp"
-    );
-    assert_eq!(header_len(&saved), header_len(&at_margin) + 52);
-    assert!(
-        LockedVault::parse(&saved)
-            .unwrap()
-            .unlock_with_key(&key, device())
-            .is_ok()
-    );
-    // An enclave slot on top (the one mutation such a vault allows) parses as well.
-    v.try_add_enclave_slot(&SecretVec::new(vec![0x3C; 32]), u64::MAX)
-        .unwrap();
-    accepted(&v.serialize());
-
-    // The old route: eighteen opaque slots up to ten bytes under the length cap.
-    let mut old: Vec<Slot> = (0..17).map(|i| pad_slot(i, 60_000)).collect();
-    old.push(pad_slot(17, 1_000));
-    let first = header_len(&only_opaque(old.clone()));
-    old[17] = pad_slot(17, 1_000 + MAX_HEADER_LEN - first - 10);
-    let near_cap = only_opaque(old);
-    assert_eq!(MAX_HEADER_LEN - header_len(&near_cap), 10);
-    assert!(refused(&near_cap).contains("bytes of unknown content"));
 }

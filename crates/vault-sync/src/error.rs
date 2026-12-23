@@ -207,6 +207,13 @@ pub enum SaveBlocked {
     /// The primary was written by a newer format version; writing would downgrade it.
     #[error("the vault file was written by a newer version (format {0}); update this app")]
     NewerVersion(u16),
+    /// The primary is labelled with a previous format version this build no longer reads
+    /// ([`is_older_format`]). It is not damage (an older build may still read it): never
+    /// overwritten, kept aside or replaced by a restore. The label is unauthenticated.
+    #[error(
+        "the vault file says it uses format version {0}, which is no longer supported; not overwriting it"
+    )]
+    OlderVersion(u16),
     /// The primary now holds a different vault (another `vault_id`), or the vault's package
     /// folder was moved or replaced since it was opened (another directory or a symlink at its
     /// path, or nothing; security scan 2026-12-05 finding 23). Nothing is written until a
@@ -219,4 +226,80 @@ pub enum SaveBlocked {
     /// (security review 2026-11-26, L-02). Cleared by one unlock with the password.
     #[error("unlock once with the master password before saving this vault")]
     PasswordUnlockRequired,
+}
+
+/// Whether a vault file's format version label `v` (two unauthenticated header bytes) names
+/// a previous format this build no longer reads: `1 <= v < MIN_FORMAT_VERSION`. Version 0
+/// never existed and is damage (01 §1); above [`vault_core::FORMAT_VERSION`] is newer.
+pub fn is_older_format(v: u16) -> bool {
+    (1..vault_core::format::MIN_FORMAT_VERSION).contains(&v)
+}
+
+impl SaveBlocked {
+    /// The block a primary labelled `v` puts on saving when the label alone forbids writing
+    /// over it: [`SaveBlocked::NewerVersion`] above [`vault_core::FORMAT_VERSION`],
+    /// [`SaveBlocked::OlderVersion`] for [`is_older_format`]; `None` for 0 (damage) and for a
+    /// version this build reads.
+    pub fn for_version(v: u16) -> Option<Self> {
+        if v > vault_core::FORMAT_VERSION {
+            Some(Self::NewerVersion(v))
+        } else if is_older_format(v) {
+            Some(Self::OlderVersion(v))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vault_core::{FORMAT_VERSION, format::MIN_FORMAT_VERSION};
+
+    /// Package 6: the classification of every label, written against the constants so it
+    /// holds before and after `MIN_FORMAT_VERSION = 5` (then 1..=4 are older).
+    #[test]
+    fn every_version_label_is_classified() {
+        for v in 0..=u16::MAX {
+            let expected = if v > FORMAT_VERSION {
+                Some(SaveBlocked::NewerVersion(v))
+            } else if v != 0 && v < MIN_FORMAT_VERSION {
+                Some(SaveBlocked::OlderVersion(v))
+            } else {
+                None
+            };
+            assert_eq!(SaveBlocked::for_version(v), expected, "label {v}");
+            assert_eq!(
+                is_older_format(v),
+                expected == Some(SaveBlocked::OlderVersion(v))
+            );
+        }
+        assert_eq!(SaveBlocked::for_version(0), None, "0 is damage");
+        assert_eq!(SaveBlocked::for_version(FORMAT_VERSION), None);
+        assert_eq!(
+            SaveBlocked::for_version(FORMAT_VERSION + 1),
+            Some(SaveBlocked::NewerVersion(FORMAT_VERSION + 1))
+        );
+    }
+
+    /// After the switch the four old labels are older; ignored until then.
+    #[test]
+    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+    fn labels_one_to_four_are_older_after_the_switch() {
+        for v in 1..=4 {
+            assert_eq!(
+                SaveBlocked::for_version(v),
+                Some(SaveBlocked::OlderVersion(v))
+            );
+        }
+    }
+
+    #[test]
+    fn older_block_text_says_what_the_file_claims() {
+        let text = SyncError::SaveBlocked(SaveBlocked::OlderVersion(4)).to_string();
+        assert_eq!(
+            text,
+            "the vault file says it uses format version 4, which is no longer supported; not overwriting it"
+        );
+    }
 }

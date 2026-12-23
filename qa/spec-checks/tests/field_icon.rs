@@ -12,21 +12,6 @@ use vault_core::*;
 fn fid() -> [u8; 16] {
     *Uuid::new_v4().as_bytes()
 }
-/// A text field map with an optional raw `icon` value (None = key absent).
-fn fld(id: [u8; 16], name: &str, kind: &str, value: &str, ma: u64, icon: Option<Value>) -> Value {
-    let mut f = field_v(Some(id), name, kind, value, ma);
-    if let Some(ic) = icon {
-        set(&mut f, "icon", ic);
-    }
-    f
-}
-/// Hand-built version 2 file (independent writer) with one item carrying `fields`.
-fn file_with(fields: Vec<Value>) -> (Vec<u8>, [u8; 16]) {
-    let (ver, h, key) = empty_base(2);
-    let id = fid();
-    let pt = item_plain("FI", [7u8; 16], fields);
-    (build_file(ver, &h, &key, &[(id, 1000, pt)]), id)
-}
 fn unlock(b: &[u8]) -> Result<UnlockedVault, VaultError> {
     LockedVault::parse(b)?.unlock(&pw(FIXTURE_PW))
 }
@@ -78,190 +63,6 @@ fn fsnap(v: &UnlockedVault) -> Vec<String> {
         .collect();
     s.sort();
     s
-}
-
-/// 01 §9 "`v2-field-icon.vault` carries one item with a field whose `icon` is "key", a field
-/// without the key and a field with `"icon": null`"; 01 §4 "no version bump"; "readers treat
-/// missing, null or "" as none".
-#[test]
-fn fi01_fixture_shape_and_reader() {
-    let b = fixture("v2-field-icon.vault");
-    assert_eq!(version_of(&b), 2, "01 §4: field icon is no version bump");
-    let o = indep::open_file(&b, FIXTURE_PW);
-    let mut found = false;
-    for (id, _, pt) in &o.items {
-        let fs = get(pt, "fields").unwrap().as_array().unwrap();
-        let key = fs
-            .iter()
-            .find(|f| get(f, "icon").and_then(|v| v.as_text()) == Some("key"));
-        let absent = fs.iter().find(|f| get(f, "icon").is_none());
-        let null = fs
-            .iter()
-            .find(|f| matches!(get(f, "icon"), Some(Value::Null)));
-        if let (Some(k), Some(a), Some(n)) = (key, absent, null) {
-            found = true;
-            let v = unlock(&b).expect("fixture opens");
-            let item = Uuid::from_slice(id).unwrap();
-            let fid = |f: &Value| Uuid::from_slice(&bytes_of(get(f, "id").unwrap())).unwrap();
-            assert_eq!(icon_of(&v, item, fid(k)).as_deref(), Some("key"));
-            assert_eq!(icon_of(&v, item, fid(a)), None, "missing reads as none");
-            assert_eq!(icon_of(&v, item, fid(n)), None, "null reads as none");
-        }
-    }
-    assert!(
-        found,
-        "01 §9: fixture has key / absent / null fields in one item"
-    );
-}
-
-/// 01 §4 "writers omit the key when there is no icon": a core round trip of the fixture keeps
-/// "key" verbatim and writes neither `null` nor an empty icon; the version stays 2.
-#[test]
-fn fi02_core_writer_round_trip() {
-    let v = unlock(&fixture("v2-field-icon.vault")).unwrap();
-    let out = v.serialize();
-    assert_eq!(version_of(&out), 2);
-    let before = raw_icons(&fixture("v2-field-icon.vault"), FIXTURE_PW);
-    let after = raw_icons(&out, FIXTURE_PW);
-    for (id, ic) in &after {
-        if let Some(x) = ic {
-            assert!(
-                matches!(x, Value::Text(s) if !s.is_empty()),
-                "writer emitted icon {x:?} for field {id:?}"
-            );
-        }
-    }
-    for (id, ic) in &before {
-        let a = after.iter().find(|(i, _)| i == id).unwrap();
-        match ic {
-            Some(Value::Text(s)) if !s.is_empty() => {
-                assert_eq!(a.1, Some(Value::Text(s.clone())), "named icon kept")
-            }
-            _ => assert_eq!(a.1, None, "none written as an absent key"),
-        }
-    }
-    let back = unlock(&out).unwrap();
-    assert_eq!(fsnap(&back), fsnap(&v));
-}
-
-/// 01 §4 "readers treat missing, null or "" as none"; brief: `Some("")` = none. Reading "" and
-/// writing `Some("")` must both end as an absent key.
-#[test]
-fn fi03_empty_string_is_none() {
-    let (fa, fb) = (fid(), fid());
-    let (b, item) = file_with(vec![
-        fld(fa, "a", "text", "x", 1000, Some(t(""))),
-        fld(fb, "b", "text", "y", 1000, None),
-    ]);
-    let mut v = unlock(&b).expect("\"\" icon opens");
-    let item = Uuid::from_bytes(item);
-    let read = icon_of(&v, item, Uuid::from_bytes(fa));
-    eprintln!("INFO reader maps \"\" to {read:?}");
-    assert!(
-        read.as_deref().unwrap_or("").is_empty(),
-        "\"\" reads as none, got {read:?}"
-    );
-    let out = v.serialize();
-    for (id, ic) in raw_icons(&out, FIXTURE_PW) {
-        assert_eq!(ic, None, "field {id:?}: \"\" re-written as {ic:?}");
-    }
-    // in memory: Some("") written by the app
-    v.update(item, 5000, |it| {
-        it.fields[1].icon = Some(String::new());
-    })
-    .unwrap();
-    let out = v.serialize();
-    for (id, ic) in raw_icons(&out, FIXTURE_PW) {
-        assert_eq!(ic, None, "field {id:?}: Some(\"\") written as {ic:?}");
-    }
-}
-
-/// 01 §4 "core validates the type only, a non-string non-null value is Malformed". No panic.
-#[test]
-fn fi04_hostile_icon_types() {
-    let cases: Vec<(&str, Value)> = vec![
-        ("int", i(7)),
-        ("negint", Value::Integer((-1i64).into())),
-        ("bytes", Value::Bytes(b"key".to_vec())),
-        ("array", Value::Array(vec![t("key")])),
-        ("map", map(vec![("kind", t("symbol"))])),
-        ("bool", Value::Bool(true)),
-        ("float", Value::Float(1.5)),
-        ("tag", Value::Tag(32, Box::new(t("key")))),
-    ];
-    let mut bad = vec![];
-    for (name, val) in cases {
-        let (b, _) = file_with(vec![fld(fid(), "a", "text", "x", 1000, Some(val))]);
-        let r = std::panic::catch_unwind(|| unlock(&b).map(|_| ()));
-        match (r, name) {
-            (Ok(Err(VaultError::Malformed(_))), _) => {}
-            (Ok(Ok(())), "tag") => eprintln!("INFO tagged text accepted as an icon"),
-            (r, _) => bad.push(format!(
-                "{name}: {:?}",
-                r.map(|x| x.map_err(|e| format!("{e:?}")))
-            )),
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 01 §4 "unknown names preserved" (05: "An unknown name (newer build) renders as no icon and is
-/// preserved on save"): through edits of other parts, merge with a copy, change_password,
-/// rotate_vault_key and delete/recover.
-#[test]
-fn fi05_unknown_names_preserved() {
-    let long = "Z".repeat(10_000);
-    let names = [
-        "key",
-        "FromTheFuture-ζ",
-        long.as_str(),
-        "\u{1b}[31mred\u{7}",
-    ];
-    let ids: Vec<[u8; 16]> = names.iter().map(|_| fid()).collect();
-    let mut fields: Vec<Value> = names
-        .iter()
-        .zip(&ids)
-        .map(|(n, id)| fld(*id, "f", "text", "v", 1000, Some(t(n))))
-        .collect();
-    let other = fid();
-    fields.push(fld(other, "pw", "password", "old", 1000, None));
-    let (b, item) = file_with(fields);
-    let item = Uuid::from_bytes(item);
-    let mut v = unlock(&b).unwrap();
-    let check = |v: &UnlockedVault, step: &str| {
-        for (n, id) in names.iter().zip(&ids) {
-            assert_eq!(
-                icon_of(v, item, Uuid::from_bytes(*id)).as_deref(),
-                Some(*n),
-                "{step}: icon lost or changed"
-            );
-        }
-    };
-    check(&v, "read");
-    v.set_field(item, Uuid::from_bytes(other), pw("new"), 2000)
-        .unwrap();
-    v.update(item, 2001, |it| it.title = "Renamed".into())
-        .unwrap();
-    let mut v = unlock(&v.serialize()).unwrap();
-    check(&v, "edit other field + title, round trip");
-    let copy = unlock(&v.serialize()).unwrap();
-    v.merge_from(&copy).unwrap();
-    check(&v, "merge with own copy");
-    v.change_password(
-        &pw(FIXTURE_PW),
-        &pw(FIXTURE_PW),
-        KdfParams::for_tests(),
-        3000,
-    )
-    .unwrap();
-    v.rotate_vault_key(&pw(FIXTURE_PW), 3001).unwrap();
-    let mut v = unlock(&v.serialize()).unwrap();
-    check(&v, "change_password + rotate_vault_key");
-    v.delete(item, 4000).unwrap();
-    let mut v = unlock(&v.serialize()).unwrap();
-    check(&v, "in the trash");
-    v.recover(item, 5000).unwrap();
-    check(&unlock(&v.serialize()).unwrap(), "recovered");
 }
 
 /// 01 §4 "a change to it alone restamps the field like a name or value change"; 02 `update`
@@ -446,45 +247,6 @@ fn fi07_merge_icon_travels_with_field() {
     for (_, ic) in raw_icons(&n.devs[2].serialize(), "pw") {
         assert!(matches!(ic, None | Some(Value::Text(_))), "{ic:?}");
     }
-}
-
-/// 01 §9: version 1 files read the key too, and `upgrade_format` keeps field icons.
-#[test]
-fn fi08_v1_file_and_upgrade() {
-    let (ver, h, key) = empty_base(1);
-    let id = fid();
-    let mut f1 = field_v(None, "user", "text", "u", 1000);
-    set(&mut f1, "icon", t("key"));
-    let f2 = field_v(None, "pass", "password", "p", 1000);
-    let b = build_file(
-        ver,
-        &h,
-        &key,
-        &[(id, 1000, item_plain("V1", [3; 16], vec![f1, f2]))],
-    );
-    let mut v = unlock(&b).expect("v1 with field icon opens");
-    let item = Uuid::from_bytes(id);
-    let icons = |v: &UnlockedVault| -> Vec<Option<String>> {
-        v.get(item)
-            .unwrap()
-            .fields
-            .iter()
-            .map(|f| f.icon.clone())
-            .collect()
-    };
-    assert_eq!(icons(&v), vec![Some("key".to_string()), None]);
-    let kept = unlock(&v.serialize()).unwrap();
-    assert_eq!(icons(&kept), vec![Some("key".to_string()), None], "v1 save");
-    v.upgrade_format(&pw(FIXTURE_PW), 2000).unwrap();
-    let out = v.serialize();
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision).
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the upgrade leads to 5.
-    assert_eq!(version_of(&out), 5);
-    assert_eq!(
-        icons(&unlock(&out).unwrap()),
-        vec![Some("key".to_string()), None],
-        "upgrade keeps field icons"
-    );
 }
 
 fn onepux() -> Vec<u8> {
@@ -810,56 +572,6 @@ fn fi13_cli_paths_keep_icons() {
     );
 }
 
-/// 01 §9 + CLI `upgrade` and `sync`: a version 1 package with a field icon upgrades with the icon,
-/// and `vault sync` absorbs a per-file copy whose newer field carries a new icon.
-#[test]
-fn fi14_cli_upgrade_and_sync() {
-    let d = tempdir();
-    let (ver, h, key) = empty_base(1);
-    let id = fid();
-    let mut f1 = field_v(None, "user", "text", "u", 1000);
-    set(&mut f1, "icon", t("FromTheFuture"));
-    let b = build_file(
-        ver,
-        &h,
-        &key,
-        &[(id, 1000, item_plain("Up", [3; 16], vec![f1]))],
-    );
-    let pkg = d.path().join("up.vault");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join("vault.bin"), &b).unwrap();
-    let (rc, o) = cli(&pkg, FIXTURE_PW, &["upgrade"]);
-    assert_eq!(rc, 0, "{o}");
-    let nb = std::fs::read(pkg.join("vault.bin")).unwrap();
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision).
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): the upgrade leads to 5.
-    assert_eq!(version_of(&nb), 5);
-    let v = unlock(&nb).unwrap();
-    let item = Uuid::from_bytes(id);
-    assert_eq!(
-        v.get(item).unwrap().fields[0].icon.as_deref(),
-        Some("FromTheFuture"),
-        "upgrade keeps field icon"
-    );
-    // sync: per-file copy with a newer icon
-    let fid0 = v.get(item).unwrap().fields[0].id;
-    let mut peer = unlock(&nb).unwrap();
-    peer.update(item, now_ms(), |it| {
-        it.fields[0].icon = Some("Globe".into())
-    })
-    .unwrap();
-    std::fs::write(pkg.join("vault 2.bin"), peer.serialize()).unwrap();
-    let (rc, o) = cli(&pkg, FIXTURE_PW, &["sync"]);
-    assert_eq!(rc, 0, "{o}");
-    let v = unlock(&std::fs::read(pkg.join("vault.bin")).unwrap()).unwrap();
-    assert_eq!(
-        icon_of(&v, item, fid0).as_deref(),
-        Some("Globe"),
-        "sync merged icon"
-    );
-    assert!(!pkg.join("vault 2.bin").exists(), "copy moved to backups");
-}
-
 /// 03 §5 field tie "tie → greater `device_id` of the owning item; tie → greater canonical CBOR
 /// bytes of the field (symmetric, so both devices converge in one round)": with a cloned device id
 /// and the same millisecond, only the icon differs, so the icon must be part of those bytes.
@@ -979,4 +691,221 @@ fn fi17_reorder_propagates_and_converges() {
         assert_eq!(icon_of(d, id, h).as_deref(), Some("Lock"));
     }
     assert!(n.converged());
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): fi01 and fi02 read `v2-field-icon.vault`,
+// fi03 to fi05 a hand-built file at 2. The same sentences at 5: the fixture
+// `v5-from-v2-field-icon.vault` (01 §9 "a field icon, a field without one, and the former
+// `"icon": null` read as none") and files at 5 from the ledger's own writer (fields with `rev`).
+// ---------------------------------------------------------------------------------------------
+
+/// A field map at 5 (with a random `rev`) and an optional raw `icon` value.
+fn fld5(id: [u8; 16], name: &str, kind: &str, value: &str, ma: u64, icon: Option<Value>) -> Value {
+    let mut f = field5(id, name, kind, value, ma);
+    if let Some(ic) = icon {
+        set(&mut f, "icon", ic);
+    }
+    canon(f)
+}
+/// Hand-built version 5 file (independent writer) with one item carrying `fields`.
+fn file_with5(fields: Vec<Value>) -> (Vec<u8>, [u8; 16]) {
+    let (ver, h, key) = empty_base(5);
+    let id = fid();
+    let pt = item_plain("FI", [7u8; 16], fields);
+    (build_file(ver, &h, &key, &[(id, 1000, pt)]), id)
+}
+
+/// fi01 at 5: 01 §9 `v5-from-v2-field-icon.vault` carries "a field icon, a field without one, and
+/// the former `"icon": null` read as none"; 01 §4 "readers treat missing, null or "" as none".
+/// One field holds "key" (the icon of `v2-field-icon`), every other field reads as none, and the
+/// reader agrees with the ledger's own decoder field by field.
+#[test]
+fn fi01_fixture_shape_and_reader_at_5() {
+    let b = fixture("v5-from-v2-field-icon.vault");
+    assert_eq!(version_of(&b), 5);
+    let v = unlock(&b).expect("fixture opens");
+    let o = indep::open_file(&b, FIXTURE_PW);
+    let (mut keyed, mut none) = (0, 0);
+    for (id, _, pt) in &o.items {
+        let item = Uuid::from_slice(id).unwrap();
+        for f in get(pt, "fields").unwrap().as_array().unwrap() {
+            let fid = Uuid::from_slice(&bytes_of(get(f, "id").unwrap())).unwrap();
+            let got = icon_of(&v, item, fid);
+            match get(f, "icon") {
+                Some(Value::Text(s)) if !s.is_empty() => {
+                    assert_eq!(
+                        got.as_deref(),
+                        Some(s.as_str()),
+                        "named icon read as stored"
+                    );
+                    if s == "key" {
+                        keyed += 1;
+                    }
+                }
+                _ => {
+                    assert!(
+                        got.as_deref().unwrap_or("").is_empty(),
+                        "absent/null reads as none"
+                    );
+                    none += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(keyed, 1, "01 §9: one field with the icon \"key\"");
+    assert!(
+        none >= 2,
+        "01 §9: a field without one and the former null: {none}"
+    );
+}
+
+/// fi02 at 5: 01 §4 "writers omit the key when there is no icon": a core round trip of the
+/// fixture at 5 keeps "key" verbatim, writes neither `null` nor an empty icon, stays at 5.
+#[test]
+fn fi02_core_writer_round_trip_at_5() {
+    let b = fixture("v5-from-v2-field-icon.vault");
+    let v = unlock(&b).unwrap();
+    let out = v.serialize();
+    assert_eq!(version_of(&out), 5);
+    let before = raw_icons(&b, FIXTURE_PW);
+    let after = raw_icons(&out, FIXTURE_PW);
+    for (id, ic) in &after {
+        if let Some(x) = ic {
+            assert!(
+                matches!(x, Value::Text(s) if !s.is_empty()),
+                "writer emitted icon {x:?} for field {id:?}"
+            );
+        }
+    }
+    for (id, ic) in &before {
+        let a = after.iter().find(|(i, _)| i == id).unwrap();
+        match ic {
+            Some(Value::Text(s)) if !s.is_empty() => {
+                assert_eq!(a.1, Some(Value::Text(s.clone())), "named icon kept")
+            }
+            _ => assert_eq!(a.1, None, "none written as an absent key"),
+        }
+    }
+    assert_eq!(fsnap(&unlock(&out).unwrap()), fsnap(&v));
+}
+
+/// fi03 at 5: "" reads as none, and both "" read and `Some("")` written end as an absent key.
+#[test]
+fn fi03_empty_string_is_none_at_5() {
+    let (fa, fb) = (fid(), fid());
+    let (b, item) = file_with5(vec![
+        fld5(fa, "a", "text", "x", 1000, Some(t(""))),
+        fld5(fb, "b", "text", "y", 1000, None),
+    ]);
+    let mut v = unlock(&b).expect("\"\" icon opens at 5");
+    let item = Uuid::from_bytes(item);
+    let read = icon_of(&v, item, Uuid::from_bytes(fa));
+    assert!(
+        read.as_deref().unwrap_or("").is_empty(),
+        "\"\" reads as none, got {read:?}"
+    );
+    for (id, ic) in raw_icons(&v.serialize(), FIXTURE_PW) {
+        assert_eq!(ic, None, "field {id:?}: \"\" re-written as {ic:?}");
+    }
+    v.update(item, 5000, |it| {
+        it.fields[1].icon = Some(String::new());
+    })
+    .unwrap();
+    for (id, ic) in raw_icons(&v.serialize(), FIXTURE_PW) {
+        assert_eq!(ic, None, "field {id:?}: Some(\"\") written as {ic:?}");
+    }
+}
+
+/// fi04 at 5: 01 §4 "core validates the type only, a non-string non-null value is Malformed".
+#[test]
+fn fi04_hostile_icon_types_at_5() {
+    let cases: Vec<(&str, Value)> = vec![
+        ("int", i(7)),
+        ("negint", Value::Integer((-1i64).into())),
+        ("bytes", Value::Bytes(b"key".to_vec())),
+        ("array", Value::Array(vec![t("key")])),
+        ("map", map(vec![("kind", t("symbol"))])),
+        ("bool", Value::Bool(true)),
+        ("float", Value::Float(1.5)),
+        ("tag", Value::Tag(32, Box::new(t("key")))),
+    ];
+    let mut bad = vec![];
+    for (name, val) in cases {
+        let (b, _) = file_with5(vec![fld5(fid(), "a", "text", "x", 1000, Some(val))]);
+        let r = std::panic::catch_unwind(|| unlock(&b).map(|_| ()));
+        match (r, name) {
+            (Ok(Err(VaultError::Malformed(_))), _) => {}
+            (Ok(Ok(())), "tag") => eprintln!("INFO at 5: tagged text accepted as an icon"),
+            (r, _) => bad.push(format!(
+                "{name}: {:?}",
+                r.map(|x| x.map_err(|e| format!("{e:?}")))
+            )),
+        }
+    }
+    let (b, _) = file_with5(vec![fld5(fid(), "a", "text", "x", 1000, Some(t("key")))]);
+    if let Err(e) = unlock(&b) {
+        bad.push(format!("control: a text icon at 5 refused: {e:?}"));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// fi05 at 5: unknown icon names are preserved (05 "preserved on save") through edits of other
+/// parts, a merge with a copy, change_password, rotate_vault_key, delete and recover.
+#[test]
+fn fi05_unknown_names_preserved_at_5() {
+    let long = "Z".repeat(10_000);
+    let names = [
+        "key",
+        "FromTheFuture-ζ",
+        long.as_str(),
+        "\u{1b}[31mred\u{7}",
+    ];
+    let ids: Vec<[u8; 16]> = names.iter().map(|_| fid()).collect();
+    let mut fields: Vec<Value> = names
+        .iter()
+        .zip(&ids)
+        .map(|(n, id)| fld5(*id, "f", "text", "v", 1000, Some(t(n))))
+        .collect();
+    let other = fid();
+    fields.push(fld5(other, "pw", "password", "old", 1000, None));
+    let (b, item) = file_with5(fields);
+    let item = Uuid::from_bytes(item);
+    let mut v = unlock(&b).unwrap();
+    let check = |v: &UnlockedVault, step: &str| {
+        for (n, id) in names.iter().zip(&ids) {
+            assert_eq!(
+                icon_of(v, item, Uuid::from_bytes(*id)).as_deref(),
+                Some(*n),
+                "{step}: icon lost or changed"
+            );
+        }
+    };
+    check(&v, "read");
+    v.set_field(item, Uuid::from_bytes(other), pw("new"), 2000)
+        .unwrap();
+    v.update(item, 2001, |it| it.title = "Renamed".into())
+        .unwrap();
+    let mut v = unlock(&v.serialize()).unwrap();
+    check(&v, "edit other field + title, round trip");
+    let copy = unlock(&v.serialize()).unwrap();
+    v.merge_from(&copy).unwrap();
+    check(&v, "merge with own copy");
+    v.change_password(
+        &pw(FIXTURE_PW),
+        &pw(FIXTURE_PW),
+        KdfParams::for_tests(),
+        3000,
+    )
+    .unwrap();
+    v.rotate_vault_key(&pw(FIXTURE_PW), 3001).unwrap();
+    let out = v.serialize();
+    assert_eq!(version_of(&out), 5);
+    let mut v = unlock(&out).unwrap();
+    check(&v, "change_password + rotate_vault_key");
+    v.delete(item, 4000).unwrap();
+    let mut v = unlock(&v.serialize()).unwrap();
+    check(&v, "in the trash");
+    v.recover(item, 5000).unwrap();
+    check(&unlock(&v.serialize()).unwrap(), "recovered");
 }

@@ -32,7 +32,8 @@ fn login(v: &mut UnlockedVault, title: &str, now: u64) -> Uuid {
 /// 01 §1 (aligned 2026-11-19): "`format_version` 0 (`UnsupportedVersion(0)`; the minimum is 1)".
 #[test]
 fn ra01_version_zero_is_unsupported_version_0() {
-    for b in [new_vault().serialize(), fixture("v1-basic.vault")] {
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the `v1-basic.vault` row removed.
+    for b in [new_vault().serialize()] {
         let mut m = b.clone();
         m[4..6].copy_from_slice(&0u16.to_be_bytes());
         let r = LockedVault::parse(&m);
@@ -198,41 +199,6 @@ fn passkey_slot() -> Value {
     ]))
 }
 
-/// 01 §2 (aligned 2026-11-19): "a `passkey` slot parses as an opaque slot of kind `Other` (kept
-/// verbatim, skipped at unlock)"; 01 §7 `NoUsableSlot` "when there is no password slot at all".
-#[test]
-fn ra05_passkey_slot_is_opaque_and_kept() {
-    let (ver, mut h, key) = empty_base(2);
-    if let Some(Value::Array(s)) = get_mut(&mut h, "slots") {
-        s.push(passkey_slot());
-    }
-    let f = build_file(ver, &h, &key, &[]);
-    let v = LockedVault::parse(&f)
-        .unwrap()
-        .unlock(&pw(FIXTURE_PW))
-        .expect("passkey slot must be skipped at unlock");
-    let out = split(&v.serialize());
-    let slots = get(&out.header, "slots")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .clone();
-    assert!(
-        slots.iter().any(|s| enc(s) == enc(&passkey_slot())),
-        "passkey slot not re-emitted verbatim: {slots:?}"
-    );
-    // only the passkey slot: NoUsableSlot
-    let mut h2 = h.clone();
-    set(&mut h2, "slots", Value::Array(vec![passkey_slot()]));
-    let f2 = build_file(ver, &h2, &key, &[]);
-    let r = LockedVault::parse(&f2).and_then(|l| l.unlock(&pw(FIXTURE_PW)));
-    assert!(
-        matches!(r, Err(VaultError::NoUsableSlot)),
-        "passkey-only header: {:?}",
-        r.err()
-    );
-}
-
 /// 01 §7 (aligned 2026-11-19): "`Tampered(Header)` is never produced"; "`TamperKind::ItemCount` is
 /// never produced either"; "structural damage (including a short or garbled header) is
 /// `Malformed`". Sweep: flip every header byte (password and key paths) and cut at every offset.
@@ -295,188 +261,6 @@ fn ra06_tamper_header_and_itemcount_never_produced() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §9 (aligned 2026-11-19): extras are kept on each struct "except `HistoryEntry`,
-/// `FieldTombstone` and `AttachmentTombstone`, which have no extras and drop unknown keys".
-/// So unknown keys survive on the item, a field, the item icon and an `AttachmentRef`.
-#[test]
-fn ra07_unknown_keys_kept_or_dropped_per_struct() {
-    let (ver, h, key) = empty_base(2);
-    let item_id = *Uuid::new_v4().as_bytes();
-    let fid = *Uuid::new_v4().as_bytes();
-    let mut fld = field_v(Some(fid), "password", "password", "pw-now", 5000);
-    set(&mut fld, "zz_field", t("keep-field"));
-    let mut plain = item_plain("Extras", [9; 16], vec![fld]);
-    set(&mut plain, "zz_item", t("keep-item"));
-    set(
-        &mut plain,
-        "icon",
-        map(vec![
-            ("kind", t("symbol")),
-            ("value", t("KeyRound")),
-            ("zz_icon", t("keep-icon")),
-        ]),
-    );
-    set(
-        &mut plain,
-        "history",
-        Value::Array(vec![map(vec![
-            ("value", t("pw-old")),
-            ("replaced_at", i(4000)),
-            ("field_id", Value::Bytes(fid.to_vec())),
-            ("zz_hist", t("drop-hist")),
-        ])]),
-    );
-    set(
-        &mut plain,
-        "removed_fields",
-        Value::Array(vec![map(vec![
-            ("id", Value::Bytes(vec![0xF1; 16])),
-            ("removed_at", i(4500)),
-            ("zz_rf", t("drop-rf")),
-        ])]),
-    );
-    set(
-        &mut plain,
-        "removed_attachments",
-        Value::Array(vec![map(vec![
-            ("id", Value::Bytes(vec![0xF2; 16])),
-            ("removed_at", i(4600)),
-            ("zz_ra", t("drop-ra")),
-        ])]),
-    );
-    set(
-        &mut plain,
-        "attachments",
-        Value::Array(vec![map(vec![
-            ("id", Value::Bytes(vec![0xF3; 16])),
-            ("name", t("a.txt")),
-            ("size", i(0)),
-            ("key", Value::Bytes(vec![5; 32])),
-            (
-                "chunk_nonces",
-                Value::Array(vec![Value::Bytes(vec![6; 24])]),
-            ),
-            ("added_at", i(4700)),
-            ("zz_ref", t("keep-ref")),
-        ])]),
-    );
-    let f = build_file(ver, &h, &key, &[(item_id, 5000, plain)]);
-    let mut v = LockedVault::parse(&f)
-        .unwrap()
-        .unlock(&pw(FIXTURE_PW))
-        .unwrap();
-    let iid = Uuid::from_bytes(item_id);
-    let mut report = vec![];
-    for round in ["plain re-serialise", "after update(title)"] {
-        if round.starts_with("after") {
-            v.update(iid, 9000, |it| it.title = "Extras 2".into())
-                .unwrap();
-        }
-        let o = indep::open_file(&v.serialize(), FIXTURE_PW);
-        let (_, _, p) = o
-            .items
-            .iter()
-            .find(|(id, _, _)| id.as_slice() == item_id)
-            .unwrap();
-        let text = format!("{p:?}");
-        for (k, should_keep) in [
-            ("keep-item", true),
-            ("keep-field", true),
-            ("keep-icon", true),
-            ("keep-ref", true),
-            ("drop-hist", false),
-            ("drop-rf", false),
-            ("drop-ra", false),
-        ] {
-            if text.contains(k) != should_keep {
-                report.push(format!(
-                    "{round}: {k} {}",
-                    if should_keep {
-                        "was dropped"
-                    } else {
-                        "was kept"
-                    }
-                ));
-            }
-        }
-    }
-    assert!(report.is_empty(), "{}", report.join("\n"));
-}
-
-/// 02 `unlock` (aligned 2026-11-19): "Argon2 runs once per unlock: the KEK is derived once and
-/// tried against every `password` slot, so extra slots cost only an AEAD unwrap each."
-#[test]
-fn ra08_argon2_once_per_unlock_many_password_slots() {
-    use rand::RngCore;
-    let (ver, base_h, key) = empty_base(2);
-    let vault_id = bytes_of(get(&base_h, "vault_id").unwrap());
-    let (m, tc, p) = (8192u32, 6u32, 1u32);
-    let salt = bytes_of(get(get(&base_h, "kdf").unwrap(), "salt").unwrap());
-    let kek = indep::kek_password(FIXTURE_PW, &salt, m, tc, p);
-    let mk_slot = |kek: &[u8]| {
-        let mut sid = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut sid);
-        let mut nonce = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let wrapped = indep::seal(
-            kek,
-            &nonce,
-            &key,
-            &indep::slot_aad(ver, &vault_id, &sid, "password"),
-        );
-        canon(map(vec![
-            ("id", Value::Bytes(sid.to_vec())),
-            ("kind", t("password")),
-            ("nonce", Value::Bytes(nonce.to_vec())),
-            ("wrapped_key", Value::Bytes(wrapped)),
-            ("created_at", i(1_700_000_000)),
-        ]))
-    };
-    let make = |n_wrong: usize| {
-        let mut h = base_h.clone();
-        let kdf = get_mut(&mut h, "kdf").unwrap();
-        set(kdf, "m_cost", i(m as u64));
-        set(kdf, "t_cost", i(tc as u64));
-        set(kdf, "p_cost", i(p as u64));
-        let mut slots = vec![];
-        for _ in 0..n_wrong {
-            let mut other = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut other);
-            slots.push(mk_slot(&other));
-        }
-        slots.push(mk_slot(&kek)); // the right one last
-        set(&mut h, "slots", Value::Array(slots));
-        build_file(ver, &h, &key, &[])
-    };
-    let time = |f: &[u8], pass: &str| {
-        let l = LockedVault::parse(f).unwrap();
-        let mut best = Duration::MAX;
-        for _ in 0..3 {
-            let t = Instant::now();
-            let _ = l.unlock(&pw(pass));
-            best = best.min(t.elapsed());
-        }
-        best
-    };
-    let one = make(0);
-    let many = make(7);
-    assert!(
-        LockedVault::parse(&many)
-            .unwrap()
-            .unlock(&pw(FIXTURE_PW))
-            .is_ok(),
-        "8 password slots, right one last: must unlock"
-    );
-    let t1 = time(&one, FIXTURE_PW);
-    let t8 = time(&many, FIXTURE_PW);
-    let w8 = time(&many, "wrong password");
-    eprintln!("1 slot {t1:?}; 8 slots {t8:?}; 8 slots wrong pw {w8:?}");
-    assert!(
-        t8 < t1 * 2 && w8 < t1 * 2,
-        "8 slots cost {t8:?} / wrong {w8:?} vs 1 slot {t1:?}: Argon2 runs per slot"
-    );
-}
-
 /// 02 write (aligned 2026-11-19): every mutation stamps `max(now, previous + 1)`; "`recover` and a
 /// strip use the same stamp floored past `deleted_at` as well as `modified_at`".
 #[test]
@@ -516,36 +300,8 @@ fn ra09_mutations_stamp_past_previous_and_deleted_at() {
     v.delete_permanently(id, 5).unwrap();
     let _ = check("delete_permanently", &v, prev);
 
-    // a peer-crafted tombstone with deleted_at ahead of modified_at
-    let (ver, h, key) = empty_base(2);
-    let iid = *Uuid::new_v4().as_bytes();
-    let fid2 = *Uuid::new_v4().as_bytes();
-    let mut plain = item_plain(
-        "ahead",
-        [3; 16],
-        vec![field_v(Some(fid2), "n", "text", "v", 40_000)],
-    );
-    set(&mut plain, "deleted_at", i(50_000));
-    let f = build_file(ver, &h, &key, &[(iid, 40_000, plain)]);
-    for op in ["recover", "delete_permanently", "expire_deleted"] {
-        let mut w = LockedVault::parse(&f)
-            .unwrap()
-            .unlock(&pw(FIXTURE_PW))
-            .unwrap();
-        let u = Uuid::from_bytes(iid);
-        let r = match op {
-            "recover" => w.recover(u, 1).map(|_| 1),
-            "delete_permanently" => w.delete_permanently(u, 1).map(|_| 1),
-            _ => Ok(w.expire_deleted(60_000, 1)),
-        };
-        let it = w.items_including_deleted().find(|x| x.id == u).unwrap();
-        if r.is_err() || it.modified_at <= 50_000 {
-            bad.push(format!(
-                "{op} on deleted_at 50000 > modified_at 40000: {r:?}, modified_at {} (want > 50000)",
-                it.modified_at
-            ));
-        }
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the peer-crafted half at version 2
+    // removed; at 5: `ra09_mutations_stamp_past_deleted_at_at_5`.
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -1072,40 +828,6 @@ fn ra20_per_file_conflict_deleted_and_nothing_kept() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §9 fixture list (aligned 2026-11-19) and 01 §4 "Fixture: `v1-stamped.vault` (header with
-/// stamp, device id and digest-bound manifest)": every named fixture exists, opens with the
-/// fixture password, and v1-stamped carries the stamp. Prints which fixtures are stamped, for the
-/// "all committed fixtures" sentence in 01 §4.
-#[test]
-fn ra21_named_fixtures_present_and_stamps() {
-    let names = [
-        "v1-basic.vault",
-        "v1-empty.vault",
-        "v1-attach.vault",
-        "v1-stamped.vault",
-        "v1-forward.vault",
-        "v1-icon.vault",
-        "v1-meta.vault",
-        "v2-basic.vault",
-        "v2-field-icon.vault",
-        "v2-meta.vault",
-        "v2-trash-legacy.vault",
-    ];
-    let mut stamped = vec![];
-    for n in names {
-        let b = fixture(n);
-        let raw = split(&b);
-        if get(&raw.header, "slots_modified_at").is_some() {
-            stamped.push(n);
-        }
-        LockedVault::parse(&b)
-            .and_then(|l| l.unlock(&pw(FIXTURE_PW)))
-            .unwrap_or_else(|e| panic!("{n}: {e:?}"));
-    }
-    eprintln!("stamped fixtures: {stamped:?}");
-    assert!(stamped.contains(&"v1-stamped.vault"));
-}
-
 /// Impact of ra17 on vault-sync (03 §3 step 6a uses `unlock_with_key`; 03 §8 `KeyMismatch` means
 /// "password changed elsewhere"). A file whose FIRST item ciphertext was altered on disk: records
 /// the event, and checks nothing from it is merged and in-memory items stay intact.
@@ -1213,5 +935,301 @@ fn ra23_newer_version_written_while_locked() {
         out.push(line);
     }
     eprintln!("{}", out.join("\n"));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): ra05, ra07, ra08, ra09 (its peer-crafted
+// half) and ra21 ran on files at 2 or on fixtures below 5. The same sentences on files at 5
+// (`empty_base(5)`: a core-made vault at 5, written again by the ledger's own writer; fields and
+// history entries carry a `rev`, 01 §4 "required in version 5").
+// ---------------------------------------------------------------------------------------------
+
+/// ra05 at 5: 01 §2 "a `passkey` slot parses as an opaque slot of kind `Other` (kept verbatim,
+/// skipped at unlock)"; 01 §7 `NoUsableSlot` "when there is no password slot at all".
+#[test]
+fn ra05_passkey_slot_is_opaque_and_kept_at_5() {
+    let (ver, mut h, key) = empty_base(5);
+    assert_eq!(ver, 5);
+    if let Some(Value::Array(s)) = get_mut(&mut h, "slots") {
+        s.push(passkey_slot());
+    }
+    let f = build_file(ver, &h, &key, &[]);
+    let v = LockedVault::parse(&f)
+        .unwrap()
+        .unlock(&pw(FIXTURE_PW))
+        .expect("passkey slot must be skipped at unlock");
+    let out = split(&v.serialize());
+    assert_eq!(out.version, 5);
+    let slots = get(&out.header, "slots")
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(
+        slots.iter().any(|s| enc(s) == enc(&passkey_slot())),
+        "passkey slot not re-emitted verbatim at 5"
+    );
+    let mut h2 = h.clone();
+    set(&mut h2, "slots", Value::Array(vec![passkey_slot()]));
+    let f2 = build_file(ver, &h2, &key, &[]);
+    let r = LockedVault::parse(&f2).and_then(|l| l.unlock(&pw(FIXTURE_PW)));
+    assert!(
+        matches!(r, Err(VaultError::NoUsableSlot)),
+        "passkey-only header at 5: {:?}",
+        r.err()
+    );
+}
+
+/// ra07 at 5: 01 §9 extras are kept on each struct "except `HistoryEntry`, `FieldTombstone` and
+/// `AttachmentTombstone`, which have no extras and drop unknown keys": item, field, icon and
+/// `AttachmentRef` keep theirs through a re-serialise and an `update`.
+#[test]
+fn ra07_unknown_keys_kept_or_dropped_per_struct_at_5() {
+    let (ver, h, key) = empty_base(5);
+    let item_id = *Uuid::new_v4().as_bytes();
+    let fid = *Uuid::new_v4().as_bytes();
+    let mut fld = field5(fid, "password", "password", "pw-now", 5000);
+    set(&mut fld, "zz_field", t("keep-field"));
+    let mut plain = item_plain("Extras", [9; 16], vec![fld]);
+    set(&mut plain, "zz_item", t("keep-item"));
+    set(
+        &mut plain,
+        "icon",
+        map(vec![
+            ("kind", t("symbol")),
+            ("value", t("KeyRound")),
+            ("zz_icon", t("keep-icon")),
+        ]),
+    );
+    let mut hist = hentry5("pw-old", 4000, Some(fid));
+    set(&mut hist, "zz_hist", t("drop-hist"));
+    set(&mut plain, "history", Value::Array(vec![hist]));
+    set(
+        &mut plain,
+        "removed_fields",
+        Value::Array(vec![map(vec![
+            ("id", Value::Bytes(vec![0xF1; 16])),
+            ("removed_at", i(4500)),
+            ("zz_rf", t("drop-rf")),
+        ])]),
+    );
+    set(
+        &mut plain,
+        "removed_attachments",
+        Value::Array(vec![map(vec![
+            ("id", Value::Bytes(vec![0xF2; 16])),
+            ("removed_at", i(4600)),
+            ("zz_ra", t("drop-ra")),
+        ])]),
+    );
+    set(
+        &mut plain,
+        "attachments",
+        Value::Array(vec![map(vec![
+            ("id", Value::Bytes(vec![0xF3; 16])),
+            ("name", t("a.txt")),
+            ("size", i(0)),
+            ("key", Value::Bytes(vec![5; 32])),
+            (
+                "chunk_nonces",
+                Value::Array(vec![Value::Bytes(vec![6; 24])]),
+            ),
+            ("added_at", i(4700)),
+            ("zz_ref", t("keep-ref")),
+        ])]),
+    );
+    let f = build_file(ver, &h, &key, &[(item_id, 5000, plain)]);
+    let mut v = LockedVault::parse(&f)
+        .unwrap()
+        .unlock(&pw(FIXTURE_PW))
+        .unwrap();
+    let iid = Uuid::from_bytes(item_id);
+    let mut report = vec![];
+    for round in ["plain re-serialise", "after update(title)"] {
+        if round.starts_with("after") {
+            v.update(iid, 9000, |it| it.title = "Extras 2".into())
+                .unwrap();
+        }
+        let out = v.serialize();
+        if version_of(&out) != 5 {
+            report.push(format!("{round}: version {}", version_of(&out)));
+        }
+        let o = indep::open_file(&out, FIXTURE_PW);
+        let (_, _, p) = o
+            .items
+            .iter()
+            .find(|(id, _, _)| id.as_slice() == item_id)
+            .unwrap();
+        let text = format!("{p:?}");
+        if !text.contains("pw-old") {
+            report.push(format!("{round}: the history entry itself was lost"));
+        }
+        for (k, should_keep) in [
+            ("keep-item", true),
+            ("keep-field", true),
+            ("keep-icon", true),
+            ("keep-ref", true),
+            ("drop-hist", false),
+            ("drop-rf", false),
+            ("drop-ra", false),
+        ] {
+            if text.contains(k) != should_keep {
+                report.push(format!(
+                    "{round}: {k} {}",
+                    if should_keep {
+                        "was dropped"
+                    } else {
+                        "was kept"
+                    }
+                ));
+            }
+        }
+    }
+    assert!(report.is_empty(), "{}", report.join("\n"));
+}
+
+/// ra08 at 5: 02 `unlock` "Argon2 runs once per unlock: the KEK is derived once and tried against
+/// every `password` slot". Eight password slots wrapped under the slot AAD of version 5, the right
+/// one last: the unlock (and a wrong password) costs about one derivation, not eight.
+#[test]
+fn ra08_argon2_once_per_unlock_many_password_slots_at_5() {
+    use rand::RngCore;
+    let (ver, base_h, key) = empty_base(5);
+    let vault_id = bytes_of(get(&base_h, "vault_id").unwrap());
+    let (m, tc, p) = (8192u32, 6u32, 1u32);
+    let salt = bytes_of(get(get(&base_h, "kdf").unwrap(), "salt").unwrap());
+    let kek = indep::kek_password(FIXTURE_PW, &salt, m, tc, p);
+    let mk_slot = |kek: &[u8]| {
+        let mut sid = [0u8; 16];
+        rand::rngs::OsRng.fill_bytes(&mut sid);
+        let mut nonce = [0u8; 24];
+        rand::rngs::OsRng.fill_bytes(&mut nonce);
+        let wrapped = indep::seal(
+            kek,
+            &nonce,
+            &key,
+            &indep::slot_aad(ver, &vault_id, &sid, "password"),
+        );
+        canon(map(vec![
+            ("id", Value::Bytes(sid.to_vec())),
+            ("kind", t("password")),
+            ("nonce", Value::Bytes(nonce.to_vec())),
+            ("wrapped_key", Value::Bytes(wrapped)),
+            ("created_at", i(1_700_000_000)),
+        ]))
+    };
+    let make = |n_wrong: usize| {
+        let mut h = base_h.clone();
+        let kdf = get_mut(&mut h, "kdf").unwrap();
+        set(kdf, "m_cost", i(m as u64));
+        set(kdf, "t_cost", i(tc as u64));
+        set(kdf, "p_cost", i(p as u64));
+        let mut slots = vec![];
+        for _ in 0..n_wrong {
+            let mut other = [0u8; 32];
+            rand::rngs::OsRng.fill_bytes(&mut other);
+            slots.push(mk_slot(&other));
+        }
+        slots.push(mk_slot(&kek));
+        set(&mut h, "slots", Value::Array(slots));
+        build_file(ver, &h, &key, &[])
+    };
+    let time = |f: &[u8], pass: &str| {
+        let l = LockedVault::parse(f).unwrap();
+        let mut best = Duration::MAX;
+        for _ in 0..3 {
+            let t = Instant::now();
+            let _ = l.unlock(&pw(pass));
+            best = best.min(t.elapsed());
+        }
+        best
+    };
+    let one = make(0);
+    let many = make(7);
+    assert_eq!(version_of(&many), 5);
+    assert!(
+        LockedVault::parse(&many)
+            .unwrap()
+            .unlock(&pw(FIXTURE_PW))
+            .is_ok(),
+        "8 password slots at 5, right one last: must unlock"
+    );
+    let t1 = time(&one, FIXTURE_PW);
+    let t8 = time(&many, FIXTURE_PW);
+    let w8 = time(&many, "wrong password");
+    eprintln!("INFO at 5: 1 slot {t1:?}; 8 slots {t8:?}; 8 slots wrong pw {w8:?}");
+    assert!(
+        t8 < t1 * 2 && w8 < t1 * 2,
+        "8 slots cost {t8:?} / wrong {w8:?} vs 1 slot {t1:?}: Argon2 runs per slot"
+    );
+}
+
+/// ra09 at 5, the peer-crafted half: 02 "`recover` and a strip use the same stamp floored past
+/// `deleted_at` as well as `modified_at`". An authenticated tombstone at 5 whose `deleted_at`
+/// (50 000) is ahead of its `modified_at` (40 000): recover, delete_permanently and
+/// expire_deleted stamp the item past 50 000.
+#[test]
+fn ra09_mutations_stamp_past_deleted_at_at_5() {
+    let (ver, h, key) = empty_base(5);
+    let iid = *Uuid::new_v4().as_bytes();
+    let fid2 = *Uuid::new_v4().as_bytes();
+    let mut plain = item_plain(
+        "ahead",
+        [3; 16],
+        vec![field5(fid2, "n", "text", "v", 40_000)],
+    );
+    set(&mut plain, "deleted_at", i(50_000));
+    let f = build_file(ver, &h, &key, &[(iid, 40_000, plain)]);
+    let mut bad = vec![];
+    for op in ["recover", "delete_permanently", "expire_deleted"] {
+        let mut w = LockedVault::parse(&f)
+            .unwrap()
+            .unlock(&pw(FIXTURE_PW))
+            .unwrap();
+        let u = Uuid::from_bytes(iid);
+        let r = match op {
+            "recover" => w.recover(u, 1).map(|_| 1),
+            "delete_permanently" => w.delete_permanently(u, 1).map(|_| 1),
+            _ => Ok(w.expire_deleted(60_000, 1)),
+        };
+        let it = w.items_including_deleted().find(|x| x.id == u).unwrap();
+        if r.is_err() || it.modified_at <= 50_000 {
+            bad.push(format!(
+                "{op} on deleted_at 50000 > modified_at 40000 at 5: {r:?}, modified_at {}",
+                it.modified_at
+            ));
+        }
+        if version_of(&w.serialize()) != 5 {
+            bad.push(format!("{op}: left version 5"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// ra21 at 5: 01 §9 "Version 5" names the fixtures at 5 ("`v5-basic.vault`, `v5-history.vault`
+/// and `v5-meta.vault`" and the list of 2026-12-22), and of `v5-from-v1-basic.vault`: "header
+/// stamped 1 (the source never was)". Every named file exists, is at version 5, opens with the
+/// fixture password, and carries `slots_modified_at`; that one's stamp is 1.
+#[test]
+fn ra21_named_fixtures_present_and_stamps_at_5() {
+    let mut bad = vec![];
+    for n in V5_FIXTURES {
+        let b = fixture(n);
+        let raw = split(&b);
+        if raw.version != 5 {
+            bad.push(format!("{n}: version {}", raw.version));
+        }
+        match get(&raw.header, "slots_modified_at").map(u64_of) {
+            None => bad.push(format!("{n}: header without slots_modified_at")),
+            Some(s) if n == "v5-from-v1-basic.vault" && s != 1 => {
+                bad.push(format!("{n}: stamp {s}, spec: stamped 1"))
+            }
+            _ => {}
+        }
+        if let Err(e) = LockedVault::parse(&b).and_then(|l| l.unlock(&pw(FIXTURE_PW))) {
+            bad.push(format!("{n}: {e:?}"));
+        }
+    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

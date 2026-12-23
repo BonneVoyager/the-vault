@@ -949,19 +949,54 @@ pub fn fixture(name: &str) -> Vec<u8> {
 /// Password of every committed fixture (01 §8).
 pub const FIXTURE_PW: &str = "correct horse battery staple";
 
-/// 2026-12-19, format 5 (01 §1, §9 "Version 5"): `create` makes version 5 vaults. A check of a rule that is version 4's own (the
-/// merge and history rules of 03 §5 as written, which two copies below 5 still merge by,
-/// `docs/format-5-design.md` §6 "Rules by version") takes its vault from here: the committed
-/// `v4-empty.vault` (version 4, no item), unlocked with [`FIXTURE_PW`] as `device`. A plain save
-/// keeps it at 4.
-pub fn v4_vault(device: uuid::Uuid) -> vault_core::UnlockedVault {
-    let mut v = vault_core::LockedVault::parse(&fixture("v4-empty.vault"))
-        .expect("v4-empty parses")
-        .unlock(&pw(FIXTURE_PW))
-        .expect("v4-empty opens");
-    assert_eq!(v.header().format_version, 4);
-    v.set_device_id(device);
-    v
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): the committed format 5 fixtures named in
+/// 01 §9 "Version 5" and the list after it, all under [`FIXTURE_PW`]. A check of a rule format 5
+/// inherits from an older version runs on these (or on a vault created at 5), so that it keeps
+/// its independent check when the older fixtures are deleted.
+pub const V5_FIXTURES: [&str; 17] = [
+    "v5-basic.vault",
+    "v5-history.vault",
+    "v5-meta.vault",
+    "v5-from-v1-basic.vault",
+    "v5-from-v1-attach.vault",
+    "v5-from-v1-icon.vault",
+    "v5-from-v2-trash-legacy.vault",
+    "v5-from-v2-field-icon.vault",
+    "v5-from-v3-meta.vault",
+    "v5-from-v4-basic.vault",
+    "v5-from-v4-epoch.vault",
+    "v5-from-v4-meta.vault",
+    "v5-twin-base.vault",
+    "v5-twin-a.vault",
+    "v5-twin-b.vault",
+    "v5-rich.vault",
+    "v5-fleet.vault",
+];
+
+/// 01 §4 a version 5 field: [`field_v`] with an explicit `id` and a random value id `rev`
+/// ("required in version 5: ... random v4 for a value written at 5"). Canonical.
+pub fn field5(id: [u8; 16], name: &str, kind: &str, value: &str, ma: u64) -> Value {
+    let mut f = field_v(Some(id), name, kind, value, ma);
+    set(
+        &mut f,
+        "rev",
+        Value::Bytes(uuid::Uuid::new_v4().as_bytes().to_vec()),
+    );
+    canon(f)
+}
+
+/// 01 §4 a version 5 HistoryEntry: `value`, `replaced_at`, optional `field_id` and a random `rev`
+/// ("required in version 5: the id of the value it preserves").
+pub fn hentry5(value: &str, replaced_at: u64, field_id: Option<[u8; 16]>) -> Value {
+    let mut e = vec![("value", t(value)), ("replaced_at", i(replaced_at))];
+    if let Some(f) = field_id {
+        e.push(("field_id", Value::Bytes(f.to_vec())));
+    }
+    e.push((
+        "rev",
+        Value::Bytes(uuid::Uuid::new_v4().as_bytes().to_vec()),
+    ));
+    canon(map(e))
 }
 
 /// RFC 8949 §4.2.1 canonical form: map keys sorted by encoded bytes, recursively.
@@ -1000,15 +1035,6 @@ pub fn uuid5(ns: &[u8; 16], name: &[u8]) -> [u8; 16] {
     b[8] = (b[8] & 0x3f) | 0x80;
     b
 }
-/// 01 §9: UUIDv5(namespace = item id, "field:" || name || ":" || ordinal).
-pub fn derived_field_id(item_id: &[u8; 16], name: &str, ordinal: usize) -> uuid::Uuid {
-    let mut n = b"field:".to_vec();
-    n.extend_from_slice(name.as_bytes());
-    n.push(b':');
-    n.extend_from_slice(ordinal.to_string().as_bytes());
-    uuid::Uuid::from_bytes(uuid5(item_id, &n))
-}
-
 /// A field map as 01 §4 describes it. `id: None` omits the key (version 1 shape).
 pub fn field_v(id: Option<[u8; 16]>, name: &str, kind: &str, value: &str, ma: u64) -> Value {
     let mut e = vec![
@@ -1099,33 +1125,28 @@ pub fn build_file(
 }
 
 /// Starting points for hand-built files: (version, header, vault_key) of an empty file.
-/// v1: the committed unstamped `v1-empty.vault`; otherwise a fresh core-made vault (stamped,
-/// at `FORMAT_VERSION`) with its password slots re-wrapped under the slot AAD of `version`
-/// (2026-11-27: core creates version 3; 2026-11-30, format 4 (01 §1): core creates 4, so 2 and
-/// 3 are both re-wrapped; a fresh header carries no `key_epoch`, 01 §2).
+/// A fresh core-made vault (stamped, at `FORMAT_VERSION`; a fresh header carries no
+/// `key_epoch`, 01 §2). Until 2026-12-23 its password slots were re-wrapped under the slot
+/// AAD of an older `version` when one was asked for.
+/// 2026-12-23 (removal of formats 1 to 4, package 5c): the version 1 base (`v1-empty.vault`)
+/// removed. 2026-12-23: the re-wrap below 5 removed with `bounds_1130` pb06's part at 4 (now
+/// `pb06_at_5_try_add_fills_the_last_of_256_slots`); only the version core creates is
+/// served, so a call for another version is a mistake in the check.
 pub fn empty_base(version: u16) -> (u16, Value, Vec<u8>) {
-    let b = if version == 1 {
-        fixture("v1-empty.vault")
-    } else {
-        vault_core::UnlockedVault::create(
-            &pw(FIXTURE_PW),
-            vault_core::KdfParams::for_tests(),
-            uuid::Uuid::new_v4(),
-        )
-        .serialize()
-    };
+    let b = vault_core::UnlockedVault::create(
+        &pw(FIXTURE_PW),
+        vault_core::KdfParams::for_tests(),
+        uuid::Uuid::new_v4(),
+    )
+    .serialize();
     let raw = split(&b);
     let o = indep::open_file(&b, FIXTURE_PW);
-    let mut header = raw.header;
-    if raw.version != version {
-        assert!(
-            (2..raw.version).contains(&version),
-            "empty_base({version}) from a version {} vault",
-            raw.version
-        );
-        w1127::rewrap_password_slots(&mut header, &o.vault_key, version, FIXTURE_PW);
-    }
-    (version, header, o.vault_key)
+    assert_eq!(
+        raw.version, version,
+        "empty_base({version}) from a version {} vault",
+        raw.version
+    );
+    (version, raw.header, o.vault_key)
 }
 
 pub fn version_of(bytes: &[u8]) -> u16 {

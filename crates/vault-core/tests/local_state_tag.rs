@@ -53,47 +53,36 @@ fn expected_tag(bytes: &[u8], password: &SecretString) -> [u8; 32] {
     *hkdf_of(&vault_key_with(bytes, password), vault_id, INFO)
 }
 
+/// The test above on files at 5 only (2026-12-22, removal of formats 1 to 4, package 4c):
+/// a fresh vault and the committed files an upgrade left, among them one whose key was
+/// rotated twice (`v5-from-v4-epoch`) and the twin base (the vault of `v4-empty`). Each is
+/// another vault key, so each has its own tag.
 #[test]
-fn the_tag_is_hkdf_of_the_vault_key_under_its_own_label_in_every_version() {
+fn the_tag_is_hkdf_of_the_vault_key_under_its_own_label_in_files_at_5() {
     let mut fresh = new_vault();
     populate(&mut fresh, 2);
+    let committed = |name: &str| {
+        std::fs::read(format!(
+            "{}/tests/fixtures/{name}.vault",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
     let files: Vec<(&str, Vec<u8>)> = vec![
         ("fresh", fresh.serialize()),
-        (
-            "v1-basic",
-            include_bytes!("fixtures/v1-basic.vault").to_vec(),
-        ),
-        (
-            "v1-forward",
-            include_bytes!("fixtures/v1-forward.vault").to_vec(),
-        ),
-        (
-            "v2-basic",
-            include_bytes!("fixtures/v2-basic.vault").to_vec(),
-        ),
-        (
-            "v3-basic",
-            include_bytes!("fixtures/v3-basic.vault").to_vec(),
-        ),
-        ("v3-meta", include_bytes!("fixtures/v3-meta.vault").to_vec()),
-        (
-            "v4-basic",
-            include_bytes!("fixtures/v4-basic.vault").to_vec(),
-        ),
-        ("v4-meta", include_bytes!("fixtures/v4-meta.vault").to_vec()),
-        (
-            "v4-epoch",
-            include_bytes!("fixtures/v4-epoch.vault").to_vec(),
-        ),
+        ("v5-from-v1-basic", committed("v5-from-v1-basic")),
+        ("v5-from-v3-meta", committed("v5-from-v3-meta")),
+        ("v5-from-v4-basic", committed("v5-from-v4-basic")),
+        ("v5-from-v4-epoch", committed("v5-from-v4-epoch")),
+        ("v5-twin-base", committed("v5-twin-base")),
     ];
-    let mut seen = std::collections::BTreeMap::new();
+    let mut seen = std::collections::BTreeSet::new();
     for (name, bytes) in &files {
+        assert_eq!(&bytes[4..6], &[0, 5], "{name}");
         let v = unlock(bytes).unwrap();
         let tag = v.local_state_tag();
         assert_eq!(tag, expected_tag(bytes, &pw()), "{name}");
         assert_eq!(tag, v.local_state_tag(), "{name}: the same on every call");
-        // Its own label: not what the same key and id give under any of the other three,
-        // and not the vault key itself.
         let vault_key = vault_key_with(bytes, &pw());
         assert_ne!(&tag, &*vault_key, "{name}");
         for other in [
@@ -104,15 +93,8 @@ fn the_tag_is_hkdf_of_the_vault_key_under_its_own_label_in_every_version() {
             assert_ne!(tag, *hkdf_of(&vault_key, v.vault_id(), other), "{name}");
         }
         assert_ne!(tag, *manifest_key(bytes), "{name}");
-        // Every vault key has its own tag. Two of the fixtures are one vault: `v3-meta`
-        // is `v1-forward` upgraded (the same id and key, committed years of builds apart),
-        // and so they share theirs.
-        match seen.insert(tag, *name) {
-            None => {}
-            Some(first) => assert_eq!((first, *name), ("v1-forward", "v3-meta")),
-        }
+        assert!(seen.insert(tag), "{name}: every vault key has its own tag");
     }
-    assert_eq!(seen.len(), files.len() - 1);
 }
 
 #[test]
@@ -176,42 +158,19 @@ fn the_tag_is_stable_for_as_long_as_the_vault_key_is() {
     assert_eq!(stale.local_state_tag(), tag, "merge, same key");
 }
 
-/// The tag needs no format version (01 §3): an upgrade re-wraps the same vault key, so it
-/// does not move, from any older version.
-#[test]
-fn an_upgrade_keeps_the_tag() {
-    for (name, bytes) in [
-        ("v1-basic", &include_bytes!("fixtures/v1-basic.vault")[..]),
-        ("v2-basic", include_bytes!("fixtures/v2-basic.vault")),
-        ("v3-basic", include_bytes!("fixtures/v3-basic.vault")),
-        ("v3-meta", include_bytes!("fixtures/v3-meta.vault")),
-    ] {
-        let mut v = unlock(bytes).unwrap();
-        v.set_device_id(device());
-        let tag = v.local_state_tag();
-        v.upgrade_format(&pw(), T_NOW).unwrap();
-        assert_eq!(
-            v.header().format_version,
-            vault_core::FORMAT_VERSION,
-            "{name}"
-        );
-        assert_eq!(v.local_state_tag(), tag, "{name}");
-        let saved = v.serialize();
-        assert_eq!(unlock(&saved).unwrap().local_state_tag(), tag, "{name}");
-        assert_eq!(expected_tag(&saved, &pw()), tag, "{name}");
-    }
-}
-
 /// Each of the rotation entry points replaces the vault key, so each gives a tag no
 /// earlier key had; the new tag is the HKDF of the new key and survives a save and reload
 /// with the then-current password. Below version 4 as well: the tag follows the key, not
 /// the epoch.
 #[test]
 fn every_kind_of_rotation_changes_the_tag() {
+    // At 5 also a committed file whose key was rotated twice before (2026-12-22, removal of
+    // formats 1 to 4, package 4c).
+    let mut epoch_2 = unlock(include_bytes!("fixtures/v5-from-v4-epoch.vault")).unwrap();
+    epoch_2.set_device_id(device());
     let versions = [
         (vault_core::FORMAT_VERSION, new_vault()),
-        (4, v4_vault()),
-        (3, v3_vault()),
+        (vault_core::FORMAT_VERSION, epoch_2),
     ];
     for (version, mut v) in versions {
         populate(&mut v, 2);
@@ -293,10 +252,12 @@ fn a_merge_that_adopts_a_rotated_key_adopts_its_tag() {
 /// (so the user's own password opens it) and into an `enclave` slot, with an empty body
 /// whose manifest is sealed under the manifest key of that vault key and id. Everything an
 /// application can read without the key is the victim's: the id, the KDF parameters, the
-/// version. The tag is not.
+/// version. The tag is not. The victim is a committed file at 5 (`v5-from-v4-basic`) since
+/// 2026-12-22 (removal of formats 1 to 4, package 4c); until then `v4-basic`.
 #[test]
 fn an_impostor_file_with_the_same_vault_id_has_another_tag() {
-    let victim_bytes = &include_bytes!("fixtures/v4-basic.vault")[..];
+    let victim_bytes = &include_bytes!("fixtures/v5-from-v4-basic.vault")[..];
+    assert_eq!(&victim_bytes[4..6], &[0, 5]);
     let victim = unlock(victim_bytes).unwrap();
     let header = victim.header().clone();
     let vault_id = header.vault_id;

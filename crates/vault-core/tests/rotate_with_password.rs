@@ -327,19 +327,14 @@ fn same_password_is_a_rotation_with_a_fresh_salt() {
 /// the file, and the old header does not fit the new body.
 #[test]
 fn moves_v1_v2_and_v3_files_to_the_current_version_and_keeps_the_version_of_a_v4_file() {
-    let fixtures: [(&[u8], u16); 7] = [
-        (include_bytes!("fixtures/v1-basic.vault"), 1),
-        (include_bytes!("fixtures/v1-stamped.vault"), 1),
-        (include_bytes!("fixtures/v2-basic.vault"), 2),
-        (include_bytes!("fixtures/v3-basic.vault"), 3),
-        (include_bytes!("fixtures/v4-basic.vault"), 4),
+    let fixtures: [(&[u8], u16); 2] = [
         (include_bytes!("fixtures/v5-basic.vault"), 5),
         (include_bytes!("fixtures/v5-history.vault"), 5),
     ];
     for (bytes, version) in fixtures {
         let original = unlock(bytes).unwrap();
         assert_eq!(original.header().format_version, version);
-        let after = if version < 4 { FORMAT_VERSION } else { version };
+        let after = version;
         assert_eq!(FORMAT_VERSION, 5);
 
         let mut rotated = unlock(bytes).unwrap();
@@ -672,344 +667,83 @@ fn opaque_and_enclave_slots_are_dropped_by_both_new_entry_points() {
     }
 }
 
-/// Between two headers below format version 4 a rotation is last-writer-wins (03 §5): a
-/// vault from before the rotation whose header carries a LATER stamp, merged in
-/// afterwards, brings the old slots and the old key back, and the old password opens the
-/// next save again. (Until 2026-11-30 this test ran on a fresh vault, then version 3, under
-/// the name `a_pre_rotation_header_with_a_later_stamp_undoes_the_rotation_in_a_merge`.)
-///
-/// The rotation here is an **older build's** (`rotated_by_an_older_build`). This build's
-/// own rotation moves a version 3 vault to version 4 and counts it, after which the
-/// opposite holds: the two tests after this one.
+/// [`a_failed_rotation_below_version_4_leaves_the_vault_at_its_old_version`] at 5
+/// (2026-12-22, removal of formats 1 to 4, package 4b): all or nothing on a vault made at 5,
+/// which stays at 5 and epoch 0 through every failure and saves a file the old password
+/// opens; the same call with the right arguments rotates.
 #[test]
-fn below_version_4_a_pre_rotation_header_with_a_later_stamp_undoes_the_rotation_in_a_merge() {
-    let mut base = v3_vault();
-    populate(&mut base, 2);
-    let base = base.serialize();
-    let mut b = unlock(&base).unwrap();
-    b.set_device_id(Uuid::from_u128(0xB));
-    let rotated =
-        rotated_by_an_older_build(&base, &pw(), NEW_PASSWORD, fresh_kdf(0x51), T_NOW, device());
-    let mut a = unlock_with(&rotated, &new_pw()).unwrap();
-    a.set_device_id(device());
-    assert_eq!((a.header().format_version, a.key_epoch()), (3, 0));
-    assert_eq!(
-        unlock_with(&rotated, &pw()).unwrap_err(),
-        VaultError::WrongPassword,
-        "the rotated file is another key under another password"
-    );
-    // B never saw the rotation and changes its own slot set later.
-    b.add_enclave_slot(&random_kek(), T_NOW + 10);
+fn a_failed_rotation_at_5_leaves_the_vault_as_it_was() {
+    let mut v = new_vault();
+    populate(&mut v, 2);
+    let item = v.items().next().unwrap().id;
+    let before = snapshot(&v);
+    let wrong = secret("not the password");
+    let stale_salt = v.header().kdf.clone();
+    let mut bad_kdf = fresh_kdf(9);
+    bad_kdf.m_cost_kib = 1;
+    let unknown_ref = vault_core::attachment::new_ref("a.txt", 3, T_NOW).unwrap();
+    let bad_swap = [(item, Uuid::from_u128(0xDEAD), unknown_ref)];
 
-    let report = a.merge_from(&b).unwrap();
-    assert!(report.header_updated);
-    assert_eq!(a.header().slots, b.header().slots);
-    let bytes = a.serialize();
-    assert_eq!(&bytes[4..6], &[0, 3]);
-    assert!(
-        unlock_with(&bytes, &pw()).is_ok(),
-        "the old password is back"
-    );
-    assert_eq!(
-        unlock_with(&bytes, &new_pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
-}
-
-/// The same older build's rotation against a pre-rotation copy that has been UPGRADED
-/// since (security review W2, owner decision 2026-12-21): versions 3 and 5, both at epoch
-/// 0 because the older build counted nothing, and two keys. Until then the version
-/// decided and the old key and password came back whatever the stamps. The pair is now
-/// refused in both directions with nothing touched; the rotated vault upgrades itself and
-/// the two merge as vaults at one version do. Its header stamp, one past the rotation's,
-/// is the later one whatever the two upgrade clocks (2026-12-21), so its key stays on
-/// both devices (against a later real slot change of the stale copy it would still lose:
-/// an uncounted rotation is last-writer-wins).
-#[test]
-fn an_uncounted_rotation_below_4_meets_a_stale_copy_upgraded_to_5_only_after_its_own_upgrade() {
-    let mut base = v3_vault();
-    populate(&mut base, 2);
-    let base = base.serialize();
-    let mut b = unlock(&base).unwrap();
-    b.set_device_id(Uuid::from_u128(0xB));
-    let rotated =
-        rotated_by_an_older_build(&base, &pw(), NEW_PASSWORD, fresh_kdf(0x51), T_NOW, device());
-    let mut a = unlock_with(&rotated, &new_pw()).unwrap();
-    a.set_device_id(device());
-    b.upgrade_format(&pw(), T_NOW + 10).unwrap();
-    assert_eq!((a.header().format_version, a.key_epoch()), (3, 0));
-    assert_eq!(
-        (b.header().format_version, b.key_epoch()),
-        (FORMAT_VERSION, 0)
-    );
-    let (key, header_a, header_b) = (a.local_state_tag(), a.header().clone(), b.header().clone());
-    assert_eq!(a.merge_from(&b).unwrap_err(), VaultError::StaleKeyEpoch);
-    assert_eq!(b.merge_from(&a).unwrap_err(), VaultError::StaleKeyEpoch);
-    assert!(a.header() == &header_a && b.header() == &header_b && a.local_state_tag() == key);
-
-    a.upgrade_format(&new_pw(), T_NOW + 20).unwrap();
-    assert!(!a.merge_from(&b).unwrap().header_updated);
-    assert!(b.merge_from(&a).unwrap().header_updated);
-    assert!(b.header() == a.header() && b.local_state_tag() == key);
-    let bytes = b.serialize();
-    assert!(unlock_with(&bytes, &new_pw()).is_ok());
-    assert_eq!(
-        unlock_with(&bytes, &pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
-}
-
-/// The reviewer's scenario (security review of format 4, W1). A changes the password and
-/// rotates a version 3 vault; B still holds the pre-rotation copy and upgrades it with
-/// the OLD password, later. Before the fix A's rotation left (3, epoch 0), or (4, 0) once
-/// A upgraded, and B's (4, 0, later stamp) won either way: the old password opened the
-/// merged file and the new one did not. A rotation below version 4 is now also the upgrade
-/// and is counted, so A is at (4, 1) and B's later upgrade loses on both devices, in both
-/// orders: whether A does nothing more before B upgrades, or A runs `upgrade_format`
-/// itself first (now a no-op).
-#[test]
-fn a_rotation_below_version_4_upgrades_and_beats_a_stale_copy_upgraded_later() {
-    for a_upgrades_too in [false, true] {
-        let ctx = format!("A upgrades explicitly: {a_upgrades_too}");
-        let mut a = v3_vault();
-        populate(&mut a, 2);
-        let item = a.items().next().unwrap().id;
-        let mut b = unlock(&a.serialize()).unwrap();
-        b.set_device_id(Uuid::from_u128(0xB));
-
-        a.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(0x51), T_NOW)
-            .unwrap();
-        assert_eq!(
-            (a.header().format_version, a.key_epoch()),
-            (FORMAT_VERSION, 1),
-            "{ctx}"
-        );
-        if a_upgrades_too {
-            let before = a.header().clone();
-            a.upgrade_format(&new_pw(), T_NOW + 1).unwrap();
-            assert_eq!(a.header(), &before, "{ctx}: nothing left to upgrade");
-        }
-        // B, on the old key and the old password, upgrades later, enrolls Touch ID (the
-        // upgrade alone leaves its stamp one past the old one since 2026-12-21, so a real
-        // slot change gives B the later stamp the epoch has to beat) and edits an item.
-        b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
-        b.add_enclave_slot(&random_kek(), T_NOW + 1_000);
-        b.update(item, T_NOW + 1_001, |i| i.title = "edited on B".into())
-            .unwrap();
-        assert_eq!(
-            (b.header().format_version, b.key_epoch()),
-            (FORMAT_VERSION, 0),
-            "{ctx}"
-        );
-        assert!(b.header().slots_stamp() > a.header().slots_stamp(), "{ctx}");
-
-        let rotated = a.header().clone();
-        let b_file = b.serialize();
-        assert!(unlock_with(&b_file, &pw()).is_ok(), "{ctx}: B's own file");
-        let report = a.merge_from(&unlock_with(&b_file, &pw()).unwrap()).unwrap();
-        assert!(!report.header_updated, "{ctx}");
-        assert_eq!(a.header(), &rotated, "{ctx}");
-        let a_file = a.serialize();
-        let report = b
-            .merge_from(&unlock_with(&a_file, &new_pw()).unwrap())
-            .unwrap();
-        assert!(report.header_updated, "{ctx}");
-        assert_eq!(b.header(), &rotated, "{ctx}");
-
-        for (who, v) in [("A", &a), ("B", &b)] {
-            let saved = v.serialize();
-            let opened = unlock_with(&saved, &new_pw())
-                .unwrap_or_else(|e| panic!("{ctx}: {who}: the new password: {e}"));
-            assert_eq!(opened.key_epoch(), 1, "{ctx}: {who}");
-            assert_eq!(opened.get(item).unwrap().title, "edited on B", "{ctx}");
-            assert_eq!(
-                unlock_with(&saved, &pw()).unwrap_err(),
-                VaultError::WrongPassword,
-                "{ctx}: {who}: the old password"
-            );
-        }
-        assert_vaults_eq(&a, &b);
-    }
-}
-
-/// A rotation made by a build from before format version 4 was never counted: that vault
-/// is at epoch 0 when it later upgrades. Until 2026-12-21 a device still holding the
-/// pre-rotation copy that merely UPGRADED later won the header merge by its clock, and the
-/// old key and the old password were back (security review of format 4, W1, then a
-/// documented residual). An upgrade now stamps one past the header's own stamp, so the
-/// rotated vault, upgraded, stays the later header in both directions.
-///
-/// **Residual, narrowed.** At epoch 0 on both sides the later REAL slot change still wins
-/// (03 §5, last writer): a stale copy that enrolls Touch ID after the rotation takes the
-/// header back. The remedy is the caller's: rotate once more after every device is on
-/// this build. (The last lines show that a counted rotation is not undone by that copy.)
-#[test]
-fn a_rotation_by_an_older_build_at_version_3_beats_a_stale_copy_upgraded_later() {
-    let mut base = v3_vault();
-    populate(&mut base, 2);
-    let base = base.serialize();
-    let rotated =
-        rotated_by_an_older_build(&base, &pw(), NEW_PASSWORD, fresh_kdf(0x51), T_NOW, device());
-    let mut a = unlock_with(&rotated, &new_pw()).unwrap();
-    a.set_device_id(device());
-    a.upgrade_format(&new_pw(), T_NOW + 1).unwrap();
-    assert_eq!(
-        (a.header().format_version, a.key_epoch()),
-        (FORMAT_VERSION, 0)
-    );
-
-    let stale = |enrolls: bool| {
-        let mut b = unlock(&base).unwrap();
-        b.set_device_id(Uuid::from_u128(0xB));
-        b.upgrade_format(&pw(), T_NOW + 1_000).unwrap();
-        if enrolls {
-            b.add_enclave_slot(&random_kek(), T_NOW + 1_000);
-        }
-        assert_eq!(
-            (b.header().format_version, b.key_epoch()),
-            (FORMAT_VERSION, 0)
-        );
-        b
-    };
-    // The stale copy's upgrade, at a later clock, changes nothing on A and B takes A's
-    // header: the new password opens both and the old one neither.
-    let mut b = stale(false);
-    assert!(!a.merge_from(&b).unwrap().header_updated);
-    assert!(b.merge_from(&a).unwrap().header_updated);
-    for bytes in [a.serialize(), b.serialize()] {
-        assert!(unlock_with(&bytes, &new_pw()).is_ok());
-        assert_eq!(
-            unlock_with(&bytes, &pw()).unwrap_err(),
-            VaultError::WrongPassword
-        );
-    }
-
-    let report = a.merge_from(&stale(true)).unwrap();
-    assert!(
-        report.header_updated,
-        "the residual: a later slot change on the old key wins"
-    );
-    let bytes = a.serialize();
-    assert!(unlock_with(&bytes, &pw()).is_ok(), "the old password opens");
-    assert_eq!(
-        unlock_with(&bytes, &new_pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
-
-    // The remedy: one more rotation on version 4 is counted, and the same stale copy
-    // (and its later stamp) no longer wins.
-    a.change_password_and_rotate(&pw(), &new_pw(), fresh_kdf(0x52), T_NOW + 2)
-        .unwrap();
-    assert_eq!(a.key_epoch(), 1);
-    assert!(!a.merge_from(&stale(true)).unwrap().header_updated);
-    assert_eq!(
-        unlock_with(&a.serialize(), &pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
-}
-
-/// All or nothing, with the upgrade inside: a rotation below version 4 that fails (a wrong
-/// password, a stale salt, an unusable KDF, a refused argument combination, a bad swap)
-/// leaves the vault exactly as it was, at its OLD version and epoch 0, and what it saves
-/// is still a file of that version that the old password opens.
-#[test]
-fn a_failed_rotation_below_version_4_leaves_the_vault_at_its_old_version() {
-    let v2 = include_bytes!("fixtures/v2-basic.vault");
-    for (version, bytes) in [
-        (1u16, stamped_v1_bytes()),
-        (2, v2.to_vec()),
-        (3, v3_vault().serialize()),
-    ] {
-        let mut v = unlock(&bytes).unwrap();
-        v.set_device_id(device());
-        populate(&mut v, 2);
-        let item = v.items().next().unwrap().id;
-        let before = snapshot(&v);
-        let wrong = secret("not the password");
-        let stale_salt = v.header().kdf.clone();
-        let mut bad_kdf = fresh_kdf(9);
-        bad_kdf.m_cost_kib = 1;
-        let unknown_ref = vault_core::attachment::new_ref("a.txt", 3, T_NOW).unwrap();
-        let bad_swap = [(item, Uuid::from_u128(0xDEAD), unknown_ref)];
-
-        let failures: Vec<(&str, Result<(), VaultError>)> = vec![
-            ("wrong password", v.rotate_vault_key(&wrong, T_NOW)),
-            (
-                "wrong old password",
-                v.change_password_and_rotate(&wrong, &new_pw(), fresh_kdf(1), T_NOW),
-            ),
-            (
-                "stale salt",
-                v.change_password_and_rotate(&pw(), &new_pw(), stale_salt, T_NOW),
-            ),
-            (
-                "unusable kdf",
-                v.change_password_and_rotate(&pw(), &new_pw(), bad_kdf, T_NOW),
-            ),
-            (
-                "password without kdf",
-                v.replace_attachment_refs_and_rotate(&[], &pw(), Some(&new_pw()), None, T_NOW),
-            ),
-            (
-                "bad swap",
-                v.replace_attachment_refs_and_rotate(&bad_swap, &pw(), None, None, T_NOW),
-            ),
-            (
-                "good swap list, wrong password",
-                v.replace_attachment_refs_and_rotate(&[], &wrong, None, None, T_NOW),
-            ),
-        ];
-        for (what, result) in failures {
-            assert!(result.is_err(), "version {version}: {what}");
-        }
-        assert_eq!(snapshot(&v), before, "version {version}: nothing changed");
-        assert_eq!((v.header().format_version, v.key_epoch()), (version, 0));
-        let saved = v.serialize();
-        assert_eq!(&saved[4..6], &version.to_be_bytes());
-        assert!(unlock(&saved).is_ok(), "version {version}");
-
-        // And the same call with the right arguments does both at once.
-        v.replace_attachment_refs_and_rotate(&[], &pw(), None, None, T_NOW)
-            .unwrap();
-        assert_eq!(
-            (v.header().format_version, v.key_epoch()),
-            (FORMAT_VERSION, 1)
-        );
-    }
-}
-
-/// A rotation of a version 1, 2 or 3 vault leaves what `upgrade_format` followed by the
-/// same rotation leaves (the upgrade's drops included), with one header stamp instead of
-/// two: version 4, epoch 1, password slots only, no unknown plaintext key that the old
-/// version did not bind, and every one that version 3 did bind except a header key named
-/// `key_epoch`. The file hashes its records and opens on both paths.
-#[test]
-fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
-    let t = |s: &str| ciborium::Value::Text(s.to_owned());
-    let unbound = (t("x_unbound"), ciborium::Value::Null);
-    let v3_keys = |f: &mut VaultFile| {
-        f.header.extras = vec![
-            (t("key_epoch"), ciborium::Value::Integer(9.into())),
-            (t("x_bound"), ciborium::Value::Null),
-        ];
-        f.header.kdf_extras = vec![(t("x_kdf"), ciborium::Value::Null)];
-        f.header.slots[0].as_key_mut().unwrap().extras = vec![(t("x_slot"), t("kept"))];
-        f.items[0].extras = vec![(t("x_record"), ciborium::Value::Null)];
-        f.manifest.extras = vec![(t("x_manifest"), ciborium::Value::Null)];
-    };
-    let v3_with_keys = rewrite_with_key(&v3_vault().serialize(), v3_keys);
-    let files: [(&str, Vec<u8>); 4] = [
+    let failures: Vec<(&str, Result<(), VaultError>)> = vec![
+        ("wrong password", v.rotate_vault_key(&wrong, T_NOW)),
         (
-            "v1-forward",
-            include_bytes!("fixtures/v1-forward.vault").to_vec(),
+            "wrong old password",
+            v.change_password_and_rotate(&wrong, &new_pw(), fresh_kdf(1), T_NOW),
         ),
         (
-            "v2-basic",
-            include_bytes!("fixtures/v2-basic.vault").to_vec(),
+            "stale salt",
+            v.change_password_and_rotate(&pw(), &new_pw(), stale_salt, T_NOW),
         ),
-        ("v3-meta", include_bytes!("fixtures/v3-meta.vault").to_vec()),
-        ("v3 with keys", v3_with_keys),
+        (
+            "unusable kdf",
+            v.change_password_and_rotate(&pw(), &new_pw(), bad_kdf, T_NOW),
+        ),
+        (
+            "password without kdf",
+            v.replace_attachment_refs_and_rotate(&[], &pw(), Some(&new_pw()), None, T_NOW),
+        ),
+        (
+            "bad swap",
+            v.replace_attachment_refs_and_rotate(&bad_swap, &pw(), None, None, T_NOW),
+        ),
+        (
+            "good swap list, wrong password",
+            v.replace_attachment_refs_and_rotate(&[], &wrong, None, None, T_NOW),
+        ),
     ];
+    for (what, result) in failures {
+        assert!(result.is_err(), "{what}");
+    }
+    assert_eq!(snapshot(&v), before, "nothing changed");
+    assert_eq!((v.header().format_version, v.key_epoch()), (5, 0));
+    let saved = v.serialize();
+    assert_eq!(&saved[4..6], &[0, 5]);
+    assert!(unlock(&saved).is_ok());
+
+    v.replace_attachment_refs_and_rotate(&[], &pw(), None, None, T_NOW)
+        .unwrap();
+    assert_eq!((v.header().format_version, v.key_epoch()), (5, 1));
+}
+
+/// What [`a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies`] says of
+/// the result, at 5 (2026-12-22, removal of formats 1 to 4, package 4b): a rotation by each
+/// entry point keeps every bound unknown plaintext key (header, kdf map, password slot, item
+/// record, manifest record), leaves the password slot alone, counts one epoch, bumps the
+/// header stamp once, and writes a file at 5 that opens on both paths with the same items.
+/// The file is `v5-from-v3-meta`, which carries one such key at each site.
+#[test]
+fn a_rotation_at_5_keeps_every_bound_unknown_key() {
+    let bytes: &[u8] = include_bytes!("fixtures/v5-from-v3-meta.vault");
+    let before = VaultFile::parse(bytes).unwrap();
+    assert_eq!(before.header.format_version, 5);
+    let slot_keys = |h: &Header| {
+        let slot = h.slots.iter().find_map(|s| s.as_key()).unwrap();
+        slot.extras.clone()
+    };
+    let record_keys = |f: &VaultFile| f.items.iter().map(|r| r.extras.clone()).collect::<Vec<_>>();
+    assert!(!before.header.extras.is_empty() && !before.header.kdf_extras.is_empty());
+    assert!(!slot_keys(&before.header).is_empty() && !before.manifest.extras.is_empty());
+    assert!(record_keys(&before).iter().all(|k| !k.is_empty()));
     type Rotate = fn(&mut UnlockedVault, u64) -> SecretString;
     let rotations: [(&str, Rotate); 3] = [
         ("rotate_vault_key", |v, now| {
@@ -1027,92 +761,43 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
             pw()
         }),
     ];
-    for (name, bytes) in &files {
-        let from = VaultFile::parse(bytes).unwrap().header.format_version;
-        for (how, rotate) in rotations {
-            let ctx = format!("{name}, {how}");
-            let open = || {
-                let mut v = unlock(bytes).unwrap();
-                v.set_device_id(device());
-                // An unknown header key held in memory by a vault below version 3 (the
-                // unlock dropped the file's; this one stands for any that got in since).
-                if from < 3 {
-                    v.header_extras_mut().push(unbound.clone());
-                }
-                v.add_enclave_slot(&random_kek(), T_NOW);
-                v
-            };
-            let mut direct = open();
-            let stamp_before = direct.header().slots_stamp();
-            let password = rotate(&mut direct, T_NOW + 10);
-            let mut two_step = open();
-            two_step.upgrade_format(&pw(), T_NOW + 5).unwrap();
-            assert_eq!(two_step.key_epoch(), 0, "{ctx}");
-            rotate(&mut two_step, T_NOW + 10);
+    for (how, rotate) in rotations {
+        let mut v = unlock(bytes).unwrap();
+        v.set_device_id(device());
+        v.add_enclave_slot(&random_kek(), T_NOW);
+        let stamp_before = v.header().slots_stamp();
+        let password = rotate(&mut v, T_NOW + 10);
 
-            let (d, t2) = (direct.header(), two_step.header());
-            assert_eq!(
-                (d.format_version, d.key_epoch),
-                (FORMAT_VERSION, 1),
-                "{ctx}"
-            );
-            assert_eq!(
-                (t2.format_version, t2.key_epoch),
-                (FORMAT_VERSION, 1),
-                "{ctx}"
-            );
-            // The ids both ways are the derived ones: the same items to the last member.
-            assert_vaults_eq(&direct, &two_step);
-            assert_eq!(d.extras, t2.extras, "{ctx}: header keys");
-            assert_eq!(d.kdf_extras, t2.kdf_extras, "{ctx}: kdf keys");
-            assert_eq!(kinds(&direct), [SlotKind::Password], "{ctx}");
-            assert_eq!(kinds(&direct), kinds(&two_step), "{ctx}");
-            let slot_keys = |h: &Header| h.slots[0].as_key().unwrap().extras.clone();
-            assert_eq!(slot_keys(d), slot_keys(t2), "{ctx}: slot keys");
-            // One header bump for the upgrade and the rotation together.
-            let bumped = (T_NOW + 10).max(stamp_before + 1);
-            assert_eq!(d.slots_modified_at, Some(bumped), "{ctx}: one stamp");
-            let (saved, saved2) = (direct.serialize(), two_step.serialize());
-            let (f, f2) = (
-                VaultFile::parse(&saved).unwrap(),
-                VaultFile::parse(&saved2).unwrap(),
-            );
-            let record_keys =
-                |f: &VaultFile| f.items.iter().map(|r| r.extras.clone()).collect::<Vec<_>>();
-            assert_eq!(record_keys(&f), record_keys(&f2), "{ctx}: record keys");
-            assert_eq!(f.manifest.extras, f2.manifest.extras, "{ctx}");
-            assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{ctx}");
+        let d = v.header();
+        assert_eq!(
+            (d.format_version, d.key_epoch),
+            (FORMAT_VERSION, 1),
+            "{how}"
+        );
+        assert_eq!(kinds(&v), [SlotKind::Password], "{how}");
+        assert_eq!(d.extras, before.header.extras, "{how}: header keys");
+        assert_eq!(d.kdf_extras, before.header.kdf_extras, "{how}: kdf keys");
+        assert_eq!(slot_keys(d), slot_keys(&before.header), "{how}: slot keys");
+        let bumped = (T_NOW + 10).max(stamp_before + 1);
+        assert_eq!(d.slots_modified_at, Some(bumped), "{how}: one stamp");
+        let saved = v.serialize();
+        assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes(), "{how}");
+        let f = VaultFile::parse(&saved).unwrap();
+        assert_eq!(record_keys(&f), record_keys(&before), "{how}: record keys");
+        assert_eq!(f.manifest.extras, before.manifest.extras, "{how}");
 
-            // What that common result is.
-            let has =
-                |keys: &vault_core::Extras, name: &str| keys.iter().any(|(k, _)| *k == t(name));
-            assert!(!has(&d.extras, "key_epoch"), "{ctx}");
-            assert!(!has(&d.extras, "x_unbound"), "{ctx}");
-            if *name == "v3 with keys" {
-                assert!(has(&d.extras, "x_bound"), "{ctx}");
-                assert!(has(&d.kdf_extras, "x_kdf"), "{ctx}");
-                assert!(has(&slot_keys(d), "x_slot"), "{ctx}");
-                assert!(has(&f.items[0].extras, "x_record"), "{ctx}");
-                assert!(has(&f.manifest.extras, "x_manifest"), "{ctx}");
-            }
-            if from < 3 {
-                assert!(d.extras.is_empty() && d.kdf_extras.is_empty(), "{ctx}");
-                assert!(slot_keys(d).is_empty() && f.manifest.extras.is_empty());
-                assert!(record_keys(&f).iter().all(Vec::is_empty), "{ctx}");
-            }
-            let reopened = unlock_with(&saved, &password).unwrap();
-            assert_vault_content_eq(&reopened, &unlock(bytes).unwrap());
-            assert_eq!(reopened.header(), d, "{ctx}");
-            #[cfg(feature = "sync")]
-            assert!(
-                LockedVault::parse(&saved)
-                    .unwrap()
-                    .unlock_with_key(&direct.export_vault_key(), device())
-                    .is_ok(),
-                "{ctx}: key path"
-            );
-            assert!(unlock_with(bytes, &pw()).is_ok(), "{ctx}: the old file");
-        }
+        let reopened = unlock_with(&saved, &password).unwrap();
+        assert_vaults_eq(&reopened, &unlock(bytes).unwrap());
+        assert_eq!(reopened.header(), v.header(), "{how}");
+        #[cfg(feature = "sync")]
+        assert!(
+            LockedVault::parse(&saved)
+                .unwrap()
+                .unlock_with_key(&v.export_vault_key(), device())
+                .is_ok(),
+            "{how}: key path"
+        );
+        assert!(unlock_with(bytes, &pw()).is_ok(), "{how}: the old file");
     }
 }
 
@@ -1126,13 +811,6 @@ fn a_rotation_below_version_4_applies_exactly_what_upgrade_format_applies() {
 #[test]
 fn from_version_4_a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
     pre_rotation_header_with_a_later_stamp_loses(new_vault, FORMAT_VERSION);
-}
-
-/// The twin at format 4 (review N3 of package 4): the frozen header rule "key epoch before
-/// stamp" between two vaults at 4, which the test above covered before the bump.
-#[test]
-fn at_version_4_a_pre_rotation_header_with_a_later_stamp_loses_to_the_rotated_one() {
-    pre_rotation_header_with_a_later_stamp_loses(v4_vault, 4);
 }
 
 fn pre_rotation_header_with_a_later_stamp_loses(start: fn() -> UnlockedVault, version: u16) {

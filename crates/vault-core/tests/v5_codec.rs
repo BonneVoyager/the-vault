@@ -3,12 +3,10 @@
 //! nothing here touches a vault (files at 5: `tests/fixtures.rs` and the in-crate tests).
 
 use ciborium::Value;
-use vault_core::format::{
-    VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain, encode_item_plain_for,
-};
+use vault_core::format::{VALUE_ID_VERSION as V5, decode_item_plain, encode_item_plain_for};
 use vault_core::{
-    AttachmentTombstone, ExposeSecret, Extras, Field, FieldKind, HistoryEntry, HistoryTombstone,
-    Item, Rev, SecretString, Uuid, VaultError,
+    AttachmentTombstone, Extras, Field, FieldKind, HistoryEntry, HistoryTombstone, Item, Rev,
+    SecretString, Uuid, VaultError,
 };
 
 const FIELD: Uuid = Uuid::from_u128(0xF1);
@@ -149,6 +147,9 @@ fn a_bad_id_or_list_at_5_is_malformed_and_the_message_carries_no_id() {
     let text = |s: &str| Some(Value::Text(s.into()));
     #[rustfmt::skip]
     let cases = [
+        // A field without `id` at 5 (review of the pins, 2026-12-22, mutant M15: the arm
+        // that refuses it is the one the removal of formats 1 to 4 rewrites).
+        ("field: missing key \"id\" (format version 2)", "fields.0.id", None),
         ("field: missing key \"rev\"", "fields.0.rev", None),
         ("field.rev: expected bytes", "fields.0.rev", null()),
         ("field.rev: expected bytes", "fields.0.rev", text("a1a1")),
@@ -190,32 +191,36 @@ fn a_bad_id_or_list_at_5_is_malformed_and_the_message_carries_no_id() {
     }
 }
 
+/// (`below_5_no_id_is_written_and_the_three_names_are_unknown_keys` until 2026-12-23, when
+/// its parts below 5 went: `old` was the payload at 5 of `sample()` read at 4, where the
+/// three names are unknown keys; here it is built as that read gave it.)
 #[test]
-fn below_5_no_id_is_written_and_the_three_names_are_unknown_keys() {
+fn at_5_the_three_names_are_never_written_from_unknown_keys() {
     let item = sample();
-    let mut bare = sample();
-    (bare.fields[0].rev, bare.fields[0].prior) = (None, Vec::new());
-    bare.history.iter_mut().for_each(|h| h.rev = None);
-    bare.removed_history_ids.clear();
-    // An item that carries ids encodes below 5 to exactly the bytes of one that has none.
-    let today = encode_item_plain(&bare);
-    assert_eq!(*encode_item_plain(&item), *today);
-    for version in 1..V5 {
-        assert_eq!(*encode_item_plain_for(version, &item), *today);
-    }
-
-    // The format 5 payload read as format 4: nothing is interpreted, the names are extras.
-    let old = decode(&encode_item_plain_for(V5, &item), 4).unwrap();
-    assert!(old.fields[0].rev.is_none() && old.fields[0].prior.is_empty());
-    assert!(old.history.iter().all(|h| h.rev.is_none()) && old.removed_history_ids.is_empty());
+    // `sample()` without ids, holding the three names as unknown keys with the values the
+    // payload at 5 of `sample()` gives them.
+    let mut tree: Value = ciborium::from_reader(&encode_item_plain_for(V5, &item)[..]).unwrap();
+    let take = |map: &Value, key: &str| {
+        let entries = map.as_map().unwrap().iter();
+        entries
+            .filter(|(k, _)| k.as_text() == Some(key))
+            .cloned()
+            .collect::<Extras>()
+    };
+    let mut old = sample();
+    (old.fields[0].rev, old.fields[0].prior) = (None, Vec::new());
+    old.history.iter_mut().for_each(|h| h.rev = None);
+    old.removed_history_ids.clear();
+    old.fields[0].extras = [
+        take(at(&mut tree, "fields.0"), "rev"),
+        take(at(&mut tree, "fields.0"), "prior"),
+    ]
+    .concat();
+    old.extras = take(&tree, "removed_history_ids");
     let names = |x: &Extras| -> Vec<String> { x.iter().map(|(k, _)| format!("{k:?}")).collect() };
     let field_names = names(&old.fields[0].extras).join(" ");
     assert_eq!(field_names, r#"Text("rev") Text("prior")"#);
     assert_eq!(names(&old.extras), [r#"Text("removed_history_ids")"#]);
-    // ... and are written back verbatim at 4.
-    let again = decode(&encode_item_plain(&old), 4).unwrap();
-    assert_eq!(again.fields[0].extras, old.fields[0].extras);
-    assert_eq!(again.extras, old.extras);
 
     // At 5 the names are the format's own: such an extra is never written, so it cannot
     // be read back as a `prior` or as markers nobody made.
@@ -237,8 +242,9 @@ fn below_5_no_id_is_written_and_the_three_names_are_unknown_keys() {
     assert!(read.fields[0].extras.is_empty() && read.extras.is_empty());
 }
 
+/// (`..._and_below_5_it_is_memory_order` until 2026-12-23, when its part below 5 went.)
 #[test]
-fn the_write_order_at_5_is_a_function_of_content_and_below_5_it_is_memory_order() {
+fn the_write_order_at_5_is_a_function_of_content() {
     // Oldest first, one entry twice, and two entries of one stamp AND one rev (only a
     // damaged file holds that): at 5 the value still decides, whatever memory's order.
     let (mut ab, mut ba) = (sample(), sample());
@@ -256,14 +262,4 @@ fn the_write_order_at_5_is_a_function_of_content_and_below_5_it_is_memory_order(
             Some(value)
         );
     }
-    // Below 5 the writer neither sorts nor drops: the history is written as memory holds it.
-    let old = decode(&encode_item_plain(&ab), 4).unwrap();
-    let values: Vec<&str> = old
-        .history
-        .iter()
-        .map(|h| h.value.expose_secret().as_str())
-        .collect();
-    assert_eq!(values, ["9999", "a", "b", "a"]);
-    assert_eq!(old.removed_history, [3, 9]);
-    assert_ne!(*encode_item_plain(&ab), *encode_item_plain(&ba));
 }

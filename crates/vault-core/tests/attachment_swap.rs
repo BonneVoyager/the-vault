@@ -1692,15 +1692,12 @@ fn the_completeness_rule_is_the_rotations_only_and_holds_from_every_version() {
         "a partial swap without a rotation"
     );
 
-    for (version, bytes) in [
-        (1, include_bytes!("fixtures/v1-attach.vault").to_vec()),
-        (3, {
-            let mut v = v3_vault();
-            let item = v.insert(sample_item(1, T0), T0);
-            add_refs(&mut v, item, 2, T0 + 100);
-            v.serialize()
-        }),
-    ] {
+    // The row at 5 (2026-12-22, removal of formats 1 to 4, package 4c): `v1-attach`
+    // upgraded, two references an older file left at epoch 0.
+    for (version, bytes) in [(
+        5,
+        include_bytes!("fixtures/v5-from-v1-attach.vault").to_vec(),
+    )] {
         let mut v = unlock(&bytes).unwrap();
         v.set_device_id(dev_a());
         assert_eq!(v.header().format_version, version);

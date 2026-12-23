@@ -32,25 +32,9 @@ fn opaque(id: u128) -> OpaqueSlot {
 
 /// A populated file whose header has an opaque slot *before* its password slot, written
 /// by a holder of the vault key (`rewrite_with_key`: the manifest vouches for the slot
-/// set), as a newer build would. `version` 1 gives a stamped version 1 file, 3 the
-/// version 3 fixture saved again, anything else a fresh one. An opaque slot spliced by hand into a never-stamped file is not preserved any
-/// more: nothing vouches for it and the unlock drops it (2026-11-29,
-/// `pre_v3_unknown_keys.rs`).
+/// set), as a newer build would: a fresh vault, which is at `version`.
 fn with_opaque_first_at(version: u16) -> (Vec<u8>, Uuid) {
-    let mut v = match version {
-        1 => unstamped_vault(),
-        3 => {
-            // `v3-basic` holds two items already.
-            let v = v3_vault();
-            let saved = v.serialize();
-            assert_eq!(&saved[4..6], &[0, 3]);
-            let bytes = rewrite_with_key(&saved, |f| {
-                f.header.slots.insert(0, Slot::Opaque(opaque(0x55)));
-            });
-            return (bytes, Uuid::from_u128(0x55));
-        }
-        _ => new_vault(),
-    };
+    let mut v = new_vault();
     populate(&mut v, 2);
     let saved = v.serialize();
     assert_eq!(&saved[4..6], &version.to_be_bytes());
@@ -60,13 +44,29 @@ fn with_opaque_first_at(version: u16) -> (Vec<u8>, Uuid) {
     (bytes, Uuid::from_u128(0x55))
 }
 
-/// [`with_opaque_first_at`] for both bindings: the v1.1 digest of a stamped version 1
-/// header and the whole-header digest of versions 3 and 4.
-fn with_opaque_first() -> [(Vec<u8>, Uuid); 3] {
+/// `v4-basic` upgraded to 5 (`tests/fixtures_v5.rs`): two items, no unknown plaintext key.
+const V5_FROM_V4_BASIC: &[u8] = include_bytes!("fixtures/v5-from-v4-basic.vault");
+
+/// [`with_opaque_first_at`] on a committed file at 5 ([`V5_FROM_V4_BASIC`]) saved again: the
+/// row of a file at 5 that this build did not create (2026-12-22, removal of formats 1 to 4,
+/// package 4c), beside the fresh one.
+fn with_opaque_first_in_a_committed_file_at_5() -> (Vec<u8>, Uuid) {
+    let mut v = unlock(V5_FROM_V4_BASIC).unwrap();
+    v.set_device_id(device());
+    let saved = v.serialize();
+    assert_eq!(&saved[4..6], &FORMAT_VERSION.to_be_bytes());
+    let bytes = rewrite_with_key(&saved, |f| {
+        f.header.slots.insert(0, Slot::Opaque(opaque(0x55)));
+    });
+    (bytes, Uuid::from_u128(0x55))
+}
+
+/// [`with_opaque_first_at`] at 5, fresh and on a committed file (the rows below 5 went
+/// with formats 1 to 4, package 5a).
+fn with_opaque_first() -> [(Vec<u8>, Uuid); 2] {
     [
-        with_opaque_first_at(1),
-        with_opaque_first_at(3),
         with_opaque_first_at(FORMAT_VERSION),
+        with_opaque_first_in_a_committed_file_at_5(),
     ]
 }
 
@@ -249,25 +249,36 @@ fn unknown_field_kinds_roundtrip_merge_search_and_export() {
 fn malformed_field_kinds_are_still_rejected_and_item_kind_is_just_an_extra() {
     // `kind` on the item is a plain unknown key since 2026-10-30: any value (or none) is
     // accepted and preserved. `kind` on a field is still required text.
+    //
+    // The payload is the one a vault at 5 writes for an item with one text field (with its
+    // `id` and `rev`), edited at `kind` only; hand-built at version 1 until 2026-12-23.
+    let mut v = new_vault();
+    let mut x = Item::new("x", Uuid::nil(), 1);
+    x.fields
+        .push(Field::new("f", FieldKind::Text, secret("v"), 1));
+    let id = v.insert(x, 1);
+    let stored = v.get(id).unwrap().clone();
+    let written: Value =
+        ciborium::from_reader(format::encode_item_plain_for(FORMAT_VERSION, &stored).as_slice())
+            .unwrap();
     let base = |kind: Option<Value>, field_kind: Option<Value>| -> Vec<u8> {
-        let mut field = vec![
-            (t("name"), t("f")),
-            (t("value"), t("v")),
-            (t("modified_at"), Value::Integer(1.into())),
-            (t("section"), Value::Null),
-        ];
+        let Value::Map(mut plain) = written.clone() else {
+            panic!("item map");
+        };
+        let fields = plain
+            .iter_mut()
+            .find(|(k, _)| k.as_text() == Some("fields"));
+        let Value::Array(fields) = &mut fields.unwrap().1 else {
+            panic!("fields array");
+        };
+        let Value::Map(field) = &mut fields[0] else {
+            panic!("field map");
+        };
+        field.retain(|(k, _)| k.as_text() != Some("kind"));
         if let Some(fk) = field_kind {
             field.push((t("kind"), fk));
         }
-        let mut plain = vec![
-            (t("title"), t("x")),
-            (t("deleted_at"), Value::Null),
-            (t("device_id"), Value::Bytes(vec![0; 16])),
-            (t("favorite"), Value::Bool(false)),
-            (t("tags"), Value::Array(vec![])),
-            (t("fields"), Value::Array(vec![Value::Map(field)])),
-            (t("history"), Value::Array(vec![])),
-        ];
+        assert!(!plain.iter().any(|(k, _)| k.as_text() == Some("kind")));
         if let Some(k) = kind {
             plain.insert(0, (t("kind"), k));
         }
@@ -275,7 +286,9 @@ fn malformed_field_kinds_are_still_rejected_and_item_kind_is_just_an_extra() {
         ciborium::into_writer(&Value::Map(plain), &mut out).unwrap();
         out
     };
-    let decode = |b: &[u8]| format::decode_item_plain(b, Uuid::nil(), 1, 1);
+    let decode = |b: &[u8]| format::decode_item_plain(b, id, stored.modified_at, FORMAT_VERSION);
+    // As written, the payload reads back as the stored item.
+    assert!(decode(&base(None, Some(t("text")))).unwrap().fields[0].kind == FieldKind::Text);
 
     // Unknown field kind strings are fine; the item's `kind` string lands in extras.
     let item = decode(&base(
@@ -321,42 +334,39 @@ fn legacy_item_kind_round_trips_byte_identically_and_is_never_written() {
     let mut v = new_vault();
     populate(&mut v, 1);
     let item = v.items().next().unwrap();
-    // The payload of a file below 5 (where such a key was written) and of one at 5 (which
-    // an upgrade carries it into).
-    for version in [4, FORMAT_VERSION] {
-        let plain = format::encode_item_plain_for(version, item);
-        let decoded: Value = ciborium::from_reader(plain.as_slice()).unwrap();
-        let Value::Map(entries) = decoded else {
-            panic!()
-        };
+    // The payload of a file at 5 (which an upgrade carries such a key into).
+    let version = FORMAT_VERSION;
+    let plain = format::encode_item_plain_for(version, item);
+    let decoded: Value = ciborium::from_reader(plain.as_slice()).unwrap();
+    let Value::Map(entries) = decoded else {
+        panic!()
+    };
+    assert!(
+        entries.iter().all(|(k, _)| k != &t("kind")),
+        "writer must not emit an item kind"
+    );
+
+    // Build the legacy layout: the same map plus `kind`, in canonical order (shortest
+    // encoded key first, then bytewise), exactly where the old writer put it.
+    for raw in ["login", "note", "card", "identity", "future-item-kind", ""] {
+        let mut legacy = entries.clone();
+        legacy.push((t("kind"), t(raw)));
+        legacy.sort_by_key(|(k, _)| {
+            let mut enc = Vec::new();
+            ciborium::into_writer(k, &mut enc).unwrap();
+            enc
+        });
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&Value::Map(legacy), &mut bytes).unwrap();
+
+        let got = format::decode_item_plain(&bytes, item.id, item.modified_at, version).unwrap();
+        assert_eq!(got.extras, vec![(t("kind"), t(raw))], "{raw:?}");
+        assert_eq!(got.title, item.title);
+        assert_eq!(got.tags, item.tags, "{raw:?}: tags untouched");
         assert!(
-            entries.iter().all(|(k, _)| k != &t("kind")),
-            "writer must not emit an item kind"
+            format::encode_item_plain_for(version, &got).as_slice() == bytes.as_slice(),
+            "{raw:?}, version {version}: byte-identical re-encode"
         );
-
-        // Build the legacy layout: the same map plus `kind`, in canonical order (shortest
-        // encoded key first, then bytewise), exactly where the old writer put it.
-        for raw in ["login", "note", "card", "identity", "future-item-kind", ""] {
-            let mut legacy = entries.clone();
-            legacy.push((t("kind"), t(raw)));
-            legacy.sort_by_key(|(k, _)| {
-                let mut enc = Vec::new();
-                ciborium::into_writer(k, &mut enc).unwrap();
-                enc
-            });
-            let mut bytes = Vec::new();
-            ciborium::into_writer(&Value::Map(legacy), &mut bytes).unwrap();
-
-            let got =
-                format::decode_item_plain(&bytes, item.id, item.modified_at, version).unwrap();
-            assert_eq!(got.extras, vec![(t("kind"), t(raw))], "{raw:?}");
-            assert_eq!(got.title, item.title);
-            assert_eq!(got.tags, item.tags, "{raw:?}: tags untouched");
-            assert!(
-                format::encode_item_plain_for(version, &got).as_slice() == bytes.as_slice(),
-                "{raw:?}, version {version}: byte-identical re-encode"
-            );
-        }
     }
 }
 
@@ -476,10 +486,12 @@ fn unknown_kind_strings_are_exact_matches_only() {
 
 #[test]
 fn opaque_slots_survive_slot_management_and_keep_order() {
-    // Under the v1.1 digest of a stamped version 1 header and under versions 3 and 4.
-    opaque_slots_survive_slot_management(&stamped_v1_bytes());
-    opaque_slots_survive_slot_management(&v3_vault().serialize());
+    // At 5, fresh and on a committed file (2026-12-22, removal of formats 1 to 4, package
+    // 4c; the rows below 5 went with package 5a).
     opaque_slots_survive_slot_management(&new_vault().serialize());
+    let mut committed = unlock(V5_FROM_V4_BASIC).unwrap();
+    committed.set_device_id(device());
+    opaque_slots_survive_slot_management(&committed.serialize());
 }
 
 /// `base` is a saved file; the two opaque slots are added by a key holder

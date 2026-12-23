@@ -46,23 +46,17 @@ fn fresh_kdf(salt: u8) -> KdfParams {
 fn the_mac_is_hmac_sha256_under_the_hkdf_subkey_with_its_own_label() {
     let mut fresh = new_vault();
     populate(&mut fresh, 2);
-    let files: [(&str, Vec<u8>); 5] = [
+    // The `v5-from-*` rows: committed files at 5, one with a twice-rotated key (2026-12-22,
+    // removal of formats 1 to 4, package 4c).
+    let files: [(&str, Vec<u8>); 3] = [
         ("new", fresh.serialize()),
         (
-            "v1-basic",
-            include_bytes!("fixtures/v1-basic.vault").to_vec(),
+            "v5-from-v1-basic",
+            include_bytes!("fixtures/v5-from-v1-basic.vault").to_vec(),
         ),
         (
-            "v2-basic",
-            include_bytes!("fixtures/v2-basic.vault").to_vec(),
-        ),
-        (
-            "v3-basic",
-            include_bytes!("fixtures/v3-basic.vault").to_vec(),
-        ),
-        (
-            "v4-epoch",
-            include_bytes!("fixtures/v4-epoch.vault").to_vec(),
+            "v5-from-v4-epoch",
+            include_bytes!("fixtures/v5-from-v4-epoch.vault").to_vec(),
         ),
     ];
     let long = vec![0xA7u8; 100_000];
@@ -199,13 +193,22 @@ fn the_mac_is_available_after_create_unlock_and_unlock_with_kek() {
     }
 }
 
-/// The MAC follows the vault key: unchanged by saves, a password change, an upgrade and
-/// slot changes; changed by each of the three key replacements, after which the old MAC
-/// no longer verifies and the new one does, also on the reopened file; and adopted with
-/// the key by a merge that takes a rotated header.
+/// The test above on a committed file at 5 (`v5-from-v4-basic`), with every step but the
+/// upgrade (2026-12-22, removal of formats 1 to 4, package 4c).
 #[test]
-fn the_mac_changes_with_the_vault_key_and_with_nothing_else() {
-    let mut v = v3_vault();
+fn the_mac_changes_with_the_vault_key_and_with_nothing_else_at_5() {
+    let mut v = unlock(include_bytes!("fixtures/v5-from-v4-basic.vault")).unwrap();
+    v.set_device_id(device());
+    assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+    the_mac_follows_the_vault_key(v);
+}
+
+/// The MAC follows the vault key: unchanged by saves, a password change and slot changes;
+/// changed by each of the three key replacements, after which the old MAC no longer
+/// verifies and the new one does, also on the reopened file; and adopted with the key by a
+/// merge that takes a rotated header. (Until package 5a also on a version 3 vault, with an
+/// `upgrade_format` step.)
+fn the_mac_follows_the_vault_key(mut v: UnlockedVault) {
     let mac = v.local_state_mac(MSG);
     let same = |v: &UnlockedVault, what: &str| {
         assert_eq!(v.local_state_mac(MSG), mac, "{what}");
@@ -217,8 +220,6 @@ fn the_mac_changes_with_the_vault_key_and_with_nothing_else() {
     same(&v, "change_password");
     v.change_password(&secret("another"), &pw(), fresh_kdf(0x72), NOW + 1)
         .unwrap();
-    v.upgrade_format(&pw(), NOW + 2).unwrap();
-    same(&v, "upgrade_format");
     let id = v.insert(sample_item(9, NOW), NOW);
     v.delete(id, NOW + 3).unwrap();
     same(&v, "item changes");

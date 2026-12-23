@@ -54,13 +54,15 @@ fn fr01_freshness_of_matches_plaintext() {
     if !same(&fr(&b), &b) {
         bad.push(format!("stripped tombstone: {:?}", fr(&b)));
     }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows of the fixtures below 5 removed.
     for name in [
-        "v1-basic.vault",
-        "v1-empty.vault",
-        "v2-basic.vault",
-        "v3-basic.vault",
-        "v3-meta.vault",
-        "v2-trash-legacy.vault",
+        // 2026-12-23 (package 4g): rows at 5, tombstones included (`v5-from-v2-trash-legacy`,
+        // `v5-history`).
+        "v5-basic.vault",
+        "v5-history.vault",
+        "v5-meta.vault",
+        "v5-from-v2-trash-legacy.vault",
+        "v5-twin-a.vault",
     ] {
         let b = fixture(name);
         if !same(&fr(&b), &b) {

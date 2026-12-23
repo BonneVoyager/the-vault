@@ -1,10 +1,9 @@
 //! The decrypted item payload decoder (`format::decode_item_plain`, public) and the
 //! version-aware manifest decoder (`format::decode_manifest_for`, public), fed directly. Every
-//! input is decoded under each supported format version (`1..=FORMAT_VERSION`, so a version
-//! bump is covered without an edit here; v1 derives missing field ids, later versions require
-//! them; from version 4 a manifest entry carries `record_hash`, 01 section 4). The item
-//! payload is also decoded as format 5 (`VALUE_ID_VERSION`), whose codec exists before any
-//! file of that version does. The input is the plaintext CBOR itself.
+//! input is decoded under each format version from 5 (`VALUE_ID_VERSION..=FORMAT_VERSION`, so a
+//! version bump is covered without an edit here; a manifest entry carries `record_hash`, 01
+//! section 4). The input is the plaintext CBOR itself.
+//! 2026-12-23 (removal of formats 1 to 4, package 5c): the versions 1 to 4 legs removed.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
@@ -17,7 +16,7 @@ use vault_core::{FORMAT_VERSION, Uuid, VaultError};
 fuzz_target!(|plain: &[u8]| {
     let id = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
     let at = 1_700_000_000_000;
-    for version in 1..=FORMAT_VERSION.max(VALUE_ID_VERSION) {
+    for version in VALUE_ID_VERSION..=FORMAT_VERSION {
         match decode_item_plain(plain, id, at, version) {
             Ok(item) => {
                 // What decodes is written as a payload of the same version that decodes
@@ -37,7 +36,7 @@ fuzz_target!(|plain: &[u8]| {
             Err(_) => {}
         }
     }
-    for version in 1..=FORMAT_VERSION {
+    for version in VALUE_ID_VERSION..=FORMAT_VERSION {
         match decode_manifest_for(version, plain) {
             Ok(entries) => {
                 // The shape rule of the version (01 section 4): a hash in every entry from

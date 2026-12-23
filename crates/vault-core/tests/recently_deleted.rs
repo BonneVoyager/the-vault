@@ -464,7 +464,8 @@ fn merge_strip_beats_older_content_tombstone_both_directions() {
     // Below format 5 the strip's record is taken whole. At 5 two tombstones also keep the
     // later `deleted_at` of the two (owner decision 2026-12-18), here B's, which makes a
     // record neither side wrote: stamped one past both, on both devices.
-    for (vault, stamp, deleted_at) in [(new_vault(), 3_001, 2_200), (v4_vault(), 3_000, 2_000)] {
+    {
+        let (vault, stamp, deleted_at) = (new_vault(), 3_001, 2_200);
         let (mut a, id) = loaded_on(vault);
         a.delete(id, 2_000).unwrap();
         let mut b = peer(&a);
@@ -477,9 +478,6 @@ fn merge_strip_beats_older_content_tombstone_both_directions() {
             (shell.modified_at, shell.deleted_at),
             (stamp, Some(deleted_at))
         );
-        if stamp == 3_000 {
-            assert_eq!(shell.device_id, dev_a());
-        }
     }
 }
 
@@ -1002,49 +1000,25 @@ fn equal_stamp_tombstone_tie_is_the_documented_residual() {
 // `delete` stamped both at once). Under `is_trashed` such a shell is in the trash until the
 // first sweep restamps it. The fixture was written by `regenerate_trash_legacy_fixture`, which
 // reproduces that shape through `insert` (a tombstone inserted at its own stamp is not moved).
+// Its successor at 5, `v5-from-v2-trash-legacy.vault`, holds the same shells.
 // ---------------------------------------------------------------------------------------------
 
-const TRASH_LEGACY: &[u8] = include_bytes!("fixtures/v2-trash-legacy.vault");
 const TL_AT: u64 = 1_698_000_000_000;
 const TL_SHELL_A: u128 = 0x7A5A_0000_0000_0000_0000_0000_0000_0001;
 const TL_SHELL_B: u128 = 0x7A5A_0000_0000_0000_0000_0000_0000_0002;
-const TL_LIVE: u128 = 0x7A5A_0000_0000_0000_0000_0000_0000_0003;
 
-#[test]
-#[ignore = "regenerate the legacy-tombstone fixture (bytes change: fresh nonces)"]
-fn regenerate_trash_legacy_fixture() {
-    let mut v = new_vault();
-    for (id, title, at) in [
-        (TL_SHELL_A, "Old shell A", TL_AT),
-        (TL_SHELL_B, "Old shell B", TL_AT + 1_000),
-    ] {
-        let mut shell = Item::new(title, device(), at);
-        shell.id = Uuid::from_u128(id);
-        shell.tags = vec!["legacy".into()];
-        shell.deleted_at = Some(at);
-        v.insert(shell, at);
-        let s = v.get(Uuid::from_u128(id)).unwrap();
-        assert_eq!((s.deleted_at, s.modified_at), (Some(at), at));
-        assert!(!s.has_content());
-    }
-    let mut live = sample_item(1, TL_AT + 2_000);
-    live.id = Uuid::from_u128(TL_LIVE);
-    v.insert(live, TL_AT + 2_000);
-    std::fs::write(
-        concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/tests/fixtures/v2-trash-legacy.vault"
-        ),
-        v.serialize(),
-    )
-    .unwrap();
-}
+/// `v2-trash-legacy` upgraded to 5 (`tests/fixtures_v5.rs`): the same three records and
+/// the same legacy shells, in a file at 5.
+const TRASH_LEGACY_5: &[u8] = include_bytes!("fixtures/v5-from-v2-trash-legacy.vault");
 
+/// On the legacy tombstones a file at 5 still holds ([`TRASH_LEGACY_5`]) since 2026-12-22
+/// (removal of formats 1 to 4, package 4c); until then on `v2-trash-legacy.vault` itself.
 #[test]
 fn legacy_stripped_tombstones_are_in_the_trash_until_swept_once() {
     let a = Uuid::from_u128(TL_SHELL_A);
     let b = Uuid::from_u128(TL_SHELL_B);
-    let mut v = unlock(TRASH_LEGACY).unwrap();
+    assert_eq!(&TRASH_LEGACY_5[4..6], &[0, 5]);
+    let mut v = unlock(TRASH_LEGACY_5).unwrap();
     v.set_device_id(dev_a());
     assert_eq!(v.items().count(), 1, "the live item");
     assert_eq!(v.items_including_deleted().count(), 3);
@@ -1086,7 +1060,7 @@ fn legacy_stripped_tombstones_are_in_the_trash_until_swept_once() {
     assert_eq!(again.get(a).unwrap().modified_at, now);
 
     // Until swept, a legacy shell can be recovered as a live title-only item.
-    let mut v = unlock(TRASH_LEGACY).unwrap();
+    let mut v = unlock(TRASH_LEGACY_5).unwrap();
     v.recover(a, TL_AT + 3_000).unwrap();
     let r = v.get(a).unwrap();
     assert!(!r.is_deleted());

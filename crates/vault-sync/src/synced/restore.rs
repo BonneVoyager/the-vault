@@ -184,11 +184,12 @@ impl SyncedVault {
                 parsed: Err(VaultError::UnsupportedVersion(v)),
                 ..
             }) = &current
-                && *v > vault_core::FORMAT_VERSION
+                && let Some(blocked) = SaveBlocked::for_version(*v)
             {
-                // A newer build wrote it; replacing it would destroy that device's data.
-                // (Version 0 is damage, 01 §1, and is kept raw below like any garbage.)
-                return Err(SyncError::SaveBlocked(SaveBlocked::NewerVersion(*v)));
+                // A newer build wrote it, or it claims a previous format an older build may
+                // still read: replacing it would destroy that data. (Version 0 is damage,
+                // 01 §1, and is kept raw below like any garbage.)
+                return Err(SyncError::SaveBlocked(blocked));
             }
             // Decided again from the bytes actually read under the lock (review W2). A file of
             // this vault that landed since the decision: if the password opens it, there is a
@@ -693,50 +694,36 @@ fn run_before_restore_lock() {}
 mod tests {
     use super::*;
 
-    const V4_EMPTY: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-empty.vault");
-
     fn pw() -> SecretString {
         SecretString::new("correct horse battery staple".to_owned())
     }
 
-    /// The fixture (4, epoch 0, key K0), rotated `rotations` times from it (each rotation
-    /// draws a new key), then upgraded to 5 when `five`.
-    fn vault(rotations: u32, five: bool) -> UnlockedVault {
-        let mut v = LockedVault::parse(V4_EMPTY).unwrap().unlock(&pw()).unwrap();
-        for i in 0..rotations {
-            v.rotate_vault_key(&pw(), 10 + u64::from(i)).unwrap();
-        }
-        if five {
-            v.upgrade_format(&pw(), 100).unwrap();
-        }
-        v
-    }
-
-    /// Finding 77 across format versions (format 5 package 5): only the key and the epoch
-    /// decide; the version does not. Same key: allowed. Other key: refused exactly when the
-    /// backup's epoch is the greater, whichever side is at 5. Separately, a backup at 5 into
-    /// a vault at 4 is refused by version (core's rule, before anything is kept).
+    /// Sibling at 5 of the test across formats (package 4e): every vault from one file
+    /// created at 5, rotated `rotations` times (each rotation draws a new key). Same key:
+    /// allowed; other key: refused exactly when the backup's epoch is the greater (equal
+    /// epochs under two keys go ahead).
     #[test]
-    fn key_direction_and_version_across_formats() {
-        // (backup rotations, backup at 5, current rotations, current at 5, same key)
-        for (b_rot, b_five, c_rot, c_five) in [
-            (0, false, 0, false),
-            (0, false, 0, true),
-            (0, true, 0, false),
-            (0, true, 0, true),
-            (1, false, 0, true),
-            (1, true, 0, false),
-            (0, false, 1, true),
-            (0, true, 1, false),
-            (1, false, 1, true),
-            (1, true, 1, false),
-        ] {
-            let (backup, current) = (vault(b_rot, b_five), vault(c_rot, c_five));
-            let case = (b_rot, b_five, c_rot, c_five);
+    fn key_direction_at_5() {
+        let base = UnlockedVault::create(
+            &pw(),
+            vault_core::KdfParams::for_tests(),
+            vault_core::Uuid::nil(),
+        )
+        .serialize();
+        let vault = |rotations: u32| {
+            let mut v = LockedVault::parse(&base).unwrap().unlock(&pw()).unwrap();
+            for i in 0..rotations {
+                v.rotate_vault_key(&pw(), 10 + u64::from(i)).unwrap();
+            }
+            assert_eq!(v.header().format_version, 5);
+            v
+        };
+        for (b_rot, c_rot) in [(0, 0), (1, 0), (0, 1), (1, 1), (2, 1), (1, 2)] {
+            let (backup, current) = (vault(b_rot), vault(c_rot));
+            let case = (b_rot, c_rot);
             let same_key = backup.local_state_tag() == current.local_state_tag();
-            // Each `vault()` rotation draws its own key: equal only without rotations.
             assert_eq!(same_key, b_rot == 0 && c_rot == 0, "{case:?}");
-            let later = !same_key && backup.key_epoch() > current.key_epoch();
+            let later = !same_key && b_rot > c_rot;
             match check_key_direction(&current, &backup) {
                 Ok(()) => assert!(!later, "{case:?}"),
                 Err(SyncError::RestoreFromLaterKey {
@@ -744,14 +731,11 @@ mod tests {
                     vault_epoch,
                 }) => {
                     assert!(later, "{case:?}");
-                    assert_eq!((backup_epoch, vault_epoch), (1, 0), "{case:?}");
-                }
-                Err(e) => panic!("{case:?}: {e:?}"),
-            }
-            match check_version(&current, &backup) {
-                Ok(()) => assert!(!b_five || c_five, "{case:?}"),
-                Err(SyncError::Vault(VaultError::UnsupportedVersion(5))) => {
-                    assert!(b_five && !c_five, "{case:?}");
+                    assert_eq!(
+                        (backup_epoch, vault_epoch),
+                        (u64::from(b_rot), u64::from(c_rot)),
+                        "{case:?}"
+                    );
                 }
                 Err(e) => panic!("{case:?}: {e:?}"),
             }

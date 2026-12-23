@@ -99,15 +99,8 @@ fn c03_hostile_cbor_sizes() {
     let b = sample();
     let raw = split(&b);
     let mut cases: Vec<(String, Vec<u8>)> = vec![];
-    // header that is 200k nested arrays
-    let mut h = vec![0x81u8; 200_000];
-    h.push(0x00);
-    let mut f = b"RVLT".to_vec();
-    f.extend_from_slice(&1u16.to_be_bytes());
-    f.extend_from_slice(&(h.len() as u32).to_be_bytes());
-    f.extend_from_slice(&h);
-    f.push(0x80);
-    cases.push(("nested header".into(), f));
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the three header cases labelled version 1
+    // (nested header, slots len u32::MAX, header key tstr 2^40) removed; at 5: c03_hostile_cbor_sizes_at_5.
     // body that is 200k nested arrays
     let mut f = b[..10 + raw.header_len as usize].to_vec();
     f.extend(std::iter::repeat_n(0x81u8, 200_000));
@@ -139,27 +132,6 @@ fn c03_hostile_cbor_sizes() {
     f.push(0x82);
     f.extend_from_slice(&rec);
     cases.push(("ct len 2^62".into(), f));
-    // header slots array declares u32::MAX entries
-    let mut hdr = raw.header.clone();
-    set(&mut hdr, "slots", Value::Array(vec![]));
-    let mut hb = enc(&hdr);
-    let pos = hb.windows(6).position(|w| w == b"\x65slots").unwrap() + 6;
-    assert_eq!(hb[pos], 0x80);
-    hb.splice(pos..pos + 1, [0x9a, 0xff, 0xff, 0xff, 0xff]);
-    let mut f = b"RVLT".to_vec();
-    f.extend_from_slice(&1u16.to_be_bytes());
-    f.extend_from_slice(&(hb.len() as u32).to_be_bytes());
-    f.extend_from_slice(&hb);
-    f.extend_from_slice(&raw.body_bytes);
-    cases.push(("slots len u32::MAX".into(), f));
-    // text string of 2^40 declared in header map key
-    let mut f = b"RVLT".to_vec();
-    let hb = [0xa1u8, 0x7b, 0, 0, 1, 0, 0, 0, 0, 0];
-    f.extend_from_slice(&1u16.to_be_bytes());
-    f.extend_from_slice(&(hb.len() as u32).to_be_bytes());
-    f.extend_from_slice(&hb);
-    f.push(0x80);
-    cases.push(("header key tstr 2^40".into(), f));
     // indefinite-length byte string chunks inside ct (canonical CBOR forbids indefinite)
     let mut bad = vec![];
     for (name, bytes) in cases {
@@ -197,56 +169,68 @@ fn c04_noncanonical_header_tolerated_or_rejected() {
 // 2026-10-31 additions: new fixtures and hostile shapes of the version 2 keys.
 // ---------------------------------------------------------------------------------------------
 
-/// Every cut offset and 600 seeded bit flips on v2-basic and v1-meta (01 §9 fixtures): never Ok
-/// with different contents, never a panic.
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): c03 built three of its hostile files with a
+// version 1 prefix, and c11 sealed its hostile payloads in a file at 2. Once a file below 5 is
+// refused at once these would no longer reach the parser; the same files at 5.
+// ---------------------------------------------------------------------------------------------
+
+/// c03 at 5: 01 §1 bounds on hostile CBOR sizes in a header at version 5 (200k nested arrays, a
+/// slots array declaring u32::MAX entries, a header key declaring a 2^40-byte text): an error,
+/// no panic, no overflow, no hang, in a child with time and RSS limits.
 #[test]
-fn c10_sweeps_on_new_fixtures() {
-    use rand::{Rng, SeedableRng};
+fn c03_hostile_cbor_sizes_at_5() {
+    let d = tempdir();
+    let b = sample();
+    assert_eq!(version_of(&b), 5);
+    let raw = split(&b);
+    let mut cases: Vec<(String, Vec<u8>)> = vec![];
+    let mut h = vec![0x81u8; 200_000];
+    h.push(0x00);
+    let mut f = b"RVLT".to_vec();
+    f.extend_from_slice(&5u16.to_be_bytes());
+    f.extend_from_slice(&(h.len() as u32).to_be_bytes());
+    f.extend_from_slice(&h);
+    f.push(0x80);
+    cases.push(("nested header at 5".into(), f));
+    let mut hdr = raw.header.clone();
+    set(&mut hdr, "slots", Value::Array(vec![]));
+    let mut hb = enc(&hdr);
+    let pos = hb.windows(6).position(|w| w == b"\x65slots").unwrap() + 6;
+    assert_eq!(hb[pos], 0x80);
+    hb.splice(pos..pos + 1, [0x9a, 0xff, 0xff, 0xff, 0xff]);
+    let mut f = b"RVLT".to_vec();
+    f.extend_from_slice(&5u16.to_be_bytes());
+    f.extend_from_slice(&(hb.len() as u32).to_be_bytes());
+    f.extend_from_slice(&hb);
+    f.extend_from_slice(&raw.body_bytes);
+    cases.push(("slots len u32::MAX at 5".into(), f));
+    let mut f = b"RVLT".to_vec();
+    let hb = [0xa1u8, 0x7b, 0, 0, 1, 0, 0, 0, 0, 0];
+    f.extend_from_slice(&5u16.to_be_bytes());
+    f.extend_from_slice(&(hb.len() as u32).to_be_bytes());
+    f.extend_from_slice(&hb);
+    f.push(0x80);
+    cases.push(("header key tstr 2^40 at 5".into(), f));
     let mut bad = vec![];
-    for name in ["v2-basic.vault", "v1-meta.vault", "v1-icon.vault"] {
-        let b = fixture(name);
-        let open = |m: Vec<u8>| {
-            std::panic::catch_unwind(move || {
-                LockedVault::parse(&m)
-                    .and_then(|l| l.unlock(&pw(FIXTURE_PW)))
-                    .map(|u| snap_vault(&u))
-                    .map_err(|_| ())
-            })
-            .map_err(|_| ())
-        };
-        let orig = open(b.clone()).unwrap().unwrap();
-        for cut in 0..b.len() {
-            match open(b[..cut].to_vec()) {
-                Err(()) => bad.push(format!("{name} cut {cut}: PANIC")),
-                Ok(Ok(_)) => bad.push(format!("{name} cut {cut}: accepted")),
-                Ok(Err(())) => {}
-            }
-        }
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0xC0FFEE);
-        for _ in 0..600 {
-            let mut m = b.clone();
-            let pos = rng.gen_range(0..m.len());
-            m[pos] ^= 1 << rng.gen_range(0..8);
-            match open(m) {
-                Err(()) => bad.push(format!("{name} flip at {pos}: PANIC")),
-                Ok(Ok(s)) if s != orig => bad.push(format!(
-                    "{name} flip at {pos}: accepted with different contents"
-                )),
-                _ => {}
-            }
+    for (name, bytes) in cases {
+        let p = write_tmp(d.path(), "h5.bin", &bytes);
+        let (out, st) = run_child("open_file", &[&p, PW], 20, 512);
+        if !(st.starts_with("exit0") && out.starts_with("ERR")) {
+            bad.push(format!("{name}: {st} {out}"));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Hostile authenticated payloads (a device holding the key, or a buggy peer): removed_fields,
-/// history field_id and icon with wrong types or huge sizes must be refused or bounded, never a
-/// panic or a hang. (Only the key holder can produce these; checked for robustness.)
+/// c11 at 5: hostile authenticated payloads at 5 (removed_fields and history `field_id` with
+/// wrong types or huge sizes, a marker for a present field): refused or bounded, never a panic or
+/// a hang.
 #[test]
-fn c11_hostile_v2_item_payloads() {
-    let (ver, h, key) = empty_base(2);
+fn c11_hostile_item_payloads_at_5() {
+    let (ver, h, key) = empty_base(5);
     let fid = *Uuid::new_v4().as_bytes();
-    let base = || item_plain("x", [1; 16], vec![field_v(Some(fid), "a", "text", "v", 10)]);
+    let base = || item_plain("x", [1; 16], vec![field5(fid, "a", "text", "v", 10)]);
     let many: Vec<Value> = (0..200_000u64)
         .map(|k| {
             map(vec![
@@ -255,6 +239,11 @@ fn c11_hostile_v2_item_payloads() {
             ])
         })
         .collect();
+    let hist = |fid_val: Value| {
+        let mut e = hentry5("old", 5, None);
+        set(&mut e, "field_id", fid_val);
+        Value::Array(vec![e])
+    };
     let cases: Vec<(&str, &str, Value)> = vec![
         ("removed_fields text", "removed_fields", t("x")),
         (
@@ -283,23 +272,11 @@ fn c11_hostile_v2_item_payloads() {
             "removed_fields",
             Value::Array(many),
         ),
-        (
-            "history field_id text",
-            "history",
-            Value::Array(vec![map(vec![
-                ("value", t("old")),
-                ("replaced_at", i(5)),
-                ("field_id", t("nope")),
-            ])]),
-        ),
+        ("history field_id text", "history", hist(t("nope"))),
         (
             "history field_id 15 bytes",
             "history",
-            Value::Array(vec![map(vec![
-                ("value", t("old")),
-                ("replaced_at", i(5)),
-                ("field_id", Value::Bytes(vec![0; 15])),
-            ])]),
+            hist(Value::Bytes(vec![0; 15])),
         ),
         (
             "marker for a present field, later stamp",
@@ -337,7 +314,7 @@ fn c11_hostile_v2_item_payloads() {
             None => report.push(format!("HANG {name}")),
             Some(Err(())) => report.push(format!("PANIC {name}")),
             Some(Ok(res)) => eprintln!(
-                "INFO {name}: {:?} in {el:?}",
+                "INFO at 5 {name}: {:?} in {el:?}",
                 res.map_err(|e| format!("{e:?}").chars().take(80).collect::<String>())
             ),
         }

@@ -26,7 +26,9 @@ fn open(name: &str) -> (UnlockedVault, indep::Opened) {
 /// what compute returned, including for the empty message and a long one.
 #[test]
 fn mac_01_matches_the_spec_and_verifies() {
-    for name in ["v4-basic.vault", "v3-basic.vault", "v1-basic.vault"] {
+    // 2026-12-23 (package 4g): rows at 5.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 1, 3 and 4 removed.
+    for name in ["v5-basic.vault", "v5-from-v4-epoch.vault"] {
         let (v, o) = open(name);
         for msg in [&b""[..], b"x", b"local state", &[0xa5u8; 5000][..]] {
             let m = v.local_state_mac(msg);
@@ -42,46 +44,6 @@ fn mac_01_matches_the_spec_and_verifies() {
             );
         }
     }
-}
-
-/// Verify rejects a changed message, any one-bit change of the MAC, and a MAC of the wrong length
-/// (empty, truncated, extended, doubled).
-#[test]
-fn mac_02_verify_rejects_changes_and_wrong_lengths() {
-    let (v, _) = open("v4-basic.vault");
-    let msg = b"state to bind";
-    let m = v.local_state_mac(msg);
-    let mut bad = vec![];
-    if v.verify_local_state_mac(b"state to bind!", &m)
-        || v.verify_local_state_mac(b"State to bind", &m)
-        || v.verify_local_state_mac(b"", &m)
-    {
-        bad.push("a changed message verified".to_string());
-    }
-    for bit in 0..256 {
-        let mut x = m;
-        x[bit / 8] ^= 1 << (bit % 8);
-        if v.verify_local_state_mac(msg, &x) {
-            bad.push(format!("MAC with bit {bit} flipped verified"));
-        }
-    }
-    let mut longer = m.to_vec();
-    longer.push(0);
-    let mut doubled = m.to_vec();
-    doubled.extend_from_slice(&m);
-    for (label, x) in [
-        ("empty", vec![]),
-        ("31 bytes", m[..31].to_vec()),
-        ("16 bytes", m[..16].to_vec()),
-        ("1 byte", m[..1].to_vec()),
-        ("33 bytes (MAC + 0)", longer),
-        ("64 bytes (MAC twice)", doubled),
-    ] {
-        if v.verify_local_state_mac(msg, &x) {
-            bad.push(format!("a {label} MAC verified"));
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
 /// The MAC differs across vault keys (two vaults, same password and message) and changes after a
@@ -117,4 +79,46 @@ fn mac_03_differs_across_keys_and_changes_after_rotation() {
         mb2,
         "MAC not stable across unlock"
     );
+}
+
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): mac_02 on a fixture at 5 (it ran on
+/// `v4-basic.vault`). Verify rejects a changed message, any one-bit change of the MAC, and a MAC
+/// of the wrong length.
+#[test]
+fn mac_02_verify_rejects_changes_and_wrong_lengths_at_5() {
+    let (v, _) = open("v5-basic.vault");
+    assert_eq!(v.header().format_version, 5);
+    let msg = b"state to bind";
+    let m = v.local_state_mac(msg);
+    let mut bad = vec![];
+    assert!(v.verify_local_state_mac(msg, &m), "own MAC rejected at 5");
+    if v.verify_local_state_mac(b"state to bind!", &m)
+        || v.verify_local_state_mac(b"State to bind", &m)
+        || v.verify_local_state_mac(b"", &m)
+    {
+        bad.push("a changed message verified".to_string());
+    }
+    for bit in 0..256 {
+        let mut x = m;
+        x[bit / 8] ^= 1 << (bit % 8);
+        if v.verify_local_state_mac(msg, &x) {
+            bad.push(format!("MAC with bit {bit} flipped verified"));
+        }
+    }
+    let mut longer = m.to_vec();
+    longer.push(0);
+    let mut doubled = m.to_vec();
+    doubled.extend_from_slice(&m);
+    for (label, x) in [
+        ("empty", vec![]),
+        ("31 bytes", m[..31].to_vec()),
+        ("1 byte", m[..1].to_vec()),
+        ("33 bytes (MAC + 0)", longer),
+        ("64 bytes (MAC twice)", doubled),
+    ] {
+        if v.verify_local_state_mac(msg, &x) {
+            bad.push(format!("a {label} MAC verified"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

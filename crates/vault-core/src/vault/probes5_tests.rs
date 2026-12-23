@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use secrecy::ExposeSecret;
 
 use super::fleet5::{copy, reopen};
-use super::format5_tests::{pw, secret, state, titled};
+use super::format5_tests::{secret, state, titled};
 use super::laws5_tests::sound;
-use super::write5_tests::{five, four, history, marked, values};
+use super::write5_tests::{five, history, marked, values};
 use super::*;
 use crate::item::{Field, FieldKind, Rev};
 
@@ -20,8 +20,8 @@ const G: [&str; 11] = [
     "g0", "g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10",
 ];
 
-/// Named devices and saved files on one base vault (`write5_tests`: its format 4 file, or
-/// that vault upgraded at 10,000), each device under its own id.
+/// Named devices and saved files on one base vault (`write5_tests::five`), each device under
+/// its own id.
 struct Script {
     vaults: BTreeMap<&'static str, UnlockedVault>,
     id: Uuid,
@@ -34,8 +34,8 @@ fn field_mut(item: &mut Item, id: Uuid) -> &mut Field {
 }
 
 impl Script {
-    fn new(names: &[&'static str], at_5: bool) -> Self {
-        let base = if at_5 { five().0 } else { four() };
+    fn new(names: &[&'static str]) -> Self {
+        let base = five().0;
         let login = titled(&base, "login");
         let (id, f) = (login.id, [login.fields[0].id, login.fields[1].id]);
         let mut vaults = BTreeMap::new();
@@ -49,9 +49,9 @@ impl Script {
 
     /// Steps split by `;`, each `who[@clock] verb args`, a field `P` or `U`: `set F value`,
     /// `rename F name`, `kind F password|pin|text`, `title t`, `delete F value` (the field's
-    /// entry of that value: by rev at 5, by stamp below), `clear`, `trash`,
-    /// `upgrade`, `save file` (the vault as its file reads back), `restore name`, `take
-    /// name` (a device as it is now, or a file).
+    /// entry of that value: by rev at 5, by stamp below), `clear`, `trash`, `save file`
+    /// (the vault as its file reads back), `restore name`, `take name` (a device as it is
+    /// now, or a file).
     fn run(&mut self, steps: &'static str) -> &mut Self {
         for step in steps.split(';') {
             let mut words = step.split_whitespace();
@@ -92,7 +92,6 @@ impl Script {
                 }
                 "clear" => v.clear_history(id, at),
                 "trash" => v.delete(id, at),
-                "upgrade" => v.upgrade_format(&pw(), at),
                 "restore" => v
                     .restore_content_from(&peer.unwrap(), RestoreSource::SameKey, at)
                     .map(drop),
@@ -186,31 +185,12 @@ fn has(values: &[String], value: &str) -> bool {
 #[test]
 fn row_1_a_deleted_value_does_not_return_from_a_stale_device() {
     for first in "a@19000 title t|a@19000 rename P pw|a@19000 kind P pin".split('|') {
-        let mut s = Script::new(&["a", "stale", "synced"], true);
+        let mut s = Script::new(&["a", "stale", "synced"]);
         s.run(first);
         s.run("a@20000 set P p4; synced take a; a@21000 delete P p3");
         s.every_order(&["a", "stale", "synced"], |o, m| {
             assert!(s.now(m) == "p4" && s.kept(m) == ["p2", "p1"], "{o:?}");
         });
-    }
-}
-
-/// Row 2, finding 46b and the first review's C1: a conflict loser does not land on the
-/// marker of another entry, at 5 and across the upgrade (deleted at 4: a legacy stamp
-/// equal to the stamp of both writes). At one stamp the greater rev wins, in both orders.
-#[test]
-fn row_2_a_conflict_loser_is_not_swallowed_by_another_entrys_marker() {
-    for (at_5, b_upgrades) in [(true, false), (false, false), (false, true)] {
-        let mut s = Script::new(&["a", "b"], at_5);
-        s.run("a@20000 set P p4; a@21000 delete P p3; a@30000 upgrade; b@20000 set P p5");
-        if b_upgrades {
-            s.run("b@31000 upgrade");
-        }
-        let results = s.every_order(&["a", "b"], |o, m| {
-            let loser = if s.now(m) == "p4" { "p5" } else { "p4" };
-            assert!(has(&s.kept(m), loser) && !has(&s.kept(m), "p3"), "{o:?}");
-        });
-        assert!(s.now(&results[0]) == s.now(&results[1]));
     }
 }
 
@@ -223,7 +203,7 @@ fn row_2_a_conflict_loser_is_not_swallowed_by_another_entrys_marker() {
 #[test]
 fn row_3_a_conflict_loser_is_not_cut_by_ten_later_entries_of_the_same_merge() {
     for n in [0, 1] {
-        let mut s = Script::new(&["a", "b", "stale", "between"], true);
+        let mut s = Script::new(&["a", "b", "stale", "between"]);
         s.run("a@20000 set P x; b@20001 set P p4; between take b; b@20002 kind U pin");
         s.writes("b", n, &G[..10], 20_003);
         s.every_order(&["a", "b", "stale", "between"], |o, m| {
@@ -239,7 +219,7 @@ fn row_3_a_conflict_loser_is_not_cut_by_ten_later_entries_of_the_same_merge() {
 /// merge of the devices' final states, changes nothing and restamps nothing.
 #[test]
 fn row_4_an_earlier_saved_state_merged_again_is_a_no_op() {
-    let mut s = Script::new(&["a", "b"], true);
+    let mut s = Script::new(&["a", "b"]);
     s.run("a save f1; a@20000 set P p4; b@20500 set P p5; a save f2; a take b; a save f3");
     s.run("b@21000 rename U name; b take a; b@22000 delete P p4; b@22500 clear; b save f4");
     s.run("a@23000 set U u2; a take b; a save f5");
@@ -255,7 +235,7 @@ fn row_4_an_earlier_saved_state_merged_again_is_a_no_op() {
 /// Three devices that wrote the password, the title and the text field's name, each at
 /// one stamp: the ties of rows 5 and 7.
 fn ties() -> Script {
-    let mut s = Script::new(&["a", "b", "c"], true);
+    let mut s = Script::new(&["a", "b", "c"]);
     s.run("a@20000 set P p4; a@20000 title a; a@20000 rename U a");
     s.run("b@20000 set P p5; b@20000 title b; b@20000 rename U b");
     s.run("c@20000 set P p6; c@20000 title c; c@20000 rename U c");
@@ -281,7 +261,7 @@ fn row_5_merging_the_same_file_twice_changes_nothing_ties_included() {
 #[test]
 fn row_6_eleven_losers_keep_ten_in_every_order() {
     let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
-    let mut s = Script::new(&names, true);
+    let mut s = Script::new(&names);
     for (n, who) in names.into_iter().enumerate() {
         s.writes(who, 0, &G[n..=n], 20_000 + n as u64 % 3);
     }
@@ -318,7 +298,7 @@ fn row_7_ties_at_one_stamp_end_the_same_in_every_order() {
     assert!(all.iter().all(|m| shown(m) == shown(&all[0])));
     let pair = s.every_order(&["a", "b"], |_, _| {});
     assert!(state(&pair[0]) == state(&pair[1]));
-    let mut s = Script::new(&["a", "b", "c"], true);
+    let mut s = Script::new(&["a", "b", "c"]);
     s.run("a@19000 title x; a@20000 trash; b@19000 set P p4; b@20000 trash");
     let all = s.every_order(&["a", "b", "c"], |o, m| {
         assert!(m.items[&s.id].is_deleted(), "{o:?}")
@@ -329,7 +309,7 @@ fn row_7_ties_at_one_stamp_end_the_same_in_every_order() {
 /// Row 8 (P4): equal entries of two fields at one stamp stay two entries.
 #[test]
 fn row_8_equal_entries_of_two_fields_do_not_collapse() {
-    let mut s = Script::new(&["a", "b"], true);
+    let mut s = Script::new(&["a", "b"]);
     s.run("b@19000 kind U password");
     s.writes("b", 1, &["same", "z"], 20_000);
     s.writes("a", 0, &["same", "z"], 20_000);
@@ -343,7 +323,7 @@ fn row_8_equal_entries_of_two_fields_do_not_collapse() {
 /// stamp, among the newest, also against ten entries another device wrote after it.
 #[test]
 fn row_9_the_value_a_restore_replaces_is_kept_and_newest() {
-    let mut s = Script::new(&["a", "b"], true);
+    let mut s = Script::new(&["a", "b"]);
     s.run("a save backup; a@20000 set P x; b take a");
     s.writes("b", 0, &G[..10], 21_000);
     s.run("a@30000 restore backup");
@@ -359,7 +339,7 @@ fn row_9_the_value_a_restore_replaces_is_kept_and_newest() {
 /// deleted against a device that holds its record and one that holds it as current.
 #[test]
 fn c3_a_rename_mints_no_rev_and_a_value_deleted_before_it_stays_deleted() {
-    let mut s = Script::new(&["a", "b", "stale"], true);
+    let mut s = Script::new(&["a", "b", "stale"]);
     s.run("a@20000 set P p4; b take a; a@21000 delete P p3");
     let before = s.rev(&s.vaults["a"]);
     s.run("a@22000 rename P pw");
@@ -369,39 +349,13 @@ fn c3_a_rename_mints_no_rev_and_a_value_deleted_before_it_stays_deleted() {
     });
 }
 
-/// The first review's W2 (§6): a value deleted after the upgrade does not return from a
-/// pre-upgrade file where it is the current value; for a record derived before the
-/// upgrade (`p2`), through the field-form marker its deletion adds.
-#[test]
-fn w2_a_value_deleted_after_the_upgrade_does_not_return_as_a_pre_upgrade_current_value() {
-    for value in ["p3", "p2"] {
-        let b = if value == "p3" {
-            "b@15000 title b"
-        } else {
-            "b@15000 set P p2"
-        };
-        let delete = if value == "p3" {
-            "a@21000 delete P p3"
-        } else {
-            "a@21000 delete P p2"
-        };
-        let mut s = Script::new(&["a", "b"], false);
-        s.run(b);
-        s.run("a@10000 upgrade; a@20000 set P p4");
-        s.run(delete);
-        s.every_order(&["a", "b"], |o, m| {
-            assert!(s.now(m) == "p4" && !has(&s.kept(m), value), "{o:?}");
-        });
-    }
-}
-
 /// The second review's W1: a value current again under a deletion marker (a stale rename
 /// won the field) is recorded under a fresh rev when replaced, and stays. Pin of §8 "Two
 /// devices that each replace the same value under a deletion marker leave two entries of
 /// that value".
 #[test]
 fn second_w1_a_value_replaced_under_a_marker_is_recorded_and_kept() {
-    let mut s = Script::new(&["a", "stale"], true);
+    let mut s = Script::new(&["a", "stale"]);
     s.run("a@20000 set P p4; a@21000 delete P p3; stale@22000 rename P pw");
     let (id, p) = (s.id, s.f[0]);
     let results = s.every_order(&["a", "stale"], |o, m| {
@@ -423,30 +377,17 @@ fn second_w1_a_value_replaced_under_a_marker_is_recorded_and_kept() {
     assert!(count(&s.kept(&one), "p3") == 2);
 }
 
-/// The second review's W4: five replayed pre-upgrade files push no genuine entry out (a
-/// derived copy is recorded at its own stamp), in all 720 orders. Taken in again, a file
-/// adds nothing to the history; where it met the others at format 4 first (no `prior`
-/// holds its value) it restamps the item once (§6 "A pre-upgrade file can also restamp an
-/// item once, through `prior` alone"); a second pass is quiet. Pin of §8 "Several
-/// pre-upgrade files that each bring a value the vault has no record of can push derived
-/// (pre-upgrade) entries out of the ten; genuine entries are not pushed out" (with four
-/// genuine entries, `p2` and `p1` go).
+/// Row 2 at 5 alone (package 4d, 2026-12-22: the two cases across the upgrade die with
+/// formats 1 to 4; the upgrade of a vault at 5 did nothing in this case): a conflict loser
+/// does not land on the marker of another entry, and at one stamp the greater rev wins in
+/// both orders.
 #[test]
-fn second_w4_pre_upgrade_files_push_no_genuine_entry_out() {
-    let names = ["a", "q1", "q2", "q3", "q4", "q5"];
-    for genuine in [10, 4] {
-        let mut s = Script::new(&names, false);
-        s.run("q1@15001 set P q1; q2@15002 set P q2; q3@15003 set P q3");
-        s.run("q4@15004 set P q4; q5@15005 set P q5; a@10000 upgrade");
-        s.writes("a", 0, &G[..=genuine], 20_000);
-        s.every_order(&names, |o, m| {
-            let kept = s.kept(m);
-            let derived_gone = genuine == 10 || !has(&kept, "p2") && !has(&kept, "p1");
-            let all_genuine = G[..genuine].iter().all(|g| has(&kept, g));
-            let full = kept.len() == HISTORY_CAP;
-            assert!(all_genuine && derived_gone && full, "{o:?}");
-            s.quiet(m, &names);
-            assert!(s.quiet(m, &names) && s.kept(m) == kept, "{o:?}");
-        });
-    }
+fn at_5_row_2_a_conflict_loser_is_not_swallowed_by_another_entrys_marker() {
+    let mut s = Script::new(&["a", "b"]);
+    s.run("a@20000 set P p4; a@21000 delete P p3; b@20000 set P p5");
+    let results = s.every_order(&["a", "b"], |o, m| {
+        let loser = if s.now(m) == "p4" { "p5" } else { "p4" };
+        assert!(has(&s.kept(m), loser) && !has(&s.kept(m), "p3"), "{o:?}");
+    });
+    assert!(s.now(&results[0]) == s.now(&results[1]));
 }

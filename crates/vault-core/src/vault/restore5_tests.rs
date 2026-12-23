@@ -5,10 +5,10 @@
 use secrecy::ExposeSecret;
 
 use super::fleet5::copy;
-use super::format5_tests::{open, pw, rich, secret, state, titled, upgraded};
+use super::format5_tests::{open, pw, secret, state, titled};
 use super::lineage::tests::same;
 use super::merge5_tests::identical;
-use super::write5_tests::{check, field, five, four, fresh, history, marked, rev, values};
+use super::write5_tests::{check, field, five, fresh, history, marked, rev, values};
 use super::*;
 use crate::error::RestoreRefusal;
 use crate::format::VALUE_ID_VERSION as V5;
@@ -66,35 +66,6 @@ fn a_field_the_vault_does_not_hold_starts_a_lineage_whatever_the_backup_carried(
 }
 
 #[test]
-fn the_replaced_value_is_the_newest_entry_although_ten_of_the_backup_were_stamped_later() {
-    // A format 4 file whose password has ten records stamped far ahead (L-63): by the
-    // frozen rules they outrank, and so cut, what a restore records at `t`.
-    let mut old = open(&rich());
-    let login = titled(&old, "login");
-    let (id, pass) = (login.id, login.fields[0].id);
-    let ahead =
-        (0..10).map(|n| HistoryEntry::new(secret(&format!("h{n}")), 90_000 + n, Some(pass)));
-    old.items.get_mut(&id).unwrap().history.extend(ahead);
-    let bytes = old.serialize();
-    let (mut v, backup) = (upgraded(&bytes, 10_000), open(&bytes));
-    assert!(
-        backup.items[&id]
-            .history
-            .iter()
-            .filter(|h| h.replaced_at > T)
-            .count()
-            == 10
-    );
-    v.set_field(id, pass, secret("x"), 20_000).unwrap();
-    let was = rev(&field(&v, id, pass));
-    v.restore_content_from(&backup, SAME, T).unwrap();
-    let entries = history(&v, id, pass);
-    assert!(entries.len() == HISTORY_CAP && entries[0] == ("x".to_owned(), T, was));
-    assert!(entries[1..].iter().all(|h| h.1 < T) && v.items[&id].modified_at == T);
-    check(&v);
-}
-
-#[test]
 fn a_value_replaced_under_a_marker_of_either_copy_is_recorded_under_a_fresh_rev() {
     for ours_holds in [true, false] {
         let ((mut v, id, pass, _), mut backup) = (five(), five().0);
@@ -129,71 +100,6 @@ fn a_value_replaced_under_a_marker_of_either_copy_is_recorded_under_a_fresh_rev(
     assert!(entries.contains(&("q".to_owned(), 20_000, old)));
     let back = values(&check(&v), id, pass);
     assert!(back[0] == "x" && back.contains(&"q".to_owned()));
-}
-
-#[test]
-fn an_entry_deleted_here_does_not_return_from_a_backup_at_5_or_below() {
-    for backup in [five().0, four()] {
-        let (mut v, id, pass, _) = five();
-        let gone = history(&v, id, pass).remove(0);
-        v.remove_history_entry_by_rev(id, &gone.2, 20_000).unwrap();
-        v.set_field(id, pass, secret("x"), 21_000).unwrap();
-        v.restore_content_from(&backup, SAME, T).unwrap();
-        // `p2` is in the backup's history; the union is by id, so `p1` is there once.
-        assert!(gone.0 == "p2" && backup.items[&id].history.len() == 2);
-        assert_eq!(values(&v, id, pass), ["x", "p3", "p1"]);
-        // A marker keeps its stamp.
-        assert!(marked(&v, id).contains(&(gone.2, 20_000)));
-        check(&v);
-    }
-}
-
-/// What two restores of one vault must agree on: everything but the ids drawn at random.
-fn shape(v: &UnlockedVault) -> Vec<impl PartialEq + use<>> {
-    let field = |f: &Field| {
-        let derived = f.rev.clone().filter(Rev::is_derived);
-        (f.value.expose_secret().clone(), f.prior.clone(), derived)
-    };
-    let entry = |h: &HistoryEntry| {
-        (
-            h.value.expose_secret().clone(),
-            h.replaced_at,
-            h.rev.clone(),
-        )
-    };
-    let item = |i: &Item| {
-        let fields: Vec<_> = i.fields.iter().map(field).collect();
-        let entries: Vec<_> = i.history.iter().map(entry).collect();
-        let stamps = (i.id, i.modified_at, i.deleted_at, i.removed_history.clone());
-        (stamps, fields, entries, i.removed_history_ids.clone())
-    };
-    v.items.values().map(item).collect()
-}
-
-#[test]
-fn a_backup_below_5_is_read_as_the_merge_reads_an_older_peer() {
-    let (mut v, id, pass, _) = five();
-    v.set_field(id, pass, secret("x"), 20_000).unwrap();
-    v.recover(titled(&v, "trashed").id, 21_000).unwrap();
-    // The file at 4 and the same file upgraded give the same vault, fresh ids aside.
-    let (mut from_4, mut from_5) = (copy(&v), copy(&v));
-    let report = from_4.restore_content_from(&four(), SAME, T);
-    assert_eq!(report, from_5.restore_content_from(&five().0, SAME, T));
-    assert!(report.unwrap().trashed == 1 && shape(&from_4) == shape(&from_5));
-    assert!(shape(&from_4) != shape(&v) && from_4.header.format_version == V5);
-    check(&from_4);
-}
-
-#[test]
-fn a_vault_below_5_refuses_a_backup_at_5_and_stays_as_it_is() {
-    let (mut old, newer) = (four(), five().0);
-    let before = state(&old);
-    let refused = old.restore_content_from(&newer, RestoreSource::OtherKey, T);
-    assert_eq!(refused, Err(VaultError::UnsupportedVersion(V5)));
-    assert!(state(&old) == before);
-    // With a backup of its own kind it restores by the frozen rules: no id anywhere.
-    assert!(old.restore_content_from(&four(), SAME, T).is_ok());
-    assert!(old.items.values().all(lineage::has_no_ids) && state(&old) != before);
 }
 
 #[test]
@@ -256,24 +162,6 @@ fn tombstones_keep_the_whole_item_rules_and_a_copy_in_the_trash_counts_as_held()
 }
 
 #[test]
-fn a_backup_from_before_a_rotation_restores_under_its_gates_and_never_moves_the_header() {
-    let bytes = rich();
-    let (mut old, backup) = (open(&bytes), open(&bytes));
-    old.rotate_vault_key(&pw(), 9_000).unwrap();
-    let mut v = upgraded(&old.serialize(), 10_000);
-    let login = titled(&v, "login");
-    let (id, pass) = (login.id, login.fields[0].id);
-    v.set_field(id, pass, secret("x"), 20_000).unwrap();
-    let before = state(&v);
-    let refused = Err(VaultError::RestoreRefused(RestoreRefusal::OtherKey));
-    assert_eq!(v.restore_content_from(&backup, SAME, T), refused);
-    assert!(state(&v) == before);
-    let report = v.restore_content_from(&backup, RestoreSource::OtherKey, T);
-    assert!(report.unwrap().restored == 1 && state(&v).0 == before.0);
-    assert_eq!(values(&check(&v), id, pass), ["x", "p3", "p2", "p1"]);
-}
-
-#[test]
 fn a_second_restore_of_one_backup_moves_stamps_and_nothing_else() {
     let ((mut v, id, pass, _), backup) = (five(), five().0);
     v.set_field(id, pass, secret("x"), 20_000).unwrap();
@@ -287,4 +175,146 @@ fn a_second_restore_of_one_backup_moves_stamps_and_nothing_else() {
     assert!(same(twice, &once) && history(&v, id, pass)[0].1 == T);
     assert!(twice.modified_at == T + 1 && twice.fields.iter().all(|f| f.modified_at == T + 1));
     check(&v);
+}
+
+// Package 4d (2026-12-22): siblings at 5 of the tests above that used the format 4 build,
+// and of law 13 (`upgrade_laws5_tests::a_restore_wins_over_every_older_state_both_ways`,
+// whose fleet started at 4), where the rule holds between vaults at 5. The originals die
+// with formats 1 to 4; these stay.
+
+/// [`an_entry_deleted_here_does_not_return_from_a_backup_at_5_or_below`], its backup at 5.
+#[test]
+fn at_5_an_entry_deleted_here_does_not_return_from_a_backup() {
+    let backup = five().0;
+    let (mut v, id, pass, _) = five();
+    let gone = history(&v, id, pass).remove(0);
+    v.remove_history_entry_by_rev(id, &gone.2, 20_000).unwrap();
+    v.set_field(id, pass, secret("x"), 21_000).unwrap();
+    v.restore_content_from(&backup, SAME, T).unwrap();
+    assert!(gone.0 == "p2" && backup.items[&id].history.len() == 2);
+    assert_eq!(values(&v, id, pass), ["x", "p3", "p1"]);
+    assert!(marked(&v, id).contains(&(gone.2, 20_000)));
+    check(&v);
+}
+
+/// [`a_backup_from_before_a_rotation_restores_under_its_gates_and_never_moves_the_header`]
+/// with the rotation made at 5.
+#[test]
+fn at_5_a_backup_from_before_a_rotation_restores_under_its_gates_and_never_moves_the_header() {
+    let ((mut v, id, pass, _), backup) = (five(), five().0);
+    v.rotate_vault_key(&pw(), 9_000).unwrap();
+    v.set_field(id, pass, secret("x"), 20_000).unwrap();
+    let before = state(&v);
+    let refused = Err(VaultError::RestoreRefused(RestoreRefusal::OtherKey));
+    assert_eq!(v.restore_content_from(&backup, SAME, T), refused);
+    assert!(state(&v) == before);
+    let report = v.restore_content_from(&backup, RestoreSource::OtherKey, T);
+    assert!(report.unwrap().restored == 1 && state(&v).0 == before.0);
+    assert_eq!(values(&check(&v), id, pass), ["x", "p3", "p2", "p1"]);
+}
+
+/// Law 13's view of an item (`upgrade_laws5_tests::current`, copied).
+type Current = (
+    bool,
+    String,
+    bool,
+    Vec<String>,
+    Vec<(Uuid, FieldKind, String)>,
+);
+
+fn current(item: Option<&Item>) -> Option<Current> {
+    let field = |f: &Field| (f.id, f.kind, f.value.expose_secret().clone());
+    let fields = |i: &Item| i.fields.iter().map(field).collect();
+    item.map(|i| {
+        (
+            i.is_deleted(),
+            i.title.clone(),
+            i.favorite,
+            i.tags.clone(),
+            fields(i),
+        )
+    })
+}
+
+/// `upgrade_laws5_tests::traceable`, copied: whether the pre-restore copy or the backup
+/// holds every field of `p` or its removal marker.
+fn traceable(p: &Item, known: [Option<&Item>; 2]) -> bool {
+    let knows = |id: Uuid| {
+        let marked = |i: &Item| i.removed_fields.iter().any(|m| m.id == id);
+        known
+            .iter()
+            .flatten()
+            .any(|i| i.field_by_id(id).is_some() || marked(i))
+    };
+    p.fields.iter().all(|f| knows(f.id))
+}
+
+fn merged(ours: &UnlockedVault, theirs: &UnlockedVault) -> UnlockedVault {
+    let mut v = copy(ours);
+    v.merge_from(theirs).unwrap();
+    v
+}
+
+proptest::proptest! {
+    #![proptest_config(super::merge5_tests::cases(32))]
+
+    /// Law 13 on a fleet at 5 from the start (every device and every saved file at 5), the
+    /// body of the original with its exemptions.
+    #[test]
+    fn at_5_a_restore_wins_over_every_older_state_both_ways(
+        skew in proptest::prelude::any::<u64>(),
+        walk in super::fleet5::steps(super::laws5_tests::ALL, 48),
+    ) {
+        use proptest::prelude::*;
+        let mut fleet = super::fleet5::Fleet::at_five(3, skew);
+        for step in &walk {
+            fleet.step(step);
+        }
+        prop_assume!(!fleet.over_the_cap());
+        let older: Vec<&UnlockedVault> =
+            fleet.devices.iter().chain(fleet.saved.iter().map(|f| &f.vault)).collect();
+        prop_assert!(older.iter().all(|v| v.header.format_version >= V5));
+        for device in fleet.devices.iter().filter(|v| v.header.format_version >= V5) {
+            for backup in fleet.saved.iter().map(|file| &file.vault) {
+                let mut v = copy(device);
+                v.restore_content_from(backup, RestoreSource::SameKey, T).unwrap();
+                prop_assert!(super::laws5_tests::sound(&v), "law 13: a restore left an item unsettled");
+                for (id, theirs) in &backup.items {
+                    let shown = !theirs.is_deleted() || theirs.is_trashed();
+                    let restored = current(v.items.get(id)) == current(Some(theirs));
+                    prop_assert!(restored || !shown, "law 13: not the backup's values");
+                    let (Some(was), Some(now)) = (device.items.get(id), v.items.get(id)) else {
+                        continue;
+                    };
+                    for f in was.fields.iter().filter(|f| merge::keeps_history(f.kind) && shown) {
+                        let changed = now.field_by_id(f.id).map(|g| g.value.expose_secret());
+                        if changed.is_none_or(|g| g == f.value.expose_secret()) {
+                            continue;
+                        }
+                        let newest = now.history.iter().find(|h| h.field_id == Some(f.id));
+                        let at_t = newest.is_some_and(|h| {
+                            h.replaced_at == now.modified_at
+                                && h.value.expose_secret() == f.value.expose_secret()
+                        });
+                        prop_assert!(at_t, "law 13: the replaced value is not the newest");
+                    }
+                }
+                let quiet = !copy(&v).merge_from(device).unwrap().changed();
+                prop_assert!(quiet, "law 13: the state before the restore changed it");
+                for p in &older {
+                    let (into, from) = (merged(&v, p), merged(p, &v));
+                    for item in v.items.values().filter(|i| i.modified_at >= T) {
+                        let known = [device.items.get(&item.id), backup.items.get(&item.id)];
+                        if p.items.get(&item.id).is_some_and(|i| !traceable(i, known)) {
+                            continue;
+                        }
+                        let (want, id) = (current(Some(item)), &item.id);
+                        let kept = current(into.items.get(id)) == want
+                            && current(from.items.get(id)) == want;
+                        prop_assert!(kept, "law 13: an older state undid the restore");
+                    }
+                }
+            }
+        }
+    }
 }

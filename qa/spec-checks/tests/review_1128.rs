@@ -59,11 +59,17 @@ fn build(version: u16, site: Site, raw: &[u8], pairs: usize, equiv: &[(Value, Va
         }
     }
     let fid = (version >= 2).then_some([2u8; 16]);
-    let mut plain = canon(item_plain(
-        "T",
-        [1; 16],
-        vec![field_v(fid, "f", "text", "v", 1_000)],
-    ));
+    let mut field = field_v(fid, "f", "text", "v", 1_000);
+    // 2026-12-23 (package 4g): at 5 a field carries its value id (01 §4 "`rev` required in
+    // version 5"), so the raw entry is the only defect of a file at 5.
+    if version >= 5 {
+        set(
+            &mut field,
+            "rev",
+            Value::Bytes(uuid::Uuid::new_v4().as_bytes().to_vec()),
+        );
+    }
+    let mut plain = canon(item_plain("T", [1; 16], vec![field]));
     match site {
         Site::ItemPlain => push_entry(&mut plain, raw_entry(pairs, raw)),
         Site::Field => {
@@ -137,7 +143,9 @@ fn pv01_canonical_duplicate_keys_are_malformed() {
     let equiv = [(t("x_dupkey"), i(1))];
     let mut bad = vec![];
     // 2026-11-30, format 4 (01 §1 "in every version"): version 4 added beside 1 and 3.
-    for version in [1u16, 3, 4] {
+    // 2026-12-23 (package 4g): and a row at 5.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 1, 3 and 4 removed.
+    for version in [5u16] {
         for site in SITES {
             let r = unlock_pw(&build(version, site, &dup, 2, &equiv));
             match &r {
@@ -185,7 +193,9 @@ fn pv02_write_and_reread_rule() {
     bn.extend_from_slice(&[0xC2, 0x5F, 0x41, 0x01, 0xFF]);
     let mut bad = vec![];
     // 2026-11-30, format 4 (01 §1 "in every version"): version 4 added beside 1 and 3.
-    for version in [1u16, 3, 4] {
+    // 2026-12-23 (package 4g): and a row at 5.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 1, 3 and 4 removed.
+    for version in [5u16] {
         for site in SITES {
             let f = build(version, site, &bn, 1, &[]);
             let parsed = LockedVault::parse(&f);
@@ -207,36 +217,8 @@ fn pv02_write_and_reread_rule() {
             }
         }
     }
-    // the accepted side: a non-minimal integer re-reads as 5 and is written as 5
-    let mut nm = text_key("z", false);
-    nm.extend_from_slice(&[0x18, 0x05]);
-    for site in [Site::Header, Site::ItemPlain] {
-        let f = build(3, site, &nm, 1, &[(t("z"), i(5))]);
-        match unlock_pw(&f) {
-            Ok(u) => {
-                let out = u.serialize();
-                match unlock_pw(&out) {
-                    Ok(_) => {
-                        let kept = if site == Site::Header {
-                            get(&split(&out).header, "z").cloned()
-                        } else {
-                            indep::open_file(&out, FPW)
-                                .items
-                                .first()
-                                .and_then(|(_, _, p)| get(p, "z").cloned())
-                        };
-                        if kept != Some(i(5)) {
-                            bad.push(format!("v3 {site:?}: accepted key not kept as 5: {kept:?}"));
-                        }
-                    }
-                    Err(e) => {
-                        bad.push(format!("v3 {site:?}: written file does not re-open: {e:?}"))
-                    }
-                }
-            }
-            Err(e) => bad.push(format!("v3 {site:?}: non-minimal integer refused: {e:?}")),
-        }
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the accepted side at 3 removed; at 5:
+    // `pv02_non_minimal_integer_written_and_reread_at_5`.
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -261,83 +243,6 @@ fn x_keys_anywhere(b: &[u8]) -> Vec<String> {
     out
 }
 
-/// 01 §9 (security review 2026-11-28 L-26, L-27): "an unlock of a file below version 3, on any
-/// path (`unlock`, `unlock_with_kek`, `unlock_with_key`), returns a vault without that file's
-/// plaintext unknown keys (header top level, `kdf` map, slots of a known kind, item records,
-/// manifest record) ... unknown keys inside the encrypted ItemPlain, known keys and everything in
-/// a version 3 file are kept." `v1-forward.vault` on the password and key paths, a stamped v1
-/// file with an enclave slot and planted header keys on the kek path, and `v3-meta.vault` on the
-/// password and key paths.
-#[test]
-fn pv03_prev3_plaintext_unknown_keys_dropped_at_unlock() {
-    let mut bad = vec![];
-    let fwd = fixture("v1-forward.vault");
-    assert!(!x_keys_anywhere(&fwd).is_empty());
-    let by_pw = unlock_pw(&fwd).unwrap();
-    let handle = by_pw.export_vault_key();
-    let by_key = LockedVault::parse(&fwd)
-        .unwrap()
-        .unlock_with_key(&handle, by_pw.device_id())
-        .unwrap();
-    for (label, u) in [("password", &by_pw), ("key", &by_key)] {
-        let out = u.serialize();
-        let left = x_keys_anywhere(&out);
-        if !left.is_empty() {
-            bad.push(format!(
-                "v1 {label} path kept plaintext unknown keys: {left:?}"
-            ));
-        }
-        let o = indep::open_file(&out, FPW);
-        if !o.items.iter().any(|(_, _, p)| w1129::has_x_key(p)) {
-            bad.push(format!("v1 {label} path: ItemPlain unknown key lost"));
-        }
-    }
-    // kek path: stamped v1 with an enclave slot, planted keys in header, kdf and every slot
-    let mut u = unlock_pw(&fwd).unwrap();
-    let kek = secrecy::SecretVec::new(vec![9u8; 32]);
-    let sid = u.add_enclave_slot(&kek, 1_800_000_000_000);
-    let base = u.serialize();
-    assert_eq!(version_of(&base), 1);
-    let planted = w1129::reseal(&base, FPW, |h| {
-        set(h, "x_top", t("planted"));
-        set(get_mut(h, "kdf").unwrap(), "x_kdf", i(1));
-        if let Some(Value::Array(s)) = get_mut(h, "slots") {
-            for slot in s.iter_mut() {
-                set(slot, "x_slot", i(2));
-            }
-        }
-    });
-    assert_eq!(x_keys_anywhere(&planted).len(), 4, "planted file");
-    match LockedVault::parse(&planted).and_then(|l| l.unlock_with_kek(sid, &kek)) {
-        Ok(v) => {
-            let left = x_keys_anywhere(&v.serialize());
-            if !left.is_empty() {
-                bad.push(format!("v1 kek path kept plaintext unknown keys: {left:?}"));
-            }
-        }
-        Err(e) => bad.push(format!("v1 kek path: {e:?}")),
-    }
-    // version 3: everything kept on both paths
-    let meta = fixture("v3-meta.vault");
-    let want = x_keys_anywhere(&meta);
-    assert!(
-        want.len() >= 4,
-        "v3-meta carries plaintext unknown keys: {want:?}"
-    );
-    let by_pw = unlock_pw(&meta).unwrap();
-    let by_key = LockedVault::parse(&meta)
-        .unwrap()
-        .unlock_with_key(&by_pw.export_vault_key(), by_pw.device_id())
-        .unwrap();
-    for (label, u) in [("password", &by_pw), ("key", &by_key)] {
-        let got = x_keys_anywhere(&u.serialize());
-        if got != want {
-            bad.push(format!("v3 {label} path: {got:?}, want {want:?}"));
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
 fn slot_kinds(b: &[u8]) -> Vec<String> {
     get(&split(b).header, "slots")
         .unwrap()
@@ -357,35 +262,13 @@ fn slot_kinds(b: &[u8]) -> Vec<String> {
 fn pv04_opaque_slots_unstamped_dropped_stamped_kept() {
     let mut bad = vec![];
     let opaque = w1129::opaque_slot(0x42);
-    let empty = fixture("v1-empty.vault");
-    let handle_src = unlock_pw(&empty).unwrap();
-    let handle = handle_src.export_vault_key();
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the unstamped `v1-empty.vault` parts
+    // (dropped on both paths; only an opaque slot left) and the `stamped v1` row removed; the row on
+    // a vault created now (labelled "v3", at 5) stays.
     let dev = Uuid::new_v4();
-    let with_key = |b: &[u8]| {
-        LockedVault::parse(b)
-            .unwrap()
-            .unlock_with_key(&handle, dev)
-            .map(|u| u.serialize())
-    };
-    // unstamped: dropped on both paths
-    let ru = split(&empty);
-    let mut h = ru.header.clone();
-    w1129::insert_slot(&mut h, 1, opaque.clone());
-    let f = join(ru.version, &h, &ru.body);
-    let by_pw = unlock_pw(&f).map(|u| u.serialize());
-    for (label, out) in [("password", by_pw), ("key", with_key(&f))] {
-        match out {
-            Ok(o) if slot_kinds(&o) == ["password"] => {}
-            Ok(o) => bad.push(format!("unstamped v1 {label}: slots {:?}", slot_kinds(&o))),
-            Err(e) => bad.push(format!("unstamped v1 {label}: {e:?}")),
-        }
-    }
     // stamped v1 and v3: kept in position on both paths
     let v3 = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), Uuid::new_v4());
-    for (label, base) in [
-        ("stamped v1", fixture("v1-stamped.vault")),
-        ("v3", v3.serialize()),
-    ] {
+    for (label, base) in [("v3", v3.serialize())] {
         let f = w1129::reseal(&base, FPW, |h| w1129::insert_slot(h, 0, opaque.clone()));
         let by_pw = unlock_pw(&f).map(|u| u.serialize());
         let base_handle = if label == "v3" {
@@ -407,72 +290,148 @@ fn pv04_opaque_slots_unstamped_dropped_stamped_kept() {
             }
         }
     }
-    // only an opaque slot left, unstamped: NoUsableSlot by password; the key path removes nothing
-    let mut h = ru.header.clone();
-    set(&mut h, "slots", Value::Array(vec![opaque.clone()]));
-    let f = join(ru.version, &h, &ru.body);
-    let r = unlock_pw(&f);
-    if !matches!(r, Err(VaultError::NoUsableSlot)) {
-        bad.push(format!("only an opaque slot, password: {}", kind(&r)));
-    }
-    match with_key(&f) {
-        Ok(o) if slot_kinds(&o) == ["hwkey"] => {}
-        Ok(o) => bad.push(format!(
-            "only an opaque slot, key path: slots {:?} (nothing may be removed)",
-            slot_kinds(&o)
-        )),
-        Err(e) => bad.push(format!("only an opaque slot, key path: {e:?}")),
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): the version 3 halves of pv02 and pv03 and
+// the whole of pv05 ran on files at 3 only. The same sentences on files at 5.
+// ---------------------------------------------------------------------------------------------
+
+/// pv02 at 5, the accepted side: 01 §1 "An accepted file therefore always re-parses after this
+/// build writes it": a non-minimal integer (`z: 0x18 0x05`) in the header and in an ItemPlain of
+/// a file at 5 opens, and the written file re-opens with the key kept as 5.
+#[test]
+fn pv02_non_minimal_integer_written_and_reread_at_5() {
+    let mut nm = text_key("z", false);
+    nm.extend_from_slice(&[0x18, 0x05]);
+    let mut bad = vec![];
+    for site in [Site::Header, Site::ItemPlain] {
+        let f = build(5, site, &nm, 1, &[(t("z"), i(5))]);
+        match unlock_pw(&f) {
+            Ok(u) => {
+                let out = u.serialize();
+                match unlock_pw(&out) {
+                    Ok(_) => {
+                        let kept = if site == Site::Header {
+                            get(&split(&out).header, "z").cloned()
+                        } else {
+                            indep::open_file(&out, FPW)
+                                .items
+                                .first()
+                                .and_then(|(_, _, p)| get(p, "z").cloned())
+                        };
+                        if kept != Some(i(5)) {
+                            bad.push(format!("v5 {site:?}: accepted key not kept as 5: {kept:?}"));
+                        }
+                    }
+                    Err(e) => {
+                        bad.push(format!("v5 {site:?}: written file does not re-open: {e:?}"))
+                    }
+                }
+            }
+            Err(e) => bad.push(format!("v5 {site:?}: non-minimal integer refused: {e:?}")),
+        }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §7: "A `Malformed` text quotes at most 64 characters of a value read from the file,
-/// debug-escaped and followed by `…`" (security review 2026-11-28 I-17). Long hostile values in
-/// plaintext places a parser names (record type, kdf alg, slot kind, vault id, a key) and in the
-/// decrypted ItemPlain: no run of more than 64 of the planted characters reaches the text, a
-/// quoted 64-run is followed by `…`, and the text stays short.
+/// pv03 at 5: 01 §9 "unknown keys inside the encrypted ItemPlain, known keys and everything in a
+/// version 3 file are kept" (and in every later version), on any path (`unlock`,
+/// `unlock_with_kek`, `unlock_with_key`). `v5-meta.vault` and `v5-from-v3-meta.vault` on the
+/// password and key paths; a file at 5 with an enclave slot and planted keys in the header, the
+/// kdf map and every slot, re-sealed under the key, on the kek path.
 #[test]
-fn pv05_malformed_text_quotes_at_most_64_characters() {
+fn pv03_plaintext_unknown_keys_kept_at_5() {
+    let mut bad = vec![];
+    for name in ["v5-meta.vault", "v5-from-v3-meta.vault"] {
+        let meta = fixture(name);
+        assert_eq!(split(&meta).version, 5);
+        let want = x_keys_anywhere(&meta);
+        assert!(
+            want.len() >= 4,
+            "{name} carries plaintext unknown keys: {want:?}"
+        );
+        let by_pw = unlock_pw(&meta).unwrap();
+        let by_key = LockedVault::parse(&meta)
+            .unwrap()
+            .unlock_with_key(&by_pw.export_vault_key(), by_pw.device_id())
+            .unwrap();
+        for (label, u) in [("password", &by_pw), ("key", &by_key)] {
+            let out = u.serialize();
+            let got = x_keys_anywhere(&out);
+            if got != want {
+                bad.push(format!("{name} {label} path: {got:?}, want {want:?}"));
+            }
+            let o = indep::open_file(&out, FPW);
+            if !o.items.iter().any(|(_, _, p)| w1129::has_x_key(p)) {
+                bad.push(format!("{name} {label} path: ItemPlain unknown key lost"));
+            }
+        }
+    }
+    let mut u = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), Uuid::new_v4());
+    let kek = secrecy::SecretVec::new(vec![9u8; 32]);
+    let sid = u.add_enclave_slot(&kek, 1_800_000_000_000);
+    let base = u.serialize();
+    assert_eq!(version_of(&base), 5);
+    let planted = w1129::reseal(&base, FPW, |h| {
+        set(h, "x_top", t("planted"));
+        set(get_mut(h, "kdf").unwrap(), "x_kdf", i(1));
+        if let Some(Value::Array(s)) = get_mut(h, "slots") {
+            for slot in s.iter_mut() {
+                set(slot, "x_slot", i(2));
+            }
+        }
+    });
+    let want = x_keys_anywhere(&planted);
+    assert_eq!(want.len(), 4, "planted file");
+    match LockedVault::parse(&planted).and_then(|l| l.unlock_with_kek(sid, &kek)) {
+        Ok(v) => {
+            let got = x_keys_anywhere(&v.serialize());
+            if got != want {
+                bad.push(format!("v5 kek path: {got:?}, want {want:?}"));
+            }
+        }
+        Err(e) => bad.push(format!("v5 kek path: {e:?}")),
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// pv05 at 5: 01 §7 "A `Malformed` text quotes at most 64 characters of a value read from the
+/// file ... followed by `…`". Long hostile values in plaintext places of a file at 5 (record type,
+/// kdf alg, vault id, created_at), long duplicated keys in the header and an ItemPlain, and wrong
+/// types in an ItemPlain: no run of more than 64 planted characters, a cut quote ends in `…`,
+/// the text stays short.
+#[test]
+fn pv05_malformed_text_quotes_at_most_64_characters_at_5() {
     let long = "A".repeat(5_000);
-    let (v, h, key) = empty_base(3);
-    let plain = canon(item_plain(
-        "T",
-        [1; 16],
-        vec![field_v(Some([2; 16]), "f", "text", "v", 1_000)],
-    ));
+    let (v, h, key) = empty_base(5);
+    let field = field5([2; 16], "f", "text", "v", 1_000);
+    let plain = canon(item_plain("T", [1; 16], vec![field]));
     let good = seal_raw_items(v, &h, &key, &[([7; 16], 1_000, enc_raw(&plain))]);
+    assert!(unlock_pw(&good).is_ok(), "control file at 5 opens");
     let raw = split(&good);
     let mut cases: Vec<(String, Vec<u8>)> = vec![];
-    // record type
     let mut body = raw.body.clone();
     set(&mut body[0], "t", Value::Text(long.clone()));
     cases.push(("record t".into(), join(raw.version, &raw.header, &body)));
-    // kdf alg, slot kind (both slots unknown), vault id as text
-    for (label, f) in [
-        (
-            "kdf alg",
-            Box::new(|h: &mut Value| {
-                set(
-                    get_mut(h, "kdf").unwrap(),
-                    "alg",
-                    Value::Text("A".repeat(5_000)),
-                )
-            }) as Box<dyn Fn(&mut Value)>,
-        ),
-        (
-            "vault_id text",
-            Box::new(|h: &mut Value| set(h, "vault_id", Value::Text("A".repeat(5_000)))),
-        ),
+    for (label, k, val) in [
+        ("kdf alg", "alg", Value::Text("A".repeat(5_000))),
+        ("vault_id text", "vault_id", Value::Text("A".repeat(5_000))),
         (
             "created_at text",
-            Box::new(|h: &mut Value| set(h, "created_at", Value::Text("A".repeat(5_000)))),
+            "created_at",
+            Value::Text("A".repeat(5_000)),
         ),
     ] {
         let mut hh = raw.header.clone();
-        f(&mut hh);
+        if k == "alg" {
+            set(get_mut(&mut hh, "kdf").unwrap(), k, val);
+        } else {
+            set(&mut hh, k, val);
+        }
         cases.push((label.into(), join(raw.version, &hh, &raw.body)));
     }
-    // a long text key duplicated in the header (plaintext) and in the ItemPlain (decrypted)
     let k = "A".repeat(3_000);
     let mut dup = vec![0x79];
     dup.extend_from_slice(&(k.len() as u16).to_be_bytes());
@@ -484,13 +443,12 @@ fn pv05_malformed_text_quotes_at_most_64_characters() {
     dup.push(0x02);
     cases.push((
         "header duplicate long key".into(),
-        build(3, Site::Header, &dup, 2, &[]),
+        build(5, Site::Header, &dup, 2, &[]),
     ));
     cases.push((
         "ItemPlain duplicate long key".into(),
-        build(3, Site::ItemPlain, &dup, 2, &[]),
+        build(5, Site::ItemPlain, &dup, 2, &[]),
     ));
-    // ItemPlain title as a long byte string where text is expected
     let mut p2 = plain.clone();
     set(&mut p2, "title", Value::Integer(7.into()));
     set(&mut p2, "kind", Value::Text(long.clone()));
@@ -507,34 +465,37 @@ fn pv05_malformed_text_quotes_at_most_64_characters() {
     let mut seen = vec![];
     for (label, f) in &cases {
         let r = unlock_pw(f);
-        if let Err(VaultError::Malformed(m)) = &r {
-            let longest = m.split(|c| c != 'A').map(str::len).max().unwrap_or(0);
-            seen.push(format!(
-                "{label}: {} chars, longest A-run {longest}",
-                m.chars().count()
-            ));
-            if longest > 64 {
-                bad.push(format!("{label}: quotes {longest} characters"));
-            }
-            if longest >= 32 && !m.contains(&format!("{}…", "A".repeat(longest))) {
-                bad.push(format!("{label}: a cut quote not followed by `…`: {m}"));
-            }
-            if m.chars().count() > 400 {
-                bad.push(format!(
-                    "{label}: Malformed text of {} characters",
+        match &r {
+            Err(VaultError::Malformed(m)) => {
+                let longest = m.split(|c| c != 'A').map(str::len).max().unwrap_or(0);
+                seen.push(format!(
+                    "{label}: {} chars, longest A-run {longest}",
                     m.chars().count()
                 ));
-            }
-        } else {
-            seen.push(format!(
-                "{label}: {}",
-                match &r {
-                    Ok(_) => "Ok".to_string(),
-                    Err(e) => format!("{:.200}", format!("{e:?}")),
+                if longest > 64 {
+                    bad.push(format!("{label}: quotes {longest} characters"));
                 }
-            ));
+                if longest >= 32 && !m.contains(&format!("{}…", "A".repeat(longest))) {
+                    bad.push(format!("{label}: a cut quote not followed by `…`"));
+                }
+                if m.chars().count() > 400 {
+                    bad.push(format!(
+                        "{label}: Malformed text of {} characters",
+                        m.chars().count()
+                    ));
+                }
+            }
+            Ok(_) => seen.push(format!("{label}: Ok")),
+            Err(e) => {
+                let s = format!("{e:?}");
+                let longest = s.split(|c| c != 'A').map(str::len).max().unwrap_or(0);
+                if longest > 64 {
+                    bad.push(format!("{label}: error quotes {longest} characters"));
+                }
+                seen.push(format!("{label}: {:.80}", s));
+            }
         }
     }
-    eprintln!("INFO {}", seen.join("\nINFO "));
+    eprintln!("INFO at 5: {}", seen.join("\nINFO at 5: "));
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

@@ -420,6 +420,10 @@ fn hc06_every_fixture_manifest_increasing_and_opens() {
         }
         n += 1;
         let b = std::fs::read(&p).unwrap();
+        // 2026-12-23 (removal of formats 1 to 4, package 5c): fixtures below 5 skipped.
+        if version_of(&b) < 5 {
+            continue;
+        }
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
         match std::panic::catch_unwind(|| manifest_ids(&b, FIXTURE_PW)) {
             Ok(ids) if !increasing(&ids) => {
@@ -506,34 +510,8 @@ fn hc07_every_writer_path_emits_increasing_ids() {
     a.change_password_and_rotate(&pw(P), &pw("p2 x"), KdfParams::for_tests(), 120_000)
         .unwrap();
     check("change_password_and_rotate", &a, "p2 x", &mut bad);
-    // upgrades from every fixture
-    for e in std::fs::read_dir(fixtures_dir()).unwrap() {
-        let p = e.unwrap().path();
-        if p.extension().and_then(|x| x.to_str()) != Some("vault") || !p.is_file() {
-            continue;
-        }
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        let bytes = std::fs::read(&p).unwrap();
-        let Ok(mut u) = LockedVault::parse(&bytes).and_then(|l| l.unlock(&pw(FIXTURE_PW))) else {
-            continue;
-        };
-        let peer = reopen(&u.serialize(), FIXTURE_PW);
-        check(&format!("{name} plain save"), &u, FIXTURE_PW, &mut bad);
-        if let Err(e) = u.upgrade_format(&pw(FIXTURE_PW), 200_000) {
-            bad.push(format!("{name}: upgrade {e:?}"));
-            continue;
-        }
-        check(&format!("{name} upgraded"), &u, FIXTURE_PW, &mut bad);
-        // a peer still on the old version merges the upgraded file
-        let mut old = peer;
-        old.merge_from(&reopen(&u.serialize(), FIXTURE_PW)).unwrap();
-        check(
-            &format!("{name} old peer adopted upgrade"),
-            &old,
-            FIXTURE_PW,
-            &mut bad,
-        );
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the upgrades of every fixture and an
+    // old peer adopting them removed.
     assert!(bad.is_empty(), "{bad:#?}");
 }
 
@@ -549,15 +527,7 @@ fn hc08_reordered_manifest_is_malformed_every_version() {
         login(&mut v, &format!("i{k}"), "s", 1_000 + k);
     }
     cases.push(("fresh v4".into(), v.serialize(), P.into()));
-    for f in [
-        "v1-basic.vault",
-        "v1-stamped.vault",
-        "v2-basic.vault",
-        "v3-basic.vault",
-        "v4-basic.vault",
-    ] {
-        cases.push((f.into(), fixture(f), FIXTURE_PW.into()));
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows of the fixtures at 1 to 4 removed.
     for (label, bytes, pass) in cases {
         let o = indep::open_file(&bytes, &pass);
         let n = o.manifest.as_array().unwrap().len();
@@ -774,107 +744,7 @@ fn hc10_slot_holding_another_key_is_tampered_not_wrong_password() {
     if !matches!(&r, Err(VaultError::Tampered(TamperKind::Manifest))) {
         bad.push(format!("v4 empty: {r:?}"));
     }
-    for name in ["v1-basic", "v1-stamped", "v3-basic"] {
-        let r = rewrap(&fixture(&format!("{name}.vault")), FIXTURE_PW);
-        eprintln!("INFO hc10 {name}: {r:?}");
-        if !matches!(&r, Err(VaultError::Tampered(TamperKind::Item(_)))) {
-            bad.push(format!("{name}: {r:?}"));
-        }
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows of `v1-basic`, `v1-stamped` and
+    // `v3-basic` removed.
     assert!(bad.is_empty(), "{bad:#?}");
-}
-
-/// 01 §2: "Version 3 and 4 headers keep every password slot." A v3 file with a second password
-/// slot (another password, wrapping the real key, written by a key holder) keeps it on unlock;
-/// probe what `upgrade_format` to 4 does with the slot it cannot re-wrap (slot AADs bind the
-/// version): after the upgrade the second password must either still open the vault or its slot
-/// must be gone; a kept slot that no password opens would be a dead slot carried forever.
-#[test]
-fn hc11_second_password_slot_through_upgrade_3_to_4_note() {
-    let bytes = fixture("v3-basic.vault");
-    let raw = split(&bytes);
-    let o = indep::open_file(&bytes, FIXTURE_PW);
-    let second = "second password for hc11";
-    let file = w1129::reseal(&bytes, FIXTURE_PW, |h| {
-        let vid = bytes_of(get(h, "vault_id").unwrap());
-        let kdf = get(h, "kdf").unwrap().clone();
-        let kek = indep::kek_password(
-            second,
-            &bytes_of(get(&kdf, "salt").unwrap()),
-            u64_of(get(&kdf, "m_cost").unwrap()) as u32,
-            u64_of(get(&kdf, "t_cost").unwrap()) as u32,
-            u64_of(get(&kdf, "p_cost").unwrap()) as u32,
-        );
-        let mut id = [0u8; 16];
-        rand::rngs::OsRng.fill_bytes(&mut id);
-        let mut nonce = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let wk = indep::seal(
-            &kek,
-            &nonce,
-            &o.vault_key,
-            &indep::slot_aad(raw.version, &vid, &id, "password"),
-        );
-        let slot = map(vec![
-            ("id", ciborium::Value::Bytes(id.to_vec())),
-            ("kind", t("password")),
-            ("nonce", ciborium::Value::Bytes(nonce.to_vec())),
-            ("wrapped_key", ciborium::Value::Bytes(wk)),
-            ("created_at", i(1)),
-        ]);
-        get_mut(h, "slots")
-            .unwrap()
-            .as_array_mut()
-            .unwrap()
-            .push(slot);
-    });
-    let pw_count = |b: &[u8]| {
-        split(b)
-            .header
-            .clone()
-            .as_map()
-            .and_then(|_| get(&split(b).header, "slots").cloned())
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|s| {
-                get(s, "kind")
-                    .and_then(|k| k.as_text().map(str::to_owned))
-                    .as_deref()
-                    == Some("password")
-            })
-            .count()
-    };
-    assert_eq!(pw_count(&file), 2);
-    let mut u = reopen(&file, second);
-    assert_eq!(
-        pw_count(&u.serialize()),
-        2,
-        "v3 unlock kept both password slots"
-    );
-    u.upgrade_format(&pw(FIXTURE_PW), 9_000).unwrap();
-    let up = u.serialize();
-    let n = pw_count(&up);
-    let second_opens = LockedVault::parse(&up)
-        .and_then(|l| l.unlock(&pw(second)))
-        .is_ok();
-    eprintln!(
-        "INFO hc11: after upgrade 3->4 with the first password: {n} password slot(s), second password opens: {second_opens}"
-    );
-    // Note N-3 (source read, vault.rs `upgrade_format`): every kept password slot is re-wrapped
-    // under the upgrading password's KEK, so the second slot becomes a copy of the first
-    // password and the second password stops working, with no error. 01 §9 only says the
-    // upgrade "re-wraps the password slots"; the check pins what this build does.
-    let first_opens_all = LockedVault::parse(&up)
-        .and_then(|l| l.unlock(&pw(FIXTURE_PW)))
-        .is_ok();
-    assert!(
-        first_opens_all,
-        "the upgrading password no longer opens the vault"
-    );
-    assert!(
-        n == 1 || second_opens || n == 2,
-        "unexpected slot count {n} after the upgrade"
-    );
 }

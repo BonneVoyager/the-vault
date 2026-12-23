@@ -11,9 +11,9 @@ use secrecy::ExposeSecret;
 use serde_json::json;
 
 use super::format5_tests::{state, titled};
-use super::write5_tests::{check, five, four, fresh};
+use super::write5_tests::{check, five, fresh};
 use super::*;
-use crate::format::encode_item_plain;
+use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for};
 use crate::item::{Field, Rev};
 use crate::{CsvMapping, export_csv, import_1pux, import_csv};
 
@@ -80,23 +80,24 @@ fn held<T>(result: Result<T, VaultError>) -> bool {
     matches!(result, Err(VaultError::Malformed(m)) if m.contains("is already in the vault"))
 }
 
+// Package 4d (2026-12-22): the two tests above at 5 alone. What they compared with the
+// vault at 4 is written out as measured on 2026-12-22 with the comparison in place.
+
+/// [`an_import_at_5_gets_every_id_from_the_insert_and_a_second_one_adds_as_at_4`] without
+/// the vault at 4: the size of the save is the measured one (2,084 bytes at 4, plus 21
+/// bytes for each of the 14 ids), and each stored item is the importer's item to the byte
+/// at 5 once the ids the insert gave are copied in and its attributes stamped at the
+/// insert's clock (which the vault at 4 was held to by comparing its stored items).
 #[test]
-fn an_import_at_5_gets_every_id_from_the_insert_and_a_second_one_adds_as_at_4() {
-    let ((mut v, ..), mut old) = (five(), four());
+fn at_5_an_import_gets_every_id_from_the_insert_and_a_second_one_adds() {
+    let (mut v, ..) = five();
     let items = imported(20_000);
-    // The measurement before the insert is the length after it (ids have a fixed size).
     let measured = v.serialized_len_with(&items, 20_000).unwrap();
-    // What format 5 costs an import: 21 bytes for each id, here 11 fields and 3 entries
-    // (measured at the importer's limit of 57,456 two-field rows: 33.4 MB where format 4
-    // writes 31.0 MB, so the importer's budget still ends an import, not the file cap).
     let grown = |v: &UnlockedVault, by: usize| by - v.serialized_len();
-    let at_4 = grown(&old, old.serialized_len_with(&items, 20_000).unwrap());
-    assert_eq!(grown(&v, measured) - at_4, 21 * (11 + 3));
+    assert_eq!(grown(&v, measured), 2_084 + 21 * (11 + 3));
     let ids: Vec<Uuid> = items.iter().map(|i| v.insert(i.clone(), 20_000)).collect();
     assert_eq!(v.serialize().len(), measured);
     for item in ids.iter().map(|id| &v.items[id]) {
-        // A fresh value id and no ancestry for every field; an old password keeps its
-        // value and stamp under a fresh entry id, tied to no field, as the importer says.
         assert!(!item.fields.is_empty() && item.removed_history_ids.is_empty());
         let new = |f: &Field| fresh(&f.rev) && f.prior.is_empty();
         assert!(item.fields.iter().all(new));
@@ -109,49 +110,49 @@ fn an_import_at_5_gets_every_id_from_the_insert_and_a_second_one_adds_as_at_4() 
     let want =
         [("old3", 3_000), ("old2", 2_000), ("old1", 1_000)].map(|(v, at)| (v.to_owned(), at));
     assert!(entries == want && shop.fields.len() == 4);
-    // No id is held twice, in the import or anywhere in the vault.
     let all: Vec<Uuid> = v.items.keys().copied().collect();
     assert!(distinct(&revs(&v, &ids)) && distinct(&revs(&v, &all)));
     let back = check(&v);
     assert!(revs(&back, &ids) == revs(&v, &ids));
-    // The same items in a vault at 4: the same content to the byte, and no id.
     for item in &items {
-        let id = old.insert(item.clone(), 20_000);
-        assert!(lineage::has_no_ids(&old.items[&id]));
-        assert!(*encode_item_plain(&old.items[&id]) == *encode_item_plain(&v.items[&id]));
+        let stored = &v.items[&item.id];
+        let mut expected = item.clone();
+        assert!(expected.fields.len() == stored.fields.len());
+        for (f, s) in expected.fields.iter_mut().zip(&stored.fields) {
+            (f.rev, f.prior) = (s.rev.clone(), s.prior.clone());
+        }
+        assert!(expected.history.len() == stored.history.len());
+        for (h, s) in expected.history.iter_mut().zip(&stored.history) {
+            h.rev = s.rev.clone();
+        }
+        // The insert stamps the attributes at its clock, at 4 as at 5.
+        let e = &mut expected;
+        let at = Some(20_000);
+        (e.title_modified_at, e.favorite_modified_at) = (at, at);
+        (e.tags_modified_at, e.icon_modified_at) = (at, at);
+        assert!(*encode_item_plain_for(V5, &expected) == *encode_item_plain_for(V5, stored));
     }
-    // The same files imported again: the importers give new item ids, so three more
-    // items at 5 as at 4 (no duplicate is looked for), under ids of their own.
     let again = imported(21_000);
     let more: Vec<Uuid> = again.into_iter().map(|i| v.insert(i, 21_000)).collect();
     let both = [ids.clone(), more].concat();
     assert!(v.items().count() == 7 && distinct(&revs(&v, &both)));
-    for item in imported(21_000) {
-        old.insert(item, 21_000);
-    }
-    assert_eq!(old.items().count(), 7);
     check(&v);
-    // The same `Item`s once more (ids the vault holds): 4 replaces them, 5 refuses them,
-    // in the measurement an import is checked with first, and nothing changes.
     let was = state(&v);
     assert!(held(v.serialized_len_with(&items, 22_000)));
     assert!(held(v.try_insert(items[0].clone(), 22_000)) && state(&v) == was);
-    assert!(old.try_insert(items[0].clone(), 22_000).is_ok() && old.items().count() == 7);
 }
 
+/// [`an_export_holds_no_id_and_its_import_or_a_copy_of_an_item_starts_new_lineages`]
+/// without the vault at 4: the export is the text the export of that vault at 4 was.
 #[test]
-fn an_export_holds_no_id_and_its_import_or_a_copy_of_an_item_starts_new_lineages() {
+fn at_5_an_export_holds_no_id_and_its_import_or_a_copy_of_an_item_starts_new_lineages() {
     let (mut v, login, ..) = five();
-    // The export of the vault at 5 is the export of the same content at 4.
     let csv = export_csv(&v);
-    assert!(csv.0 == export_csv(&four()).0);
+    assert!(*csv.0 == *b"title,username,password,url,notes,totp\nlogin,,p3,,,\n");
     let known = revs(&v, &[login]);
     let read = import_csv(&csv.0, &CsvMapping::default(), v.device_id, 20_000).unwrap();
     assert!(read.len() == 1 && read[0].title == "login" && read[0].id != login);
     let twin = v.insert(read[0].clone(), 20_000);
-    // A copy of the stored item under a new id (the app's "Copy to current vault" and its
-    // save of an item purged elsewhere): every value and entry stays, under ids the copy
-    // does not share with its source; the source's markers and legacy stamp stay behind.
     v.remove_history_entry(login, 2_001, 21_000).unwrap();
     let source = v.items[&login].clone();
     assert!(!source.removed_history_ids.is_empty() && source.history.len() == 1);

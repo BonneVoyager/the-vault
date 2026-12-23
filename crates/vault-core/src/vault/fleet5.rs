@@ -1,8 +1,8 @@
 //! A fleet of devices on one vault, for the laws of the format 5 merge (`laws5_tests`,
-//! `docs/format-5-design.md` §5). Every device opens the same format 4 file under its own
+//! `docs/format-5-design.md` §5). Every device opens the same file at 5 under its own
 //! device id and clock, writes through the calls `write5_tests::apply` walks, takes in
-//! another device's vault or a file one of them saved earlier (one direction only), saves,
-//! and at some point upgrades, so a fleet is mixed for a while. Clock steps of 0 to 2 and
+//! another device's vault or a file one of them saved earlier (one direction only), and
+//! saves. Clock steps of 0 to 2 and
 //! three values: ties, equal values and values used again are common. Test-only, and
 //! in-crate because its laws read ids and the normal form. An id is never printed.
 
@@ -11,44 +11,24 @@ use std::sync::LazyLock;
 
 use proptest::prelude::*;
 
-use super::format5_tests::{create_four, pw, secret};
+use super::format5_tests::{pw, secret};
 use super::merge5_tests::identical;
 use super::write5_tests::{Op, apply};
 use super::*;
 use crate::crypto::{Key32, Keys};
 use crate::format::VALUE_ID_VERSION as V5;
-use crate::item::{Field, FieldKind, Rev};
+use crate::item::{FieldKind, Rev};
 
-/// The file every device starts from, at format 4, with its key (no Argon2 per device).
-/// Three items, few so that the devices keep meeting on one: each has a password `f`, a
-/// PIN and a text field under fixed ids and `n` records of each secret; the second lost
-/// one to a deletion (a legacy stamp), the third is in the trash with all it holds.
-static BASE: LazyLock<(Vec<u8>, Key32)> = LazyLock::new(|| {
-    let mut v = create_four(Uuid::from_u128(0xD));
-    let kinds = [FieldKind::Password, FieldKind::Pin, FieldKind::Text];
-    for n in 1..=3u32 {
-        let mut item = Item::new("item", Uuid::nil(), 1_000);
-        item.id = Uuid::from_u128(n.into());
-        for (name, kind) in ["f", "pin", "user"].into_iter().zip(kinds) {
-            let mut field = Field::new(name, kind, secret("a"), 1_000);
-            field.id = Uuid::from_u128((16 * n + item.fields.len() as u32).into());
-            item.fields.push(field);
-        }
-        let id = v.insert(item, 1_000);
-        for at in 0..n {
-            let value = ["b", "", "a"][at as usize % 3];
-            for name in ["f", "pin"] {
-                let now = 2_000 + Millis::from(at);
-                v.set_field_named(id, name, secret(value), now).unwrap();
-            }
-        }
-        match n {
-            2 => v.remove_history_entry(id, 2_000, 3_000).unwrap(),
-            3 => v.delete(id, 4_000).unwrap(),
-            _ => {}
-        }
-    }
-    (v.serialize(), v.keys.vault_key.clone())
+/// The file every device starts from, `v5-fleet.vault` (committed 2026-12-22, removal of
+/// formats 1 to 4, package 4d: the former format 4 base as its first device, 0xA0,
+/// upgraded it), with its key, read once by password. The base of every fleet
+/// ([`Fleet::at_five`]).
+static FIVE: LazyLock<(&[u8], Key32)> = LazyLock::new(|| {
+    let bytes: &'static [u8] = include_bytes!("../../tests/fixtures/v5-fleet.vault");
+    let file = VaultFile::parse(bytes).unwrap();
+    let v = LockedVault { file }.unlock(&pw()).unwrap();
+    assert!(v.header.format_version >= V5);
+    (bytes, v.keys.vault_key.clone())
 });
 
 fn read(bytes: &[u8], key: &Key32, device: Uuid) -> UnlockedVault {
@@ -79,7 +59,8 @@ pub(super) fn copy(v: &UnlockedVault) -> UnlockedVault {
 /// One step: `(what, device, other, call)`. `what` 0 to 4: `call` on the device (its marker
 /// plant, op 4, only at format 5); 5: the title, favorite or tags of an item, which no
 /// call of `apply` writes; 6 to 8: the device takes in another device's vault as it is
-/// now; 9: a file saved earlier, by anyone; 10: it saves; 11: it upgrades.
+/// now; 9: a file saved earlier, by anyone; 10: it saves; 11: nothing (it upgraded while
+/// formats below 5 existed).
 pub(super) type Step = (u8, usize, usize, Op);
 
 /// Up to `len` steps for a fleet of any size, with `calls` the ops of `apply` in use (an
@@ -113,9 +94,14 @@ pub(super) struct Fleet {
 }
 
 impl Fleet {
-    /// `count` devices on the base file; device `n` starts its clock `skew >> 2n & 3` ahead.
-    pub(super) fn new(count: usize, skew: u64) -> Self {
-        let open = |n: usize| read(&BASE.0, &BASE.1, Uuid::from_u128(0xA0 + n as u128));
+    /// `count` devices on the base file ([`FIVE`]); device `n` starts its clock
+    /// `skew >> 2n & 3` ahead. Step 11 does nothing.
+    pub(super) fn at_five(count: usize, skew: u64) -> Self {
+        Self::on(FIVE.0, &FIVE.1, count, skew)
+    }
+
+    fn on(bytes: &[u8], key: &Key32, count: usize, skew: u64) -> Self {
+        let open = |n: usize| read(bytes, key, Uuid::from_u128(0xA0 + n as u128));
         Fleet {
             devices: (0..count).map(open).collect(),
             clocks: (0..count).map(|n| 9_999 + (skew >> (2 * n) & 3)).collect(),
@@ -160,10 +146,7 @@ impl Fleet {
                 let (vault, seen) = (reopen(&self.devices[d]), self.seen[d].clone());
                 self.saved.push(Saved { vault, seen, event });
             }
-            (11, _) => {
-                let now = self.clocks[d];
-                self.devices[d].upgrade_format(&pw(), now).unwrap();
-            }
+            (11, _) => {}
             (5, _) => {
                 let (v, (_, item, _, value, bits, tick)) = (&mut self.devices[d], step.3);
                 self.clocks[d] += tick;

@@ -641,47 +641,6 @@ fn self_merge_is_a_no_op_for_refs_added_out_of_canonical_order() {
     );
 }
 
-/// Migration of a file written before the canonical-order rule (2026-11-01): the parser
-/// accepts any order and normalises it without touching `modified_at`; the next encode then
-/// writes the canonical order. `encode_item_plain` writes the in-memory order verbatim, so a
-/// hand-built item with refs in descending `(added_at, id)` order stands in for such a file.
-/// Such a file is below format 5, so the payload is read as one of version 4 (no value ids).
-#[test]
-fn parser_normalises_a_non_canonical_ref_order_without_a_restamp() {
-    use vault_core::format::{decode_item_plain, encode_item_plain};
-
-    let mut item = sample_item(1, 100);
-    item.modified_at = 500;
-    let mut late = new_ref("late", 1, 400).unwrap();
-    let mut p = new_ref("p", 1, 300).unwrap();
-    let mut q = new_ref("q", 1, 300).unwrap();
-    late.id = Uuid::from_u128(0);
-    p.id = Uuid::from_u128(2);
-    q.id = Uuid::from_u128(1);
-    let mut canonical = item.clone();
-    canonical.attachments = vec![q.clone(), p.clone(), late.clone()];
-    item.attachments = vec![late, p, q];
-
-    let plain = encode_item_plain(&item);
-    assert_ne!(
-        plain.as_slice(),
-        encode_item_plain(&canonical).as_slice(),
-        "the encoder keeps the given order, so the parser is what is under test"
-    );
-    let back = decode_item_plain(&plain, item.id, item.modified_at, 4).unwrap();
-    assert_eq!(
-        att_ids(&back),
-        [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(0)]
-    );
-    assert_eq!(back.modified_at, 500);
-    assert!(vault_core::merge::item_eq(&canonical, &back));
-    assert_eq!(
-        encode_item_plain(&back).as_slice(),
-        encode_item_plain(&canonical).as_slice(),
-        "the next save writes the canonical order"
-    );
-}
-
 #[test]
 fn removed_ref_stays_removed_after_merge_both_ways() {
     let (mut v, id) = vault_with_item();
@@ -799,53 +758,10 @@ fn removal_under_a_clock_behind_the_add_still_wins_the_merge() {
 #[test]
 fn attachment_tombstones_survive_serialize_parse_and_are_omitted_when_empty() {
     let (mut v, id) = vault_with_item();
-    // No removals: the optional key is absent, so the v1 layout is unchanged.
-    let plain = vault_core::format::encode_item_plain(v.get(id).unwrap());
-    let pv: ciborium::Value = ciborium::from_reader(plain.as_slice()).unwrap();
-    let ciborium::Value::Map(entries) = pv else {
-        panic!()
-    };
-    assert!(
-        !entries
-            .iter()
-            .any(|(k, _)| k == &ciborium::Value::Text("removed_attachments".into()))
-    );
-
     let r = new_ref("r", 1, 300).unwrap();
     let rid = r.id;
     v.add_attachment_ref(id, r, 300).unwrap();
     v.remove_attachment_ref(id, rid, 400).unwrap();
-    let plain = vault_core::format::encode_item_plain(v.get(id).unwrap());
-    let pv: ciborium::Value = ciborium::from_reader(plain.as_slice()).unwrap();
-    let ciborium::Value::Map(entries) = pv else {
-        panic!()
-    };
-    let (_, arr) = entries
-        .iter()
-        .find(|(k, _)| k == &ciborium::Value::Text("removed_attachments".into()))
-        .expect("key present when non-empty");
-    let ciborium::Value::Array(items) = arr else {
-        panic!()
-    };
-    assert_eq!(items.len(), 1);
-    let ciborium::Value::Map(m) = &items[0] else {
-        panic!()
-    };
-    assert_eq!(
-        m,
-        &vec![
-            (
-                ciborium::Value::Text("id".into()),
-                ciborium::Value::Bytes(rid.as_bytes().to_vec())
-            ),
-            (
-                ciborium::Value::Text("removed_at".into()),
-                ciborium::Value::Integer(400.into())
-            ),
-        ],
-        "exact CBOR shape, canonical key order"
-    );
-
     let u = LockedVault::parse(&v.serialize())
         .unwrap()
         .unlock(&pw())

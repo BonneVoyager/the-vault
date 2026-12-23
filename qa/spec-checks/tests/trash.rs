@@ -335,65 +335,6 @@ fn tr03_delete_permanently_strips() {
     );
 }
 
-/// 02 extras: the v1-forward fixture carries unknown keys at every level; a strip drops item extras
-/// and keeps only the listed keys (plus the structural ones).
-#[test]
-fn tr04_strip_drops_extras_from_forward_fixture() {
-    let b = fixture("v1-forward.vault");
-    let mut v = LockedVault::parse(&b)
-        .unwrap()
-        .unlock(&pw(FIXTURE_PW))
-        .unwrap();
-    let ids: Vec<Uuid> = v.items_including_deleted().map(|i| i.id).collect();
-    let o = indep::open_file(&b, FIXTURE_PW);
-    let allowed = [
-        "title",
-        "deleted_at",
-        "device_id",
-        "favorite",
-        "tags",
-        "icon",
-        "created_at",
-        "title_modified_at",
-        "favorite_modified_at",
-        "tags_modified_at",
-        "icon_modified_at",
-        "fields",
-        "attachments",
-        "history",
-        "removed_fields",
-        "removed_attachments",
-        "removed_history",
-    ];
-    let mut bad = vec![];
-    for id in &ids {
-        let had: Vec<String> = o
-            .items
-            .iter()
-            .find(|(i, _, _)| i == id.as_bytes())
-            .map(|(_, _, p)| plain_keys(p))
-            .unwrap_or_default();
-        if v.get(*id).unwrap().deleted_at.is_none() {
-            v.delete(*id, 10_000_000_000_000).unwrap();
-        }
-        let _ = v.delete_permanently(*id, 10_000_000_000_001);
-        let p = plain_of_pw(&v, *id, FIXTURE_PW);
-        let extra: Vec<String> = plain_keys(&p)
-            .into_iter()
-            .filter(|k| !allowed.contains(&k.as_str()))
-            .collect();
-        if !extra.is_empty() {
-            bad.push(format!("item {id}: kept extras {extra:?} (had {had:?})"));
-        }
-        for k in ["fields", "attachments", "history"] {
-            if list_len(&p, k) != 0 {
-                bad.push(format!("item {id}: {k} not empty"));
-            }
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
 fn plain_of_pw(v: &UnlockedVault, id: Uuid, pass: &str) -> Value {
     let o = indep::open_file(&v.serialize(), pass);
     o.items
@@ -833,4 +774,73 @@ fn tr16_cli_rm_keeps_content() {
             .any(|f| f.value.expose_secret() == "kept-secret"),
         "password kept on the tombstone"
     );
+}
+
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): tr04 at 5 (it read `v1-forward.vault`).
+/// 02 extras and "Recently Deleted": a strip drops item extras and keeps only the listed keys;
+/// `v5-meta.vault` and `v5-from-v3-meta.vault` carry ItemPlain unknown keys. Every item is
+/// deleted and deleted permanently; the stripped payload holds only known keys and empty lists,
+/// and the file stays at 5. (`removed_history_ids`, a known key at 5, is "purged with item
+/// tombstones" and allowed here only as a key.)
+#[test]
+fn tr04_strip_drops_extras_at_5() {
+    let allowed = [
+        "title",
+        "deleted_at",
+        "device_id",
+        "favorite",
+        "tags",
+        "icon",
+        "created_at",
+        "title_modified_at",
+        "favorite_modified_at",
+        "tags_modified_at",
+        "icon_modified_at",
+        "fields",
+        "attachments",
+        "history",
+        "removed_fields",
+        "removed_attachments",
+        "removed_history",
+        "removed_history_ids",
+    ];
+    let mut bad = vec![];
+    for name in ["v5-meta.vault", "v5-from-v3-meta.vault"] {
+        let b = fixture(name);
+        let o = indep::open_file(&b, FIXTURE_PW);
+        assert!(
+            o.items
+                .iter()
+                .any(|(_, _, p)| plain_keys(p).iter().any(|k| !allowed.contains(&k.as_str()))),
+            "{name}: an item carries an unknown key"
+        );
+        let mut v = LockedVault::parse(&b)
+            .unwrap()
+            .unlock(&pw(FIXTURE_PW))
+            .unwrap();
+        let ids: Vec<Uuid> = v.items_including_deleted().map(|i| i.id).collect();
+        for id in &ids {
+            if v.get(*id).is_some_and(|i| i.deleted_at.is_none()) {
+                v.delete(*id, 10_000_000_000_000).unwrap();
+            }
+            let _ = v.delete_permanently(*id, 10_000_000_000_001);
+            let p = plain_of_pw(&v, *id, FIXTURE_PW);
+            let extra: Vec<String> = plain_keys(&p)
+                .into_iter()
+                .filter(|k| !allowed.contains(&k.as_str()))
+                .collect();
+            if !extra.is_empty() {
+                bad.push(format!("{name} item {id}: kept extras {extra:?}"));
+            }
+            for k in ["fields", "attachments", "history", "removed_history_ids"] {
+                if list_len(&p, k) != 0 {
+                    bad.push(format!("{name} item {id}: {k} not empty"));
+                }
+            }
+        }
+        if version_of(&v.serialize()) != 5 {
+            bad.push(format!("{name}: left version 5"));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

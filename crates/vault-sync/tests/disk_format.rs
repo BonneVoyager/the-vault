@@ -27,7 +27,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-/// A saved, unlocked v4 vault with one item.
+/// A saved, unlocked vault at the current version (5) with one item.
 fn setup_with(hooks: Arc<dyn CloudHooks>) -> (TempDir, PathBuf, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.vault");
@@ -65,31 +65,25 @@ fn answer_within(v: SyncedVault) -> (SyncedVault, DiskFormat) {
         .expect("disk_format did not return")
 }
 
+/// Sibling at 5 of the test of older versions (package 4e): the current version as created
+/// and as a committed format 5 fixture reads, any other label on a format 5 file is reported
+/// as read, and exactly the 6-byte prefix is needed.
 #[test]
-fn current_and_older_versions_are_reported_as_read() {
+fn current_version_and_other_labels_are_reported_as_read() {
     let (_d, path, v) = setup();
+    let own = fs::read(bin(&path)).unwrap();
     assert_eq!(v.disk_format(), DiskFormat::Version(FORMAT_VERSION));
-    assert_eq!(FORMAT_VERSION, 5);
+    put(&path, &fs::read(fixture("v5-from-v4-basic.vault")).unwrap());
+    assert_eq!(v.disk_format(), DiskFormat::Version(5));
 
-    let older = [
-        ("v4-basic.vault", 4),
-        ("v3-basic.vault", 3),
-        ("v1-basic.vault", 1),
-    ];
-    for (name, want) in older {
-        put(&path, &fs::read(fixture(name)).unwrap());
-        assert_eq!(v.disk_format(), DiskFormat::Version(want), "{name}");
-    }
-
-    let mut bytes = fs::read(fixture("v4-basic.vault")).unwrap();
-    for label in [0u16, 9] {
+    let mut bytes = own;
+    for label in [0u16, 9, FORMAT_VERSION + 1, u16::MAX] {
         bytes[4..6].copy_from_slice(&label.to_be_bytes());
         put(&path, &bytes);
         assert_eq!(v.disk_format(), DiskFormat::Version(label));
     }
-    // Exactly the 6-byte prefix is needed.
-    put(&path, b"RVLT\x00\x07");
-    assert_eq!(v.disk_format(), DiskFormat::Version(7));
+    put(&path, b"RVLT\x00\x05");
+    assert_eq!(v.disk_format(), DiskFormat::Version(5));
 }
 
 #[test]
@@ -211,8 +205,10 @@ fn every_handle_state_answers_without_side_effects() {
             .map(|m| m.modified().unwrap()),
         lock_before
     );
-    // Restore the label and unlock: save still works as before.
-    bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
+    // Restore the label and unlock: save still works as before. (Package 4e: the file is
+    // made at 5, so its own label is 5; this wrote 4 since the bump, and the unlock ran on a
+    // file labelled 4.)
+    bytes[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
     put(&path, &bytes);
     v.set_backups_dir(Some(path.parent().unwrap().join("local")));
     v.unlock(&pw()).unwrap();

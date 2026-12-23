@@ -106,75 +106,60 @@ fn fresh_vault_is_stamped_at_creation_and_every_slot_mutation_stamps_monotonical
     assert!(slot_ids(&reopened).contains(&id));
 }
 
+/// The two tests above at 5 (2026-12-22, removal of formats 1 to 4, package 4b): there is
+/// no never-stamped file at 5, so what format 5 inherits is the slot change that writes
+/// both keys into a canonical file, and the reader's verdict on the two keys' shapes in the
+/// file. (At 5 a null stamp reads as missing and the file then fails its manifest, which
+/// binds the header from version 3 on; below 3 it opened.)
 #[test]
-fn stamp_key_is_written_at_first_save_and_by_every_slot_change() {
-    // A v1.0 (never-stamped) file saved by this build is stamped with 1 (the smallest stamp:
-    // it loses every header merge against a real slot change) by this device, so the
-    // manifest binds the header from its first save on (L-02, 2026-11-26). The in-memory
-    // header stays unstamped: no manifest vouched for it yet.
-    let mut v = unstamped_vault();
+fn a_slot_change_at_5_writes_the_stamp_keys_and_their_shapes_are_checked() {
+    let mut v = new_vault();
     populate(&mut v, 1);
-    let file = VaultFile::parse(&v.serialize()).unwrap();
-    assert_eq!(v.header().slots_modified_at, None, "in memory: unstamped");
-    assert_eq!(header_key(&file, "slots_modified_at"), Some(Value::from(1)));
-    assert_eq!(
-        header_key(&file, "slots_device_id"),
-        Some(Value::Bytes(device().as_bytes().to_vec()))
-    );
-    // A freshly created vault writes both keys from its very first save too.
-    let fresh = VaultFile::parse(&new_vault().serialize()).unwrap();
-    assert_eq!(
-        header_key(&fresh, "slots_modified_at"),
-        Some(Value::from(T1))
-    );
-    assert_eq!(
-        header_key(&fresh, "slots_device_id"),
-        Some(Value::Bytes(device().as_bytes().to_vec()))
-    );
-
-    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T1)
+    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T1 + 7)
         .unwrap();
     let bytes = v.serialize();
+    assert_eq!(&bytes[4..6], &[0, 5]);
     let file = VaultFile::parse(&bytes).unwrap();
     assert_eq!(
         header_key(&file, "slots_modified_at"),
-        Some(Value::from(T1))
+        Some(Value::from(T1 + 7))
     );
     assert_eq!(
         header_key(&file, "slots_device_id"),
         Some(Value::Bytes(device().as_bytes().to_vec()))
     );
     assert_eq!(file.to_bytes(), bytes, "canonical with the keys present");
-}
 
-#[test]
-fn stamp_of_the_wrong_type_is_malformed_and_null_reads_as_missing() {
-    let key = t("slots_modified_at");
-    // The fixture has no stamp, so an extra with that name is emitted as-is by the writer.
-    let bad = rewrite(unstamped_bytes(), |f| {
-        f.header.extras.push((key.clone(), t("soon")));
-    });
+    let set = |name: &'static str, value: Value| {
+        rewrite_raw(&bytes, |header, _| {
+            let entry = header.iter_mut().find(|(k, _)| *k == t(name)).unwrap();
+            entry.1 = value;
+        })
+    };
+    let bad = set("slots_modified_at", t("soon"));
     assert!(matches!(
         LockedVault::parse(&bad),
         Err(VaultError::Malformed(m)) if m.contains("slots_modified_at")
     ));
-    let null = rewrite(unstamped_bytes(), |f| {
-        f.header.extras.push((key, Value::Null));
-        f.header.extras.push((t("slots_device_id"), Value::Null));
-    });
-    let locked = LockedVault::parse(&null).unwrap();
-    assert_eq!(locked.header().slots_modified_at, None);
-    assert_eq!(locked.header().slots_device_id, None);
-    assert!(locked.unlock(&pw()).is_ok());
-    let bad_by = rewrite(unstamped_bytes(), |f| {
-        f.header
-            .extras
-            .push((t("slots_device_id"), Value::Bytes(vec![1, 2, 3])));
-    });
+    let bad_by = set("slots_device_id", Value::Bytes(vec![1, 2, 3]));
     assert!(matches!(
         LockedVault::parse(&bad_by),
         Err(VaultError::Malformed(m)) if m.contains("slots_device_id")
     ));
+    let null = rewrite_raw(&set("slots_modified_at", Value::Null), |header, _| {
+        let entry = header
+            .iter_mut()
+            .find(|(k, _)| *k == t("slots_device_id"))
+            .unwrap();
+        entry.1 = Value::Null;
+    });
+    let locked = LockedVault::parse(&null).unwrap();
+    assert_eq!(locked.header().slots_modified_at, None);
+    assert_eq!(locked.header().slots_device_id, None);
+    assert_eq!(
+        locked.unlock(&new_pw()).unwrap_err(),
+        VaultError::Tampered(TamperKind::Manifest)
+    );
 }
 
 #[test]
@@ -489,12 +474,8 @@ fn equal_stamps_are_broken_by_device_id_and_converge_both_ways() {
 /// In both cases the newer writer holds the vault key (`rewrite_with_key`), so the
 /// manifest vouches for the slot set it wrote.
 ///
-/// - Versions 3 and 4: both are bound by the manifest, both arrive.
-/// - Version 1, stamped: the opaque slot is under the v1.1 digest and arrives; the `kdf`
-///   key does not, because an unlock of a file below version 3 drops its plaintext unknown
-///   keys (2026-11-28; until then it arrived too). (Spliced by hand into the never-stamped
-///   fixture, as this test did before 2026-11-29, the opaque slot would not arrive either:
-///   that unlock drops it.)
+/// Both are bound by the manifest, both arrive (the rows below 5 went with formats 1 to 4,
+/// package 5a).
 #[test]
 fn opaque_slots_and_kdf_extras_travel_with_the_header() {
     let opaque = OpaqueSlot::new(
@@ -508,20 +489,12 @@ fn opaque_slots_and_kdf_extras_travel_with_the_header() {
         f.header.slots.insert(0, Slot::Opaque(opaque.clone()));
         f.header.kdf_extras.push(kdf_extra.clone());
     };
-    let cases = [
-        new_vault().serialize(),
-        v3_vault().serialize(),
-        stamped_v1_bytes(),
-    ]
-    .map(|saved| {
+    let cases = [new_vault().serialize()].map(|saved| {
         let version = u16::from_be_bytes([saved[4], saved[5]]);
         let ours = unlock(&saved).unwrap();
         (version, ours, rewrite_with_key(&saved, newer_build))
     });
-    assert_eq!(
-        cases.each_ref().map(|c| c.0),
-        [vault_core::FORMAT_VERSION, 3, 1]
-    );
+    assert_eq!(cases.each_ref().map(|c| c.0), [vault_core::FORMAT_VERSION]);
     for (version, mut a, b_file) in cases {
         populate(&mut a, 3);
         assert_eq!(a.header().format_version, version);
@@ -531,11 +504,7 @@ fn opaque_slots_and_kdf_extras_travel_with_the_header() {
         let mut b = on_disk.unlock(&pw()).unwrap();
         let kek = random_kek();
         let enclave = b.add_enclave_slot(&kek, T1 + 1);
-        let want_kdf = if version >= 3 {
-            vec![kdf_extra.clone()]
-        } else {
-            Vec::new()
-        };
+        let want_kdf = vec![kdf_extra.clone()];
 
         let report = a.merge_from(&b).unwrap();
         assert!(report.header_updated, "v{version}");
@@ -595,50 +564,6 @@ fn key_rotation_on_b_is_adopted_together_with_its_key() {
     assert_vaults_eq(&a, &b);
 }
 
-/// Below format version 4 the header merge is last-writer-wins on keys too: a password
-/// change stamped after a rotation it never saw undoes the rotation. (Until 2026-11-30
-/// this ran on a fresh vault, then version 3, as
-/// `later_local_password_change_beats_remote_rotation`. From version 4 on a counted
-/// rotation wins instead, the test after this one; see also `rotate_with_password.rs`.)
-///
-/// The rotation at version 3 is an **older build's** (`rotated_by_an_older_build`): this
-/// build's own rotation moves a vault below version 4 to version 4 and counts it, so two
-/// version 3 headers of which one is rotated meet only when a build from before version 4
-/// did the rotating.
-#[test]
-fn below_version_4_a_later_local_password_change_beats_remote_rotation() {
-    let mut a = v3_vault();
-    populate(&mut a, 3);
-    let kdf = a.header().kdf.clone();
-    let rotated = rotated_by_an_older_build(&a.serialize(), &pw(), PASSWORD, kdf, T1 + 5, device());
-    let mut b = unlock(&rotated).unwrap();
-    assert_eq!((b.header().format_version, b.key_epoch()), (3, 0));
-    let pw_a = secret("A's later password");
-    a.change_password(&pw(), &pw_a, KdfParams::for_tests(), T1 + 10)
-        .unwrap();
-    let slots_a = a.header().slots.clone();
-
-    // A adopts nothing: its header (and therefore its original key) is newer.
-    let b_disk = unlock(&b.serialize()).unwrap();
-    let r = a.merge_from(&b_disk).unwrap();
-    assert!(!r.header_updated);
-    let bytes = a.serialize();
-    assert_vaults_eq(&a, &opens_with(&bytes, &pw_a).unwrap());
-
-    // B takes A's header AND A's key, so its save is openable with A's password and the
-    // rotation is undone (LWW on the header).
-    let a_disk = opens_with(&bytes, &pw_a).unwrap();
-    let r = b.merge_from(&a_disk).unwrap();
-    assert!(r.header_updated);
-    assert_eq!(b.header().slots, slots_a);
-    let bytes = b.serialize();
-    assert_eq!(
-        opens_with(&bytes, &pw()).unwrap_err(),
-        VaultError::WrongPassword
-    );
-    assert_vaults_eq(&b, &opens_with(&bytes, &pw_a).unwrap());
-}
-
 /// The same script on a vault from version 4 on (here a new one): the rotation raised `key_epoch`, which ranks
 /// before the stamp (03 §5 "Key epoch"), so A's later password change loses. A takes B's
 /// header and key, its own password no longer opens anything it saves, and B adopts
@@ -647,17 +572,6 @@ fn below_version_4_a_later_local_password_change_beats_remote_rotation() {
 fn from_version_4_a_remote_rotation_beats_a_later_local_password_change() {
     let (a, b) = two_devices();
     assert_eq!(a.header().format_version, vault_core::FORMAT_VERSION);
-    remote_rotation_beats_a_later_local_password_change(a, b);
-}
-
-/// The twin at format 4 (review N3 of package 4): the frozen header rule "key epoch before
-/// stamp" between two vaults at 4, which the test above covered before the bump.
-#[test]
-fn at_version_4_a_remote_rotation_beats_a_later_local_password_change() {
-    let mut a = v4_vault();
-    populate(&mut a, 3);
-    let b = unlock(&a.serialize()).unwrap();
-    assert_vaults_eq(&a, &b);
     remote_rotation_beats_a_later_local_password_change(a, b);
 }
 
@@ -695,29 +609,29 @@ fn remote_rotation_beats_a_later_local_password_change(mut a: UnlockedVault, mut
     );
 }
 
-/// 01 §4 `header_digest` (reviewer W1): once a header is stamped, its kdf + slots + stamp +
-/// device id are bound into the manifest AAD, so a file-writing attacker cannot replay an
-/// old header with a raised stamp, strip the stamp, or swap slots without the vault key.
+/// [`stamped_header_is_bound_into_the_manifest`] at 5 (2026-12-22, removal of formats 1 to
+/// 4, package 4b), with the vault's own earlier header (stamped at creation) where the test
+/// above has the never-stamped one. The last two checks of that test are about a file with
+/// no digest and stay with it.
 #[test]
-fn stamped_header_is_bound_into_the_manifest() {
-    let mut v = unstamped_vault();
+fn a_stamped_header_at_5_is_bound_into_the_manifest() {
+    const T2: u64 = T1 + 100;
+    let mut v = new_vault();
     populate(&mut v, 2);
-    // Unstamped (v1.0): old AAD, opens with the old password. The fixture bytes, because a
-    // save by this build stamps the header (L-02).
-    let old = unstamped_bytes().to_vec();
-    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T1)
+    let old = v.serialize();
+    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T2)
         .unwrap();
-    let cur = v.serialize(); // stamped at T1 by `device()`
+    let cur = v.serialize();
+    assert_eq!(&cur[4..6], &[0, 5]);
     assert!(unlock(&old).is_ok());
     assert!(opens_with(&cur, &new_pw()).is_ok());
     let old_header = VaultFile::parse(&old).unwrap().header;
+    assert_eq!(old_header.slots_modified_at, Some(T1));
     let manifest = VaultError::Tampered(TamperKind::Manifest);
 
-    // Captured old header (old password's slots) + raised stamp + current body: the old
-    // password unwraps the replayed slot, then the manifest tag fails.
     let replayed = rewrite(&cur, |f| {
         let mut h = old_header.clone();
-        h.slots_modified_at = Some(T1 + 1);
+        h.slots_modified_at = Some(T2 + 1);
         h.slots_device_id = Some(device());
         f.header = h;
     });
@@ -727,14 +641,11 @@ fn stamped_header_is_bound_into_the_manifest() {
         VaultError::WrongPassword,
         "the new password does not match the replayed slots at all"
     );
-    // Old slots (with the KDF salt they were wrapped under) put back, stamp kept: the old
-    // password unwraps them, then the manifest tag fails.
     let swapped = rewrite(&cur, |f| {
         f.header.slots = old_header.slots.clone();
         f.header.kdf = old_header.kdf.clone();
     });
     assert_eq!(opens_with(&swapped, &pw()).unwrap_err(), manifest);
-    // Stamp stripped (with and without the device id).
     let stripped = rewrite(&cur, |f| {
         f.header.slots_modified_at = None;
         f.header.slots_device_id = None;
@@ -742,9 +653,8 @@ fn stamped_header_is_bound_into_the_manifest() {
     assert_eq!(opens_with(&stripped, &new_pw()).unwrap_err(), manifest);
     let no_id = rewrite(&cur, |f| f.header.slots_device_id = None);
     assert_eq!(opens_with(&no_id, &new_pw()).unwrap_err(), manifest);
-    // Stamp raised, to the maximum, or lowered; device id changed.
     for edit in [
-        (|h: &mut vault_core::Header| h.slots_modified_at = Some(T1 + 1))
+        (|h: &mut vault_core::Header| h.slots_modified_at = Some(T2 + 1))
             as fn(&mut vault_core::Header),
         |h| h.slots_modified_at = Some(u64::MAX),
         |h| h.slots_modified_at = Some(1),
@@ -754,19 +664,11 @@ fn stamped_header_is_bound_into_the_manifest() {
         let tampered = rewrite(&cur, |f| edit(&mut f.header));
         assert_eq!(opens_with(&tampered, &new_pw()).unwrap_err(), manifest);
     }
-    // The KDF params are bound too, but a password unlock derives the wrong KEK first.
     let kdf = rewrite(&cur, |f| f.header.kdf.t_cost = 2);
     assert_eq!(
         opens_with(&kdf, &new_pw()).unwrap_err(),
         VaultError::WrongPassword
     );
-    // An unstamped file is not affected by a stamp-free header edit of the same kind: the
-    // old AAD has no digest, so e.g. adding a kdf extra still opens (01 §9 tolerance).
-    let old_extra = rewrite(&old, |f| f.header.kdf_extras.push((t("x"), Value::Null)));
-    assert!(unlock(&old_extra).is_ok());
-    // And a stamp *added* to an unstamped file is caught: the writer's AAD had no digest.
-    let added = rewrite(&old, |f| f.header.slots_modified_at = Some(T1));
-    assert_eq!(unlock(&added).unwrap_err(), manifest);
 }
 
 #[test]
@@ -841,22 +743,22 @@ fn fresh_vault_slot_tamper_is_caught_at_open() {
     );
 }
 
-/// Splicing the OLD unstamped header bytes verbatim over a stamped file (keeping the new
-/// body) must fail the manifest check on both the password and the key-holding paths.
+/// [`old_unstamped_header_spliced_over_stamped_file_is_tampered`] at 5 (2026-12-22, removal
+/// of formats 1 to 4, package 4b): every header at 5 is stamped, so the old header is the
+/// vault's own earlier one, spliced verbatim over the later file.
 #[test]
-fn old_unstamped_header_spliced_over_stamped_file_is_tampered() {
+fn an_earlier_header_spliced_over_a_later_file_at_5_is_tampered() {
     let manifest = VaultError::Tampered(TamperKind::Manifest);
-    let mut v = unstamped_vault();
+    let mut v = new_vault();
     populate(&mut v, 2);
-    let old = unstamped_bytes().to_vec(); // a save would stamp it (L-02)
-    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T1)
+    let old = v.serialize();
+    v.change_password(&pw(), &new_pw(), KdfParams::for_tests(), T1 + 100)
         .unwrap();
     #[cfg(feature = "sync")]
     let handle = v.export_vault_key();
     let cur = v.serialize();
 
-    let old_file = VaultFile::parse(&old).unwrap();
-    let old_header = old_file.header.clone();
+    let old_header = VaultFile::parse(&old).unwrap().header;
     let old_bytes = old_header.to_bytes();
     let spliced = rewrite(&cur, |f| f.header = old_header);
     let contains = |hay: &[u8]| hay.windows(old_bytes.len()).any(|w| w == old_bytes);
@@ -864,10 +766,7 @@ fn old_unstamped_header_spliced_over_stamped_file_is_tampered() {
         contains(&old) && contains(&spliced),
         "old header kept verbatim"
     );
-    assert!(
-        !contains(&cur),
-        "the stamped header differs from the old one"
-    );
+    assert!(!contains(&cur), "the later header differs from the old one");
     assert_eq!(opens_with(&spliced, &pw()).unwrap_err(), manifest);
     #[cfg(feature = "sync")]
     assert_eq!(

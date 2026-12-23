@@ -317,11 +317,16 @@ fn merge_keeps_the_winners_icon_and_a_differing_icon_is_a_change() {
     assert_eq!(a.get(id).unwrap().modified_at, 8_000);
 }
 
+/// The `v5-from-*` rows (2026-12-22, removal of formats 1 to 4, package 4c): files at 5
+/// with no `icon` key on any item, so the rule stays pinned once the older files go.
 #[test]
 fn pre_icon_fixtures_still_parse_unchanged_with_no_icon() {
-    const BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
-    const STAMPED: &[u8] = include_bytes!("fixtures/v1-stamped.vault");
-    for (name, bytes) in [("v1-basic", BASIC), ("v1-stamped", STAMPED)] {
+    const V5_FROM_V1_BASIC: &[u8] = include_bytes!("fixtures/v5-from-v1-basic.vault");
+    const V5_FROM_V4_BASIC: &[u8] = include_bytes!("fixtures/v5-from-v4-basic.vault");
+    for (name, bytes) in [
+        ("v5-from-v1-basic", V5_FROM_V1_BASIC),
+        ("v5-from-v4-basic", V5_FROM_V4_BASIC),
+    ] {
         let file = VaultFile::parse(bytes).unwrap();
         assert_eq!(file.to_bytes(), bytes, "{name}: structural round trip");
         let v = unlock(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));

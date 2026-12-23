@@ -3816,6 +3816,34 @@ mod tests {
         let mut v3 = header.clone();
         v3.slots_modified_at = Some(1);
         assert_ne!(v2.digest().unwrap(), v3.digest().unwrap());
+
+        // The rule at 5, which inherits it (2026-12-22, removal of formats 1 to 4, package
+        // 4c): the version is not in the map and an epoch of 0 is not written, so the same
+        // header at 5 has the same digest, the pinned vector; every edit, the epoch too,
+        // moves it.
+        let mut five = header.clone();
+        five.format_version = FORMAT_VERSION;
+        assert_eq!(five.digest(), Some(unstamped));
+        let at_five = |f: &dyn Fn(&mut Header)| {
+            let mut h = five.clone();
+            f(&mut h);
+            let d = h.digest().unwrap();
+            let raw: [u8; DIGEST_LEN] = Sha256::digest(h.to_bytes()).into();
+            assert_eq!(d, raw);
+            d
+        };
+        let all_at_five = [
+            at_five(&|h| h.created_at = 2),
+            at_five(&|h| h.extras.clear()),
+            at_five(&|h| h.kdf_extras.clear()),
+            at_five(&|h| h.slots_modified_at = Some(1)),
+            at_five(&|h| h.slots[0].as_key_mut().unwrap().created_at = 6),
+            at_five(&|h| h.key_epoch = 1),
+        ];
+        for (i, d) in all_at_five.iter().enumerate() {
+            assert_ne!(*d, unstamped, "edit {i} moves the digest at 5");
+            assert!(all_at_five[..i].iter().all(|e| e != d), "edit {i} at 5");
+        }
     }
 
     /// `key_epoch` (01 §2): read and written from version 4 on, 0 as absent; below that
@@ -3852,47 +3880,24 @@ mod tests {
         let reread = |h: &Header| Header::from_bytes(&h.to_bytes(), h.format_version).unwrap();
 
         // Version 4: written when not 0, read back, and a different epoch is a different
-        // digest; 0 is absent.
-        let zero = header(4, 0, Vec::new());
-        let seven = header(4, 7, Vec::new());
-        assert!(!has_key(&zero) && has_key(&seven));
+        // digest; 0 is absent. The same at 5, which inherits the rule (the row at 5 since
+        // 2026-12-22, removal of formats 1 to 4, package 4c).
+        let v = FORMAT_VERSION;
+        let zero = header(v, 0, Vec::new());
+        let seven = header(v, 7, Vec::new());
+        assert!(!has_key(&zero) && has_key(&seven), "version {v}");
         assert_eq!(reread(&zero), zero);
         assert_eq!(reread(&seven), seven);
-        assert_eq!(reread(&header(4, u64::MAX, Vec::new())).key_epoch, u64::MAX);
+        assert_eq!(reread(&header(v, u64::MAX, Vec::new())).key_epoch, u64::MAX);
         assert_ne!(zero.digest(), seven.digest());
-        assert_ne!(seven.digest(), header(4, 8, Vec::new()).digest());
-
-        // Below 4: the field is never written, whatever it holds.
-        for v in [1, 2, 3] {
-            let h = header(v, 7, Vec::new());
-            assert!(!has_key(&h), "version {v}");
-            assert_eq!(h.to_bytes(), header(v, 0, Vec::new()).to_bytes());
-            assert_eq!(reread(&h).key_epoch, 0);
-        }
-        // Below 4 a key of that name is an unknown key: kept as it is, never read.
-        let unknown = vec![(text(KEY_EPOCH), Value::Integer(7.into()))];
-        for v in [1, 2, 3] {
-            let h = reread(&header(v, 0, unknown.clone()));
-            assert_eq!((h.key_epoch, &h.extras), (0, &unknown), "version {v}");
-        }
-        // At 4 the same bytes are the known key; an unknown entry of that name is never
-        // written, with or without a count beside it.
-        let as_v4 = Header::from_bytes(&header(3, 0, unknown.clone()).to_bytes(), 4).unwrap();
-        assert_eq!((as_v4.key_epoch, as_v4.extras.len()), (7, 0));
-        assert_eq!(
-            header(4, 0, unknown.clone()).to_bytes(),
-            zero.to_bytes(),
-            "not emitted while the epoch is 0"
-        );
-        assert_eq!(header(4, 7, unknown).to_bytes(), seven.to_bytes());
-        // An explicit 0 and a non-integer are structural damage at version 4.
+        assert_ne!(seven.digest(), header(v, 8, Vec::new()).digest());
+        // An explicit 0 and a non-integer are structural damage at version 4, and at 5.
         for bad in [Value::Integer(0.into()), Value::Null, text("1")] {
             let bytes = header(3, 0, vec![(text(KEY_EPOCH), bad)]).to_bytes();
             assert!(matches!(
-                Header::from_bytes(&bytes, 4),
+                Header::from_bytes(&bytes, FORMAT_VERSION),
                 Err(VaultError::Malformed(_))
             ));
-            assert!(Header::from_bytes(&bytes, 3).is_ok());
         }
     }
 
@@ -3992,8 +3997,13 @@ mod tests {
     /// five-byte head), so the walk charges that gain up front.
     #[test]
     fn the_unknown_byte_count_of_a_header_does_not_grow_by_a_rewrite() {
+        // At 5 (the row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
+        the_unknown_byte_count_does_not_grow_at(FORMAT_VERSION);
+    }
+
+    fn the_unknown_byte_count_does_not_grow_at(version: u16) {
         let header = Header {
-            format_version: 3,
+            format_version: version,
             vault_id: Uuid::from_u128(0x11),
             created_at: 1,
             kdf: KdfParams {
@@ -4030,7 +4040,7 @@ mod tests {
             spelled.push(0xff);
             let charged = foreign(&spelled);
             assert_eq!(charged, 2 + n + 2 + gain, "{n} elements");
-            let rewritten = Header::from_bytes(&spelled, 3).unwrap().to_bytes();
+            let rewritten = Header::from_bytes(&spelled, version).unwrap().to_bytes();
             assert!(foreign(&rewritten) <= charged, "{n} elements");
             assert!(
                 rewritten.len() - clean.len() <= charged,
@@ -4079,65 +4089,12 @@ mod tests {
         assert_eq!(manifest_record_digest(3, &Vec::new()), Some(empty));
         assert_eq!(manifest_record_digest(3, &a), Some(extras_digest(&a)));
         assert_eq!(item_record_digest(4, &a), Some(extras_digest(&a)), "and up");
-    }
-
-    #[test]
-    fn manifest_roundtrip() {
-        let pairs = vec![(Uuid::from_u128(1), 5u64), (Uuid::from_u128(2), 7)];
-        let plain = encode_manifest(&pairs);
-        let decoded = decode_manifest(&plain).unwrap();
-        assert_eq!(
-            decoded
-                .iter()
-                .map(|e| (e.id, e.modified_at))
-                .collect::<Vec<_>>(),
-            pairs
-        );
-        assert!(decoded.iter().all(|e| e.extras_digest.is_none()));
-        assert!(decoded.iter().all(|e| e.record_hash.is_none()));
-        // Three-element entries: the digest is written only when Some, so the bytes of a
-        // digest-less entry are exactly the two-element bytes.
-        let entries = vec![
-            ManifestEntry {
-                id: Uuid::from_u128(1),
-                modified_at: 5,
-                record_hash: None,
-                extras_digest: Some([0xAB; DIGEST_LEN]),
-            },
-            ManifestEntry {
-                id: Uuid::from_u128(2),
-                modified_at: 7,
-                record_hash: None,
-                extras_digest: None,
-            },
-        ];
-        let mixed = encode_manifest_entries(&entries);
-        assert_eq!(decode_manifest(&mixed).unwrap(), entries);
-        assert_eq!(
-            encode_manifest_entries(&entries[1..]),
-            encode_manifest(&pairs[1..])
-        );
-        assert_eq!(mixed.len(), plain.len() + 2 + DIGEST_LEN);
-        // A digest of the wrong length, or a fourth element, is structural damage.
-        let bad = Value::Array(vec![Value::Array(vec![
-            bytes(&[1; 16]),
-            Value::from(5u64),
-            bytes(&[0; 31]),
-        ])]);
-        assert!(matches!(
-            decode_manifest(&encode(&bad)),
-            Err(VaultError::Malformed(_))
-        ));
-        let four = Value::Array(vec![Value::Array(vec![
-            bytes(&[1; 16]),
-            Value::from(5u64),
-            bytes(&[0; 32]),
-            Value::Null,
-        ])]);
-        assert!(matches!(
-            decode_manifest(&encode(&four)),
-            Err(VaultError::Malformed(_))
-        ));
+        // At 5 (the row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
+        let five = FORMAT_VERSION;
+        assert_eq!(item_record_digest(five, &Vec::new()), None);
+        assert_eq!(item_record_digest(five, &a), Some(extras_digest(&a)));
+        assert_eq!(manifest_record_digest(five, &Vec::new()), Some(empty));
+        assert_eq!(manifest_record_digest(five, &a), Some(extras_digest(&a)));
     }
 
     /// `record_hash`: SHA-256 of the nonce followed by the ciphertext, from version 4 on.
@@ -4313,47 +4270,24 @@ mod tests {
             extras_digest,
         };
         let two = encode_manifest_entries(&[entry(None, None)]);
-        let three_v3 = encode_manifest_entries(&[entry(None, Some(digest))]);
         let three_v4 = encode_manifest_entries(&[entry(Some(hash), None)]);
         let four = encode_manifest_entries(&[entry(Some(hash), Some(digest))]);
-        assert_eq!(three_v4.len(), three_v3.len(), "the two look alike");
 
-        // Version 4: three or four elements, nothing else.
+        // Version 4: three or four elements, nothing else. Version 5 inherits the shapes (the
+        // row at 5 since 2026-12-22, removal of formats 1 to 4, package 4c).
+        let v = FORMAT_VERSION;
         assert_eq!(
-            decode_manifest_for(4, &three_v4).unwrap(),
+            decode_manifest_for(v, &three_v4).unwrap(),
             [entry(Some(hash), None)]
         );
         assert_eq!(
-            decode_manifest_for(4, &four).unwrap(),
+            decode_manifest_for(v, &four).unwrap(),
             [entry(Some(hash), Some(digest))]
         );
         assert!(matches!(
-            decode_manifest_for(4, &two),
+            decode_manifest_for(v, &two),
             Err(VaultError::Malformed(_))
         ));
-        // Below 4: two or three elements, and the third is the digest of the unknown keys.
-        for v in [1, 2, 3] {
-            assert_eq!(decode_manifest_for(v, &two).unwrap(), [entry(None, None)]);
-            assert_eq!(
-                decode_manifest_for(v, &three_v3).unwrap(),
-                [entry(None, Some(digest))]
-            );
-            assert!(matches!(
-                decode_manifest_for(v, &four),
-                Err(VaultError::Malformed(_))
-            ));
-        }
-        // The same three-element bytes under the other version's rule: the 32 bytes land
-        // in the other field. Only the file's version, which every AAD binds, tells them
-        // apart (`tests/v4_binding.rs` shows a relabelled file opens nothing).
-        assert_eq!(
-            decode_manifest_for(3, &three_v4).unwrap(),
-            [entry(None, Some(hash))]
-        );
-        assert_eq!(
-            decode_manifest_for(4, &three_v3).unwrap(),
-            [entry(Some(digest), None)]
-        );
         // Wrong lengths and a fifth element are structural damage under version 4 too.
         let raw = |parts: Vec<Value>| encode(&Value::Array(vec![Value::Array(parts)]));
         let (id, at) = (bytes(&[1; 16]), Value::from(5u64));
@@ -4376,14 +4310,10 @@ mod tests {
             raw(vec![id.clone()]),
         ] {
             assert!(matches!(
-                decode_manifest_for(4, &bad),
+                decode_manifest_for(FORMAT_VERSION, &bad),
                 Err(VaultError::Malformed(_))
             ));
         }
-        assert_eq!(
-            decode_manifest(&three_v3),
-            decode_manifest_for(3, &three_v3)
-        );
     }
 
     #[test]

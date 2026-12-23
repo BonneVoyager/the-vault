@@ -6,38 +6,14 @@ use ciborium::Value;
 use proptest::prelude::*;
 use secrecy::ExposeSecret;
 
-use super::format5_tests::{open, pw, rich, secret, titled};
+use super::format5_tests::{open, secret, titled};
 use super::lineage::tests::same;
 use super::merge::five::{merge_items, raise};
 use super::merge::item_eq;
-use super::write5_tests::{Op, apply, five, forged};
+use super::write5_tests::{Op, apply, created, five, forged};
 use super::*;
 use crate::format::{VALUE_ID_VERSION as V5, encode_item_plain_for, field_tie_bytes};
 use crate::item::{AttachmentTombstone, Field, FieldKind, FieldTombstone, HistoryTombstone, Rev};
-
-#[test]
-fn item_eq_sees_every_member_format_5_adds_and_nothing_new_below_it() {
-    let (v, id, ..) = five();
-    let item = v.items[&id].clone();
-    assert!(item_eq(&item, &item.clone()));
-    let equal_after = |change: fn(&mut Item)| {
-        let mut other = item.clone();
-        change(&mut other);
-        item_eq(&item, &other)
-    };
-    assert!(!equal_after(|i| i.fields[0].rev = Some(forged())));
-    assert!(!equal_after(|i| i.fields[1].prior.push((forged(), 1))));
-    assert!(!equal_after(|i| i.history[1].rev = Some(forged())));
-    assert!(!equal_after(|i| {
-        let (rev, removed_at) = (forged(), 1);
-        i.removed_history_ids
-            .push(HistoryTombstone { rev, removed_at });
-    }));
-    // Below 5 no item of a vault holds any of them: the comparison is the one it was.
-    let old = open(&rich());
-    let bare = |i: &Item| lineage::has_no_ids(i) && item_eq(i, &i.clone());
-    assert!(old.items.len() == 3 && old.items.values().all(bare));
-}
 
 #[test]
 fn the_field_tie_bytes_are_the_written_field_with_its_rev_and_without_its_lineage() {
@@ -60,6 +36,14 @@ fn the_field_tie_bytes_are_the_written_field_with_its_rev_and_without_its_lineag
 /// and of that item's password, the first field.
 fn two() -> (UnlockedVault, UnlockedVault, Uuid, Uuid) {
     let ((mut a, id, pass, _), (mut b, ..)) = (five(), five());
+    a.set_device_id(Uuid::from_u128(0xA));
+    b.set_device_id(Uuid::from_u128(0xB));
+    (a, b, id, pass)
+}
+
+/// [`two`] on the vault of `write5_tests::created`, made at 5 with no past below it.
+fn two_created() -> (UnlockedVault, UnlockedVault, Uuid, Uuid) {
+    let ((mut a, id, pass, _), (mut b, ..)) = (created(), created());
     a.set_device_id(Uuid::from_u128(0xA));
     b.set_device_id(Uuid::from_u128(0xB));
     (a, b, id, pass)
@@ -176,61 +160,6 @@ fn attributes_the_item_winner_and_two_tombstones_tie_by_bytes_not_by_device() {
         .unwrap();
     let m = merged(&a, &live, id);
     assert!(!m.is_deleted() && m.title == "after" && m.modified_at == 30_001);
-}
-
-#[test]
-fn what_format_5_leaves_alone_merges_as_the_frozen_rules_do() {
-    // Two devices part while at format 4: fields and references come and go on both.
-    let mut base = open(&rich());
-    let id = titled(&base, "login").id;
-    let user = base.items[&id].fields[1].id;
-    let file = |name: &str, now| crate::attachment::new_ref(name, 3, now).unwrap();
-    let (r1, r2) = (file("one", 5_000), file("two", 5_000));
-    let gone = r1.id;
-    base.add_attachment_ref(id, r1, 5_000).unwrap();
-    base.add_attachment_ref(id, r2, 5_000).unwrap();
-    let bytes = base.serialize();
-    let device = |n: u128| {
-        let mut v = open(&bytes);
-        v.set_device_id(Uuid::from_u128(n));
-        v
-    };
-    let (mut a, mut b) = (device(0xA), device(0xB));
-    a.remove_attachment_ref(id, gone, 6_000).unwrap();
-    a.add_attachment_ref(id, file("three", 6_000), 6_000)
-        .unwrap();
-    b.add_attachment_ref(id, file("four", 7_000), 7_000)
-        .unwrap();
-    b.update(id, 7_000, |i| {
-        (i.fields[1].value, i.favorite) = (secret("edited"), true);
-        let extra = Field::new("extra", FieldKind::Text, secret("e"), 0);
-        i.fields.push(extra);
-    })
-    .unwrap();
-    // The removal carries the stamp of B's edit (a marker at the field's stamp removes it),
-    // and A's favorite has no stamp of its own, so the item's stands in for it.
-    a.remove_field(id, user, 7_000).unwrap();
-    a.update(id, 8_000, |i| i.title = "renamed".into()).unwrap();
-    a.items.get_mut(&id).unwrap().favorite_modified_at = None;
-    let frozen = merge::merge_items(&a.items[&id], &b.items[&id]);
-    for v in [&mut a, &mut b] {
-        v.upgrade_format(&pw(), 9_000).unwrap();
-    }
-    let m = merged(&a, &b, id);
-    let shape = |i: &Item| {
-        let field = |f: &Field| (f.id, f.modified_at, f.value.expose_secret().clone());
-        let fields: Vec<_> = i.fields.iter().map(field).collect();
-        let refs: Vec<_> = i.attachments.iter().map(|r| (r.id, r.added_at)).collect();
-        let stamps = [i.title_modified_at, i.favorite_modified_at, i.created_at];
-        let attributes = (i.title.clone(), i.favorite, i.device_id, i.modified_at);
-        let markers = (i.removed_fields.clone(), i.removed_attachments.clone());
-        (fields, refs, markers, attributes, stamps)
-    };
-    assert!(shape(&m) == shape(&frozen) && settled(&m));
-    // The removal of `user` beat the edit, the reference removed on A stayed away.
-    assert!(m.fields.len() == 2 && m.removed_fields.len() == 1 && m.attachments.len() == 3);
-    assert!(m.removed_attachments.len() == 1 && m.title == "renamed");
-    assert!(!m.favorite && m.favorite_modified_at == Some(8_000));
 }
 
 /// The stamps of the history entries holding `value`, in the order held (newest first).
@@ -381,9 +310,11 @@ fn the_dropped_copys_kind_decides_and_a_removed_field_records_nothing() {
     assert!(m.field_by_id(pass).is_none() && stamps(&m, "q").is_empty());
 }
 
+/// On two copies of a vault made at 5 ([`two_created`]) since 2026-12-22; until then on
+/// [`two`].
 #[test]
 fn id_markers_are_capped_oldest_first_and_only_where_neither_side_holds_the_rev() {
-    let (mut a, mut b, id, pass) = two();
+    let (mut a, mut b, id, pass) = two_created();
     let rev = |n: u16| Rev::from_bytes(u128::from(n).to_be_bytes());
     let plant = |v: &mut UnlockedVault, count: u16| {
         let marker = |n: u16| (rev(n), Millis::from(n));
@@ -566,19 +497,6 @@ fn an_attribute_without_a_stamp_keeps_the_stamp_it_had_when_the_item_moves() {
     assert!(merge_items(&x, &y).title_modified_at.is_none());
 }
 
-#[test]
-fn a_copy_without_its_ids_is_merged_as_its_conversion() {
-    // The item as a format 4 vault holds it, and as the upgrade leaves it.
-    let old = open(&rich());
-    let id = titled(&old, "login").id;
-    let bare = &old.items[&id];
-    assert!(lineage::has_no_ids(bare) && !bare.fields.is_empty());
-    let mut converted = bare.clone();
-    lineage::enter_format_5(&mut converted);
-    let m = merge_items(bare, bare);
-    assert!(identical(&m, &converted) && settled(&m));
-}
-
 /// The item a vault holds once `theirs` is folded into `ours`: the merge, under the stamp
 /// `merge_from` gives it (design §4 "Restamp": a record that is neither ours nor theirs at
 /// a later stamp, or two different records at one stamp, is stamped `max + 1` on both
@@ -729,4 +647,98 @@ proptest! {
             past.replay(1, &b)?;
         }
     }
+}
+
+// Package 4d (2026-12-22): siblings at 5 of the tests above that read the format 4 build
+// too, where the rule holds between vaults at 5; on [`five`] (the committed
+// `v5-rich.vault`). The originals die with formats 1 to 4; these stay.
+
+/// [`item_eq_sees_every_member_format_5_adds_and_nothing_new_below_it`], its part at 5.
+#[test]
+fn at_5_item_eq_sees_every_member_format_5_adds() {
+    let (v, id, ..) = five();
+    let item = v.items[&id].clone();
+    assert!(item_eq(&item, &item.clone()));
+    let equal_after = |change: fn(&mut Item)| {
+        let mut other = item.clone();
+        change(&mut other);
+        item_eq(&item, &other)
+    };
+    assert!(!equal_after(|i| i.fields[0].rev = Some(forged())));
+    assert!(!equal_after(|i| i.fields[1].prior.push((forged(), 1))));
+    assert!(!equal_after(|i| i.history[1].rev = Some(forged())));
+    assert!(!equal_after(|i| {
+        let (rev, removed_at) = (forged(), 1);
+        i.removed_history_ids
+            .push(HistoryTombstone { rev, removed_at });
+    }));
+}
+
+/// [`what_format_5_leaves_alone_merges_as_the_frozen_rules_do`] with the two devices parted
+/// at 5: the frozen merge is not there to compare with, so its result is written out
+/// member by member (what the comparison held it to until 2026-12-22, every assertion of
+/// the original after it kept).
+#[test]
+fn at_5_what_format_5_leaves_alone_merges_as_the_frozen_rules_say() {
+    let mut base = five().0;
+    let id = titled(&base, "login").id;
+    let (pass, user) = (base.items[&id].fields[0].id, base.items[&id].fields[1].id);
+    let file = |name: &str, now| crate::attachment::new_ref(name, 3, now).unwrap();
+    let (r1, r2) = (file("one", 5_000), file("two", 5_000));
+    let gone = r1.id;
+    base.add_attachment_ref(id, r1, 5_000).unwrap();
+    base.add_attachment_ref(id, r2.clone(), 5_000).unwrap();
+    let bytes = base.serialize();
+    let device = |n: u128| {
+        let mut v = open(&bytes);
+        v.set_device_id(Uuid::from_u128(n));
+        v
+    };
+    let (mut a, mut b) = (device(0xA), device(0xB));
+    a.remove_attachment_ref(id, gone, 6_000).unwrap();
+    let three = file("three", 6_000);
+    a.add_attachment_ref(id, three.clone(), 6_000).unwrap();
+    let four = file("four", 7_000);
+    b.add_attachment_ref(id, four.clone(), 7_000).unwrap();
+    b.update(id, 7_000, |i| {
+        (i.fields[1].value, i.favorite) = (secret("edited"), true);
+        let extra = Field::new("extra", FieldKind::Text, secret("e"), 0);
+        i.fields.push(extra);
+    })
+    .unwrap();
+    let extra = b.items[&id].fields[2].id;
+    a.remove_field(id, user, 7_000).unwrap();
+    a.update(id, 8_000, |i| i.title = "renamed".into()).unwrap();
+    a.items.get_mut(&id).unwrap().favorite_modified_at = None;
+    let m = merged(&a, &b, id);
+    let field = |f: &Field| (f.id, f.modified_at, f.value.expose_secret().clone());
+    let fields: Vec<_> = m.fields.iter().map(field).collect();
+    let want = [
+        (pass, 2_002, "p3".to_owned()),
+        (extra, 7_001, "e".to_owned()),
+    ];
+    assert!(fields == want);
+    let mut refs: Vec<_> = m.attachments.iter().map(|r| (r.id, r.added_at)).collect();
+    let mut want = vec![(r2.id, 5_000), (three.id, 6_000), (four.id, 7_000)];
+    refs.sort();
+    want.sort();
+    assert!(refs == want);
+    let fields_gone: Vec<_> = m
+        .removed_fields
+        .iter()
+        .map(|t| (t.id, t.removed_at))
+        .collect();
+    let refs_gone: Vec<_> = m
+        .removed_attachments
+        .iter()
+        .map(|t| (t.id, t.removed_at))
+        .collect();
+    assert!(fields_gone == [(user, 7_000)] && refs_gone == [(gone, 6_000)]);
+    let attributes = (m.title.as_str(), m.favorite, m.device_id, m.modified_at);
+    assert!(attributes == ("renamed", false, Uuid::from_u128(0xA), 8_000));
+    let created = base.items[&id].created_at;
+    assert!([m.title_modified_at, m.created_at] == [Some(8_000), created] && settled(&m));
+    assert!(m.fields.len() == 2 && m.removed_fields.len() == 1 && m.attachments.len() == 3);
+    assert!(m.removed_attachments.len() == 1 && m.title == "renamed");
+    assert!(!m.favorite && m.favorite_modified_at == Some(8_000));
 }

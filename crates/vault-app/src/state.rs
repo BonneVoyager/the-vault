@@ -15,7 +15,9 @@ use crossbeam_channel::Receiver;
 use gpui::{Context, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use vault_core::{KdfParams, SecretString, Uuid, VaultError};
-use vault_sync::{Freshness, LockOutcome, SyncError, SyncEvent, SyncedVault, VAULT_FILE_NAME};
+use vault_sync::{
+    Freshness, LockOutcome, SaveBlocked, SyncError, SyncEvent, SyncedVault, VAULT_FILE_NAME,
+};
 
 use crate::biometric::{self, Biometrics};
 use crate::clipboard::Clipboard;
@@ -172,10 +174,37 @@ pub enum Screen {
 pub enum UnlockBlocked {
     /// The format version, or every key slot, is newer than this build understands.
     NewerVersion,
+    /// The file is labelled with a previous format version this build no longer reads.
+    OlderVersion,
+}
+
+impl UnlockBlocked {
+    /// The unlock card's text in place of its controls.
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::NewerVersion => NEWER_VERSION,
+            Self::OlderVersion => OLDER_VERSION,
+        }
+    }
+
+    /// The card's block for a save block seen while locked, if it is one: a file this build
+    /// cannot read by its version label.
+    pub fn from_save_blocked(blocked: SaveBlocked) -> Option<Self> {
+        match blocked {
+            SaveBlocked::NewerVersion(_) => Some(Self::NewerVersion),
+            SaveBlocked::OlderVersion(_) => Some(Self::OlderVersion),
+            SaveBlocked::ForeignVault | SaveBlocked::PasswordUnlockRequired => None,
+        }
+    }
 }
 
 /// The unlock screen's text for [`UnlockBlocked::NewerVersion`].
 pub const NEWER_VERSION: &str = "This vault was created by a newer version of Vault.";
+
+/// The unlock screen's text for [`UnlockBlocked::OlderVersion`] (what the file's
+/// unauthenticated label claims).
+pub const OLDER_VERSION: &str =
+    "This vault uses a previous format version that is no longer supported.";
 
 /// Shown for a vault that fails its integrity check, and for a header whose format version
 /// is not a newer one (version 0 is damage, 01 §1).
@@ -191,9 +220,19 @@ fn newer_version(e: &SyncError) -> bool {
     }
 }
 
+/// Whether `e` reports a format version label below what this build reads (1 to
+/// `MIN_FORMAT_VERSION - 1`, [`vault_sync::is_older_format`]); version 0 stays damage.
+fn older_version(e: &SyncError) -> bool {
+    matches!(e, SyncError::Vault(VaultError::UnsupportedVersion(v)) if vault_sync::is_older_format(*v))
+}
+
 /// The open or unlock failure that blocks unlocking with this build, if `e` is one.
 fn unlock_blocked(e: &SyncError) -> Option<UnlockBlocked> {
-    newer_version(e).then_some(UnlockBlocked::NewerVersion)
+    if newer_version(e) {
+        Some(UnlockBlocked::NewerVersion)
+    } else {
+        older_version(e).then_some(UnlockBlocked::OlderVersion)
+    }
 }
 
 /// Background work in flight; the UI shows a spinner and refuses new requests.
@@ -2799,6 +2838,7 @@ fn error_message(e: &SyncError) -> String {
         SyncError::Vault(VaultError::WrongPassword) => "Wrong password. Try again.".into(),
         SyncError::Vault(VaultError::BadMagic) => "This file is not a vault.".into(),
         e if newer_version(e) => NEWER_VERSION.into(),
+        e if older_version(e) => OLDER_VERSION.into(),
         SyncError::Vault(VaultError::UnsupportedVersion(_) | VaultError::Tampered(_)) => {
             DAMAGED.into()
         }
@@ -2932,12 +2972,8 @@ impl AppState {
 mod tests;
 
 #[cfg(test)]
-#[path = "state/upgrade_tests.rs"]
-mod upgrade_tests;
-
-#[cfg(test)]
-#[path = "state/upgrade_first_tests.rs"]
-mod upgrade_first_tests;
+#[path = "state/format_label_tests.rs"]
+mod format_label_tests;
 
 #[cfg(test)]
 #[path = "state/format5_sync_tests.rs"]

@@ -47,24 +47,8 @@ fn open(
     )
 }
 
-/// The committed empty vault at format 4 and its password (`vault-core/tests/fixtures`).
-const V4_EMPTY: &[u8] = include_bytes!("../../../../vault-core/tests/fixtures/v4-empty.vault");
+/// The password of the committed format 5 twins (`vault-core/tests/fixtures`).
 const V4_PW: &str = "correct horse battery staple";
-
-/// An unlocked vault at format 4 in `dir`: [`V4_EMPTY`] as the package's file. New vaults
-/// are at format 5 since 2026-12-19; the tests of the history list as it is keyed today (by
-/// stamp, field and rank among equal stamps, with a history in the order format 4 keeps
-/// it, entries stamped ahead of their item, a replace by `insert`) run on a vault below 5,
-/// where all of that still exists. Keying by the entry's id at 5 is its own work.
-fn synced_at_4(dir: &std::path::Path) -> SyncedVault {
-    let pkg = dir.join("t.vault");
-    std::fs::create_dir_all(&pkg).unwrap();
-    std::fs::write(pkg.join(vault_sync::VAULT_FILE_NAME), V4_EMPTY).unwrap();
-    let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
-    vault.unlock(&SecretString::new(V4_PW.into())).unwrap();
-    assert_eq!(vault.vault().unwrap().header().format_version, 4);
-    vault
-}
 
 /// The main screen over a vault holding the items `make(device_id)` builds.
 fn open_items(
@@ -81,15 +65,6 @@ fn open_items(
     )
     .unwrap();
     open_items_in(vault, make, cx)
-}
-
-/// [`open_items`] over a vault at format 4 ([`synced_at_4`]).
-fn open_items_at_4(
-    dir: &std::path::Path,
-    make: impl FnOnce(Uuid) -> Vec<Item>,
-    cx: &mut TestAppContext,
-) -> (Entity<AppState>, Vec<Uuid>, VisualTestContext) {
-    open_items_in(synced_at_4(dir), make, cx)
 }
 
 fn open_items_in(

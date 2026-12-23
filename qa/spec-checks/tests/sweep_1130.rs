@@ -58,11 +58,9 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
         v.insert(it, 1_000 + k);
     }
     v.rotate_vault_key(&pw(FPW), 2_000).unwrap();
-    vec![
-        ("v4-meta.vault", fixture("v4-meta.vault")),
-        ("v4-epoch.vault", fixture("v4-epoch.vault")),
-        ("fresh v4 (3 items, epoch 1)", v.serialize()),
-    ]
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows `v4-meta.vault` and
+    // `v4-epoch.vault` removed; the vault made here is at 5.
+    vec![("fresh v4 (3 items, epoch 1)", v.serialize())]
 }
 
 /// 01 §1 / §7 on every strict prefix of three version 4 files: no panic, never Ok, only the
@@ -142,95 +140,6 @@ fn sw02_every_bit_key_path_v4() {
         }
     }
     eprintln!("INFO {opened} flips opened with equal content (content-neutral)");
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 01 §4 tamper map ("`created_at`, any header key, kdf, slots, stamp ... → `Tampered(Manifest)`")
-/// and 01 §2 ("on the password path an in-range KDF edit still surfaces as `WrongPassword`"): bit
-/// 0 and bit 7 of every header byte of `v4-meta.vault`, password path. Never Ok with different
-/// content; only spec errors; never `Tampered(Header)`.
-#[test]
-fn sw03_header_bits_password_path_v4() {
-    let b = fixture("v4-meta.vault");
-    let me = unlock_pw(&b, FPW).unwrap();
-    let want = snap_vault(&me);
-    let hl = u32::from_be_bytes([b[6], b[7], b[8], b[9]]) as usize;
-    let mut bad = vec![];
-    let mut tally = std::collections::BTreeMap::<String, usize>::new();
-    for pos in 0..10 + hl {
-        for bit in [0, 7] {
-            let mut f = b.clone();
-            f[pos] ^= 1 << bit;
-            let r = unlock_pw(&f, FPW);
-            let k = kind(&r);
-            *tally.entry(k.clone()).or_default() += 1;
-            match &r {
-                Ok(u) if snap_vault(u) != want => {
-                    bad.push(format!("byte {pos} bit {bit}: opened with other content"))
-                }
-                Ok(_) => {}
-                Err(_) if !ALLOWED.contains(&k.as_str()) => {
-                    bad.push(format!("byte {pos} bit {bit}: {k}"))
-                }
-                _ => {}
-            }
-        }
-    }
-    eprintln!("INFO header flips on the password path: {tally:?}");
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 01 §2 KDF acceptance range in a version 4 header (and `m_cost >= 8 × p_cost`): hostile values
-/// are `Malformed` at parse, at once (no Argon2 run, no allocation).
-#[test]
-fn sw04_hostile_kdf_v4() {
-    let (_, h, key) = empty_base(4);
-    let mut bad = vec![];
-    let cases: Vec<(&str, &str, Value)> = vec![
-        ("m_cost", "u32::MAX", i(u32::MAX as u64)),
-        ("m_cost", "2^20 + 1", i((1 << 20) + 1)),
-        ("m_cost", "0", i(0)),
-        ("m_cost", "u64::MAX", i(u64::MAX)),
-        ("t_cost", "17", i(17)),
-        ("t_cost", "0", i(0)),
-        ("p_cost", "65", i(65)),
-        ("p_cost", "0", i(0)),
-        ("p_cost", "64 with m 511", i(64)),
-        ("alg", "argon2i", t("argon2i")),
-        ("alg", "ARGON2ID", t("ARGON2ID")),
-        ("m_cost", "text", t("65536")),
-        ("salt", "31 bytes", Value::Bytes(vec![1; 31])),
-        ("salt", "1 MiB", Value::Bytes(vec![1; 1 << 20])),
-    ];
-    for (k, label, val) in cases {
-        let mut hh = h.clone();
-        let kdf = get_mut(&mut hh, "kdf").unwrap();
-        set(kdf, k, val);
-        if label == "64 with m 511" {
-            set(kdf, "m_cost", i(511));
-        }
-        let f = w1127::seal_file(4, &canon(hh), &key, &[], &[]);
-        let t0 = std::time::Instant::now();
-        let r = LockedVault::parse(&f).and_then(|l| l.unlock(&pw(FPW)));
-        let el = t0.elapsed();
-        let kd = kind(&r);
-        if label.starts_with("31 bytes") || label == "1 MiB" {
-            // salt length is not named in the acceptance range; report what happens
-            eprintln!("INFO kdf {k} {label}: {kd} in {el:?}");
-            if el.as_secs() >= 2 {
-                bad.push(format!("kdf {k} {label}: {el:?}"));
-            }
-            continue;
-        }
-        if kd != "Malformed" || el.as_millis() > 500 {
-            bad.push(format!(
-                "kdf {k} = {label}: {kd} in {el:?} (want Malformed at once)"
-            ));
-        }
-        if let Some(n) = long_malformed(&r) {
-            bad.push(format!("kdf {k} = {label}: Malformed text {n} chars"));
-        }
-    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -368,6 +277,97 @@ fn sw06_pair_reuse_closed_by_record_hash() {
                     }
                 }
             }
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): sw03 at 5, on `v5-meta.vault` (01 §9:
+/// unknown keys at all eight sites). 01 §4 tamper map and 01 §2: bit 0 and bit 7 of every header
+/// byte, password path: never Ok with different content, only spec errors, never
+/// `Tampered(Header)`.
+#[test]
+fn sw03_header_bits_password_path_at_5() {
+    let b = fixture("v5-meta.vault");
+    assert_eq!(version_of(&b), 5);
+    let me = unlock_pw(&b, FPW).unwrap();
+    let want = snap_vault(&me);
+    let hl = u32::from_be_bytes([b[6], b[7], b[8], b[9]]) as usize;
+    let mut bad = vec![];
+    let mut tally = std::collections::BTreeMap::<String, usize>::new();
+    for pos in 0..10 + hl {
+        for bit in [0, 7] {
+            let mut f = b.clone();
+            f[pos] ^= 1 << bit;
+            let r = unlock_pw(&f, FPW);
+            let k = kind(&r);
+            *tally.entry(k.clone()).or_default() += 1;
+            match &r {
+                Ok(u) if snap_vault(u) != want => {
+                    bad.push(format!("byte {pos} bit {bit}: opened with other content"))
+                }
+                Ok(_) => {}
+                Err(_) if !ALLOWED.contains(&k.as_str()) => {
+                    bad.push(format!("byte {pos} bit {bit}: {k}"))
+                }
+                _ => {}
+            }
+        }
+    }
+    eprintln!("INFO at 5: header flips on the password path: {tally:?}");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): sw04 at 5. 01 §2 KDF acceptance range in
+/// a version 5 header (and `m_cost >= 8 × p_cost`, the algorithm name, a text value): `Malformed`
+/// at parse, at once, with a bounded text; odd salt lengths reported and bounded in time.
+#[test]
+fn sw04_hostile_kdf_at_5() {
+    let (_, h, key) = empty_base(5);
+    let mut bad = vec![];
+    let cases: Vec<(&str, &str, Value)> = vec![
+        ("m_cost", "u32::MAX", i(u32::MAX as u64)),
+        ("m_cost", "2^20 + 1", i((1 << 20) + 1)),
+        ("m_cost", "0", i(0)),
+        ("m_cost", "u64::MAX", i(u64::MAX)),
+        ("t_cost", "17", i(17)),
+        ("t_cost", "0", i(0)),
+        ("p_cost", "65", i(65)),
+        ("p_cost", "0", i(0)),
+        ("p_cost", "64 with m 511", i(64)),
+        ("alg", "argon2i", t("argon2i")),
+        ("alg", "ARGON2ID", t("ARGON2ID")),
+        ("m_cost", "text", t("65536")),
+        ("salt", "31 bytes", Value::Bytes(vec![1; 31])),
+        ("salt", "1 MiB", Value::Bytes(vec![1; 1 << 20])),
+    ];
+    for (k, label, val) in cases {
+        let mut hh = h.clone();
+        let kdf = get_mut(&mut hh, "kdf").unwrap();
+        set(kdf, k, val);
+        if label == "64 with m 511" {
+            set(kdf, "m_cost", i(511));
+        }
+        let f = w1127::seal_file(5, &canon(hh), &key, &[], &[]);
+        assert_eq!(version_of(&f), 5);
+        let t0 = std::time::Instant::now();
+        let r = LockedVault::parse(&f).and_then(|l| l.unlock(&pw(FPW)));
+        let el = t0.elapsed();
+        let kd = kind(&r);
+        if label == "31 bytes" || label == "1 MiB" {
+            eprintln!("INFO at 5: kdf {k} {label}: {kd} in {el:?}");
+            if el.as_secs() >= 2 {
+                bad.push(format!("kdf {k} {label}: {el:?}"));
+            }
+            continue;
+        }
+        if kd != "Malformed" || el.as_millis() > 500 {
+            bad.push(format!(
+                "kdf {k} = {label}: {kd} in {el:?} (want Malformed at once)"
+            ));
+        }
+        if let Some(n) = long_malformed(&r) {
+            bad.push(format!("kdf {k} = {label}: Malformed text {n} chars"));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));

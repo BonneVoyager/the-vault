@@ -12,7 +12,7 @@ use ciborium::Value;
 use common::*;
 use vault_core::format::{self, VaultFile};
 use vault_core::search::{Query, search};
-use vault_core::vault::merge::{item_eq, merge_items};
+use vault_core::vault::merge::item_eq;
 use vault_core::{
     ExposeSecret, FORMAT_VERSION, Field, FieldKind, Item, Uuid, VaultError, export_csv,
 };
@@ -223,10 +223,28 @@ fn malformed_created_at_is_rejected() {
     assert!(u.get(id).unwrap().extras.is_empty());
 }
 
+/// The item `id` of the file `ours` after `merge_from` the file `theirs`: what the frozen
+/// `merge_items(ours, theirs)` gave below 5.
+fn merged(ours: &[u8], theirs: &[u8], id: Uuid) -> Item {
+    let mut v = unlock(ours).unwrap();
+    assert_eq!(v.header().format_version, 5);
+    v.merge_from(&unlock(theirs).unwrap()).unwrap();
+    v.get(id).unwrap().clone()
+}
+
+/// The pure rule of the test below at 5 (2026-12-22, removal of formats 1 to 4, package 4b):
+/// each item is written by a key holder into a file at 5 of one vault and the files are
+/// merged by `merge_from`, where the test below merges the items with the frozen
+/// `merge_items`. Every combination keeps the minimum in both orders, and a tombstone
+/// outcome carries it too. Not here: "created_at never moves modified_at", which only the
+/// pure function gives; `merge_from` restamps a `created_at` carry at every version since
+/// 2026-11-26 (01 §4 `created_at`, 02 guarantee 6; pinned at the end of the test below).
 #[test]
-fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
-    // Pure rule, every combination.
-    let a = sample_item(8, 10);
+fn merge_keeps_the_minimum_created_at_at_5() {
+    let mut v = new_vault();
+    let id = v.insert(sample_item(8, 10), 10);
+    let file = v.serialize();
+    let a = v.get(id).unwrap().clone();
     let mut b = a.clone();
     let cases = [
         (Some(5), Some(9), Some(5)),
@@ -240,28 +258,30 @@ fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
         let mut x = a.clone();
         x.created_at = ours;
         b.created_at = theirs;
+        let (x_file, b_file) = (reseal_item(&file, &x), reseal_item(&file, &b));
         assert_eq!(
-            merge_items(&x, &b).created_at,
+            merged(&x_file, &b_file, id).created_at,
             want,
             "{ours:?} vs {theirs:?}"
         );
-        assert_eq!(merge_items(&b, &x).created_at, want, "commutative");
-        assert_eq!(
-            merge_items(&x, &b).modified_at,
-            a.modified_at,
-            "created_at never moves modified_at"
-        );
+        assert_eq!(merged(&b_file, &x_file, id).created_at, want, "commutative");
     }
-    // Tombstone outcomes carry the minimum too.
     let mut dead = a.clone();
     dead.deleted_at = Some(50);
     dead.modified_at = 50;
     dead.created_at = Some(9);
     let mut live = a.clone();
     live.created_at = Some(2);
-    assert!(merge_items(&dead, &live).is_deleted());
-    assert_eq!(merge_items(&dead, &live).created_at, Some(2));
-    assert_eq!(merge_items(&live, &dead).created_at, Some(2));
+    let dead = reseal_item_restamped(&file, &dead);
+    let live = reseal_item(&file, &live);
+    assert!(merged(&dead, &live, id).is_deleted());
+    assert_eq!(merged(&dead, &live, id).created_at, Some(2));
+    assert_eq!(merged(&live, &dead, id).created_at, Some(2));
+}
+
+#[test]
+fn merge_keeps_the_minimum_created_at_and_never_counts_it_as_a_change() {
+    let a = sample_item(8, 10);
 
     // `item_eq` ignores created_at: it is outside the "changed" decision.
     let mut c = a.clone();
@@ -653,17 +673,16 @@ fn section_merges_by_name_and_stamp_like_any_field() {
 // Older fixtures
 // -------------------------------------------------------------------------------------------
 
+/// The test above on the same items at 5 (2026-12-22, removal of formats 1 to 4, package
+/// 4b): the version 1 fixtures upgraded (`tests/fixtures_v5.rs`) still hold no `created_at`
+/// and no section field, and a save at 5 never invents a `created_at` key.
 #[test]
-fn pre_v1_3_fixtures_still_parse_unchanged_with_no_created_at() {
-    const BASIC: &[u8] = include_bytes!("fixtures/v1-basic.vault");
-    const STAMPED: &[u8] = include_bytes!("fixtures/v1-stamped.vault");
-    const ICON: &[u8] = include_bytes!("fixtures/v1-icon.vault");
-    for (name, bytes) in [
-        ("v1-basic", BASIC),
-        ("v1-stamped", STAMPED),
-        ("v1-icon", ICON),
-    ] {
+fn pre_v1_3_items_upgraded_to_5_still_have_no_created_at() {
+    const BASIC: &[u8] = include_bytes!("fixtures/v5-from-v1-basic.vault");
+    const ICON: &[u8] = include_bytes!("fixtures/v5-from-v1-icon.vault");
+    for (name, bytes) in [("v5-from-v1-basic", BASIC), ("v5-from-v1-icon", ICON)] {
         let file = VaultFile::parse(bytes).unwrap();
+        assert_eq!(file.header.format_version, 5, "{name}");
         assert_eq!(file.to_bytes(), bytes, "{name}: structural round trip");
         let v = unlock(bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert!(v.items_including_deleted().count() > 0, "{name}: has items");

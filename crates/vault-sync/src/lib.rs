@@ -51,7 +51,7 @@ pub use cloud::{CloudError, CloudHooks, NoopHooks, SyncLocation, classify_locati
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use discard::{after_next_conflict_vault_discard_for_tests, leftover_renames_for_tests};
-pub use error::{SaveBlocked, SyncError};
+pub use error::{SaveBlocked, SyncError, is_older_format};
 pub use event::{Freshness, MergeEvent, SyncEvent};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

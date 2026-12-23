@@ -121,54 +121,6 @@ fn sv01_merge_of_records_with_unknown_keys_stays_openable() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 03 §6 per-file copy (`vault 2.bin`) written by an older build as version 2 (same vault, new
-/// item): absorbed, item merged, primary stays version 3 (01 §9 "A merge never lowers a file's
-/// version"), copy moved to backups.
-#[test]
-fn sv02_version2_per_file_copy_absorbed_primary_stays_3() {
-    let d = tempdir();
-    let st = tempdir();
-    let pkg = d.path().join("c.vault");
-    let mut a = Dev::create(&pkg);
-    a.add_login("a1", now_ms());
-    a.s.save().unwrap();
-    let disk = std::fs::read(primary(&pkg)).unwrap();
-    let key = indep::open_file(&disk, PW).vault_key;
-    let (recs, new_id) = plus_item(&disk, &key, "from v2 build", vec![]);
-    let mut h2 = split(&disk).header;
-    rewrap_password_slots(&mut h2, &key, 2, PW);
-    let v2 = seal_file(2, &h2, &key, &recs, &[]);
-    assert!(opens(&v2).is_ok(), "hand-built v2 copy opens");
-    a.s.start_watching().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    deliver(st.path(), &pkg.join("vault 2.bin"), &v2);
-    let got = a.wait_for(10, |e| e.iter().any(|x| x.starts_with("ConflictAbsorbed")));
-    let disk = std::fs::read(primary(&pkg)).unwrap();
-    let mut bad: Vec<String> = vec![];
-    if !got {
-        bad.push(format!("not absorbed: {:?}", a.seen));
-    }
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
-    // the primary stays at the current version, 4.
-    if version_of(&disk) != FORMAT_VERSION {
-        bad.push(format!(
-            "primary version {} after absorbing a v2 copy",
-            version_of(&disk)
-        ));
-    }
-    match opens(&disk) {
-        Ok(u) if u.items().any(|i| i.id == new_id) => {}
-        other => bad.push(format!(
-            "merged primary: {:?}",
-            other.map(|u| u.items().count()).err()
-        )),
-    }
-    if pkg.join("vault 2.bin").exists() {
-        bad.push("copy left in place".into());
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
 /// 03 §6 sibling package (`<name> 2.vault/`) whose v3 header was edited (created_at) and that adds
 /// an item: 01 §4 binds the header, so the copy does not authenticate; nothing from it may be merged
 /// and it is never deleted.
@@ -218,58 +170,6 @@ fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
         bad.push("tampered copy deleted".into());
     }
     eprintln!("INFO tampered sibling events: {:?}", a.seen);
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 03 §3 / 01 §9: an authentic older version 2 copy of the vault (from before the upgrade, e.g. a
-/// provider's version history) replaces the version 3 primary while unlocked: the merge keeps the
-/// greater version and writes the newer state back; the file ends version 3 and opens.
-#[test]
-fn sv04_older_version2_primary_rolled_back_under_an_unlocked_device() {
-    let d = tempdir();
-    let st = tempdir();
-    let pkg = d.path().join("r.vault");
-    let mut a = Dev::create(&pkg);
-    a.add_login("before", now_ms());
-    a.s.save().unwrap();
-    let disk = std::fs::read(primary(&pkg)).unwrap();
-    let key = indep::open_file(&disk, PW).vault_key;
-    let recs: Vec<Rec> = records(&disk, &key)
-        .into_iter()
-        .map(|(id, (ma, _, p))| Rec {
-            id,
-            ma,
-            plain: p,
-            extras: vec![],
-        })
-        .collect();
-    let mut h2 = split(&disk).header;
-    rewrap_password_slots(&mut h2, &key, 2, PW);
-    let old_v2 = seal_file(2, &h2, &key, &recs, &[]);
-    a.add_login("after", now_ms());
-    a.s.save().unwrap();
-    a.s.start_watching().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    a.drain();
-    deliver(st.path(), &primary(&pkg), &old_v2);
-    a.wait_for(8, |e| e.iter().any(|x| x.starts_with("Merged")));
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    a.drain();
-    let disk = std::fs::read(primary(&pkg)).unwrap();
-    let mut bad: Vec<String> = vec![];
-    // 2026-11-30, format 4 (01 §1, §9 "Version 4"; security review 2026-11-28 M-06 / owner decision):
-    // the greater version is now 4.
-    if version_of(&disk) != FORMAT_VERSION {
-        bad.push(format!(
-            "primary left at version {}; events {:?}",
-            version_of(&disk),
-            a.seen
-        ));
-    }
-    match opens(&disk) {
-        Ok(u) if u.items().any(|i| i.title == "after") => {}
-        other => bad.push(format!("primary after rollback: {:?}", other.err())),
-    }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 

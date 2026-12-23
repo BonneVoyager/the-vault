@@ -31,12 +31,10 @@ fn v3_with_item() -> (Vec<u8>, Uuid) {
 /// 2026-11-30, format 4 (01 §4 "Version 4": "Everything else is as in version 3"): each I-04
 /// tamper is checked on a fresh (v4) vault and, where the v3 rule still holds, on the committed
 /// `v3-basic.vault` (first item record).
+/// 2026-12-23 (removal of formats 1 to 4, package 5c): the `v3-basic.vault` row removed.
 fn bases() -> Vec<(&'static str, Vec<u8>, Uuid)> {
     let (b4, id4) = v3_with_item();
-    let b3 = fixture("v3-basic.vault");
-    assert_eq!(version_of(&b3), 3);
-    let id3 = Uuid::from_slice(&bytes_of(get(&split(&b3).body[0], "id").unwrap())).unwrap();
-    vec![("fresh v4", b4, id4), ("v3-basic", b3, id3)]
+    vec![("fresh v4", b4, id4)]
 }
 
 fn core_unlock(b: &[u8]) -> Result<UnlockedVault, VaultError> {
@@ -133,59 +131,36 @@ fn bd04_unknown_manifest_record_key_injected_is_manifest_tamper() {
     }
 }
 
-/// 01 §9: older files keep the v1.1 binding until upgraded (created_at is not bound in v2),
-/// then `upgrade_format` moves them to version 3, they open in core and the independent
-/// opener with the same content, and the same tamper is now caught.
+/// 2026-12-23 (removal of formats 1 to 4, package 4g): bd06 at 5. 01 §9 "Version 5": "Header,
+/// key slots, manifest, record hashes and attachments are unchanged, with 5 in every AAD"; 01 §4
+/// "Version 4": an entry is `[id, modified_at, record_hash]` or, with record unknown keys,
+/// `[id, modified_at, record_hash, extras_digest]`; the manifest AAD carries both digests (86
+/// bytes). Every committed format 5 fixture opens with the independent opener (which checks the
+/// AADs at 5, the pairs, every record hash and every extras digest) and agrees with core on the
+/// set of item records.
 #[test]
-fn bd05_older_fixtures_unlock_and_upgrade_to_3() {
-    let v2 = fixture("v2-basic.vault");
-    assert_eq!(version_of(&v2), 2);
-    let ca = u64_of(get(&split(&v2).header, "created_at").unwrap());
-    let edited = with_header(&v2, |h| set(h, "created_at", i(ca + 1)));
-    assert!(
-        core_unlock(&edited).is_ok(),
-        "v2: created_at is outside the v1.1 digest"
-    );
-    indep::open_file(&edited, FPW);
-
-    // 2026-11-30, format 4 (01 §9 "Version 4"): `upgrade_format` moves 1, 2 and 3 to 4.
-    for name in ["v1-basic.vault", "v2-basic.vault", "v3-basic.vault"] {
+fn bd06_independent_opener_opens_v5_fixtures_at_5() {
+    let mut bad = vec![];
+    for name in V5_FIXTURES {
         let b = fixture(name);
-        let mut v = core_unlock(&b).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let before = snap_vault(&v);
-        let plain = v.serialize();
-        assert_eq!(
-            version_of(&plain),
-            version_of(&b),
-            "{name}: a save keeps the version"
-        );
-        v.upgrade_format(&pw(FPW), 1_900_000_000_000)
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        let out = v.serialize();
-        assert_eq!(
-            version_of(&out),
-            FORMAT_VERSION,
-            "{name}: upgraded to {FORMAT_VERSION}"
-        );
-        let u = core_unlock(&out).unwrap_or_else(|e| panic!("{name} upgraded: {e:?}"));
-        assert_eq!(snap_vault(&u), before, "{name}: content kept");
-        let o = indep::open_file(&out, FPW);
-        assert_eq!(o.items.len(), u.items_including_deleted().count(), "{name}");
-        let ca = u64_of(get(&split(&out).header, "created_at").unwrap());
-        let f = with_header(&out, |h| set(h, "created_at", i(ca + 1)));
-        assert_manifest_tamper(&format!("{name} upgraded, created_at + 1"), &f);
-    }
-}
-
-/// 01 §8: the committed v3 fixtures open with the independent opener (86-byte manifest AAD,
-/// whole-header digest, entry digests) and agree with core on the item set.
-#[test]
-fn bd06_independent_opener_opens_v3_fixtures() {
-    for name in ["v3-basic.vault", "v3-meta.vault"] {
-        let b = fixture(name);
-        assert_eq!(version_of(&b), 3, "{name}");
-        let o = indep::open_file(&b, FPW);
-        let u = core_unlock(&b).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        if version_of(&b) != 5 {
+            bad.push(format!("{name}: prefix version {}", version_of(&b)));
+            continue;
+        }
+        let o = match indep::try_open_file(&b, FPW) {
+            Ok(o) => o,
+            Err(e) => {
+                bad.push(format!("{name}: independent opener: {e}"));
+                continue;
+            }
+        };
+        let u = match core_unlock(&b) {
+            Ok(u) => u,
+            Err(e) => {
+                bad.push(format!("{name}: core: {e:?}"));
+                continue;
+            }
+        };
         let mut ours: Vec<Vec<u8>> = o.items.iter().map(|(id, _, _)| id.clone()).collect();
         ours.sort();
         let mut theirs: Vec<Vec<u8>> = u
@@ -193,22 +168,27 @@ fn bd06_independent_opener_opens_v3_fixtures() {
             .map(|i| i.id.as_bytes().to_vec())
             .collect();
         theirs.sort();
-        assert_eq!(ours, theirs, "{name}: same item records");
+        if ours != theirs {
+            bad.push(format!("{name}: item records differ from core's items"));
+        }
         let entries = o.manifest.as_array().unwrap();
-        assert_eq!(entries.len(), o.items.len(), "{name}: one entry per record");
-        assert!(
-            entries
-                .iter()
-                .all(|e| matches!(e.as_array().map(|a| a.len()), Some(2 | 3))),
-            "{name}: entries are [id, modified_at(, digest)]"
-        );
-        let aad = indep::manifest_aad(
-            &o.vault_id,
-            o.items.len() as u32,
-            3,
-            Some(&[0; 32]),
-            Some(&[0; 32]),
-        );
-        assert_eq!(aad.len(), 86, "01 §4: v3 manifest AAD is 86 bytes");
+        if entries.len() != o.items.len() {
+            bad.push(format!(
+                "{name}: {} entries, {} records",
+                entries.len(),
+                o.items.len()
+            ));
+        }
+        if !entries
+            .iter()
+            .all(|e| matches!(e.as_array().map(|a| a.len()), Some(3 | 4)))
+        {
+            bad.push(format!(
+                "{name}: an entry is not [id, ma, record_hash(, digest)]"
+            ));
+        }
     }
+    let aad = indep::manifest_aad(&[0; 16], 1, 5, Some(&[0; 32]), Some(&[0; 32]));
+    assert_eq!(aad.len(), 86, "01 §4: the manifest AAD at 5 is 86 bytes");
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

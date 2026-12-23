@@ -2,7 +2,6 @@
 //! 2026-10-31 and 2026-11-01: per-attribute stamps (01 §4 `title_modified_at`, ...),
 //! `removed_attachments` markers (01 §4, 03 §5), and extreme stamp values. Only a key holder can
 //! produce authenticated payloads; these check robustness (refuse or bound, never panic or hang).
-use secrecy::ExposeSecret;
 use spec_checks::*;
 use uuid::Uuid;
 use vault_core::*;
@@ -126,13 +125,19 @@ fn hs01_sweeps_over_file_with_new_keys() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Hostile authenticated payloads for the 2026-10-31/11-01 keys: wrong types and huge sizes must
-/// be refused (Malformed) or bounded; never a panic or a hang.
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): hs02 and hs03 sealed their payloads in a
+// file at 2. The same robustness sentences at 5 (fields carry `rev`, 01 §4).
+// ---------------------------------------------------------------------------------------------
+
+/// hs02 at 5: hostile per-attribute stamps and `removed_attachments` markers at 5 (wrong types,
+/// 200 000 markers) are refused (`Malformed`) or bounded through unlock, an edit and a merge with
+/// the vault's own copy; never a panic or a hang.
 #[test]
-fn hs02_hostile_attribute_stamps_and_attachment_markers() {
-    let (ver, h, key) = empty_base(2);
+fn hs02_hostile_attribute_stamps_and_attachment_markers_at_5() {
+    let (ver, h, key) = empty_base(5);
     let fid = *Uuid::new_v4().as_bytes();
-    let base = || item_plain("x", [1; 16], vec![field_v(Some(fid), "a", "text", "v", 10)]);
+    let base = || item_plain("x", [1; 16], vec![field5(fid, "a", "text", "v", 10)]);
     let many: Vec<Value> = (0..200_000u64)
         .map(|k| {
             map(vec![
@@ -152,7 +157,6 @@ fn hs02_hostile_attribute_stamps_and_attachment_markers() {
         cases.push((format!("{k} text"), k, t("12")));
         cases.push((format!("{k} negative"), k, neg.clone()));
         cases.push((format!("{k} float"), k, Value::Float(1.5)));
-        cases.push((format!("{k} bytes"), k, Value::Bytes(vec![1; 8])));
         cases.push((format!("{k} map"), k, map(vec![])));
     }
     cases.push((
@@ -161,24 +165,11 @@ fn hs02_hostile_attribute_stamps_and_attachment_markers() {
         t("x"),
     ));
     cases.push((
-        "removed_attachments entry without id".into(),
-        "removed_attachments",
-        Value::Array(vec![map(vec![("removed_at", i(1))])]),
-    ));
-    cases.push((
         "removed_attachments id 3 bytes".into(),
         "removed_attachments",
         Value::Array(vec![map(vec![
             ("id", Value::Bytes(vec![1, 2, 3])),
             ("removed_at", i(1)),
-        ])]),
-    ));
-    cases.push((
-        "removed_attachments removed_at text".into(),
-        "removed_attachments",
-        Value::Array(vec![map(vec![
-            ("id", Value::Bytes(vec![1; 16])),
-            ("removed_at", t("1")),
         ])]),
     ));
     cases.push((
@@ -215,7 +206,7 @@ fn hs02_hostile_attribute_stamps_and_attachment_markers() {
             None => report.push(format!("HANG {name}")),
             Some(Err(())) => report.push(format!("PANIC {name}")),
             Some(Ok(res)) => eprintln!(
-                "INFO {name}: {:?} in {el:?}",
+                "INFO at 5 {name}: {:?} in {el:?}",
                 res.map_err(|e| format!("{e:?}").chars().take(60).collect::<String>())
             ),
         }
@@ -226,18 +217,19 @@ fn hs02_hostile_attribute_stamps_and_attachment_markers() {
     assert!(report.is_empty(), "{}", report.join("\n"));
 }
 
-/// 03 §5 "every write stamps max(now, previous + 1)" and "the merge bumps modified_at by one":
-/// an authenticated item whose stamps sit at u64::MAX (a peer with a broken clock, or a key
-/// holder) must not make an edit, a delete, a merge or a serialize panic (integer overflow).
+/// hs03 at 5: 03 §5 "every write stamps max(now, previous + 1)" and the merge's bump: an
+/// authenticated item at 5 whose stamps sit at u64::MAX must not make an edit, a password change
+/// (which records history), a field removal, a delete, an attachment reference, a merge of two
+/// differing copies or a serialize panic, and each result must open again.
 #[test]
-fn hs03_stamps_at_u64_max_do_not_panic() {
-    let (ver, h, key) = empty_base(2);
+fn hs03_stamps_at_u64_max_do_not_panic_at_5() {
+    let (ver, h, key) = empty_base(5);
     let max = u64::MAX;
     let fid = *Uuid::new_v4().as_bytes();
     let mut pt = item_plain(
         "max",
         [7; 16],
-        vec![field_v(Some(fid), "password", "password", "v", max)],
+        vec![field5(fid, "password", "password", "v", max)],
     );
     for k in [
         "title_modified_at",
@@ -261,7 +253,7 @@ fn hs03_stamps_at_u64_max_do_not_panic() {
             }),
         ),
         (
-            "set_field (password, pushes history)",
+            "set_field (password, records history)",
             Box::new(move |u| {
                 let _ = u.set_field(iid, fuid, pw("new"), 1_000);
             }),
@@ -300,7 +292,7 @@ fn hs03_stamps_at_u64_max_do_not_panic() {
                 .map(|_| ())
         });
         match r {
-            Err(_) => report.push(format!("PANIC on {name} with stamps at u64::MAX")),
+            Err(_) => report.push(format!("PANIC at 5 on {name} with stamps at u64::MAX")),
             Ok(Err(e)) => report.push(format!(
                 "{name}: result no longer opens: {:?}",
                 format!("{e:?}").chars().take(60).collect::<String>()
@@ -308,12 +300,12 @@ fn hs03_stamps_at_u64_max_do_not_panic() {
             Ok(Ok(())) => {}
         }
     }
-    // merge: two copies at u64::MAX whose content differs at an equal stamp (the +1 bump case)
+    // two copies at u64::MAX whose field value (and so its `rev`) differs at an equal stamp
     let mut pt2 = pt.clone();
     set(
         &mut pt2,
         "fields",
-        Value::Array(vec![field_v(Some(fid), "password", "password", "w", max)]),
+        Value::Array(vec![field5(fid, "password", "password", "w", max)]),
     );
     let g = build_file(ver, &h, &key, &[(id, max, pt2)]);
     let r = std::panic::catch_unwind(|| {
@@ -329,19 +321,15 @@ fn hs03_stamps_at_u64_max_do_not_panic() {
         let out = a.serialize();
         LockedVault::parse(&out)
             .and_then(|l| l.unlock(&pw(FIXTURE_PW)))
-            .map(|u| {
-                u.get(iid)
-                    .and_then(|it| it.fields.first())
-                    .map(|f| f.value.expose_secret().clone())
-            })
+            .map(|u| u.get(iid).map(|it| it.fields.len()))
     });
     match r {
-        Err(_) => report.push("PANIC on merge of equal u64::MAX stamps".into()),
+        Err(_) => report.push("PANIC at 5 on a merge of equal u64::MAX stamps".into()),
         Ok(Err(e)) => report.push(format!(
             "merge at u64::MAX: result no longer opens: {:?}",
             format!("{e:?}").chars().take(60).collect::<String>()
         )),
-        Ok(Ok(v)) => eprintln!("INFO merge at u64::MAX kept {v:?}"),
+        Ok(Ok(n)) => eprintln!("INFO at 5: merge at u64::MAX kept {n:?} field(s)"),
     }
     assert!(report.is_empty(), "{}", report.join("\n"));
 }

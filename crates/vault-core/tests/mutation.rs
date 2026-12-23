@@ -245,40 +245,6 @@ fn pin_set_once(mut v: vault_core::UnlockedVault) -> (vault_core::UnlockedVault,
     (v, id, pin_id)
 }
 
-/// Below format 5 a deletion is a stamp in `removed_history` and a write never reuses it.
-#[test]
-fn below_format_5_set_field_pin_skips_removed_stamps() {
-    let (mut v, id, pin_id) = pin_set_once(v4_vault());
-    // Removed-stamp guard, crafted as for `password` in history.rs: delete the entry, move
-    // the field's stamp back by hand, set again; the new stamp skips the removed 2_000.
-    v.remove_history_entry(id, 2_000, 3_000).unwrap();
-    assert_eq!(v.get(id).unwrap().removed_history, vec![2_000]);
-    assert!(v.get(id).unwrap().history.is_empty());
-    v.update(id, 3_001, |item| {
-        item.fields
-            .iter_mut()
-            .find(|f| f.id == pin_id)
-            .unwrap()
-            .modified_at = 1_999;
-    })
-    .unwrap();
-    v.set_field(id, pin_id, secret("9999"), 100).unwrap();
-    let item = v.get(id).unwrap();
-    assert_eq!(item.history.len(), 1);
-    assert_eq!(item.history[0].replaced_at, 2_001, "2_000 skipped");
-    assert_eq!(item.history[0].value.expose_secret(), "5678");
-    assert_eq!(item.history[0].field_id, Some(pin_id));
-    assert_eq!(item.field_by_id(pin_id).unwrap().modified_at, 2_001);
-    assert_eq!(item.removed_history, vec![2_000]);
-
-    // A text field on the same item still writes no history.
-    v.set_field_named(id, "username", secret("u2"), 4_000)
-        .unwrap();
-    let item = v.get(id).unwrap();
-    assert_eq!(item.history.len(), 1);
-    assert_eq!(item.field("username").unwrap().modified_at, 4_000);
-}
-
 #[test]
 fn delete_tombstones_and_purge() {
     let mut v = new_vault();
@@ -368,45 +334,4 @@ fn try_insert_over_an_existing_id_is_refused_and_update_stamps_one_past_the_item
     refuse(&mut v, "in the trash");
     v.delete_permanently(id, 9_600).unwrap();
     refuse(&mut v, "a stripped shell");
-}
-
-#[test]
-fn below_format_5_try_insert_over_an_existing_id_stamps_one_past_the_item_it_replaces() {
-    // An item inserted under an id the vault already holds replaces that item, and its
-    // record must not reuse the pair `(id, modified_at)` the replaced record carried (02
-    // guarantee 6: the manifest binds that pair): it is stamped `max(now, previous + 1)`,
-    // whatever the caller's clock says. (A vault below format 5; from 5 on see above.)
-    let mut v = v4_vault();
-    let id = v.insert(sample_item(1, 5_000), 5_000);
-    assert_eq!(v.get(id).unwrap().modified_at, 5_000);
-    let replacement = |title: &str| {
-        let mut item = sample_item(0, 1_000);
-        item.id = id;
-        item.title = title.into();
-        item
-    };
-
-    // A clock behind the stored item, and one equal to it: one past the stored stamp.
-    assert_eq!(v.try_insert(replacement("behind"), 1_000).unwrap(), id);
-    let stored = v.get(id).unwrap();
-    assert_eq!(stored.title, "behind");
-    assert_eq!(stored.modified_at, 5_001);
-    // The attribute stamps of a caller-built item start at the stamp it was given.
-    assert_eq!(stored.title_modified_at, Some(5_001));
-    v.try_insert(replacement("equal"), 5_001).unwrap();
-    assert_eq!(v.get(id).unwrap().modified_at, 5_002);
-
-    // A clock ahead of it: the clock.
-    v.try_insert(replacement("ahead"), 9_000).unwrap();
-    assert_eq!(v.get(id).unwrap().modified_at, 9_000);
-    assert_eq!(v.items_including_deleted().count(), 1);
-
-    // A tombstone is replaced under the same rule.
-    v.delete(id, 9_500).unwrap();
-    let tombstone = v.get(id).unwrap().modified_at;
-    v.try_insert(replacement("over a tombstone"), 2_000)
-        .unwrap();
-    let stored = v.get(id).unwrap();
-    assert!(!stored.is_deleted());
-    assert_eq!(stored.modified_at, tombstone + 1);
 }

@@ -20,38 +20,6 @@ pub fn new_vault() -> UnlockedVault {
     UnlockedVault::create_with_created_at(&pw(), KdfParams::for_tests(), device(), 1_700_000_000)
 }
 
-/// The committed, unstamped `v1-empty.vault` bytes (same password and KDF as `new_vault`).
-/// The only unstamped file with this password: `create` stamps every new vault (01 §2) and
-/// `serialize` stamps a never-stamped header on its first save (L-02, 2026-11-26), so a
-/// test that splices slots or header keys into a file by hand must `rewrite` *these* bytes
-/// and unlock the result; any by-hand header edit of a saved file is `Tampered(Manifest)`.
-pub fn unstamped_bytes() -> &'static [u8] {
-    include_bytes!("../fixtures/v1-empty.vault")
-}
-
-/// [`unstamped_bytes`] unlocked, with `device()` set. The in-memory header carries **no**
-/// `slots_modified_at`; a `serialize` writes it stamped with 1.
-pub fn unstamped_vault() -> UnlockedVault {
-    let mut v = LockedVault::parse(unstamped_bytes())
-        .expect("v1-empty fixture parses")
-        .unlock(&pw())
-        .expect("v1-empty fixture opens");
-    assert_eq!(v.header().slots_modified_at, None, "fixture is unstamped");
-    v.set_device_id(device());
-    v
-}
-
-/// A **stamped** version 1 file: [`unstamped_bytes`] after its first save by this build
-/// (stamp 1, `device()`), so the manifest binds its `kdf` and slot maps (v1.1 digest). The
-/// starting point for anything a key holder writes into a pre-3 header
-/// ([`rewrite_with_key`]), such as an opaque slot that an unlock must keep: one spliced
-/// into the unstamped bytes is dropped at unlock (2026-11-29).
-pub fn stamped_v1_bytes() -> Vec<u8> {
-    let bytes = unstamped_vault().serialize();
-    assert_eq!(&bytes[4..6], &[0, 1]);
-    bytes
-}
-
 /// A **version 3** vault: the committed `v3-basic.vault` (two items stamped `T0 + 120`, a
 /// header stamped at creation, no unknown keys) unlocked as `device()`. `create` makes
 /// version 4 vaults since 2026-11-30 and nothing moves a vault down, so this is where the
@@ -887,85 +855,6 @@ pub fn record_keys(v: &UnlockedVault, id: Uuid) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// What a build **from before format version 4** leaves when it rotates the key of the
-/// file in `bytes` (below version 4; `old` opens it): a fresh vault key, every record
-/// sealed again under it, one `password` slot wrapping it under the KEK of `new` with
-/// `kdf`, the header stamped `stamp` by `device`, and the file's version unchanged, so no
-/// `key_epoch`. Pass the file's own password and KDF parameters for a plain
-/// `rotate_vault_key`, other ones for a password change with rotation.
-///
-/// This build's own rotation moves such a vault to version 4 (security review of format 4,
-/// W1), so files like this come only from older builds; the writer here follows 01 §2 to
-/// §4 with the RustCrypto crates directly. `new` must be ASCII (NFC is then the identity).
-pub fn rotated_by_an_older_build(
-    bytes: &[u8],
-    old: &SecretString,
-    new: &str,
-    kdf: KdfParams,
-    stamp: u64,
-    device: Uuid,
-) -> Vec<u8> {
-    use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-    use rand::RngCore;
-    use vault_core::format;
-
-    let seal = |key: &[u8; 32], aad: &[u8], msg: &[u8]| -> ([u8; 24], Vec<u8>) {
-        let mut nonce = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut nonce);
-        let ct = chacha20poly1305::XChaCha20Poly1305::new_from_slice(key)
-            .unwrap()
-            .encrypt(
-                chacha20poly1305::XNonce::from_slice(&nonce),
-                Payload { msg, aad },
-            )
-            .expect("seals");
-        (nonce, ct)
-    };
-    let open = LockedVault::parse(bytes)
-        .and_then(|l| l.unlock(old))
-        .expect("the old password opens the file");
-    let (version, vault_id) = (open.header().format_version, open.vault_id());
-    assert!(version < 4, "an older build never wrote version {version}");
-    assert!(new.is_ascii());
-
-    let mut vault_key = zeroize::Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng.fill_bytes(vault_key.as_mut());
-    let mut kek = zeroize::Zeroizing::new([0u8; 32]);
-    let params = argon2::Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(32)).unwrap();
-    argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params)
-        .hash_password_into(new.as_bytes(), &kdf.salt, kek.as_mut())
-        .expect("argon2id");
-    let slot_id = Uuid::new_v4();
-    let kind = vault_core::SlotKind::Password;
-    let (nonce, wrapped) = seal(
-        &kek,
-        &format::slot_aad(version, vault_id, slot_id, &kind),
-        vault_key.as_ref(),
-    );
-    let slot = vault_core::Slot::Key(vault_core::KeySlot {
-        id: slot_id,
-        kind,
-        nonce,
-        wrapped_key: wrapped.try_into().expect("48 bytes"),
-        created_at: 0,
-        extras: Vec::new(),
-    });
-    let item_key = hkdf_of(&vault_key, vault_id, b"vault/item/v1");
-    let manifest_key = hkdf_of(&vault_key, vault_id, b"vault/manifest/v1");
-    reseal(&manifest_key, bytes, |file| {
-        for record in &mut file.items {
-            let item = open.get(record.id).expect("every record is an item");
-            let plain = format::encode_item_plain_for(version, item);
-            let aad = format::item_aad(version, vault_id, record.id, record.modified_at);
-            (record.nonce, record.ct) = seal(&item_key, &aad, &plain);
-        }
-        file.header.slots = vec![slot];
-        file.header.kdf = kdf;
-        file.header.slots_modified_at = Some(stamp);
-        file.header.slots_device_id = Some(device);
-    })
-}
-
 /// `bytes` with the record of `item` sealed again by a key holder from `item` as given
 /// (01 §4: `encode_item_plain_for` the file's version, the item AAD, a fresh nonce, the item key) and the manifest
 /// sealed over the result. The record keeps its plaintext `id` and `modified_at`, so
@@ -973,6 +862,19 @@ pub fn rotated_by_an_older_build(
 /// that no call of the crate would write (the writer-side checks of `try_insert` and
 /// `update` are not in the way), while the decoder is asked exactly what it accepts.
 pub fn reseal_item(bytes: &[u8], item: &Item) -> Vec<u8> {
+    reseal_record(bytes, item, false)
+}
+
+/// [`reseal_item`] where the record also takes `item.modified_at` as its plaintext stamp:
+/// an item a key holder wrote at another stamp than the file's record of it. This is how a
+/// test puts into a file at 5 an item that no call writes, such as an edited item without
+/// attribute stamps (an `update` stamps the attribute it changed), the way the tests of the
+/// frozen `merge_items` built such items by hand.
+pub fn reseal_item_restamped(bytes: &[u8], item: &Item) -> Vec<u8> {
+    reseal_record(bytes, item, true)
+}
+
+fn reseal_record(bytes: &[u8], item: &Item, restamp: bool) -> Vec<u8> {
     use chacha20poly1305::aead::{Aead, KeyInit, Payload};
     use vault_core::format;
 
@@ -983,6 +885,9 @@ pub fn reseal_item(bytes: &[u8], item: &Item) -> Vec<u8> {
     reseal(&manifest_key, bytes, |file| {
         let record = file.items.iter_mut().find(|r| r.id == item.id);
         let record = record.expect("the item has a record");
+        if restamp {
+            record.modified_at = item.modified_at;
+        }
         assert_eq!(record.modified_at, item.modified_at, "the record's stamp");
         let aad = format::item_aad(
             header.format_version,

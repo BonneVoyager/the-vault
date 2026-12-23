@@ -1,7 +1,7 @@
 //! vault-sync at format 5 (format 5 package 5, slice 2): conflicted copies under another
-//! format version or key, absorbed with the password entered at unlock (03 §6, §5 "Key
-//! epoch"); the blobs a package merge copies follow the merged vault (03 §6 step 4);
-//! restore across versions (03 §4) and the version of the backups vault-sync writes.
+//! key, absorbed with the password entered at unlock (03 §6, §5 "Key epoch"); the blobs a
+//! package merge copies follow the merged vault (03 §6 step 4); the version of the backups
+//! vault-sync writes.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -12,15 +12,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tempfile::TempDir;
 use vault_core::attachment::blob_file_name;
-use vault_core::{
-    Item, KdfParams, LockedVault, RestoreSource, SecretString, UnlockedVault, Uuid, VaultError,
-};
+use vault_core::{Item, KdfParams, LockedVault, SecretString, UnlockedVault, Uuid};
 use vault_sync::{
-    BackupKind, LockOutcome, NoopHooks, RestoreMode, RestoreOutcome, SyncError, SyncEvent,
-    SyncedVault, VAULT_FILE_NAME,
+    LockOutcome, NoopHooks, RestoreMode, RestoreOutcome, SyncEvent, SyncedVault, VAULT_FILE_NAME,
 };
 
-const V4_EMPTY: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v4-empty.vault");
 const DEV_A: Uuid = Uuid::from_u128(0xA);
 const DEV_B: Uuid = Uuid::from_u128(0xB);
 const NOW: u64 = 1_700_000_000_000;
@@ -58,13 +54,32 @@ fn mac(dir: &TempDir, side: &str, dev: Uuid, file: &[u8]) -> (PathBuf, SyncedVau
     (pkg, v)
 }
 
-/// Two Macs sharing a version 4 file that holds "A1".
-fn two_macs() -> (TempDir, PathBuf, SyncedVault, PathBuf, SyncedVault) {
+/// An empty vault created at 5 under the fixture's password (package 4e: nothing below 5).
+fn empty_at_5() -> Vec<u8> {
+    UnlockedVault::create(&pw(), KdfParams::for_tests(), DEV_A).serialize()
+}
+
+/// Two Macs sharing a version 5 file that holds "A1".
+fn two_macs_at_5() -> (TempDir, PathBuf, SyncedVault, PathBuf, SyncedVault) {
     let dir = tempfile::tempdir().unwrap();
-    let (pa, mut a) = mac(&dir, "a", DEV_A, V4_EMPTY);
+    let (pa, mut a) = mac(&dir, "a", DEV_A, &empty_at_5());
     add(&mut a, "A1");
+    assert_eq!(on_disk(&pa), (5, 0));
     let shared = fs::read(bin(&pa)).unwrap();
     let (pb, b) = mac(&dir, "b", DEV_B, &shared);
+    (dir, pa, a, pb, b)
+}
+
+/// A rotates at 5 ((5, 1), "A2"); B, still on the old key, saves "B1" ((5, 0)).
+fn rotated_and_stale_at_5() -> (TempDir, PathBuf, SyncedVault, PathBuf, SyncedVault) {
+    let (dir, pa, mut a, pb, mut b) = two_macs_at_5();
+    a.edit(|v| v.rotate_vault_key(&pw(), now()))
+        .unwrap()
+        .unwrap();
+    add(&mut a, "A2");
+    assert_eq!(on_disk(&pa), (5, 1));
+    add(&mut b, "B1");
+    assert_eq!(on_disk(&pb), (5, 0));
     (dir, pa, a, pb, b)
 }
 
@@ -137,67 +152,21 @@ fn errors(events: &crossbeam_channel::Receiver<SyncEvent>) -> usize {
         .count()
 }
 
-/// A rotates at 4 ((4, 1), "A2"); B, stale, upgrades and saves at 5 ((5, 0), "B1").
-fn rotated_and_stale_upgrade() -> (TempDir, PathBuf, SyncedVault, PathBuf, SyncedVault) {
-    let (dir, pa, mut a, pb, mut b) = two_macs();
-    a.edit(|v| v.rotate_vault_key(&pw(), now()))
-        .unwrap()
-        .unwrap();
-    add(&mut a, "A2");
-    assert_eq!(on_disk(&pa), (4, 1));
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-    add(&mut b, "B1");
-    assert_eq!(on_disk(&pb), (5, 0));
-    (dir, pa, a, pb, b)
-}
-
 const ALL: [&str; 3] = ["A1", "A2", "B1"];
 
-// ---- Conflicted copies under another version or key ------------------------------------
+// ---- Conflicted copies under another key ------------------------------------------------
 
-/// A format 4 copy on our key, absorbed by a session at 5: merged and deleted as before the
-/// bump, the session stays at 5.
+/// Sibling at 5 of `stale_upgrade_copy_is_absorbed_at_password_unlock` (package 4e): a copy
+/// on the key before our rotation ((5, 0)) arrives while the rotated Mac ((5, 1)) is
+/// locked. The password unlock opens it with the password just typed and merges: every item,
+/// on the rotated key, the copy deleted; the Unsaved copy and a restore of the backup taken
+/// before stay at 5.
 #[test]
-fn format_4_copy_on_our_key_is_absorbed_at_5() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-    add(&mut b, "B1");
-    add(&mut a, "A2");
-    let events = b.subscribe();
-    let copy = plant_copy(&pa, &pb);
-    settle(&mut b);
-    assert!(!copy.exists(), "the absorbed copy is deleted");
-    assert_eq!((titles(&b), session(&b)), (strings(&ALL), (5, 0)));
-    assert_eq!(errors(&events), 0);
-    assert_eq!(on_disk(&pb), (5, 0));
-    assert!(!b.is_dirty());
-}
-
-/// A format 5 copy absorbed by a session at 4: the session takes version 5.
-#[test]
-fn format_5_copy_is_absorbed_by_a_session_at_4() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-    add(&mut b, "B1");
-    add(&mut a, "A2");
-    let events = a.subscribe();
-    let copy = plant_copy(&pb, &pa);
-    settle(&mut a);
-    assert!(!copy.exists());
-    assert_eq!((titles(&a), session(&a)), (strings(&ALL), (5, 0)));
-    assert_eq!(errors(&events), 0);
-    assert_eq!(on_disk(&pa), (5, 0));
-}
-
-/// A stale upgrade ((5, 0), old key) arrives as a conflicted copy while the rotated Mac
-/// ((4, 1)) is locked. The password unlock opens it with the password just typed, upgrades
-/// the session and merges: every item, on the rotated key at 5, the copy deleted.
-#[test]
-fn stale_upgrade_copy_is_absorbed_at_password_unlock() {
-    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_upgrade();
+fn stale_copy_is_absorbed_at_password_unlock_at_5() {
+    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_at_5();
     let rotated = tag(&a);
     let snap = a.backup_now().unwrap();
-    assert_eq!(version_of(&fs::read(&snap).unwrap()), 4);
+    assert_eq!(version_of(&fs::read(&snap).unwrap()), 5);
     assert!(matches!(a.lock(), LockOutcome::Clean));
     let copy = plant_copy(&pb, &pa);
     settle(&mut a); // queued: no key while locked
@@ -213,7 +182,6 @@ fn stale_upgrade_copy_is_absorbed_at_password_unlock() {
     assert_eq!(on_disk(&pa), (5, 1));
     assert!(!a.is_dirty());
 
-    // Backups follow the session's version: an Unsaved copy now is at 5.
     add(&mut a, "A3");
     let t = now();
     a.edit(|v| v.insert(Item::new("A4", Uuid::nil(), t), t))
@@ -223,7 +191,6 @@ fn stale_upgrade_copy_is_absorbed_at_password_unlock() {
     };
     assert_eq!(version_of(&fs::read(&unsaved).unwrap()), 5);
 
-    // The format 4 backup written before the in-memory upgrade still restores, at 5.
     a.unlock(&pw()).unwrap();
     let outcome = a.restore_from(&snap, &pw()).unwrap();
     assert!(
@@ -245,12 +212,13 @@ fn stale_upgrade_copy_is_absorbed_at_password_unlock() {
     assert!(held.contains(&"A1".to_owned()) && held.contains(&"A2".to_owned()));
 }
 
-/// The same copy when the typed password does not open it (it was changed on the stale Mac):
-/// kept in place, reported once, the session untouched; neither a later event nor a later
-/// unlock reports the same bytes again.
+/// Sibling at 5 of `stale_upgrade_copy_under_another_password_is_kept_and_reported_once`:
+/// the stale Mac changed its password, so the typed password does not open the copy: kept,
+/// reported once, the session untouched; neither a later event nor a later unlock reports the
+/// same bytes again.
 #[test]
-fn stale_upgrade_copy_under_another_password_is_kept_and_reported_once() {
-    let (_dir, pa, mut a, pb, mut b) = rotated_and_stale_upgrade();
+fn stale_copy_under_another_password_is_kept_and_reported_once_at_5() {
+    let (_dir, pa, mut a, pb, mut b) = rotated_and_stale_at_5();
     b.edit(|v| v.change_password(&pw(), &pw2(), KdfParams::for_tests(), now()))
         .unwrap()
         .unwrap();
@@ -265,7 +233,7 @@ fn stale_upgrade_copy_under_another_password_is_kept_and_reported_once() {
     assert_eq!(errors(&events), 1);
     assert_eq!(
         (titles(&a), session(&a), tag(&a)),
-        (strings(&["A1", "A2"]), (4, 1), rotated)
+        (strings(&["A1", "A2"]), (5, 1), rotated)
     );
     assert!(!a.is_dirty());
     settle(&mut a);
@@ -273,15 +241,16 @@ fn stale_upgrade_copy_under_another_password_is_kept_and_reported_once() {
     a.unlock(&pw()).unwrap();
     assert_eq!(errors(&events), 0, "the same bytes were reported again");
     assert!(copy.exists());
-    assert_eq!(on_disk(&pa), (4, 1));
+    assert_eq!(on_disk(&pa), (5, 1));
 }
 
-/// R1's shape as a conflicted copy: the stale upgrade lands beside the rotated session while
-/// it is unlocked. Our key does not open it and the watcher has no password: kept and
-/// reported once (not on every event). The next password unlock absorbs it.
+/// Sibling at 5 of `r1_as_a_conflict_copy_waits_for_the_next_password_unlock` (and of
+/// `stale_key_epoch::stale_upgrade_as_a_conflict_copy_is_kept_and_reported`): the stale copy
+/// lands beside the rotated session while it is unlocked. Our key does not open it and the
+/// watcher has no password: kept and reported once. The next password unlock absorbs it.
 #[test]
-fn r1_as_a_conflict_copy_waits_for_the_next_password_unlock() {
-    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_upgrade();
+fn stale_copy_beside_an_unlocked_session_waits_for_the_next_password_unlock_at_5() {
+    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_at_5();
     let rotated = tag(&a);
     let events = a.subscribe();
     let copy = plant_copy(&pb, &pa);
@@ -289,7 +258,10 @@ fn r1_as_a_conflict_copy_waits_for_the_next_password_unlock() {
     settle(&mut a);
     assert_eq!(errors(&events), 1);
     assert!(copy.exists());
-    assert_eq!(session(&a), (4, 1));
+    assert_eq!(
+        (titles(&a), session(&a), tag(&a)),
+        (strings(&["A1", "A2"]), (5, 1), rotated)
+    );
     assert!(matches!(a.lock(), LockOutcome::Clean));
     a.unlock(&pw()).unwrap();
     assert!(!copy.exists());
@@ -333,8 +305,7 @@ fn attach(v: &mut SyncedVault, item: Uuid, at: u64) -> Uuid {
 /// deleted on both sides at ONE stamp after each side attached a different file. There the
 /// format 4 rule (greater device id: the package's, DEV_B) and the format 5 rule (no device
 /// id; canonical bytes, so random attachment ids decide) can differ. Repeated until our
-/// tombstone wins at least once: the frozen format 4 prediction then published the
-/// package's blob of the losing tombstone.
+/// tombstone wins at least once.
 #[test]
 fn package_merge_copies_the_blobs_the_merged_vault_references() {
     let ours_won = (0..16).any(|_| tombstone_tie_case());
@@ -387,13 +358,6 @@ fn tombstone_tie_case() -> bool {
     let ours = |v: &SyncedVault| v.vault().unwrap().get(i2).unwrap().modified_at;
     assert_eq!(ours(&a), gone, "both tombstones at one stamp");
 
-    // What the frozen format 4 rule (the former prediction) makes of the tie.
-    let theirs = open_bytes(&fs::read(bin(&staging)).unwrap());
-    let frozen = vault_core::merge::merge_items(
-        a.vault().unwrap().get(i2).unwrap(),
-        theirs.get(i2).unwrap(),
-    );
-    let frozen_has_e = frozen.attachments.iter().any(|r| r.id == e);
     let conflict = dir.path().join("test 2.vault");
     fs::rename(&staging, &conflict).unwrap();
     a.start_watching().unwrap();
@@ -429,140 +393,11 @@ fn tombstone_tie_case() -> bool {
         "one tombstone's copy wins: {tomb:?}"
     );
     a.stop_watching();
-    let ours_won = tomb.contains(&d);
-    if ours_won {
-        assert!(
-            frozen_has_e,
-            "the format 4 rule picks the greater device id"
-        );
-    }
-    ours_won
-}
-
-// ---- Restore across versions -------------------------------------------------------------
-
-/// (id, title, deleted) of every item, tombstones included.
-fn content(v: &UnlockedVault) -> Vec<(Uuid, String, bool)> {
-    let mut c: Vec<_> = v
-        .items_including_deleted()
-        .map(|i| (i.id, i.title.clone(), i.deleted_at.is_some()))
-        .collect();
-    c.sort();
-    c
+    tomb.contains(&d)
 }
 
 fn open_bytes(bytes: &[u8]) -> UnlockedVault {
     LockedVault::parse(bytes).unwrap().unlock(&pw()).unwrap()
-}
-
-/// A session at 4 with a format 4 snapshot of ["A1"], then "A1" renamed, "A2" added, and
-/// the session upgraded to 5 and saved.
-fn upgraded_after_a_v4_backup() -> (TempDir, PathBuf, SyncedVault, PathBuf) {
-    let dir = tempfile::tempdir().unwrap();
-    let (pa, mut a) = mac(&dir, "a", DEV_A, V4_EMPTY);
-    let a1 = add(&mut a, "A1");
-    let snap = a.backup_now().unwrap();
-    assert_eq!(version_of(&fs::read(&snap).unwrap()), 4);
-    let t = now() + 5;
-    a.edit(|v| v.update(a1, t, |item| item.title = "A1 renamed".to_owned()))
-        .unwrap()
-        .unwrap();
-    add(&mut a, "A2");
-    a.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-    a.save().unwrap();
-    assert_eq!(on_disk(&pa), (5, 0));
-    (dir, pa, a, snap)
-}
-
-/// What vault-core's restore gives for this file and backup (stamps aside).
-fn core_restore(file: &[u8], backup: &Path) -> Vec<(Uuid, String, bool)> {
-    let mut current = open_bytes(file);
-    let backup = open_bytes(&fs::read(backup).unwrap());
-    current
-        .restore_content_from(&backup, RestoreSource::SameKey, now())
-        .unwrap();
-    content(&current)
-}
-
-/// A format 4 backup restored into a session at 5, unlocked and from locked: version 5
-/// stays on disk and the items are vault-core's restore of that file.
-#[test]
-fn format_4_backup_restores_into_a_session_at_5() {
-    for from_locked in [false, true] {
-        let (_dir, pa, mut a, snap) = upgraded_after_a_v4_backup();
-        let expected = core_restore(&fs::read(bin(&pa)).unwrap(), &snap);
-        if from_locked {
-            assert!(matches!(a.lock(), LockOutcome::Clean));
-        }
-        let outcome = a.restore_from(&snap, &pw()).unwrap();
-        assert!(
-            matches!(outcome, RestoreOutcome::Restamped { saved: true, .. }),
-            "{outcome:?}"
-        );
-        assert_eq!((session(&a), on_disk(&pa)), ((5, 0), (5, 0)));
-        assert_eq!(
-            content(a.vault().unwrap()),
-            expected,
-            "locked: {from_locked}"
-        );
-        assert_eq!(content(&open_bytes(&fs::read(bin(&pa)).unwrap())), expected);
-        assert!(titles(&a).contains(&"A1".to_owned()));
-    }
-}
-
-/// A format 5 backup into a session at 4 is refused with core's error and changes nothing:
-/// not the file, not the session, not the backups folder; a locked session stays locked.
-#[test]
-fn format_5_backup_into_a_session_at_4_is_refused() {
-    for from_locked in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let (pa, mut a) = mac(&dir, "a", DEV_A, V4_EMPTY);
-        add(&mut a, "A1");
-        let (pb, mut b) = mac(&dir, "b", DEV_B, &fs::read(bin(&pa)).unwrap());
-        b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-        add(&mut b, "B1");
-        let made = b.backup_now().unwrap();
-        assert_eq!(version_of(&fs::read(&made).unwrap()), 5);
-        let local = a.backups_vault_dir().unwrap();
-        fs::create_dir_all(&local).unwrap();
-        let snap = local.join(made.file_name().unwrap());
-        fs::copy(&made, &snap).unwrap();
-        drop((b, pb));
-
-        let disk = fs::read(bin(&pa)).unwrap();
-        let listed = |a: &SyncedVault| -> Vec<PathBuf> {
-            let mut l: Vec<_> = fs::read_dir(a.backups_vault_dir().unwrap())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .collect();
-            l.sort();
-            l
-        };
-        let before = listed(&a);
-        if from_locked {
-            assert!(matches!(a.lock(), LockOutcome::Clean));
-        }
-        let err = a.restore_from(&snap, &pw()).unwrap_err();
-        assert!(
-            matches!(err, SyncError::Vault(VaultError::UnsupportedVersion(5))),
-            "{err:?}"
-        );
-        assert_eq!(err.to_string(), "unsupported vault format version 5");
-        assert_eq!(fs::read(bin(&pa)).unwrap(), disk);
-        assert_eq!(listed(&a), before);
-        if from_locked {
-            assert!(a.vault().is_none(), "the session was locked again");
-            a.unlock(&pw()).unwrap();
-        }
-        assert_eq!((titles(&a), session(&a)), (strings(&["A1"]), (4, 0)));
-        assert!(!a.is_dirty());
-        assert!(
-            a.backups()
-                .unwrap()
-                .iter()
-                .all(|b| b.kind == BackupKind::Snapshot)
-        );
-    }
 }
 
 // ---- Review fixes ------------------------------------------------------------------------
@@ -631,41 +466,16 @@ fn package_whose_blob_copy_failed_is_retried_after_the_next_unlock() {
     assert_eq!(errors(&events), 0);
 }
 
-/// Mutant M08: a session at 4 absorbing a copy that adds nothing (a stale upgrade of the
-/// file before our rotation) is upgraded by the merge and must still be written: the disk
-/// ends at (5, epoch 1) and the copy is gone.
-#[test]
-fn session_at_4_absorbing_a_copy_that_adds_nothing_is_saved_at_5() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
-    a.edit(|v| v.rotate_vault_key(&pw(), now()))
-        .unwrap()
-        .unwrap();
-    add(&mut a, "A2");
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
-    b.save().unwrap();
-    let rotated = tag(&a);
-    assert!(matches!(a.lock(), LockOutcome::Clean));
-    let copy = plant_copy(&pb, &pa);
-    settle(&mut a);
-    a.unlock(&pw()).unwrap();
-    assert!(!copy.exists());
-    assert_eq!(
-        (titles(&a), session(&a), tag(&a)),
-        (strings(&["A1", "A2"]), (5, 1), rotated)
-    );
-    assert_eq!(on_disk(&pa), (5, 1));
-    assert!(!a.is_dirty());
-}
-
 /// Mutant M14: a verbatim restore (the file does not open with the password, opt-in mode)
 /// is an unlock: a conflicted copy queued while locked that only the password opens (it is
 /// under another key) is judged by it. Retargeted 2026-12-22 (owner decision on review W-b):
 /// this copy holds a rotated key whose header wins, so the restore, like a plain unlock,
-/// offers it (left in place, key unchanged) and the explicit step absorbs it.
+/// offers it (left in place, key unchanged) and the explicit step absorbs it. On a file made
+/// at 5 since package 4e (was the format 4 fixture).
 #[test]
 fn verbatim_restore_absorbs_a_copy_only_the_password_opens() {
     let dir = tempfile::tempdir().unwrap();
-    let (pa, mut a) = mac(&dir, "a", DEV_A, V4_EMPTY);
+    let (pa, mut a) = mac(&dir, "a", DEV_A, &empty_at_5());
     add(&mut a, "A1");
     let snap = a.backup_now().unwrap();
     let rekeyed = {
@@ -714,60 +524,11 @@ fn key_changes(events: &crossbeam_channel::Receiver<SyncEvent>) -> usize {
         .count()
 }
 
-/// Review W-b, the honest case: the stale upgrade's session ((5, 0)) finds the rotated Mac's
-/// file ((4, 1)) as a conflicted copy at its password unlock. The copy's header wins (higher
-/// epoch). Retargeted 2026-12-22 (owner decision on review W-b, "ask instead"): the plain
-/// unlock offers the copy (event once) and keeps its key; the explicit step with the
-/// password takes it: `KeyChangedByConflictCopy` exactly once, the session is coherent
-/// (every item, (5, 1), the rotated key, what a fresh unlock of the file gives) and the save
-/// is clean. Before, the unlock itself took the key.
+/// Sibling at 5 of `no_key_event_when_the_session_keeps_its_key`: a copy on our key, and the
+/// stale copy whose header loses beside the rotated session.
 #[test]
-fn key_taken_from_a_conflict_copy_is_reported_once() {
-    let (_dir, pa, a, pb, mut b) = rotated_and_stale_upgrade();
-    let rotated = tag(&a);
-    drop(a);
-    let own = tag(&b);
-    assert!(matches!(b.lock(), LockOutcome::Clean));
-    let copy = plant_copy(&pa, &pb);
-    settle(&mut b);
-    let events = b.subscribe();
-    b.unlock(&pw()).unwrap();
-    let seen: Vec<SyncEvent> = events.try_iter().collect();
-    assert_eq!(seen, [SyncEvent::KeyOfferedByConflictCopy(copy.clone())]);
-    assert_eq!(tag(&b), own);
-    assert_eq!(b.key_offers(), vec![copy.clone()]);
-    let done = b.accept_key_from_copies(&pw()).unwrap();
-    assert_eq!(
-        (
-            done.tried,
-            done.merged,
-            done.key_changed,
-            done.still_offered
-        ),
-        (1, 1, true, 0)
-    );
-    assert_eq!(key_changes(&events), 1);
-    assert!(!copy.exists());
-    assert_eq!(
-        (titles(&b), session(&b), tag(&b)),
-        (strings(&ALL), (5, 1), rotated)
-    );
-    assert!(!b.is_dirty());
-    assert_eq!(on_disk(&pb), (5, 1));
-    settle(&mut b);
-    assert_eq!(key_changes(&events), 0, "reported again");
-    assert!(matches!(b.lock(), LockOutcome::Clean));
-    b.unlock(&pw()).unwrap();
-    assert_eq!((titles(&b), tag(&b)), (strings(&ALL), rotated));
-    assert_eq!(key_changes(&events), 0);
-}
-
-/// No `KeyChangedByConflictCopy` when the key stays: a copy on our key, and a copy under
-/// another key whose header loses the merge (the stale upgrade beside the rotated session).
-#[test]
-fn no_key_event_when_the_session_keeps_its_key() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
-    b.edit(|v| v.upgrade_format(&pw(), now())).unwrap().unwrap();
+fn no_key_event_when_the_session_keeps_its_key_at_5() {
+    let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
     add(&mut b, "B1");
     let events = a.subscribe();
     let copy = plant_copy(&pb, &pa);
@@ -775,7 +536,7 @@ fn no_key_event_when_the_session_keeps_its_key() {
     assert!(!copy.exists());
     assert_eq!(key_changes(&events), 0);
 
-    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_upgrade();
+    let (_dir, pa, mut a, pb, _b) = rotated_and_stale_at_5();
     let rotated = tag(&a);
     assert!(matches!(a.lock(), LockOutcome::Clean));
     let copy = plant_copy(&pb, &pa);
@@ -790,10 +551,11 @@ fn no_key_event_when_the_session_keeps_its_key() {
 /// Format 5 package 6: a copy our key cannot open, reported while unlocked, is tried again
 /// with the password re-entered to resolve a key mismatch (before, only the next password
 /// unlock from locked tried it). B changed its password with a rotation; its earlier file
-/// lands beside A as a copy, then its later file replaces A's primary.
+/// lands beside A as a copy, then its later file replaces A's primary. At 5 throughout since
+/// package 4e (was on the format 4 fixture).
 #[test]
 fn re_entered_password_retries_a_copy_reported_as_unmergeable() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
     b.edit(|v| v.change_password_and_rotate(&pw(), &pw2(), KdfParams::for_tests(), now()))
         .unwrap()
         .unwrap();
@@ -860,7 +622,7 @@ fn copies_then_delivery(
 /// rest wait for the next poll.
 #[test]
 fn re_entry_retries_at_most_one_polls_worth_of_copies() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
     let copies = copies_then_delivery(&pa, &mut a, &pb, &mut b, 9, false);
     a.unlock(&pw2()).unwrap();
     let left = copies.iter().filter(|c| c.exists()).count();
@@ -872,7 +634,7 @@ fn re_entry_retries_at_most_one_polls_worth_of_copies() {
 /// password does.
 #[test]
 fn re_entry_retries_a_copy_only_the_password_opens() {
-    let (_dir, pa, mut a, pb, mut b) = two_macs();
+    let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
     let copies = copies_then_delivery(&pa, &mut a, &pb, &mut b, 1, true);
     a.unlock(&pw2()).unwrap();
     assert_eq!(on_disk(&pa).1, 2, "B's second key adopted");

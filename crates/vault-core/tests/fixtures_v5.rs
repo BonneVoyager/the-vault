@@ -1,6 +1,8 @@
 //! The format 5 fixtures that carry what an upgrade from formats 1 to 4 left inside a
 //! version 5 file (01 §9): `v5-from-<old>.vault` (each an older fixture upgraded) and the
-//! diverged pair `v5-twin-a` / `v5-twin-b` with their common ancestor `v5-twin-base`.
+//! diverged pair `v5-twin-a` / `v5-twin-b` with their common ancestor `v5-twin-base`; and
+//! `v5-rich` / `v5-fleet`, the two bases of the in-crate format 5 tests (`write5_tests::five`
+//! and `fleet5::Fleet::at_five`; their provenance test is in `src/vault/format5_tests.rs`).
 //! Derived value ids, the legacy `removed_history` list, unset per-attribute stamps, legacy
 //! tombstones and a header at key epoch 0 exist in files at 5 only because of such pasts,
 //! and nothing can write them again once formats 1 to 4 are gone.
@@ -224,7 +226,7 @@ fn summary(bytes: &[u8], v: &UnlockedVault) -> Vec<String> {
     out
 }
 
-const NAMES: [&str; 12] = [
+const NAMES: [&str; 15] = [
     "v5-from-v1-basic",
     "v5-from-v1-attach",
     "v5-from-v1-icon",
@@ -237,13 +239,16 @@ const NAMES: [&str; 12] = [
     "v5-twin-base",
     "v5-twin-a",
     "v5-twin-b",
+    "v5-rich",
+    "v5-fleet",
+    "v5-unstamped",
 ];
 
 /// What each file holds, as [`summary`] renders it. Written from the files as committed on
 /// 2026-12-22 and checked by hand against what their sources held (module docs of
 /// `tests/fixtures.rs`) and against the provenance test.
 #[rustfmt::skip]
-const EXPECTED: [(&str, &[&str]); 12] = [
+const EXPECTED: [(&str, &[&str]); 15] = [
     ("v5-from-v1-basic", &[
         "header epoch 0 key absent stamp 1 by 55.. slots 1 unknown 0/0/0/0/0",
         "GitHub [live] m +3 c - ---- tags [\"dev\"] icon - x 1",
@@ -383,8 +388,59 @@ const EXPECTED: [(&str, &[&str]); 12] = [
         "Spare login [deleted +327 trash full] m +327 c +300 TFGI tags [] icon - x 0",
         "  email:email \"spare@example.com\" D m +300 prior [] icon - x 0",
     ]),
-
-
+    ("v5-rich", &[
+        "header epoch 0 key absent stamp 1001 by 00.. slots 1 unknown 0/0/0/0/0",
+        "trashed [deleted -1699999996000 trash full] m -1699999996000 c -1699999999000 TFGI tags [] icon - x 0",
+        "  pin:pin * D m -1699999999000 prior [] icon - x 0",
+        "login [live] m -1699999997000 c -1699999999000 TFGI tags [] icon - x 0",
+        "  password:password * D m -1699999997998 prior [] icon - x 0",
+        "  user:text \"u\" D m -1699999999000 prior [] icon - x 0",
+        "  history password D -1699999997998",
+        "  history password D -1699999997999",
+        "  removed_history [-1699999998000]",
+        "stripped [deleted -1699999996000 out empty] m -1699999995000 c -1699999999000 TFGI tags [] icon - x 0",
+    ]),
+    ("v5-fleet", &[
+        "header epoch 0 key absent stamp 2 by 00.. slots 1 unknown 0/0/0/0/0",
+        "item [live] m -1699999997999 c -1699999999000 TFGI tags [] icon - x 0",
+        "  f:password * D m -1699999998000 prior [] icon - x 0",
+        "  pin:pin * D m -1699999997999 prior [] icon - x 0",
+        "  user:text \"a\" D m -1699999999000 prior [] icon - x 0",
+        "  history pin D -1699999997999",
+        "  history f D -1699999998000",
+        "item [live] m -1699999997000 c -1699999999000 TFGI tags [] icon - x 0",
+        "  f:password * D m -1699999997998 prior [] icon - x 0",
+        "  pin:pin * D m -1699999997997 prior [] icon - x 0",
+        "  user:text \"a\" D m -1699999999000 prior [] icon - x 0",
+        "  history pin D -1699999997997",
+        "  history f D -1699999997998",
+        "  history pin D -1699999997999",
+        "  removed_history [-1699999998000]",
+        "item [deleted -1699999996000 trash full] m -1699999996000 c -1699999999000 TFGI tags [] icon - x 0",
+        "  f:password * D m -1699999997996 prior [] icon - x 0",
+        "  pin:pin * D m -1699999997995 prior [] icon - x 0",
+        "  user:text \"a\" D m -1699999999000 prior [] icon - x 0",
+        "  history pin D -1699999997995",
+        "  history f D -1699999997996",
+        "  history pin D -1699999997997",
+        "  history f D -1699999997998",
+        "  history pin D -1699999997999",
+        "  history f D -1699999998000",
+    ]),
+    // 2026-12-23: `v5-basic`'s items under a header a key holder wrote without the stamp,
+    // with an enclave slot added (`tests/unstamped_v5.rs`).
+    ("v5-unstamped", &[
+        "header epoch 0 key absent stamp - by - slots 2 unknown 0/0/0/0/0",
+        "Login with TOTP [live] m +201 c +200 TFGI tags [\"login\"] icon - x 0",
+        "  username:text \"chris@example.com\" R m +200 prior [] icon - x 0",
+        "  password:password * R m +201 prior [R+200] icon - x 0",
+        "  totp:totp * R m +200 prior [] icon - x 0",
+        "  history password R +201",
+        "Plain note [live] m +204 c +200 TFGI tags [\"note\"] icon - x 0",
+        "  notes:notes \"nothing special\" R m +200 prior [] icon - x 0",
+        "  attachment kept.txt 5 +202 chunks 1",
+        "  removed_attachments 1",
+    ]),
 ];
 
 #[test]
@@ -441,7 +497,7 @@ fn concealed_values_the_sources_pinned_are_unchanged() {
 
 /// The shapes only a past below format 5 leaves in a file at 5. Each must occur in at least
 /// one file of the set, so the files keep covering them once nothing can write them.
-const SHAPES: [&str; 10] = [
+const SHAPES: [&str; 11] = [
     "attachment",
     "derived history id",
     "field icon",
@@ -449,6 +505,7 @@ const SHAPES: [&str; 10] = [
     "key epoch 0 with the key absent",
     "legacy removed_history",
     "legacy tombstone",
+    "never-stamped header",
     "non-zero key epoch",
     "random history id",
     "unset per-attribute stamp",
@@ -460,10 +517,19 @@ fn every_shape_of_an_upgraded_past_occurs_in_the_set() {
     for name in NAMES {
         let (bytes, vault) = open(name);
         let h = vault.header();
-        // Not producible: a header at 5 WITHOUT `slots_modified_at` / `slots_device_id`.
-        // The upgrade stamps the header (one past its stamp, 1 when it had none) and a save
-        // stamps a never-stamped one, so every file at 5 carries both. Pinned here instead.
-        assert!(h.slots_modified_at.is_some() && h.slots_device_id.is_some());
+        // Not producible by this build: a header at 5 WITHOUT `slots_modified_at` /
+        // `slots_device_id`. The upgrade stamps the header (one past its stamp, 1 when it had
+        // none) and a save stamps a never-stamped one. The reader accepts it all the same
+        // and only a key holder can write it (2026-12-23): `v5-unstamped` is that file,
+        // `tests/unstamped_v5.rs`. Both keys or neither.
+        assert_eq!(
+            h.slots_modified_at.is_some(),
+            h.slots_device_id.is_some(),
+            "{name}"
+        );
+        if h.slots_modified_at.is_none() {
+            seen.insert("never-stamped header");
+        }
         if h.key_epoch == 0 && entry(&raw_header(&bytes), "key_epoch").is_none() {
             seen.insert("key epoch 0 with the key absent");
         }

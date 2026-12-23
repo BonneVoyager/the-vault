@@ -39,10 +39,7 @@ pub(super) fn sound(v: &UnlockedVault) -> bool {
         let behind = |h: &HistoryEntry| h.replaced_at <= item.modified_at;
         same(&again, item) && lineage::has_ids(item) && item.history.iter().all(behind)
     };
-    let items = match v.header.format_version >= V5 {
-        true => v.items.values().all(settled),
-        false => v.items.values().all(lineage::has_no_ids),
-    };
+    let items = v.items.values().all(settled);
     items && state(&back) == state(v) && pairs().all(|(a, b)| same(a, b))
 }
 
@@ -82,29 +79,30 @@ fn settles(devices: &mut [UnlockedVault]) -> bool {
     equal(devices) && !round(devices, &[])
 }
 
+// Package 4d (2026-12-22): the three laws above on a fleet at 5 from the start, the same
+// bodies on `Fleet::at_five`. The mixed fleets above die with formats 1 to 4; these stay.
 proptest! {
     #![proptest_config(cases(64))]
 
-    /// Laws 1, 2 and 8. No exemption: not for a tie, a tombstone, a removal or the purge.
+    /// Laws 1, 2 and 8 between vaults at 5 only.
     #[test]
-    fn a_merge_is_commutative_to_the_byte_and_idempotent_and_every_step_leaves_a_sound_file(
+    fn at_5_a_merge_is_commutative_to_the_byte_and_idempotent_and_every_step_leaves_a_sound_file(
         count in 2usize..5, skew in any::<u64>(), walk in steps(ALL, 64),
     ) {
-        let mut fleet = Fleet::new(count, skew);
+        let mut fleet = Fleet::at_five(count, skew);
         for step in &walk {
             if let (d, Some((peer, _))) = fleet.source(step) {
                 let ours = &fleet.devices[d];
-                if ours.header.format_version.max(peer.header.format_version) >= V5 {
-                    let (mut x, mut y) = (copy(ours), copy(peer));
-                    x.merge_from(peer).unwrap();
-                    y.merge_from(ours).unwrap();
-                    prop_assert!(state(&x) == state(&y), "law 1: the two directions differ");
-                    prop_assert!(sound(&x), "law 8: a merge left an item unsettled");
-                    let (once, twin) = (state(&x), copy(&x));
-                    let again = x.merge_from(peer).unwrap().changed()
-                        || x.merge_from(&twin).unwrap().changed();
-                    prop_assert!(!again && state(&x) == once, "law 2: a second merge changed it");
-                }
+                prop_assert!(ours.header.format_version.min(peer.header.format_version) >= V5);
+                let (mut x, mut y) = (copy(ours), copy(peer));
+                x.merge_from(peer).unwrap();
+                y.merge_from(ours).unwrap();
+                prop_assert!(state(&x) == state(&y), "law 1: the two directions differ");
+                prop_assert!(sound(&x), "law 8: a merge left an item unsettled");
+                let (once, twin) = (state(&x), copy(&x));
+                let again = x.merge_from(peer).unwrap().changed()
+                    || x.merge_from(&twin).unwrap().changed();
+                prop_assert!(!again && state(&x) == once, "law 2: a second merge changed it");
             }
             let d = fleet.step(step);
             if fleet.over_the_cap() {
@@ -114,18 +112,16 @@ proptest! {
         }
     }
 
-    /// Laws 3 and 4, whatever was written, deleted, removed or purged before. No exemption.
+    /// Laws 3 and 4 between vaults at 5 only.
     #[test]
-    fn n_devices_are_equal_after_n_rounds_and_silent_from_then_on(
+    fn at_5_n_devices_are_equal_after_n_rounds_and_silent_from_then_on(
         count in 2usize..5, skew in any::<u64>(), walk in steps(ALL, 64),
         keys in prop::collection::vec(prop::collection::vec(any::<u32>(), 12), 4),
     ) {
-        let mut fleet = Fleet::new(count, skew);
+        let mut fleet = Fleet::at_five(count, skew);
         for step in &walk {
             fleet.step(step);
         }
-        // The first device upgrades now if it has not: whoever is below 5 adopts by merging.
-        fleet.step(&(11, 0, 0, walk[0].3));
         if fleet.over_the_cap() {
             return Ok(());
         }
@@ -137,13 +133,12 @@ proptest! {
         prop_assert!(quiet, "law 4: a merge after convergence changed something");
     }
 
-    /// Law 12 (02 guarantee 6 at format 5): no device ever holds two records under one
-    /// `(id, modified_at)`, its own earlier ones and those of a file it took in counted.
+    /// Law 12 between vaults at 5 only.
     #[test]
-    fn a_pair_of_id_and_stamp_never_names_two_records_on_one_device(
+    fn at_5_a_pair_of_id_and_stamp_never_names_two_records_on_one_device(
         count in 2usize..5, skew in any::<u64>(), walk in steps(STAMPED, 64),
     ) {
-        let mut fleet = Fleet::new(count, skew);
+        let mut fleet = Fleet::at_five(count, skew);
         let mut held = vec![BTreeMap::new(); count];
         for step in &walk {
             let theirs = fleet.source(step).1.map(|(peer, _)| records(peer));
@@ -155,21 +150,45 @@ proptest! {
             }
         }
     }
+
+    /// Law 5 between vaults at 5 only (every saved file is at 5).
+    #[test]
+    fn at_5_a_replay_of_an_earlier_file_changes_nothing(
+        count in 2usize..5, skew in any::<u64>(), walk in steps(WRITES, 64),
+    ) {
+        let mut fleet = Fleet::at_five(count, skew);
+        for step in &walk {
+            let d = fleet.step(step);
+            if fleet.over_the_cap() {
+                return Ok(());
+            }
+            let ours = &fleet.devices[d];
+            for file in fleet.replays(d) {
+                let mut probe = copy(ours);
+                probe.merge_from(&file.vault).unwrap();
+                for id in file.vault.items.keys() {
+                    let unchanged = match (ours.items.get(id), probe.items.get(id)) {
+                        (Some(now), Some(then)) => identical(now, then),
+                        _ => false,
+                    };
+                    let judged = !exempt(&fleet, d, file, *id);
+                    prop_assert!(unchanged || !judged, "law 5: a replay changed an item");
+                }
+            }
+        }
+    }
 }
 
 /// The first item of the fleet's base and its password.
 const ITEM: Uuid = Uuid::from_u128(1);
 const PASSWORD: Uuid = Uuid::from_u128(16);
 
-/// `count` devices at format 5: the first upgraded, the others took its header in.
+/// `count` devices at format 5: the first upgraded, the others took its header in. On the
+/// committed upgrade since 2026-12-22 (package 4d; until then `Fleet::new`, step 11 on the
+/// first device and a merge of it into each other one, which `format5_tests` shows ends in
+/// the same states).
 fn upgraded(count: usize) -> Fleet {
-    let mut fleet = Fleet::new(count, 0);
-    fleet.step(&(11, 0, 0, (1, 0, 0, 0, 0, 0)));
-    let first = copy(&fleet.devices[0]);
-    for device in &mut fleet.devices[1..] {
-        device.merge_from(&first).unwrap();
-    }
-    fleet
+    Fleet::at_five(count, 0)
 }
 
 /// Laws 3 and 4 where more values lose on one field than its history keeps (design §5:
@@ -298,38 +317,6 @@ fn a_tombstone_restamped_after_a_later_deletion_keeps_that_deletion_and_the_item
         }
         third.merge_from(&first).unwrap();
         assert!(third.items[&ITEM].is_deleted() && state(&third).1 == state(&first).1);
-    }
-}
-
-proptest! {
-    #![proptest_config(cases(64))]
-
-    /// Law 5: a file saved at 5 that a device descends from changes nothing when it is
-    /// merged in again, stamp included, but for [`exempt`].
-    #[test]
-    fn a_replay_of_an_earlier_file_changes_nothing(
-        count in 2usize..5, skew in any::<u64>(), walk in steps(WRITES, 64),
-    ) {
-        let mut fleet = Fleet::new(count, skew);
-        for step in &walk {
-            let d = fleet.step(step);
-            if fleet.over_the_cap() {
-                return Ok(());
-            }
-            let ours = &fleet.devices[d];
-            for file in fleet.replays(d) {
-                let mut probe = copy(ours);
-                probe.merge_from(&file.vault).unwrap();
-                for id in file.vault.items.keys() {
-                    let unchanged = match (ours.items.get(id), probe.items.get(id)) {
-                        (Some(now), Some(then)) => identical(now, then),
-                        _ => false,
-                    };
-                    let judged = !exempt(&fleet, d, file, *id);
-                    prop_assert!(unchanged || !judged, "law 5: a replay changed an item");
-                }
-            }
-        }
     }
 }
 

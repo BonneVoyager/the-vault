@@ -1,11 +1,13 @@
 //! `LockedVault::parse` on arbitrary bytes, then the read-only accessors and both cheap
 //! unlock paths (no Argon2: the header's KDF params are attacker-controlled).
 //!
-//! `unlock_with_key` uses the real vault keys of `v2-basic.vault` and `v4-basic.vault`
-//! (unlocked once with the fixture password; v4 added 2026-11-30 with format 4), so mutants
-//! of those seeds that keep their `vault_id` and item records decrypt and reach the inner
-//! item/manifest decoders (the v4 one: record hashes). `VaultKeyHandle` has no constructor
-//! from raw bytes, so a fixed all-zero key is not expressible through the public API.
+//! `unlock_with_key` uses the real vault keys of `v5-basic.vault` and `v5-from-v4-basic.vault`
+//! (unlocked once with the fixture password), so mutants of those seeds that keep their
+//! `vault_id` and item records decrypt and reach the inner item/manifest decoders (record
+//! hashes, value ids). `VaultKeyHandle` has no constructor from raw bytes, so a fixed all-zero
+//! key is not expressible through the public API.
+//! 2026-12-23 (removal of formats 1 to 4, package 5c): the keys were those of `v2-basic.vault`
+//! and `v4-basic.vault`; both bases moved to format 5 fixtures.
 #![no_main]
 
 use std::sync::OnceLock;
@@ -67,8 +69,8 @@ fn bounded(err: &VaultError) {
 }
 
 const SEED_VAULTS: [&[u8]; 2] = [
-    include_bytes!("../../crates/vault-core/tests/fixtures/v2-basic.vault"),
-    include_bytes!("../../crates/vault-core/tests/fixtures/v4-basic.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-basic.vault"),
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v4-basic.vault"),
 ];
 const SEED_PASSWORD: &str = "correct horse battery staple";
 

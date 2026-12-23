@@ -18,11 +18,13 @@
 //! separately, by feeding each payload back out of normal form
 //! (`payloads_out_of_normal_form_read_back_to_the_stored_ones`).
 //!
-//! Regenerating: `PINS_PRINT=1 cargo test -p vault-core --test pins_v5_codec
-//! print_the_table -- --nocapture` prints the whole table; while `PINS_PRINT` is set no
-//! literal is compared (every other check still runs). The fixtures are frozen, so a literal
-//! changes only when the READ or the ENCODER changes: a changed literal needs a dated
-//! reason in a comment next to it.
+//! Regenerating: `cargo test -p vault-core --test pins_v5_codec print_the_table --
+//! --ignored --nocapture` prints the whole table (an ignored test that compares nothing).
+//! Every other test compares every literal whatever the environment holds, and checks
+//! that it compared each row of its column (`Goldens`, review of the pins 2026-12-22;
+//! before that `PINS_PRINT` switched every comparison off). The fixtures are frozen, so a
+//! literal changes only when the READ or the ENCODER changes: a changed literal needs a
+//! dated reason in a comment next to it.
 
 use ciborium::Value;
 use sha2::{Digest, Sha256};
@@ -65,6 +67,16 @@ const PINS: &[Pin] = &[
         records: &[
             "50e88ce957428731a86d69726cb04279f7f5b9fac3750d73d114a0e718fb1b5e",
             "e901dc8605bc785c986631abc6141ffb0de9084d3ac86ab7bbc8d4a0339fc425",
+        ] },
+    // 2026-12-22: package 4d, the base of the in-crate fleets at 5 committed (new row).
+    Pin { name: "v5-fleet", reencoded: &[],
+        header: "3557b689a0b0766aef4140c6159cee56cb2e0bdca806274a4801ab444bad4d88",
+        manifest: "10033a549480983e002bcc3d09fa11a56943db051f4b2fbd53a2dbf357eb210c",
+        dump: "482e52f480f7b4b1976b8ef958afd24f5e78ee6a8cf89cbf72ddb8b40193313c",
+        records: &[
+            "42efc12ba4db6aebbfc275ae0ffe735343af9a25f8008f737d77a51592db75c9",
+            "2aa39333a5fbc3abb5d13e152fa78e8d98b4015fa4ee9761f54d13297ce7a7ec",
+            "c4a360f9b97003e4de9beffd8cd682f7e68a877b44cc148fbe588dd93f850237",
         ] },
     Pin { name: "v5-from-v1-attach", reencoded: &[],
         header: "c44bc9287a854b78ddc884d714ad29353df7710c318fbb17ec37578f24f25d8e",
@@ -110,7 +122,8 @@ const PINS: &[Pin] = &[
     Pin { name: "v5-from-v3-meta", reencoded: &[],
         header: "734c40fcc7b87ea7f40724ba752979d20de715827dac8ee1fb1cec6f7b41cbf0",
         manifest: "7fb2a770b93f35b5d87fc506e9ceab883a00386ceb200588dfe8c66bc6be353d",
-        dump: "8074cff2ce7cb85358ff746a00d3697a3db692e1d607eba03db138f8535b2c35",
+        // 2026-12-22: review of the pins, record-level and manifest-level keys added to the dump.
+        dump: "e668a6e08caf247a434caf985b86f4dedd099f3652acc8f929a1909b2235e359",
         records: &[
             "513e64c1fca2475330735ca479683bacebc23d6121870d2d1a061de6ef184081",
         ] },
@@ -132,7 +145,8 @@ const PINS: &[Pin] = &[
     Pin { name: "v5-from-v4-meta", reencoded: &[],
         header: "dcaca1090ae65e8f22cc6d2e6601df9f1695403a46827a9000677c32ab1893e4",
         manifest: "55223d1b359a090bf0ac39c579008a4cf06dc603475d3ecbeae20684622e27f2",
-        dump: "bda635d257bdac69a835e07cb60486c3533666401d25244eed5452cd04d44b2a",
+        // 2026-12-22: review of the pins, record-level and manifest-level keys added to the dump.
+        dump: "29762e93a863a774f7705bd4c8f73ab165068cf4bd2ec0cbfa9c2eca67b442e9",
         records: &[
             "19ac25ef12296afec842cf5e62522982dddf22072004f8e9d40998bc3eef38f0",
         ] },
@@ -149,9 +163,20 @@ const PINS: &[Pin] = &[
     Pin { name: "v5-meta", reencoded: &[],
         header: "756ba90f2c3ceeee91537a0aa12306af65274a7ca6facb2cd9260135e1bc87c5",
         manifest: "b71ba70bff7c2ffd0ca2434010614eb90bed68089e0b4118c3f40b14ee643eb2",
-        dump: "d8624a0bf6281fe0156678ef704e36b148412b5185f773b1b6bf6242fcc6aad7",
+        // 2026-12-22: review of the pins, record-level and manifest-level keys added to the dump.
+        dump: "9f4a53b3deab24b3c80315852d0d69877a87cd5f786ba77a7e59b0fc48d57deb",
         records: &[
             "aba34d9aaa22fad86e45d7d64b66870a26980dc11c4fabbe6b8f7cb7342f5b3a",
+        ] },
+    // 2026-12-22: package 4d, the base of the in-crate format 5 tests committed (new row).
+    Pin { name: "v5-rich", reencoded: &[],
+        header: "9598626e7008d6cae3e2b9e991c3d2f806ee39c46a1e7e0c25f2477ef0b89f1d",
+        manifest: "0aaeda941d21e8b7018058f4c9c582ef3fcfcd186943d891cf2a0043cd6cbed7",
+        dump: "d80312a1513ed2136501bad84ea7b52ec342839f7d747673c5dddca0154b8bd2",
+        records: &[
+            "c02e36a300fdca49528773056892149db7b520ea65ef6b70b382a2c380ddc270",
+            "0f0ed473af33b970c9ba2c9bf0891602dc9a53e9e9cc48e696ee8784e902dc47",
+            "a82e06b2f42a876bd6a8865d1188080162b64c5446af647ad3a785e2ffd29e5f",
         ] },
     Pin { name: "v5-twin-a", reencoded: &[],
         header: "cb8f65a32ed6f320e14b8da733b062a940a8f199e9e9f3ef3b7fa71eeb55762a",
@@ -183,6 +208,15 @@ const PINS: &[Pin] = &[
             "14ca9371809725fe772a1c98a23ed9fe7b6254c97406da1a84448ede1d995a19",
             "1c779492798be352a51e49c74af887c5ef7b8e1c66468cc1ea001ed3f24fbf92",
             "37b78750a7021c965da757cbad6a841eab5b1ddda46c1f5e19357226b39661a7",
+        ] },
+    // 2026-12-23: `v5-unstamped` committed (new row; its records are `v5-basic`'s).
+    Pin { name: "v5-unstamped", reencoded: &[],
+        header: "58bb18d1c5687b2b119ce30ae66c29e6235dbb2554de3f5f3651ba2936d8de2e",
+        manifest: "a372d80470a1bd3e4bd9c468cf882ac5d7793dc6377a841f94dd458ed4d43168",
+        dump: "32f35df856bf475eb47ffeb1c8d486a0fd0ced9b5c7249977178711ab6ef2b90",
+        records: &[
+            "50e88ce957428731a86d69726cb04279f7f5b9fac3750d73d114a0e718fb1b5e",
+            "e901dc8605bc785c986631abc6141ffb0de9084d3ac86ab7bbc8d4a0339fc425",
         ] },
 ];
 
@@ -220,11 +254,55 @@ fn pin(name: &str) -> &'static Pin {
     PINS.iter().find(|p| p.name == name).unwrap()
 }
 
+/// One column of `PINS` as golden rows keyed by fixture name.
+fn column(what: &str, value: impl Fn(&Pin) -> String) -> Goldens {
+    let rows = PINS.iter().map(|p| (p.name.to_owned(), value(p)));
+    Goldens::new(what, rows, false)
+}
+
+/// Which test compares which column of `PINS`; each must still exist and still compare.
 #[test]
-fn print_the_table() {
-    if !printing() {
-        return;
+fn every_column_of_the_table_is_compared_by_a_test() {
+    let source = include_str!("pins_v5_codec.rs");
+    for (test, call) in [
+        (
+            "headers_and_record_maps_reencode_byte_for_byte",
+            "column(\"header\"",
+        ),
+        (
+            "record_plaintexts_are_pinned_and_reencode_byte_for_byte",
+            "column(\"records\"",
+        ),
+        (
+            "record_plaintexts_are_pinned_and_reencode_byte_for_byte",
+            "column(\"manifest\"",
+        ),
+        (
+            "record_plaintexts_are_pinned_and_reencode_byte_for_byte",
+            "\"reencoded\"",
+        ),
+        (
+            "the_normalised_state_after_unlock_is_pinned",
+            "column(\"dump\"",
+        ),
+        (
+            "aads_are_the_spec_constructions_and_bind_record_vault_and_version",
+            "\"reordered\"",
+        ),
+        (
+            "the_table_names_every_format_5_fixture",
+            "assert_eq!(v5_names_on_disk(), named)",
+        ),
+    ] {
+        assert_owned_by_a_test(source, test, call);
     }
+}
+
+/// Prints the table; compares nothing, so it is ignored and never part of a run that is
+/// meant to check (`--ignored` to run it).
+#[test]
+#[ignore = "prints the golden table, compares nothing"]
+fn print_the_table() {
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
         let (plains, manifest) = fx.plains(&fx.file, fx.header_bytes());
@@ -255,9 +333,7 @@ fn print_the_table() {
 fn the_table_names_every_format_5_fixture() {
     let mut named: Vec<&str> = PINS.iter().map(|p| p.name).collect();
     named.sort_unstable();
-    if !printing() {
-        assert_eq!(v5_names_on_disk(), named);
-    }
+    assert_eq!(v5_names_on_disk(), named);
     for path in std::fs::read_dir(DIR).unwrap().map(|e| e.unwrap().path()) {
         let bytes = std::fs::read(&path).unwrap_or_default();
         if path.extension().is_some_and(|x| x == "vault") && bytes.get(4..6) == Some(&[0, 5]) {
@@ -273,10 +349,11 @@ fn the_table_names_every_format_5_fixture() {
 /// and after unlock; `Header::digest` is the SHA-256 of those bytes (01 §4 version 3).
 #[test]
 fn headers_and_record_maps_reencode_byte_for_byte() {
+    let mut header = column("header", |p| p.header.to_owned());
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
         let stored = fx.header_bytes();
-        golden(&sha(stored), pin(&name).header, &format!("{name}: header"));
+        header.check(&name, &sha(stored));
         let parsed = Header::from_bytes(stored, V5).unwrap().to_bytes();
         same(&parsed, stored, &format!("{name}: header re-encoded"));
         same(
@@ -309,20 +386,25 @@ fn headers_and_record_maps_reencode_byte_for_byte() {
 /// holds exactly what the per-record decoder yields.
 #[test]
 fn record_plaintexts_are_pinned_and_reencode_byte_for_byte() {
+    let mut records = column("records", |p| p.records.join(" "));
+    let mut manifests = column("manifest", |p| p.manifest.to_owned());
+    let odd = PINS.iter().flat_map(|p| {
+        let row = |(i, h): &(usize, &str)| (format!("{} record {i}", p.name), (*h).to_owned());
+        p.reencoded.iter().map(row)
+    });
+    let mut reencoded = Goldens::new("reencoded", odd, false);
     for name in v5_names_on_disk() {
         let (fx, pin) = (Fx::load(&name), pin(&name));
         let (plains, manifest) = fx.plains(&fx.file, fx.header_bytes());
         let hashes: Vec<String> = plains.iter().map(|p| sha(p)).collect();
-        if !printing() {
-            assert_eq!(hashes, pin.records, "{name}: record plaintexts");
-        }
-        golden(&sha(&manifest), pin.manifest, &format!("{name}: manifest"));
+        records.check(&name, &hashes.join(" "));
+        manifests.check(&name, &sha(&manifest));
         let mut decoded = Vec::new();
         for (i, plain) in plains.iter().enumerate() {
             let again = reencode(&fx.file, i, plain);
             match pin.reencoded.iter().find(|(j, _)| *j == i) {
                 None => same(&again, plain, &format!("{name}: record {i} re-encoded")),
-                Some((_, h)) => golden(&sha(&again), h, &format!("{name}: record {i} re-encoded")),
+                Some(_) => reencoded.check(&format!("{name} record {i}"), &sha(&again)),
             }
             same(
                 &reencode(&fx.file, i, &again),
@@ -336,8 +418,9 @@ fn record_plaintexts_are_pinned_and_reencode_byte_for_byte() {
         same(&format::encode_manifest_entries(&entries), &manifest, &name);
         decoded.sort_by_key(|i| i.id);
         let v = Fx::unlock(&fx.bytes);
+        let keys = OuterKeys::of_file(&fx.file);
         assert_eq!(
-            dump_hash(v.header(), decoded.iter()),
+            dump_hash_with(v.header(), decoded.iter(), &keys),
             dump_vault(&v),
             "{name}"
         );
@@ -353,6 +436,9 @@ fn record_plaintexts_are_pinned_and_reencode_byte_for_byte() {
 fn aads_are_the_spec_constructions_and_bind_record_vault_and_version() {
     let pw = SecretString::new(PASSWORD.into());
     let unlock = |f: &VaultFile| LockedVault::parse(&f.to_bytes()).and_then(|l| l.unlock(&pw));
+    let several = PINS.iter().filter(|p| p.records.len() > 1);
+    let rows = several.map(|p| (p.name.to_owned(), p.dump.to_owned()));
+    let mut reordered_dump = Goldens::new("reordered", rows, false);
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
         let (h, items, m) = (&fx.file.header, &fx.file.items, &fx.file.manifest);
@@ -408,7 +494,7 @@ fn aads_are_the_spec_constructions_and_bind_record_vault_and_version() {
             let mut reordered = fx.file.clone();
             reordered.items.reverse();
             let dump = dump_vault(&unlock(&reordered).unwrap());
-            golden(&dump, pin(&name).dump, &format!("{name}: reordered"));
+            reordered_dump.check(&name, &dump);
         }
         let mut moved = fx.file.clone();
         moved.header.vault_id = other_vault;
@@ -424,10 +510,10 @@ fn aads_are_the_spec_constructions_and_bind_record_vault_and_version() {
 #[test]
 fn the_normalised_state_after_unlock_is_pinned() {
     assert!(rev_bytes(&Rev::from_bytes([0x5A; 16]))[..] == [0x5A; 16]);
+    let mut dumps = column("dump", |p| p.dump.to_owned());
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
-        let dump = dump_vault(&Fx::unlock(&fx.bytes));
-        golden(&dump, pin(&name).dump, &format!("{name}: dump"));
+        dumps.check(&name, &dump_vault(&Fx::unlock(&fx.bytes)));
     }
 }
 
@@ -436,25 +522,44 @@ fn the_normalised_state_after_unlock_is_pinned() {
 /// ids, stamps and record-level keys, every plaintext, the other manifest entry elements,
 /// the manifest record's keys and the length are those stored; a reopen yields the same
 /// state, and a save of the reopened vault the same again.
+///
+/// 2026-12-23: `v5-unstamped`, the one header at 5 without `slots_modified_at` /
+/// `slots_device_id`, is written by its first save with the stamp 1 by the saving device
+/// (`Uuid::nil()` here: none is set), as every save stamps a never-stamped header; that
+/// is the whole of its difference. Every other fixture's header is written as stored.
 #[test]
 fn a_save_without_edits_changes_only_nonces_and_record_hashes() {
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
         let (plains, manifest) = fx.plains(&fx.file, fx.header_bytes());
         let old = format::decode_manifest_for(V5, &manifest).unwrap();
-        let prefix = 10 + fx.header_bytes().len();
+        let mut written = fx.file.header.clone();
+        if written.slots_modified_at.is_none() {
+            assert_eq!(name, "v5-unstamped", "the one fixture without the stamp");
+            assert_eq!(written.slots_device_id, None, "{name}");
+            (written.slots_modified_at, written.slots_device_id) = (Some(1), Some(Uuid::nil()));
+        }
+        let header = written.to_bytes();
+        let prefix = [
+            &fx.bytes[..6],
+            &u32::try_from(header.len()).unwrap().to_be_bytes()[..],
+            &header,
+        ]
+        .concat();
+        let length = fx.bytes.len() - fx.header_bytes().len() + header.len();
         let first = Fx::unlock(&fx.bytes);
+        let state = dump_hash_with(
+            &written,
+            first.items_including_deleted(),
+            &OuterKeys::of_vault(&first),
+        );
         let mut saved = first.serialize();
         for round in 0..2 {
             let what = format!("{name}, save {round}");
             let file = VaultFile::parse(&saved).unwrap();
-            assert_eq!(saved.len(), fx.bytes.len(), "{what}: length");
-            same(
-                &saved[..prefix],
-                &fx.bytes[..prefix],
-                &format!("{what}: header"),
-            );
-            let (again, again_manifest) = fx.plains(&file, fx.header_bytes());
+            assert_eq!(saved.len(), length, "{what}: length");
+            same(&saved[..prefix.len()], &prefix, &format!("{what}: header"));
+            let (again, again_manifest) = fx.plains(&file, &header);
             assert_eq!(file.items.len(), fx.file.items.len(), "{what}");
             for (i, (new, old)) in file.items.iter().zip(&fx.file.items).enumerate() {
                 assert_eq!(
@@ -486,7 +591,7 @@ fn a_save_without_edits_changes_only_nonces_and_record_hashes() {
                 );
             }
             let reopened = Fx::unlock(&saved);
-            assert_eq!(dump_vault(&reopened), dump_vault(&first), "{what}: state");
+            assert_eq!(dump_vault(&reopened), state, "{what}: state");
             saved = reopened.serialize();
         }
     }
@@ -524,9 +629,15 @@ fn history_entry(rev: Value, at: u64) -> Value {
 /// stamp_be64 || value`, 01 §9 and design §3). Decoding then encoding must give back the
 /// stored payload byte for byte. Not covered by any fixture, here or above: the clamps, the
 /// caps, and the field-form marker rule of 2026-12-19 (in-crate `lineage` tests hold them).
+///
+/// Every stored `removed_history` holds one stamp, so its reversal alone moved nothing
+/// (review of the pins, 2026-12-22): a payload that has one first gets a second stamp, one
+/// below its oldest, in its place (newest first). That payload is itself in normal form
+/// (it re-encodes byte for byte, so the stamp removes no entry), and the scrambled one must
+/// read back to it.
 #[test]
 fn payloads_out_of_normal_form_read_back_to_the_stored_ones() {
-    let (mut changed, mut by_marker, mut by_legacy) = (0, 0, 0);
+    let (mut changed, mut by_marker, mut by_legacy, mut by_second) = (0, 0, 0, 0);
     for name in v5_names_on_disk() {
         let fx = Fx::load(&name);
         let (plains, _) = fx.plains(&fx.file, fx.header_bytes());
@@ -534,6 +645,21 @@ fn payloads_out_of_normal_form_read_back_to_the_stored_ones() {
             let Ok(Value::Map(mut m)) = ciborium::from_reader::<Value, _>(&plain[..]) else {
                 panic!("{name}: record {i} payload is a map")
             };
+            let mut expected = plain.clone();
+            let stamps = m
+                .iter_mut()
+                .find(|(k, _)| k.as_text() == Some("removed_history"));
+            if let Some((_, Value::Array(stamps))) =
+                stamps.filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()))
+            {
+                let oldest = stamps.last().and_then(Value::as_integer).unwrap();
+                stamps.push(Value::from(u64::try_from(oldest).unwrap() - 1));
+                let mut second = Zeroizing::new(Vec::new());
+                ciborium::into_writer(&Value::Map(m.clone()), &mut *second).unwrap();
+                let what = format!("{name}: record {i} with a second legacy stamp");
+                same(&reencode(&fx.file, i, &second), &second, &what);
+                (expected, by_second) = (second, by_second + 1);
+            }
             let marker = list(&m, "removed_history_ids")
                 .first()
                 .and_then(Value::as_map);
@@ -581,18 +707,19 @@ fn payloads_out_of_normal_form_read_back_to_the_stored_ones() {
             }
             let mut scrambled = Zeroizing::new(Vec::new());
             ciborium::into_writer(&Value::Map(m), &mut *scrambled).unwrap();
-            changed += usize::from(scrambled[..] != plain[..]);
+            changed += usize::from(scrambled[..] != expected[..]);
             let again = reencode(&fx.file, i, &scrambled);
             same(
                 &again,
-                plain,
+                &expected,
                 &format!("{name}: record {i} from out of normal form"),
             );
         }
     }
-    // Not vacuous: on 2026-12-22, 8 payloads changed, 2 marker and 4 legacy injections.
+    // Not vacuous: on 2026-12-22, 8 payloads changed, 2 marker and 4 legacy injections, and
+    // 4 payloads got a second legacy stamp.
     assert!(
-        changed >= 8 && by_marker >= 2 && by_legacy >= 4,
-        "{changed} {by_marker} {by_legacy}"
+        changed >= 8 && by_marker >= 2 && by_legacy >= 4 && by_second >= 4,
+        "{changed} {by_marker} {by_legacy} {by_second}"
     );
 }

@@ -40,25 +40,15 @@ fn core_vault(n: usize, enclave: bool) -> (UnlockedVault, Vec<Uuid>) {
 /// version"): the same vault at version 3, made by the ledger's own writer (password slots
 /// re-wrapped under the v3 slot AAD, items re-sealed at 3) and unlocked by core, so the v3 rules
 /// of this file stay pinned on a v3 file; the enclave slot is added by core afterwards.
+/// 2026-12-23 (removal of formats 1 to 4, package 5c): the version 3 branch removed.
 fn core_vault_at(version: u16, n: usize, enclave: bool) -> (UnlockedVault, Vec<Uuid>) {
-    if version == FORMAT_VERSION {
-        return core_vault(n, enclave);
-    }
-    assert_eq!(version, 3, "core_vault_at({version})");
-    let (v, ids) = core_vault(n, false);
-    let (_, mut h, key, recs) = decompose(&v.serialize());
-    w1127::rewrap_password_slots(&mut h, &key, 3, FPW);
-    let f = seal_file(3, &h, &key, &recs, &[], None);
-    let mut u = unlock_pw(&f).expect("ledger-made v3 file opens");
-    if enclave {
-        u.add_enclave_slot(&secrecy::SecretVec::new(vec![7u8; 32]), 5_000);
-    }
-    assert_eq!(version_of(&u.serialize()), 3);
-    (u, ids)
+    assert_eq!(version, FORMAT_VERSION, "core_vault_at({version})");
+    core_vault(n, enclave)
 }
 
 /// The versions whose rule a check pins: 3 (ledger-made) and the current one.
-const VERSIONS: [u16; 2] = [3, FORMAT_VERSION];
+/// 2026-12-23 (removal of formats 1 to 4, package 5c): the row at 3 removed.
+const VERSIONS: [u16; 1] = [FORMAT_VERSION];
 
 /// One record for the independent writer: (id, modified_at, ItemPlain, record-level unknown keys).
 #[derive(Clone)]
@@ -655,100 +645,6 @@ fn v3e_case(want_ver: u16) {
     assert!(bad.is_empty(), "v{ver}: {}", bad.join("\n"));
 }
 
-/// 01 §4: "a three-element entry in a version 1 or 2 file is `Malformed`"; a v3 entry must be two
-/// or three elements (a 4-element or a non-bytes digest is not a valid entry: never Ok).
-#[test]
-fn v3f_entry_shapes() {
-    let mut bad = vec![];
-    // version 2 file with a 3-element entry, sealed under the right key
-    let (ver, header, key) = empty_base(2);
-    let dev = [4u8; 16];
-    let plain = item_plain("T", dev, vec![field_v(Some([1; 16]), "n", "text", "v", 5)]);
-    let rec = Rec {
-        id: Uuid::new_v4().as_bytes().to_vec(),
-        ma: 5,
-        plain,
-        extras: vec![],
-    };
-    let man = Value::Array(vec![Value::Array(vec![
-        Value::Bytes(rec.id.clone()),
-        i(5),
-        Value::Bytes(indep::extras_digest(&[])),
-    ])]);
-    let f = seal_file(
-        ver,
-        &header,
-        &key,
-        std::slice::from_ref(&rec),
-        &[],
-        Some(man),
-    );
-    let r = unlock_pw(&f);
-    if kind(&r) != "Malformed" {
-        bad.push(format!(
-            "v2 three-element entry: {} (want Malformed)",
-            kind(&r)
-        ));
-    }
-    // the same file with two-element entries opens (writer self-check)
-    let ok = seal_file(ver, &header, &key, std::slice::from_ref(&rec), &[], None);
-    if let Err(e) = unlock_pw(&ok) {
-        bad.push(format!("v2 control file does not open: {e:?}"));
-    }
-    // v3 shapes (2026-11-30, format 4: on a ledger-made v3 file; v4 shapes: v4_format_1130.rs)
-    let (v, _) = core_vault_at(3, 1, false);
-    let (v3, h3, k3, recs) = decompose(&v.serialize());
-    assert_eq!(v3, 3);
-    let id = recs[0].id.clone();
-    for (label, e) in [
-        (
-            "four elements",
-            vec![
-                Value::Bytes(id.clone()),
-                i(recs[0].ma),
-                Value::Bytes(vec![0; 32]),
-                i(1),
-            ],
-        ),
-        (
-            "digest as text",
-            vec![Value::Bytes(id.clone()), i(recs[0].ma), t("x")],
-        ),
-        (
-            "digest 31 bytes",
-            vec![
-                Value::Bytes(id.clone()),
-                i(recs[0].ma),
-                Value::Bytes(vec![0; 31]),
-            ],
-        ),
-        (
-            "digest of empty map on a record without keys",
-            vec![
-                Value::Bytes(id.clone()),
-                i(recs[0].ma),
-                Value::Bytes(indep::extras_digest(&[])),
-            ],
-        ),
-        ("one element", vec![Value::Bytes(id.clone())]),
-    ] {
-        let f = seal_file(
-            3,
-            &h3,
-            &k3,
-            &recs,
-            &[],
-            Some(Value::Array(vec![Value::Array(e)])),
-        );
-        let r = unlock_pw(&f);
-        if r.is_ok() {
-            bad.push(format!("v3 {label}: opened"));
-        }
-        eprintln!("INFO v3 entry {label}: {}", kind(&r));
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
 /// 01 §4 v3: "records are compared as a sorted set": item records in any order open with the same
 /// content; the manifest stays last (01 §1).
 #[test]
@@ -834,11 +730,8 @@ fn v3h_bit_flip_sweep() {
 fn v3i_every_cut() {
     let (v, _) = core_vault(2, true);
     let mut bad = vec![];
-    for (label, b) in [
-        ("fresh", v.serialize()),
-        ("v3-meta", fixture("v3-meta.vault")),
-        ("v3-basic", fixture("v3-basic.vault")),
-    ] {
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows `v3-meta` and `v3-basic` removed.
+    for (label, b) in [("fresh", v.serialize())] {
         for cut in 0..b.len() {
             let f = b[..cut].to_vec();
             let r = std::panic::catch_unwind(|| unlock_pw(&f));
@@ -850,98 +743,6 @@ fn v3i_every_cut() {
         }
     }
     assert!(bad.is_empty(), "{}", bad[..bad.len().min(20)].join("\n"));
-}
-
-/// 02 `upgrade_format`: "no-op when current"; 01 §9: `upgrade_format` "moves a file to 3 and, as
-/// for 2, drops enclave, recovery and opaque slots". On a v3 vault: slots, header and items stay.
-/// On a v2 file built for this vault with an enclave and an opaque slot: version 3, password slot
-/// only, items intact, header stamped.
-#[test]
-fn v3j_upgrade_noop_when_current_and_from_v2() {
-    // 2026-11-30, format 4 (01 §9 "Version 4": `upgrade_format` moves a file to 4 with the same
-    // contract as for 3): the no-op is on the current version (4); a v3 file is now upgraded
-    // (password slot only); v2 goes to 4.
-    let (mut v, _) = core_vault(2, true);
-    let b0 = v.serialize();
-    assert_eq!(version_of(&b0), FORMAT_VERSION);
-    let before = split(&b0).header;
-    v.upgrade_format(&pw(FPW), 9_000).unwrap();
-    let after = split(&v.serialize()).header;
-    assert_eq!(
-        get(&after, "slots"),
-        get(&before, "slots"),
-        "upgrade on the current version kept the slots"
-    );
-    assert_eq!(
-        get(&after, "slots_modified_at"),
-        get(&before, "slots_modified_at"),
-        "upgrade on the current version is a no-op: no restamp"
-    );
-    let (mut v3, _) = core_vault_at(3, 2, true);
-    let s3 = snap_vault(&v3);
-    v3.upgrade_format(&pw(FPW), 9_000).unwrap();
-    let out3 = v3.serialize();
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a v3 file is upgraded to 5.
-    assert_eq!(version_of(&out3), 5, "v3 -> 5");
-    let kinds3: Vec<Value> = get(&split(&out3).header, "slots")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| get(s, "kind").unwrap().clone())
-        .collect();
-    assert_eq!(
-        kinds3,
-        vec![t("password")],
-        "v3 -> 4 drops the enclave slot"
-    );
-    assert_eq!(
-        snap_vault(&unlock_pw(&out3).unwrap()),
-        s3,
-        "v3 -> 4: items intact"
-    );
-    // v2 with an enclave slot and an opaque slot
-    let (_, mut h2, key) = empty_base(2);
-    if let Some(Value::Array(s)) = get_mut(&mut h2, "slots") {
-        s.push(canon(map(vec![
-            ("id", Value::Bytes(Uuid::new_v4().as_bytes().to_vec())),
-            ("kind", t("future-kind")),
-            ("x", i(1)),
-        ])));
-    }
-    let dev = [3u8; 16];
-    let plain = item_plain(
-        "Kept",
-        dev,
-        vec![field_v(Some([2; 16]), "n", "text", "v", 5)],
-    );
-    let rec = Rec {
-        id: Uuid::new_v4().as_bytes().to_vec(),
-        ma: 5,
-        plain,
-        extras: vec![],
-    };
-    let f = seal_file(2, &h2, &key, &[rec], &[], None);
-    let mut u = unlock_pw(&f).expect("hand-built v2 opens");
-    u.upgrade_format(&pw(FPW), 10_000).unwrap();
-    let out = u.serialize();
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): v2 goes to 5.
-    assert_eq!(version_of(&out), 5);
-    let kinds: Vec<String> = match get(&split(&out).header, "slots") {
-        Some(Value::Array(s)) => s
-            .iter()
-            .map(|x| get(x, "kind").unwrap().as_text().unwrap().to_string())
-            .collect(),
-        _ => vec![],
-    };
-    assert_eq!(
-        kinds,
-        vec!["password"],
-        "opaque slot dropped by the upgrade to 4"
-    );
-    let u2 = unlock_pw(&out).unwrap();
-    assert_eq!(u2.items().count(), 1);
-    assert!(indep::try_open_file(&out, FPW).is_ok());
 }
 
 /// 01 §2 KDF range: "The parser rejects anything outside as `Malformed` before any Argon2 run",

@@ -38,41 +38,33 @@ fn item(id: Uuid) -> VaultError {
     VaultError::Tampered(TamperKind::Item(id))
 }
 
-/// One file per format version, each with at least two item records; the version 1 file
-/// is never stamped (no header digest at all), the version 2 file is stamped.
+/// Files at 5, each with at least two item records: a new vault, `v5-history` and two
+/// files an upgrade left (the files below 5 went with formats 1 to 4, package 5a).
 fn files() -> Vec<(&'static str, Vec<u8>)> {
-    let (mut fresh, mut four) = (new_vault(), v4_vault());
+    let mut fresh = new_vault();
     populate(&mut fresh, 3);
-    populate(&mut four, 3);
     let files = vec![
-        (
-            "v1-basic",
-            include_bytes!("fixtures/v1-basic.vault").to_vec(),
-        ),
-        (
-            "v2-basic",
-            include_bytes!("fixtures/v2-basic.vault").to_vec(),
-        ),
-        (
-            "v3-basic",
-            include_bytes!("fixtures/v3-basic.vault").to_vec(),
-        ),
-        (
-            "v4-basic",
-            include_bytes!("fixtures/v4-basic.vault").to_vec(),
-        ),
-        ("v4 new", four.serialize()),
         ("v5 new", fresh.serialize()),
         (
             "v5-history",
             include_bytes!("fixtures/v5-history.vault").to_vec(),
+        ),
+        // Files at 5 that an upgrade left (2026-12-22, removal of formats 1 to 4, package
+        // 4c): the rules stay pinned on committed files at 5 once the older ones go.
+        (
+            "v5-from-v1-basic",
+            include_bytes!("fixtures/v5-from-v1-basic.vault").to_vec(),
+        ),
+        (
+            "v5-from-v4-basic",
+            include_bytes!("fixtures/v5-from-v4-basic.vault").to_vec(),
         ),
     ];
     for (i, (name, bytes)) in files.iter().enumerate() {
         let file = VaultFile::parse(bytes).unwrap();
         assert_eq!(
             file.header.format_version,
-            [1, 2, 3, 4, 4, vault_core::FORMAT_VERSION, 5][i],
+            [vault_core::FORMAT_VERSION, 5, 5, 5][i],
             "{name}"
         );
         assert!(
@@ -391,7 +383,6 @@ fn two_listed_versions_of_one_item_open_in_no_record_order() {
 #[test]
 fn two_records_of_one_id_and_stamp_listed_twice_open_in_no_version() {
     for (name, bytes) in files() {
-        let version = VaultFile::parse(&bytes).unwrap().header.format_version;
         let mut v = unlock(&bytes).unwrap();
         v.set_device_id(device());
         let first_save = v.serialize();
@@ -422,11 +413,7 @@ fn two_records_of_one_id_and_stamp_listed_twice_open_in_no_version() {
             errors.push(err);
         }
         errors.sort_by_key(|e| format!("{e:?}"));
-        if version >= 4 {
-            assert_eq!(errors, [not_increasing(), manifest()], "{name}");
-        } else {
-            assert_eq!(errors, [not_increasing(), not_increasing()], "{name}");
-        }
+        assert_eq!(errors, [not_increasing(), manifest()], "{name}");
     }
 }
 

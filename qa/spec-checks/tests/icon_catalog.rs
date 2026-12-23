@@ -207,52 +207,6 @@ fn logo_item(v: &UnlockedVault) -> Uuid {
         .id
 }
 
-/// ic04: 05 §2.3 "a stored icon of kind "logo" is treated as no icon" is an app rule: core keeps
-/// the legacy logo through an edit of another attribute, serialization and merge, and a peer's
-/// newer symbol replaces it on both sides.
-#[test]
-fn ic04_legacy_logo_loads_keeps_and_merges() {
-    let bytes = fixture("v1-icon.vault");
-    let mut v = LockedVault::parse(&bytes)
-        .unwrap()
-        .unlock(&pw(FIXTURE_PW))
-        .unwrap();
-    let id = logo_item(&v);
-    let logo = v.get(id).unwrap().icon.clone();
-    let untouched = LockedVault::parse(&bytes)
-        .unwrap()
-        .unlock(&pw(FIXTURE_PW))
-        .unwrap();
-    let now = now_ms();
-    v.update(id, now, |it| it.title = "Edited".into()).unwrap();
-    let mut r = reopen(&v);
-    assert_eq!(r.get(id).unwrap().icon, logo, "title edit keeps the logo");
-    r.merge_from(&untouched).unwrap();
-    assert_eq!(r.get(id).unwrap().icon, logo);
-    assert_eq!(r.get(id).unwrap().title, "Edited");
-    let mut u = reopen(&untouched);
-    u.merge_from(&r).unwrap();
-    assert_eq!(
-        u.get(id).unwrap().icon,
-        logo,
-        "untouched side adopts title, keeps logo"
-    );
-    assert_eq!(u.get(id).unwrap().title, "Edited");
-    // a peer replaces the logo with a catalog symbol later: wins on both sides
-    let mut peer = reopen(&u);
-    peer.update(id, now + 10, |it| {
-        it.icon = Some(ItemIcon::new("symbol", "github"))
-    })
-    .unwrap();
-    r.merge_from(&reopen(&peer)).unwrap();
-    assert_eq!(r.get(id).unwrap().icon.as_ref().unwrap().kind, "symbol");
-    let pr = reopen(&r);
-    peer.merge_from(&pr).unwrap();
-    assert_eq!(snap_vault(&peer), snap_vault(&r));
-    // version 1 file stays version 1 on save
-    assert_eq!(version_of(&v.serialize()), version_of(&bytes));
-}
-
 /// ic05: 01 §4 Field.icon "any identifier of the bundled Lucide catalog": catalog-style names in
 /// both spellings and odd strings round-trip and travel with the field in a merge; a newer
 /// icon-only change on one device wins on both.
@@ -360,6 +314,10 @@ fn ic07_every_fixture_opens_and_round_trips() {
             continue;
         }
         let b = std::fs::read(&p).unwrap();
+        // 2026-12-23 (removal of formats 1 to 4, package 5c): fixtures below 5 skipped.
+        if version_of(&b) < 5 {
+            continue;
+        }
         let v = LockedVault::parse(&b)
             .unwrap_or_else(|e| panic!("{p:?}: {e:?}"))
             .unlock(&pw(FIXTURE_PW))
@@ -579,15 +537,65 @@ fn ic09_cli_with_hostile_icons_from_peer() {
     assert!(!sib.exists() && !p.join("vault 2.bin").exists());
 }
 
-/// ic10: the CLI on the committed v1-icon fixture (symbol with colour, logo without, icon-less):
-/// get/list work; an edit of the logo item's title keeps the logo; `--icon auto` clears it;
-/// `upgrade` keeps every remaining icon.
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): ic04 and ic10 read `v1-icon.vault`. The
+// same sentences on `v5-from-v1-icon.vault` (01 §9: "a symbol icon with a colour, a logo icon, an
+// item without one; no per-attribute stamp").
+// ---------------------------------------------------------------------------------------------
+
+/// ic04 at 5: 05 §2.3 "a stored icon of kind "logo" is treated as no icon" is an app rule: core
+/// keeps the legacy logo of a file at 5 through an edit of another attribute, serialization and
+/// merge; a peer's newer symbol replaces it on both sides; the file stays at 5.
 #[test]
-fn ic10_cli_on_icon_fixture() {
+fn ic04_legacy_logo_loads_keeps_and_merges_at_5() {
+    let bytes = fixture("v5-from-v1-icon.vault");
+    assert_eq!(version_of(&bytes), 5);
+    let mut v = LockedVault::parse(&bytes)
+        .unwrap()
+        .unlock(&pw(FIXTURE_PW))
+        .unwrap();
+    let id = logo_item(&v);
+    let logo = v.get(id).unwrap().icon.clone();
+    let untouched = LockedVault::parse(&bytes)
+        .unwrap()
+        .unlock(&pw(FIXTURE_PW))
+        .unwrap();
+    let now = now_ms();
+    v.update(id, now, |it| it.title = "Edited".into()).unwrap();
+    let mut r = reopen(&v);
+    assert_eq!(r.get(id).unwrap().icon, logo, "title edit keeps the logo");
+    r.merge_from(&untouched).unwrap();
+    assert_eq!(r.get(id).unwrap().icon, logo);
+    assert_eq!(r.get(id).unwrap().title, "Edited");
+    let mut u = reopen(&untouched);
+    u.merge_from(&r).unwrap();
+    assert_eq!(
+        u.get(id).unwrap().icon,
+        logo,
+        "untouched side adopts title, keeps logo"
+    );
+    assert_eq!(u.get(id).unwrap().title, "Edited");
+    let mut peer = reopen(&u);
+    peer.update(id, now + 10, |it| {
+        it.icon = Some(ItemIcon::new("symbol", "github"))
+    })
+    .unwrap();
+    r.merge_from(&reopen(&peer)).unwrap();
+    assert_eq!(r.get(id).unwrap().icon.as_ref().unwrap().kind, "symbol");
+    let pr = reopen(&r);
+    peer.merge_from(&pr).unwrap();
+    assert_eq!(snap_vault(&peer), snap_vault(&r));
+    assert_eq!(version_of(&v.serialize()), 5);
+}
+
+/// ic10 at 5: the CLI on `v5-from-v1-icon.vault`: list and get work; an edit of the logo item's
+/// title keeps every icon; `--icon auto` clears the logo; the file stays at 5.
+#[test]
+fn ic10_cli_on_icon_fixture_at_5() {
     let d = tempdir();
-    let p = d.path().join("fx.vault");
+    let p = d.path().join("fx5.vault");
     std::fs::create_dir_all(&p).unwrap();
-    std::fs::write(p.join("vault.bin"), fixture("v1-icon.vault")).unwrap();
+    std::fs::write(p.join("vault.bin"), fixture("v5-from-v1-icon.vault")).unwrap();
     let run = |args: &[&str]| {
         let o = Command::new(vault_bin())
             .arg("--vault")
@@ -629,13 +637,9 @@ fn ic10_cli_on_icon_fixture() {
     for (id, ic) in &icons0 {
         assert_eq!(&v1.get(*id).unwrap().icon, ic, "title edit changed an icon");
     }
-    let (rc, o) = run(&["upgrade"]);
-    assert_eq!(rc, 0, "{o}");
-    let v2 = open();
-    for (id, ic) in &icons0 {
-        assert_eq!(&v2.get(*id).unwrap().icon, ic, "upgrade changed an icon");
-    }
+    assert_eq!(v1.get(lid).unwrap().title, "Logo edited");
     let (rc, o) = run(&["edit", &lids, "--icon", "auto"]);
     assert_eq!(rc, 0, "{o}");
     assert!(open().get(lid).unwrap().icon.is_none());
+    assert_eq!(version_of(&std::fs::read(p.join("vault.bin")).unwrap()), 5);
 }

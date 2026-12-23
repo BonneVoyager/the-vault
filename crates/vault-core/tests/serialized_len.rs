@@ -27,7 +27,9 @@ const NOW: u64 = 1_800_000_000_000;
 // helpers
 // -------------------------------------------------------------------------------------------
 
-/// Every committed fixture, by file name, in name order.
+/// Every committed fixture labelled 5 (by its version bytes; the older files still in the
+/// folder are skipped since package 5a of the removal of formats 1 to 4), by file name, in
+/// name order.
 fn fixtures() -> Vec<(String, Vec<u8>)> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
@@ -39,6 +41,7 @@ fn fixtures() -> Vec<(String, Vec<u8>)> {
             (name, std::fs::read(&p).unwrap())
         })
         .collect();
+    out.retain(|(_, bytes)| bytes[4..6] == FORMAT_VERSION.to_be_bytes());
     out.sort();
     out
 }
@@ -121,13 +124,6 @@ fn every_fixture_and_a_new_vault_measure_exactly() {
             .filter(|s| matches!(s, Slot::Opaque(_)))
             .count();
         let saved = exact(&v);
-        if v.header().slots_modified_at.is_none() {
-            // The never-stamped header is written stamped (01 §2): 37 bytes of stamp and
-            // 34 of device id that the file as committed does not have.
-            let file = VaultFile::parse(&saved).unwrap();
-            assert_eq!(file.header.slots_modified_at, Some(1), "{name}");
-            assert!(file.header.slots_device_id.is_some(), "{name}");
-        }
         // The saved file, opened again, measures itself too.
         let again = unlock(&saved).unwrap_or_else(|e| panic!("{name}: resaved: {e}"));
         assert_eq!(exact(&again).len(), saved.len(), "{name}");
@@ -135,9 +131,9 @@ fn every_fixture_and_a_new_vault_measure_exactly() {
     }
     assert_eq!(
         versions.into_iter().collect::<Vec<_>>(),
-        (1..=FORMAT_VERSION).collect::<Vec<_>>()
+        (FORMAT_VERSION..=FORMAT_VERSION).collect::<Vec<_>>()
     );
-    assert!(stamped >= 9 && unstamped >= 4, "{stamped} / {unstamped}");
+    assert!(stamped >= 9, "{stamped} / {unstamped}");
     assert!(opaque >= 1, "opaque slots kept by an unlock: {opaque}");
 
     let mut fresh = new_vault();
@@ -154,7 +150,8 @@ fn every_fixture_and_a_new_vault_measure_exactly() {
 /// 24 and 256 entries, and the manifest ciphertext 256 bytes.
 #[test]
 fn item_counts_across_the_one_and_two_byte_array_heads() {
-    for mut v in [new_vault(), unstamped_vault()] {
+    {
+        let mut v = new_vault();
         let version = v.header().format_version;
         let low: Vec<Item> = (0..26).map(small).collect();
         let files = check_prefixes(&mut v, &low, NOW);
@@ -179,7 +176,7 @@ fn item_counts_across_the_one_and_two_byte_array_heads() {
 /// 27-byte entries of version 1.
 #[test]
 fn the_manifest_ciphertext_across_the_64_kib_head() {
-    for (mut v, start) in [(new_vault(), 1_072), (unstamped_vault(), 2_424)] {
+    for (mut v, start) in [(new_vault(), 1_072)] {
         let version = v.header().format_version;
         for _ in 0..start {
             v.insert(Item::new("", device(), NOW), NOW);
@@ -278,31 +275,6 @@ fn an_item_ciphertext_across_every_byte_string_head() {
             seen.first()
         );
     }
-
-    // Below format 5 the same item again and again: every step is a replacement, measured
-    // before it is made.
-    let mut seen = std::collections::BTreeSet::new();
-    let mut v = v4_vault();
-    for len in 0..=40 {
-        let item = one_field(Uuid::from_u128(0x1000 + len as u128), len, 0);
-        let files = check_prefixes(&mut v, std::slice::from_ref(&item), 0);
-        seen.insert(ct_len(&files[1], item.id));
-    }
-    let mut v = v4_vault();
-    let id = Uuid::from_u128(0x51);
-    for len in (0..=300).chain(65_200..=65_560) {
-        let item = one_field(id, len, NOW);
-        let files = check_prefixes(&mut v, std::slice::from_ref(&item), NOW);
-        assert_eq!(item_count(&files[1]), 1, "a replacement, not an addition");
-        seen.insert(ct_len(&files[1], id));
-    }
-    for edge in [255, 256, 65_535, 65_536] {
-        assert!(
-            seen.contains(&edge),
-            "version 4: a ciphertext of exactly {edge} bytes; shortest {:?}",
-            seen.first()
-        );
-    }
 }
 
 /// Slots from 1 to the cap of 256: the header's slot array passes 24 and 256 elements.
@@ -349,72 +321,6 @@ fn the_length_depends_on_now_only_below_two_to_the_32() {
         w.try_insert(extra[0].clone(), now).unwrap();
         assert_eq!(predicted, exact(&w).len(), "now = {now}");
     }
-}
-
-/// An id that is already in the vault, or twice in the list, is measured as the
-/// replacement `try_insert` makes of it below format 5, including the record-level unknown
-/// keys a replaced record loses (the `v4-meta` item carries some).
-#[test]
-fn a_replacement_is_measured_as_a_replacement() {
-    let mut v = unlock(include_bytes!("fixtures/v4-meta.vault")).unwrap();
-    let before = exact(&v);
-    let stored = v.items_including_deleted().next().unwrap().clone();
-    let file = VaultFile::parse(&before).unwrap();
-    assert!(
-        !file.items[0].extras.is_empty(),
-        "the fixture's record has unknown keys"
-    );
-
-    // The stored item, unchanged, inserted again: the same content at a later stamp, and
-    // the record keys gone.
-    let mut twice = small(1);
-    twice.title = "a longer title than the first copy has".into();
-    let mut first = twice.clone();
-    first.title = "short".into();
-    let extra = [stored.clone(), first, small(2), twice];
-    let files = check_prefixes(&mut v, &extra, NOW);
-    assert_eq!(item_count(&files[1]), 1, "replaced, not added");
-    assert!(files[1].len() < before.len(), "the record keys are dropped");
-    assert!(
-        VaultFile::parse(&files[1]).unwrap().items[0]
-            .extras
-            .is_empty()
-    );
-    assert_eq!(
-        item_count(&files[4]),
-        3,
-        "the second copy replaced the first"
-    );
-    // The replacement is stamped past the stored item, whatever `now` says.
-    let mut w = unlock(include_bytes!("fixtures/v4-meta.vault")).unwrap();
-    check_prefixes(&mut w, std::slice::from_ref(&stored), 0);
-    assert_eq!(
-        w.get(stored.id).unwrap().modified_at,
-        stored.modified_at + 1
-    );
-
-    // And past an earlier copy in the same list: at a clock of 0 the second copy's own
-    // stamps would take one byte each, but it is stamped after the first copy's 2^32.
-    let mut early = small(3);
-    (early.modified_at, early.created_at) = (0, None);
-    early.fields[0].modified_at = 0;
-    let mut late = early.clone();
-    late.fields[0].modified_at = 1 << 32;
-    // (From format 5 on there is no replacement to measure: the list is refused as
-    // `try_insert` refuses its second item, and nothing is measured.)
-    let refused = new_vault().serialized_len_with(&[late.clone(), early.clone()], 0);
-    assert!(
-        matches!(&refused, Err(VaultError::Malformed(m)) if m.contains("is already in the vault")),
-        "{refused:?}"
-    );
-    let mut w = v4_vault();
-    let alone = w
-        .serialized_len_with(std::slice::from_ref(&early), 0)
-        .unwrap();
-    let files = check_prefixes(&mut w, &[late, early.clone()], 0);
-    assert_eq!(w.get(early.id).unwrap().modified_at, (1 << 32) + 1);
-    // The record's stamp, the entry's and the four attribute stamps, eight bytes each.
-    assert_eq!(files[2].len(), alone + 6 * 8);
 }
 
 /// An item `try_insert` refuses gives the same error, and nothing is measured or changed.
@@ -791,8 +697,6 @@ enum Base {
     /// A file of the current version in which a key holder left unknown keys at every
     /// plaintext site and an opaque slot in first place.
     KeyHolder(Vec<Value>),
-    /// A stamped version 1 file with an opaque slot a key holder added (an unlock keeps it).
-    StampedV1(Value),
 }
 
 fn base() -> impl Strategy<Value = Base> {
@@ -800,7 +704,6 @@ fn base() -> impl Strategy<Value = Base> {
         4 => (0usize..64).prop_map(Base::Fixture),
         1 => Just(Base::Created),
         2 => prop::collection::vec(unknown(), 6).prop_map(Base::KeyHolder),
-        1 => unknown().prop_map(Base::StampedV1),
     ]
 }
 
@@ -828,9 +731,6 @@ impl Base {
                     file.header.slots.insert(0, opaque(&values[5]));
                 })
             }
-            Base::StampedV1(value) => rewrite_with_key(&stamped_v1_bytes(), |file| {
-                file.header.slots.push(opaque(value));
-            }),
         };
         let v = unlock(&bytes).unwrap();
         if !matches!(self, Base::Fixture(_)) {

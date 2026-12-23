@@ -8,7 +8,7 @@ mod common;
 use ciborium::Value;
 use common::*;
 use vault_core::format;
-use vault_core::vault::merge::{item_eq, merge_items};
+use vault_core::vault::merge::item_eq;
 use vault_core::{ExposeSecret, FORMAT_VERSION, Item, ItemIcon, UnlockedVault, Uuid, VaultError};
 
 type Entries = Vec<(Value, Value)>;
@@ -341,19 +341,55 @@ fn same_attribute_on_both_sides_later_wins_and_ties_are_symmetric() {
     one_round(&mut a, &mut b);
     assert_eq!(a.get(id).unwrap().title, "B");
     assert_eq!(b.get(id).unwrap().title, "B");
-    let mut x = sample_item(4, 10);
-    x.device_id = dev_a();
-    let mut y = x.clone();
-    x.title = "alpha".into();
-    y.title = "omega".into();
-    x.title_modified_at = Some(10);
-    y.title_modified_at = Some(10);
-    x.favorite = true;
-    y.favorite = false;
-    assert_eq!(merge_items(&x, &y).title, "omega");
-    assert_eq!(merge_items(&y, &x).title, "omega");
-    assert!(merge_items(&x, &y).favorite, "true > false in CBOR bytes");
-    assert!(merge_items(&y, &x).favorite);
+    // Two copies at 5, one device id, the title and the favorite both stamped 5_000 on each
+    // (until 2026-12-22 two items merged with the frozen `merge_items`; removal of formats
+    // 1 to 4, package 4b). Y's favorite goes to true and back, so that its `false` carries
+    // the same stamp as X's `true`.
+    let (x, y, id) = two_devices();
+    let (mut x, mut y) = (as_device(&x, dev_a()), as_device(&y, dev_a()));
+    x.update(id, 5_000, |i| {
+        i.title = "alpha".into();
+        i.favorite = true;
+    })
+    .unwrap();
+    y.update(id, 4_000, |i| i.favorite = true).unwrap();
+    y.update(id, 5_000, |i| {
+        i.title = "omega".into();
+        i.favorite = false;
+    })
+    .unwrap();
+    for i in [x.get(id).unwrap(), y.get(id).unwrap()] {
+        assert_eq!(
+            (i.title_modified_at, i.favorite_modified_at),
+            (Some(5_000), Some(5_000))
+        );
+        assert_eq!((i.modified_at, i.device_id), (5_000, dev_a()));
+    }
+    assert_eq!(merged(&x, &y, id).title, "omega");
+    assert_eq!(merged(&y, &x, id).title, "omega");
+    assert!(merged(&x, &y, id).favorite, "true > false in CBOR bytes");
+    assert!(merged(&y, &x, id).favorite);
+}
+
+/// `v` saved and opened again as `device`.
+fn as_device(v: &UnlockedVault, device: Uuid) -> UnlockedVault {
+    as_bytes_device(&v.serialize(), device)
+}
+
+/// The file `bytes` opened as `device`.
+fn as_bytes_device(bytes: &[u8], device: Uuid) -> UnlockedVault {
+    let mut copy = unlock(bytes).unwrap();
+    assert_eq!(copy.header().format_version, 5);
+    copy.set_device_id(device);
+    copy
+}
+
+/// Item `id` of a copy of `ours` after `merge_from(theirs)`: what the frozen
+/// `merge_items(ours, theirs)` gave below 5.
+fn merged(ours: &UnlockedVault, theirs: &UnlockedVault, id: Uuid) -> Item {
+    let mut copy = as_device(ours, ours.device_id());
+    copy.merge_from(theirs).unwrap();
+    copy.get(id).unwrap().clone()
 }
 
 #[test]
@@ -395,9 +431,11 @@ fn legacy_items_merge_as_before_and_sensibly_against_stamped_ones() {
     s_b.merge_from(&s_a_snap).unwrap();
     assert_eq!(stamps(s_b.get(s_id).unwrap()), [Some(1_500); 4]);
     // Legacy vs legacy, both edited (items as a pre-stamp writer left them: no stamps at
-    // all, so built by hand and merged with the pure function; `update` would stamp a
-    // changed attribute): the newer item wins every attribute wholesale, as before, and
-    // no stamp is invented. Symmetric in both orders.
+    // all, so built by hand; `update` would stamp a changed attribute): the newer item wins
+    // every attribute wholesale, as before, and no stamp is invented. Symmetric in both
+    // orders. (Since 2026-12-22 the two items are written by a key holder into two files at
+    // 5 of A's vault and merged by `merge_from`; until then they were merged with the
+    // frozen `merge_items`. Removal of formats 1 to 4, package 4b.)
     let mut x = a.get(id).unwrap().clone();
     let mut y = x.clone();
     x.title = "A".into();
@@ -406,7 +444,12 @@ fn legacy_items_merge_as_before_and_sensibly_against_stamped_ones() {
     y.favorite = true;
     y.modified_at = 3_000;
     y.device_id = dev_b();
-    for m in [merge_items(&x, &y), merge_items(&y, &x)] {
+    let file = a.serialize();
+    let x = as_bytes_device(&reseal_item_restamped(&file, &x), dev_a());
+    let y = as_bytes_device(&reseal_item_restamped(&file, &y), dev_b());
+    assert_eq!(stamps(x.get(id).unwrap()), [None; 4]);
+    assert_eq!(stamps(y.get(id).unwrap()), [None; 4]);
+    for m in [merged(&x, &y, id), merged(&y, &x, id)] {
         assert_eq!(
             m.title, "Item 1 \u{1F511} caf\u{e9}",
             "B's whole metadata, title included"

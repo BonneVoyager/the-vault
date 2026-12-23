@@ -168,8 +168,6 @@ same_bytes() { # same_bytes X Y what
   cmp -s "$(dpath "$1")/vault.bin" "$(dpath "$2")/vault.bin" || fail "$3: vault.bin differs between $1 and $2"
 }
 
-fmt_version() { xxd -s 4 -l 2 -p "$1/vault.bin"; }
-
 new_vault() { # new_vault DEV: init a fresh vault on DEV
   local o
   o="$(vx "$1" init --kdf-test-params 2>&1)" || fail "init on $1: $o"

@@ -196,31 +196,27 @@ done
 ok "truncated vault: list/add fail cleanly, file untouched (unless reported above)"
 cp "$T/good.bin" "$VAULT_FILE/vault.bin"
 
-# ---- upgrade (01 §9 "the CLI exposes it as an explicit command"; README `vault upgrade`) ----------
+# ---- fixtures (the `vault upgrade` checks on `v1-basic.vault` that stood here were removed on 2026-12-23,
+# removal of formats 1 to 4, package 5c)
 FIX="$ROOT/crates/vault-core/tests/fixtures"
 export FPW="correct horse battery staple"
 fv() { xxd -s 4 -l 2 -p "$1"; }
-mkdir -p "$T/up.vault"; cp "$FIX/v1-basic.vault" "$T/up.vault/vault.bin"
-[ "$(fv "$T/up.vault/vault.bin")" = "0001" ] && ok "fixture v1-basic is version 1" || bad "fixture version" "$(fv "$T/up.vault/vault.bin")"
-"$V" --vault "$T/up.vault" --password-env FPW list >"$T/o" 2>&1 && ok "v1 vault opens before upgrade" || bad "v1 list" "$(cat "$T/o")"
-"$V" --vault "$T/up.vault" --password-env FPW add --title AfterV1 --username z >"$T/o" 2>&1
-[ "$(fv "$T/up.vault/vault.bin")" = "0001" ] && ok "a save never changes a v1 file's version" || bad "add changed version" "$(fv "$T/up.vault/vault.bin")"
-cp "$T/up.vault/vault.bin" "$T/up-before.bin"
-BADPW="wrong horse battery staple" "$V" --vault "$T/up.vault" --password-env BADPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-if [ $rc -ne 0 ] && [ $rc -ne 101 ] && cmp -s "$T/up-before.bin" "$T/up.vault/vault.bin" && ! grep -q "wrong horse" "$T/o"; then ok "upgrade with wrong password: clean error, file untouched"; else bad "upgrade wrong password" "rc=$rc $(cat "$T/o")"; fi
-"$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-# 2026-11-30, format 4 (01 §9 "Version 4": `vault upgrade` moves a file to 4).
-# 2026-12-22 (bug hunt): FORMAT_VERSION is 5 since 2026-12-19 (01 §1, §9 "Version 5").
-[ $rc -eq 0 ] && [ "$(fv "$T/up.vault/vault.bin")" = "0005" ] && ok "upgrade writes the current version 5 (01 §9, updated 2026-12-22)" || bad "upgrade" "rc=$rc $(cat "$T/o")"
-"$V" --vault "$T/up.vault" --password-env FPW get AfterV1 >"$T/o" 2>&1 && ok "upgraded vault opens, items kept" || bad "after upgrade" "$(cat "$T/o")"
-cp "$T/up.vault/vault.bin" "$T/up-v2.bin"
-"$V" --vault "$T/up.vault" --password-env FPW upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-[ $rc -eq 0 ] && cmp -s "$T/up-v2.bin" "$T/up.vault/vault.bin" && ok "second upgrade is a no-op (file bytes unchanged)" || { [ $rc -eq 0 ] && echo "INFO second upgrade rewrote the file: $(cat "$T/o")" || bad "second upgrade" "rc=$rc $(cat "$T/o")"; }
-"$V" --vault "$T/up.vault" --password-env FPW add --title AfterV2 >"$T/o" 2>&1
-"$V" --vault "$T/up.vault" --password-env FPW get AfterV2 --ids >"$T/o" 2>&1
-grep -qE '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-' "$T/o" && ok "get --ids prints v4 field ids" || bad "get --ids" "$(cat "$T/o")"
-"$V" --vault "$T/up.vault" --password-env FPW get AfterV1 --ids >"$T/o" 2>&1
-grep -qE '[0-9a-f]{8}-[0-9a-f]{4}-[45][0-9a-f]{3}-' "$T/o" && ok "get --ids on a migrated item" || bad "get --ids migrated" "$(cat "$T/o")"
+# ---- 2026-12-23 (removal of formats 1 to 4, package 4g): the rules above that hold at 5, on the committed
+# `v5-from-v1-basic.vault` (01 §9: "the three items of `v1-basic` with derived ids only"): it opens through
+# the CLI with no upgrade hint, a save keeps it at 5 (01 §9 "A plain save keeps the file's version"), items
+# are kept, and `get --ids` prints a derived (v5) field id of an item that came from version 1.
+mkdir -p "$T/up5.vault"; cp "$FIX/v5-from-v1-basic.vault" "$T/up5.vault/vault.bin"; chmod 600 "$T/up5.vault/vault.bin"
+[ "$(fv "$T/up5.vault/vault.bin")" = "0005" ] && ok "c5f-01 fixture v5-from-v1-basic is version 5" || bad "c5f-01 fixture version" "$(fv "$T/up5.vault/vault.bin")"
+"$V" --vault "$T/up5.vault" --password-env FPW list >"$T/l5" 2>"$T/e"; rc=$?
+n5=$(grep -c . "$T/l5")
+if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/l5" "$T/e" && [ "$n5" -ge 3 ]; then ok "c5f-02 a version 5 file opens through the CLI, no upgrade hint ($n5 lines)"; else bad "c5f-02 list at 5" "rc=$rc $(head -3 "$T/l5")"; fi
+"$V" --vault "$T/up5.vault" --password-env FPW add --title AfterV5 --username z >"$T/o" 2>&1
+[ "$(fv "$T/up5.vault/vault.bin")" = "0005" ] && ok "c5f-03 a save keeps a version 5 file at 5" || bad "c5f-03 add changed version" "$(fv "$T/up5.vault/vault.bin")"
+"$V" --vault "$T/up5.vault" --password-env FPW list >"$T/o2" 2>/dev/null
+if grep -q AfterV5 "$T/o2" && [ "$(grep -c . "$T/o2")" -gt "$n5" ]; then ok "c5f-04 the added item and the fixture's items are listed"; else bad "c5f-04 items at 5" "$(cat "$T/o2")"; fi
+first5=$(head -1 "$T/l5" | sed -E 's/^[[:space:]]*//; s/[[:space:]]{2,}.*$//')
+"$V" --vault "$T/up5.vault" --password-env FPW get "$first5" --ids >"$T/o" 2>&1
+grep -qE '[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-' "$T/o" && ok "c5f-05 get --ids prints a derived field id of an item from version 1" || bad "c5f-05 get --ids at 5" "$(head -5 "$T/o")"
 
 # ---- secrets in error output / leaking ----------------------------------------------------
 v get NoSuchItem >"$T/o" 2>&1
@@ -391,30 +387,29 @@ grep -q TrashMe "$T/o" && bad "rm: item still listed" || ok "rm: item hidden fro
 FI="$ROOT/qa/spec-checks/target/debug/field_icons"
 FPW="correct horse battery staple"
 if [ ! -x "$FI" ]; then (cd "$ROOT/qa/spec-checks" && cargo build -q --bin field_icons) ; fi
-mkdir -p "$T/fi.vault"; cp "$ROOT/crates/vault-core/tests/fixtures/v2-field-icon.vault" "$T/fi.vault/vault.bin"
-fv() { FPW="$FPW" "$V" --vault "$T/fi.vault" --password-env FPW "$@"; }
-"$FI" "$T/fi.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi-before"
-grep -q "	key$" "$T/fi-before" && ok "fixture v2-field-icon carries icon key" || bad "fixture icon" "$(cat "$T/fi-before")"
-FT=$(fv list 2>/dev/null | head -1 | sed -E 's/^[[:space:]]*//; s/[[:space:]]{2,}.*$//')
-fv get "$FT" >"$T/o" 2>&1 && ok "get on field-icon item" || bad "get field-icon item" "$(cat "$T/o")"
-fv get "$FT" --reveal --ids >"$T/o" 2>&1 && ok "get --reveal --ids on field-icon item" || bad "get --reveal field-icon" "$(cat "$T/o")"
-fv edit "$FT" --tag qa-fi >"$T/o" 2>&1 && ok "edit --tag on field-icon item" || bad "edit field-icon item" "$(cat "$T/o")"
-"$FI" "$T/fi.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi-after"
-cmp -s "$T/fi-before" "$T/fi-after" && ok "CLI edit keeps every field icon" || bad "CLI edit lost icons" "$(diff "$T/fi-before" "$T/fi-after")"
-fv export --out "$T/fi.csv" --yes >"$T/o" 2>&1
-# (the fixture's notes text itself contains the word "icon"; look for the icon value "key" as a cell)
-if [ -f "$T/fi.csv" ] && ! grep -qE '(^|,)key(,|$)' "$T/fi.csv"; then ok "export CSV carries no field icon"; else bad "export field icon" "$(head -3 "$T/fi.csv" 2>/dev/null) $(cat "$T/o")"; fi
-rm -f "$T/fi.csv"
-# concurrent CLI writers on a vault with field icons (03 §2 V-02 lock; 03 §5 fields merge by id):
-# 6 processes add new fields to other items and 6 add new fields to the icon item itself.
-# (Concurrent `edit --tag` on one item keeps one tag: tags are one LWW list per 03 §5; see report Notes.)
-for i in 1 2 3 4 5 6; do fv add --title "fic$i" >/dev/null 2>&1; done
-pids=(); for i in 1 2 3 4 5 6; do fv edit "fic$i" --set "note$i=v$i" >"$T/fic$i.log" 2>&1 & pids+=($!); fv edit "$FT" --set "same$i=w$i" >"$T/fit$i.log" 2>&1 & pids+=($!); done
+# 2026-12-23 (removal of formats 1 to 4, package 5c): the checks on `v2-field-icon.vault` removed.
+# 2026-12-23 (removal of formats 1 to 4, package 4g): the same field-icon checks at 5, on the committed
+# `v5-from-v2-field-icon.vault` (01 §9: "a field icon, a field without one, and the former "icon": null
+# read as none"); the file stays at 5.
+mkdir -p "$T/fi5.vault"; cp "$ROOT/crates/vault-core/tests/fixtures/v5-from-v2-field-icon.vault" "$T/fi5.vault/vault.bin"; chmod 600 "$T/fi5.vault/vault.bin"
+fv5() { FPW="$FPW" "$V" --vault "$T/fi5.vault" --password-env FPW "$@"; }
+"$FI" "$T/fi5.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi5-before"
+grep -q "	key$" "$T/fi5-before" && ok "c5i-01 fixture v5-from-v2-field-icon carries icon key" || bad "c5i-01 fixture icon at 5" "$(cat "$T/fi5-before")"
+FT5=$(fv5 list 2>/dev/null | head -1 | sed -E 's/^[[:space:]]*//; s/[[:space:]]{2,}.*$//')
+fv5 get "$FT5" --reveal --ids >"$T/o" 2>&1 && ok "c5i-02 get --reveal --ids on the field-icon item at 5" || bad "c5i-02 get at 5" "$(cat "$T/o")"
+fv5 edit "$FT5" --tag qa-fi5 >"$T/o" 2>&1 && ok "c5i-03 edit --tag on the field-icon item at 5" || bad "c5i-03 edit at 5" "$(cat "$T/o")"
+"$FI" "$T/fi5.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi5-after"
+cmp -s "$T/fi5-before" "$T/fi5-after" && ok "c5i-04 CLI edit keeps every field icon at 5" || bad "c5i-04 CLI edit lost icons at 5" "$(diff "$T/fi5-before" "$T/fi5-after")"
+fv5 export --out "$T/fi5.csv" --yes >"$T/o" 2>&1
+if [ -f "$T/fi5.csv" ] && ! grep -qE '(^|,)key(,|$)' "$T/fi5.csv"; then ok "c5i-05 export CSV at 5 carries no field icon"; else bad "c5i-05 export field icon at 5" "$(head -3 "$T/fi5.csv" 2>/dev/null) $(cat "$T/o")"; fi
+rm -f "$T/fi5.csv"
+for i in 1 2 3 4 5 6; do fv5 add --title "fi5c$i" >/dev/null 2>&1; done
+pids=(); for i in 1 2 3 4 5 6; do fv5 edit "fi5c$i" --set "note$i=v$i" >"$T/fi5c$i.log" 2>&1 & pids+=($!); fv5 edit "$FT5" --set "same$i=w$i" >"$T/fi5t$i.log" 2>&1 & pids+=($!); done
 fails=0; for p in "${pids[@]}"; do wait "$p" || fails=$((fails+1)); done
-"$FI" "$T/fi.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi-cc"
-got=$(grep -c "^note[1-6]	-$" "$T/fi-cc")
-same=$(grep -c "^same[1-6]	-$" "$T/fi-cc")
-if [ "$fails" = 0 ] && [ "$got" = 6 ] && [ "$same" = 6 ] && grep -q "	key$" "$T/fi-cc"; then ok "12 concurrent CLI field adds on a field-icon vault: nothing lost, icons intact"; else bad "concurrent edits field-icon" "fails=$fails other-items=$got same-item=$same" "$(cat "$T"/fic*.log "$T"/fit*.log | sort | uniq -c | head -4)"; fi
+"$FI" "$T/fi5.vault/vault.bin" "$FPW" | cut -f2- | sort >"$T/fi5-cc"
+got=$(grep -c "^note[1-6]	-$" "$T/fi5-cc")
+same=$(grep -c "^same[1-6]	-$" "$T/fi5-cc")
+if [ "$fails" = 0 ] && [ "$got" = 6 ] && [ "$same" = 6 ] && grep -q "	key$" "$T/fi5-cc" && [ "$(xxd -s 4 -l 2 -p "$T/fi5.vault/vault.bin")" = "0005" ]; then ok "c5i-06 12 concurrent CLI field adds at 5: nothing lost, icons intact, still 5"; else bad "c5i-06 concurrent edits at 5" "fails=$fails other-items=$got same-item=$same" "$(cat "$T"/fi5c*.log "$T"/fi5t*.log | sort | uniq -c | head -4)"; fi
 
 # ---- 2026-11-15: concurrent CLI edits of one item (03 §5), Help page vs keymap (05 §2.5, §4) ----
 export VAULT_FILE="$T/ca.vault"
@@ -863,20 +858,10 @@ h=hmac.new(k,struct.pack(">Q",c),hashlib.sha1).digest()
 o=h[-1]&15
 print("%06d"%((struct.unpack(">I",h[o:o+4])[0]&0x7fffffff)%1000000))')
 [ "$code" = "$exp" ] && ok "period=300 code matches independent HMAC" || bad "period=300 code" "cli=$code expected=$exp"
-# ---- format 3 (01 §9 "the app and CLI upgrade on the next password unlock" vs README "the CLI
-# does with `vault upgrade`"): record what a read-only command does to a version 2 file.
+# ---- 2026-12-23 (removal of formats 1 to 4, package 5c): the format 3 checks (`vault upgrade` of a
+# version 2 file) removed; the two names below are used further on.
 FIXD="$ROOT/crates/vault-core/tests/fixtures"
 export FPW27="correct horse battery staple"
-rm -rf "$T/v2.vault"; mkdir -p "$T/v2.vault"; cp "$FIXD/v2-basic.vault" "$T/v2.vault/vault.bin"; chmod 600 "$T/v2.vault/vault.bin"
-before=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
-"$V" --vault "$T/v2.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
-after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
-echo "INFO 'vault list' on a version 2 file: rc $rc, version $before -> $after, stderr: $(grep -i 'upgrad\|version' "$T/o" | head -1)"
-"$V" --vault "$T/v2.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-after=$(xxd -s 4 -l 2 -p "$T/v2.vault/vault.bin")
-# 2026-11-30, format 4 (01 §9 "Version 4": the CLI upgrades through `vault upgrade`, to 4).
-[ $rc -eq 0 ] && [ "$after" = "0005" ] && ok "vault upgrade moves a version 2 file to 5 (current since 2026-12-19)" || bad "vault upgrade v2 -> 3" "rc=$rc version=$after $(head -2 "$T/o")"
-"$V" --vault "$T/v2.vault" --password-env FPW27 list >/dev/null 2>&1 && ok "upgraded file opens" || bad "upgraded file opens" ""
 # ---- 2026-11-30 format 4 (new checks c4-01..c4-04). 01 §1 "new vaults are written as 4";
 # 01 §9 "Version 3": "the CLI never upgrades on its own: a command on an older file leaves its
 # version alone and prints \"upgrade available (to 3): run `vault upgrade`\"" (the target is now 4,
@@ -887,18 +872,8 @@ v init --kdf-test-params >/dev/null 2>&1
 [ "$(fv4 "$VAULT_FILE/vault.bin")" = "0005" ] && ok "c4-01 vault init writes version 5 (current since 2026-12-19)" || bad "c4-01 vault init version" "$(fv4 "$VAULT_FILE/vault.bin")"
 v list >"$T/o" 2>&1
 grep -q "upgrade available" "$T/o" && bad "c4-01b a current (v4) vault prints an upgrade hint" "$(head -2 "$T/o")" || ok "c4-01b no upgrade hint on a version 4 vault"
-for fx in v2-basic v3-basic; do
-  rm -rf "$T/h4.vault"; mkdir -p "$T/h4.vault"; cp "$FIXD/$fx.vault" "$T/h4.vault/vault.bin"; chmod 600 "$T/h4.vault/vault.bin"
-  b0=$(fv4 "$T/h4.vault/vault.bin")
-  "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
-  a0=$(fv4 "$T/h4.vault/vault.bin")
-  if [ $rc -eq 0 ] && [ "$b0" = "$a0" ] && grep -qF 'upgrade available (to 5): run `vault upgrade`' "$T/o"; then ok "c4-02 list on $fx: version $b0 kept, hint 'upgrade available (to 5)'"; else bad "c4-02 hint on $fx" "rc=$rc version $b0 -> $a0 $(head -2 "$T/o")"; fi
-  "$V" --vault "$T/h4.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-  a1=$(fv4 "$T/h4.vault/vault.bin")
-  [ $rc -eq 0 ] && [ "$a1" = "0005" ] && ok "c4-03 vault upgrade moves $fx to 5" || bad "c4-03 upgrade $fx" "rc=$rc version=$a1 $(head -2 "$T/o")"
-  "$V" --vault "$T/h4.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
-  if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o"; then ok "c4-04 upgraded $fx opens without a hint"; else bad "c4-04 upgraded $fx" "rc=$rc $(head -2 "$T/o")"; fi
-done
+# 2026-12-23 (removal of formats 1 to 4, package 5c): c4-02..c4-04 (hint and `vault upgrade` on
+# v2-basic and v3-basic) removed.
 # ---- old `<pkg>/backups` entry (2026-12-01): never read, written or reported; the CLI backs up to the root
 export VAULT_FILE="$T/pb.vault"
 export VAULT_BACKUPS_DIR="$T/bk-pb"
@@ -967,17 +942,8 @@ v export --out "$T/out30/z.csv" --yes >/dev/null 2>&1
 if [ -e "$T/out30/.vault-export-deadbeef.tmp" ]; then echo "INFO c30 a stale .vault-export-*.tmp beside the output is not removed by the next CLI export (the CLI may use another name)"; else echo "INFO c30 a stale .vault-export-*.tmp was removed by the next export"; fi
 ls -A "$T/out30" | sed 's/^/INFO c30 out folder: /'
 
-# 01 §9: `vault upgrade` moves a version 1 file to 4; items kept; a second upgrade is a no-op.
-rm -rf "$T/u30.vault"; mkdir -p "$T/u30.vault"; cp "$FIXD/v1-basic.vault" "$T/u30.vault/vault.bin"; chmod 600 "$T/u30.vault/vault.bin"
-n0=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
-"$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-n1=$("$V" --vault "$T/u30.vault" --password-env FPW27 list 2>/dev/null | grep -c .)
-if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0005" ] && [ "$n0" = "$n1" ]; then ok "c30-05 vault upgrade moves v1-basic to 5 with its items ($n1 lines)"; else bad "c30-05 upgrade v1" "rc=$rc version=$(fv4 "$T/u30.vault/vault.bin") lines $n0 -> $n1 $(head -2 "$T/o")"; fi
-h0=$(shasum "$T/u30.vault/vault.bin")
-"$V" --vault "$T/u30.vault" --password-env FPW27 upgrade --allow-weak >"$T/o" 2>&1; rc=$?
-h1=$(shasum "$T/u30.vault/vault.bin")
-if [ $rc -eq 0 ] && [ "$(fv4 "$T/u30.vault/vault.bin")" = "0005" ]; then ok "c30-06 vault upgrade on a current (5) vault: rc 0, still 5"; else bad "c30-06 upgrade on 4" "rc=$rc $(head -2 "$T/o")"; fi
-[ "$h0" = "$h1" ] && echo "INFO c30 upgrade on a current vault leaves the file byte-identical" || echo "INFO c30 upgrade on a current vault rewrote the file: $(head -1 "$T/o")"
+# 2026-12-23 (removal of formats 1 to 4, package 5c): c30-05 and c30-06 (`vault upgrade` of
+# v1-basic and of a current vault) removed.
 
 # 02 "import / export": KeePass import removed with the `kdbx` feature (2026-11-29).
 v import --format kdbx --in "$T/out30/x.csv" >"$T/o" 2>&1; rc=$?
@@ -1001,44 +967,43 @@ rmdir "$VAULT_FILE/.lock"
 v list >/dev/null 2>&1 && ok "c30-12 works again once .lock is gone" || bad "c30-12 after removing .lock" ""
 
 # hostile files through the CLI: bounded one-line errors, no panic
-for case in hdrlen indefbody v5 slots257; do
-  rm -rf "$T/h30.vault"; mkdir -p "$T/h30.vault"
-  python3 -I - "$T/h30.vault/vault.bin" "$FIXD/v4-basic.vault" "$case" <<'PY'
+# 2026-12-23 (removal of formats 1 to 4, package 5c): c30-13 (made from `v4-basic.vault`) removed;
+# c5h-01 below makes the same four files from `v5-basic.vault`.
+# 2026-12-23 (removal of formats 1 to 4, package 4g): the same hostile files made from the committed
+# `v5-basic.vault` (c30-13 starts from `v4-basic.vault`; its "v5" case relabels a 4 to 5): a header_len
+# past EOF, an indefinite body array, the file relabelled above the current version (6), 257 slots.
+for case in hdrlen indefbody v6 slots257; do
+  rm -rf "$T/h5.vault"; mkdir -p "$T/h5.vault"
+  python3 -I - "$T/h5.vault/vault.bin" "$FIXD/v5-basic.vault" "$case" <<'PY5'
 import sys, struct
 out, src, case = sys.argv[1], sys.argv[2], sys.argv[3]
 b = bytearray(open(src, 'rb').read())
+assert b[4:6] == b'\x00\x05'
 hl = struct.unpack('>I', b[6:10])[0]
 if case == 'hdrlen':
     b[6:10] = struct.pack('>I', 0xFFFFFFF0)
 elif case == 'indefbody':
     body = b[10+hl:]
-    assert body[0] in (0x82, 0x83, 0x84, 0x85, 0x86)
+    assert 0x81 <= body[0] <= 0x97
     b = b[:10+hl] + bytes([0x9f]) + body[1:] + bytes([0xff])
-elif case == 'v5':
-    b[4:6] = struct.pack('>H', 5)
+elif case == 'v6':
+    b[4:6] = struct.pack('>H', 6)
 elif case == 'slots257':
-    # header map: replace the slots array head by a 257-element head followed by 257 copies of the first slot is
-    # beyond a byte patch; write a slots value of 257 tiny maps instead (parse must refuse at the cap).
-    import re
     h = bytes(b[10:10+hl])
     i = h.find(b'\x65slots')
     assert i >= 0
-    j = i + 6
-    # skip the existing slots array: find where the next key starts by re-encoding is complex; append
-    # a duplicate-free variant instead: rename the original key and add a new 257-entry slots array.
     newslots = b'\x99\x01\x01' + b''.join(b'\xa2\x62id\x50' + bytes([k % 256]) * 15 + bytes([k // 256]) + b'\x64kind\x65hwkey' for k in range(257))
-    h2 = h[:i] + b'\x65slotz' + h[j:]
-    # bump map length by one (small maps only)
+    h2 = h[:i] + b'\x65slotz' + h[i+6:]
     assert 0xa0 <= h2[0] <= 0xb7
     h2 = bytes([h2[0] + 1]) + h2[1:] + b'\x65slots' + newslots
     b = b[:6] + struct.pack('>I', len(h2)) + h2 + b[10+hl:]
 open(out, 'wb').write(bytes(b))
-PY
-  chmod 600 "$T/h30.vault/vault.bin"
-  "$V" --vault "$T/h30.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
+PY5
+  chmod 600 "$T/h5.vault/vault.bin"
+  "$V" --vault "$T/h5.vault" --password-env FPW27 list >"$T/o" 2>&1; rc=$?
   len=$(wc -c <"$T/o" | tr -d ' ')
-  if [ $rc -ne 0 ] && ! grep -qi panick "$T/o" && [ "$len" -lt 600 ]; then ok "c30-13 hostile file ($case): rc $rc, no panic, $len bytes of output"; else bad "c30-13 hostile file ($case)" "rc=$rc len=$len $(head -c 200 "$T/o")"; fi
-  echo "INFO c30 $case: $(head -1 "$T/o" | sed "s|$T|<tmp>|g" | cut -c1-160)"
+  if [ $rc -ne 0 ] && ! grep -qi panick "$T/o" && [ "$len" -lt 600 ]; then ok "c5h-01 hostile file at 5 ($case): rc $rc, no panic, $len bytes of output"; else bad "c5h-01 hostile file at 5 ($case)" "rc=$rc len=$len $(head -c 200 "$T/o")"; fi
+  echo "INFO c5h $case: $(head -1 "$T/o" | sed "s|$T|<tmp>|g" | cut -c1-160)"
 done
 
 # 03 §2: concurrent CLI writers on a version 4 vault: every add survives, the file stays 4.

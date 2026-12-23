@@ -4,7 +4,7 @@
 
 SCENARIOS="different_fields same_field_later_wins delete_vs_edit rename_vs_favorite tag_vs_icon
 field_removal_cycle three_devices_removal_offline attachment_blob_order conflict_copy_sibling
-conflict_copy_inpackage conflict_copy_numbered_sibling conflict_copy_numbered_inpackage stale_sender_three_devices v1_upgrade_propagates concurrent_add_same_second concurrent_same_field_same_time
+conflict_copy_inpackage conflict_copy_numbered_sibling conflict_copy_numbered_inpackage stale_sender_three_devices concurrent_add_same_second concurrent_same_field_same_time
 concurrent_add_shared_package divergent_concurrent_adds"
 
 pair_with_item() { # new vault on A holding "Item", delivered to B
@@ -188,36 +188,6 @@ stale_sender_three_devices() {
   mcheck --bytes A B C
   expect_eq "$(titles C)" "Edited " "C title"
   expect_eq "$(vx A list --favorites | awk '{print $2}' | tr '\n' ' ')" "Edited " "A favorite on the renamed item"
-}
-
-v1_upgrade_propagates() {
-  local fix="$ROOT/crates/vault-core/tests/fixtures/v1-basic.vault" n first
-  LAB_PW="correct horse battery staple"
-  mkdir -p "$LAB/A/main.vault" && cp "$fix" "$LAB/A/main.vault/vault.bin" || { fail "fixture copy"; return 0; }
-  deliver A B
-  deliver A C
-  expect_eq "$(fmt_version "$(dpath B)")" 0001 "B starts at version 1"
-  n="$(titles A)"
-  first="$(echo "$n" | awk '{print $1}')"
-  ed C "$first" --favorite # C edits on version 1 while A upgrades
-  vx A upgrade --allow-weak >/dev/null 2>&1 || fail "A upgrade"
-  expect_eq "$(fmt_version "$(dpath A)")" 0002 "A version after upgrade"
-  expect_eq "$(titles B)" "$n" "B opens v1 before sync"
-  deliver A B --delay 100 # B has no edits: plain overwrite
-  expect_eq "$(fmt_version "$(dpath B)")" 0002 "B version after sync"
-  expect_eq "$(titles B)" "$n" "B opens with the old password after sync"
-  deliver A C # C has an edit: the upgraded file arrives as a conflict copy
-  expect_eq "$(fmt_version "$(dpath C)")" 0002 "C version after absorbing"
-  expect_eq "$(titles C)" "$n" "C opens with the old password"
-  expect_eq "$(vx C list --favorites | awk '{print $2}' | tr '\n' ' ')" "$first " "C keeps its edit"
-  ed B "$first" --set notes=afterUpgrade
-  expect_eq "$(fmt_version "$(dpath B)")" 0002 "B save keeps version 2"
-  exchange B A
-  exchange A C
-  exchange A B
-  same_view A B "A vs B"
-  same_view A C "A vs C"
-  expect_eq "$(fval C "$first" notes)" afterUpgrade "C got B's edit"
 }
 
 concurrent_add_same_second() {

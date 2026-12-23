@@ -531,35 +531,6 @@ fn rotation_elsewhere_resolved_in_the_prompt_reclaims(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| assert!(!s.local_foreign() && s.stale_strip()));
 }
 
-/// I-30's legitimate pre-format-4 case: a session on a version 3 vault (no `key_epoch`,
-/// so 0), and another Mac's rotation of the same version 3 file, which upgrades it to 4
-/// first and then raises the epoch to 1: the next password unlock still re-claims.
-#[gpui::test]
-fn rotation_elsewhere_of_a_version_3_file_reclaims(cx: &mut TestAppContext) {
-    const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
-    const V3_PW: &str = "correct horse battery staple";
-    let dir = tempfile::tempdir().unwrap();
-    let real = package(dir.path(), "v3.vault", V3_BASIC);
-    let elsewhere = package(dir.path(), "elsewhere.vault", V3_BASIC);
-    let (state, _bio) = new_state(cx);
-    open_and_unlock(&state, &real, V3_PW, cx);
-    let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
-    let old = tag_of(&state, cx);
-    state.read_with(cx, |s, _| assert_eq!(s.local.map(|l| l.epoch), Some(0)));
-    assert_eq!(entry_tags(&state, id, cx)[1], Some(old));
-    state.update(cx, |s, cx| s.lock(cx));
-    rotate_elsewhere(&elsewhere, V3_PW);
-    std::fs::copy(elsewhere.join(VAULT_FILE_NAME), real.join(VAULT_FILE_NAME)).unwrap();
-    unlock(&state, V3_PW, cx);
-    let new = tag_of(&state, cx);
-    assert_ne!(new, old);
-    state.read_with(cx, |s, _| {
-        assert_eq!(s.local.map(|l| l.epoch), Some(1));
-        assert!(!s.local_foreign() && s.foreign_strip().is_none());
-    });
-    assert_eq!(entry_tags(&state, id, cx)[1..3], [Some(new); 2]);
-}
-
 /// Runs "Use this vault on this Mac" from the strip with `pw` (accepting the danger
 /// confirm when `rollback`).
 fn use_this_vault(state: &Entity<AppState>, pw: &str, rollback: bool, cx: &mut TestAppContext) {
@@ -980,43 +951,6 @@ fn foreign_session_without_a_touch_id_entry_refuses_touch_id(cx: &mut TestAppCon
     });
 }
 
-/// A version 3 impostor upgraded by its password unlock never removes the real vault's
-/// Touch ID Keychain item (the upgrade's clean-up is for the vault's own setup only).
-#[gpui::test]
-fn upgrading_an_impostor_never_removes_the_real_touch_id_item(cx: &mut TestAppContext) {
-    const V3: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
-    const FIXTURE_PW: &str = "correct horse battery staple";
-    let dir = tempfile::tempdir().unwrap();
-    // Roles swapped: a re-key moves a file to version 4, so the "real" vault here is the
-    // re-keyed copy (password IMPOSTOR_PW) and the version 3 original, same id and the old
-    // key, is the other file.
-    let impostor = package(dir.path(), "old.vault", V3);
-    let real = make_impostor(&impostor, FIXTURE_PW, &dir.path().join("r"));
-    let (state, bio) = new_state(cx);
-    open_and_unlock(&state, &real, IMPOSTOR_PW, cx);
-    state.update(cx, |s, cx| s.enable_touch_id(cx));
-    cx.run_until_parked();
-    let id = state.read_with(cx, |s, _| {
-        assert!(s.touch_enabled());
-        s.vault_id.unwrap()
-    });
-    let keychain = bio.with(|i| i.enrolled.clone());
-    let calls = bio.calls().len();
-    open_and_unlock(&state, &impostor, FIXTURE_PW, cx);
-    state.read_with(cx, |s, _| {
-        let v = s.unlocked_vault().unwrap();
-        assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
-        // No "enable Touch ID again" in another file's session.
-        assert_eq!(
-            s.toast.as_ref().unwrap().message.to_string(),
-            upgraded_short()
-        );
-        assert!(s.settings.touch_id.contains_key(&id));
-    });
-    assert!(!bio.calls()[calls..].contains(&Call::Unenroll(id)));
-    assert_eq!(bio.with(|i| i.enrolled.clone()), keychain);
-}
-
 /// The "newer version" card is for format 6 and up now; 5 is this build's own.
 #[test]
 fn newer_version_starts_at_six() {
@@ -1289,9 +1223,6 @@ fn key_mismatch_reentry_keeps_edits_in_the_judged_folder(cx: &mut TestAppContext
 // I-31 (security review 2026-12-04): with no Touch ID entry of its own for a vault id, a
 // session never removes that id's Keychain item (and enclave key).
 
-const V3_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v3-basic.vault");
-const V3_PW: &str = "correct horse battery staple";
-
 /// settings.json lost or reset: every per-vault entry of `id` gone.
 fn forget_settings_of(state: &Entity<AppState>, id: Uuid, cx: &mut TestAppContext) {
     state.update(cx, |s, _| {
@@ -1306,36 +1237,6 @@ fn forget_settings_of(state: &Entity<AppState>, id: Uuid, cx: &mut TestAppContex
 
 fn unenrolled(bio: &FakeBiometrics) -> bool {
     bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_)))
-}
-
-/// The report's path: the real vault enrolled, settings.json reset, then an older-format
-/// copy with the same vault id is opened with the password. Its upgrade to format 4 must
-/// not remove the real vault's Keychain item.
-#[gpui::test]
-fn upgrade_without_a_touch_id_entry_keeps_the_keychain_item(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let real = package(dir.path(), "real.vault", V3_BASIC);
-    let copy = package(dir.path(), "copy.vault", V3_BASIC);
-    let (state, bio) = new_state(cx);
-    open_and_unlock(&state, &real, V3_PW, cx);
-    state.update(cx, |s, cx| s.enable_touch_id(cx));
-    cx.run_until_parked();
-    let id = state.read_with(cx, |s, _| {
-        assert!(s.touch_enabled(), "{:?}", s.toast);
-        s.vault_id.unwrap()
-    });
-    state.update(cx, |s, cx| s.close_vault(cx));
-    forget_settings_of(&state, id, cx);
-    open_and_unlock(&state, &copy, V3_PW, cx);
-    state.read_with(cx, |s, _| {
-        assert_eq!(
-            s.unlocked_vault().unwrap().header().format_version,
-            vault_core::FORMAT_VERSION,
-            "upgraded"
-        );
-    });
-    assert!(!unenrolled(&bio), "{:?}", bio.calls());
-    assert!(bio.is_enrolled(id));
 }
 
 /// The same with this Mac's key replacement run on another file of that id: the file's

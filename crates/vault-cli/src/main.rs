@@ -18,7 +18,7 @@ use vault_core::{
     attachment::MAX_ATTACHMENT_SIZE, export_csv, import_csv, passphrase, password, search,
     strength_bits,
 };
-use vault_sync::{AttachmentState, NoopHooks, SyncError, SyncedVault};
+use vault_sync::{AttachmentState, NoopHooks, SaveBlocked, SyncError, SyncedVault};
 use zeroize::Zeroizing;
 
 mod edit;
@@ -624,9 +624,7 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
             SyncEvent::KeyMismatch | SyncEvent::KeyRotatedOnDisk => r
                 .problems
                 .push("the vault on disk no longer opens with this key".to_owned()),
-            SyncEvent::SaveBlocked(b) => r
-                .problems
-                .push(sanitize_line(&format!("save blocked: {b:?}"))),
+            SyncEvent::SaveBlocked(b) => r.problems.push(save_blocked_line(&b)),
             SyncEvent::CloudUnavailable => r
                 .problems
                 .push("cloud copy not downloaded in time".to_owned()),
@@ -804,6 +802,48 @@ fn find_item(vault: &UnlockedVault, key: &str) -> Result<Uuid> {
             "ambiguous: \"{shown}\" matches both a title and an id prefix; pass the full UUID"
         ),
     }
+}
+
+/// The `vault sync` problem line for a refused save. An older label gets words; the others
+/// keep their variant name.
+fn save_blocked_line(b: &SaveBlocked) -> String {
+    match b {
+        SaveBlocked::OlderVersion(v) => {
+            format!(
+                "save blocked: {}; not overwriting it",
+                older_format_message(*v)
+            )
+        }
+        b => sanitize_line(&format!("save blocked: {b:?}")),
+    }
+}
+
+/// The line for a vault file labelled with a previous format version this build no longer
+/// reads (package 6). Says what the file's unauthenticated label claims.
+fn older_format_message(v: u16) -> String {
+    let min = vault_core::format::MIN_FORMAT_VERSION;
+    let reads = if min == FORMAT_VERSION {
+        format!("version {FORMAT_VERSION}")
+    } else {
+        format!("versions {min} to {FORMAT_VERSION}")
+    };
+    format!(
+        "this vault uses format version {v}, which is no longer supported (this build reads {reads})"
+    )
+}
+
+/// The label of a vault file refused as an older format, if `e` is that refusal (through
+/// `sync_err` or a `SyncError` passed on as it is).
+fn older_format_of(e: &anyhow::Error) -> Option<u16> {
+    let v = match (
+        e.downcast_ref::<VaultError>(),
+        e.downcast_ref::<SyncError>(),
+    ) {
+        (Some(VaultError::UnsupportedVersion(v)), _)
+        | (_, Some(SyncError::Vault(VaultError::UnsupportedVersion(v)))) => *v,
+        _ => return None,
+    };
+    vault_sync::is_older_format(v).then_some(v)
 }
 
 fn sync_err(e: SyncError) -> anyhow::Error {
@@ -1691,6 +1731,11 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            // Exit code as for a newer version's file (the generic failure).
+            if let Some(v) = older_format_of(&e) {
+                eprintln!("{}", older_format_message(v));
+                return ExitCode::FAILURE;
+            }
             // Error text can carry file names from disk (conflict copies, backups).
             eprintln!("error: {}", sanitize_line(&format!("{e:#}")));
             ExitCode::FAILURE
@@ -1701,6 +1746,70 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Package 6: the line for an older label, with the numbers from the error and the
+    /// constants; the `vault sync` block line in words; newer, 0 and readable labels are
+    /// not "older".
+    #[test]
+    fn older_format_lines() {
+        assert_eq!(
+            older_format_message(4),
+            format!(
+                "this vault uses format version 4, which is no longer supported (this build reads {})",
+                if vault_core::format::MIN_FORMAT_VERSION == FORMAT_VERSION {
+                    format!("version {FORMAT_VERSION}")
+                } else {
+                    format!(
+                        "versions {} to {FORMAT_VERSION}",
+                        vault_core::format::MIN_FORMAT_VERSION
+                    )
+                }
+            )
+        );
+        assert_eq!(
+            save_blocked_line(&SaveBlocked::OlderVersion(4)),
+            format!(
+                "save blocked: {}; not overwriting it",
+                older_format_message(4)
+            )
+        );
+        assert_eq!(
+            save_blocked_line(&SaveBlocked::NewerVersion(99)),
+            "save blocked: NewerVersion(99)"
+        );
+        for v in [0, FORMAT_VERSION, FORMAT_VERSION + 1, u16::MAX] {
+            let e = anyhow::Error::from(VaultError::UnsupportedVersion(v));
+            assert_eq!(older_format_of(&e), None, "label {v}");
+        }
+        for v in 0..=FORMAT_VERSION {
+            let older = vault_sync::is_older_format(v).then_some(v);
+            let direct = anyhow::Error::from(VaultError::UnsupportedVersion(v));
+            let wrapped = anyhow::Error::from(SyncError::Vault(VaultError::UnsupportedVersion(v)));
+            assert_eq!(older_format_of(&direct), older, "label {v}");
+            assert_eq!(older_format_of(&wrapped), older, "label {v}");
+            assert_eq!(
+                older_format_of(&direct.context("opening")),
+                older,
+                "label {v}"
+            );
+        }
+    }
+
+    /// After `MIN_FORMAT_VERSION = 5`: labels 1 to 4 get the line, "this build reads version 5".
+    #[test]
+    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+    fn labels_one_to_four_get_the_older_line_after_the_switch() {
+        for v in 1..=4u16 {
+            let e = sync_err(SyncError::Vault(VaultError::UnsupportedVersion(v)));
+            assert_eq!(older_format_of(&e), Some(v));
+            assert_eq!(
+                older_format_message(v),
+                format!(
+                    "this vault uses format version {v}, which is no longer supported (this build reads version 5)"
+                )
+            );
+        }
+    }
 
     #[test]
     fn sanitize_escapes_controls_and_format_chars() {

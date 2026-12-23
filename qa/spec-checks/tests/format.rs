@@ -320,16 +320,8 @@ fn f06_drop_rollback_duplicate_reorder() {
         "v4: manifest from another serialize of same state: {:?}",
         r.err()
     );
-    let v3 = unlock(&fixture("v3-basic.vault")).unwrap();
-    let (a3, b3) = (split(&v3.serialize()), split(&v3.serialize()));
-    assert_eq!(a3.version, 3, "plain save keeps version 3");
-    let mut body = a3.body.clone();
-    let n3 = body.len();
-    body[n3 - 1] = b3.body[n3 - 1].clone();
-    assert!(
-        unlock(&join(a3.version, &a3.header, &body)).is_ok(),
-        "v3: manifest from another serialize of same state"
-    );
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the v3 half (another serialize's
+    // manifest still opens below 4, on `v3-basic.vault`) removed.
     // whole-file rollback (old file) is a valid older file: accepted by design.
     assert!(unlock(&old).is_ok());
     // manifest not last
@@ -529,42 +521,6 @@ fn f12_values_round_trip_exact() {
     }
 }
 
-/// 01 §8 fixtures, opened with the current reader (§9 "every fixture ... opens").
-#[test]
-fn f13_spec_fixtures_open() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/vault-core/tests/fixtures");
-    let basic = std::fs::read(dir.join("v1-basic.vault")).expect("01 §8 v1-basic.vault committed");
-    let u = unlock(&basic).unwrap();
-    assert_eq!(u.items().count(), 3, "v1-basic: 3 items");
-    let empty = std::fs::read(dir.join("v1-empty.vault")).expect("01 §8 v1-empty.vault committed");
-    assert_eq!(unlock(&empty).unwrap().items().count(), 0);
-    let kdf = LockedVault::parse(&basic).unwrap().kdf_params().clone();
-    assert_eq!(
-        (kdf.m_cost_kib, kdf.t_cost, kdf.p_cost),
-        (8192, 1, 1),
-        "01 §8 fixed KDF m=8192,t=1,p=1"
-    );
-    for name in ["v1-attach.vault", "v1-stamped.vault", "v1-forward.vault"] {
-        let b =
-            std::fs::read(dir.join(name)).unwrap_or_else(|_| panic!("{name} committed (01 §4/§9)"));
-        unlock(&b).unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        indep::open_file(&b, PW);
-    }
-}
-
-/// 01 §9 forward compatibility: unknown keys at every level, opaque slot, unknown item and field
-/// kinds survive a read-write cycle (compared on decrypted CBOR).
-/// Re-expected 2026-11-28 (01 §9 and §2, security review 2026-11-28 L-26/L-27 and the opaque-slot
-/// follow-up): plaintext unknown keys are preserved from version 3 on only. `v3-meta.vault` keeps
-/// the original assertions verbatim; on `v1-forward.vault` (version 1, unstamped) the plaintext
-/// unknown keys and the opaque slot are gone after unlock, while the encrypted ItemPlain keys stay.
-#[test]
-fn f14_forward_fixture_preserved() {
-    forward_round_trip("v3-meta.vault", true);
-    forward_round_trip("v1-forward.vault", false);
-}
-
 fn strip_x(v: &Value) -> Value {
     match v {
         Value::Map(e) => Value::Map(
@@ -744,46 +700,15 @@ fn f15_slot_kinds() {
         "NoUsableSlot decided before Argon2"
     );
     // opaque slot alongside password slot: unlocks, and is re-emitted verbatim in position.
-    // Re-expected 2026-11-28 (01 §2 exception, security review 2026-11-28 follow-up to
-    // L-26/L-27): on an unstamped pre-v3 header (v1-empty.vault) the opaque slot is dropped at
-    // unlock; the original assertion now holds under a stamped pre-v3 header (v1-stamped.vault,
-    // re-sealed so the v1.1 header digest covers the splice) and in a version 3 file.
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/vault-core/tests/fixtures");
-    let unstamped = std::fs::read(dir.join("v1-empty.vault")).unwrap();
-    let ru = split(&unstamped);
-    assert!(
-        get(&ru.header, "slots_modified_at").is_none(),
-        "v1-empty.vault is unstamped"
-    );
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the unstamped `v1-empty.vault` part and
+    // the rows `stamped v1` and `v3` removed.
     let opaque = w1129::opaque_slot(9);
-    let mut h = ru.header.clone();
-    w1129::insert_slot(&mut h, 0, opaque.clone());
-    let f = join(ru.version, &h, &ru.body);
-    let u = unlock(&f).expect("opaque slot is skipped at unlock");
-    let out = split(&u.serialize());
-    let kinds: Vec<_> = get(&out.header, "slots")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| get(s, "kind").unwrap().clone())
-        .collect();
-    assert_eq!(
-        kinds,
-        vec![Value::Text("password".into())],
-        "unstamped pre-v3 header: opaque slot dropped at unlock"
-    );
-    let stamped = std::fs::read(dir.join("v1-stamped.vault")).unwrap();
-    assert!(get(&split(&stamped).header, "slots_modified_at").is_some());
     // 2026-11-30, format 4 (01 §1): `v` serializes as 4 now; the v3 side is kept on the
     // committed v3-basic fixture.
     // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `v` serializes as 5 now; the label below is from when it was 4.
     let v4 = v.serialize();
     assert_eq!(version_of(&v4), 5);
-    let v3 = fixture("v3-basic.vault");
-    assert_eq!(version_of(&v3), 3);
-    for (label, base) in [("stamped v1", stamped), ("v3", v3), ("v4", v4)] {
+    for (label, base) in [("v4", v4)] {
         let f = w1129::reseal(&base, PW, |h| w1129::insert_slot(h, 0, opaque.clone()));
         let u = unlock(&f).unwrap_or_else(|e| panic!("{label}: opaque slot skipped: {e:?}"));
         let out = split(&u.serialize());
@@ -875,76 +800,6 @@ fn f16_hostile_kdf_params() {
     assert!(report.is_empty(), "{}", report.join("\n"));
 }
 
-/// 01 §4/§9: editing an item from v1-forward (set_field on an unknown-kind field, title change,
-/// merge between two devices) keeps kind_raw and every unknown key at item and field level.
-#[test]
-fn f17_forward_preserved_through_edit_and_merge() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../crates/vault-core/tests/fixtures");
-    let b = std::fs::read(dir.join("v1-forward.vault")).unwrap();
-    let before = indep::open_file(&b, PW);
-    let l = LockedVault::parse(&b).unwrap();
-    let mut a = l.unlock(&pw(PW)).unwrap();
-    let mut other = l
-        .unlock_with_key(&a.export_vault_key(), Uuid::new_v4())
-        .unwrap();
-    let mut touched = vec![];
-    let ids: Vec<Uuid> = a.items_including_deleted().map(|i| i.id).collect();
-    for id in &ids {
-        let it = a.items_including_deleted().find(|i| i.id == *id).unwrap();
-        if let Some(f) = it.fields.iter().find(|f| f.kind_raw.is_some()) {
-            let name = f.name.clone();
-            a.set_field_named(*id, &name, pw("edited-on-old-reader"), 9_000_000_000_000)
-                .unwrap();
-            touched.push((*id, name));
-        }
-        other
-            .update(*id, 9_000_000_000_001, |i| {
-                i.title = format!("{} (b)", i.title)
-            })
-            .unwrap();
-    }
-    assert!(!touched.is_empty(), "fixture has an unknown-kind field");
-    let theirs = LockedVault::parse(&other.serialize())
-        .unwrap()
-        .unlock_with_key(&a.export_vault_key(), a.device_id())
-        .unwrap();
-    a.merge_from(&theirs).unwrap();
-    let after = indep::open_file(&a.serialize(), PW);
-    let keys = |m: &Value| -> Vec<String> {
-        match m {
-            Value::Map(e) => e
-                .iter()
-                .filter_map(|(k, _)| k.as_text().map(String::from))
-                .collect(),
-            _ => vec![],
-        }
-    };
-    for (id, _, pt) in &before.items {
-        let a2 = &after.items.iter().find(|(i, _, _)| i == id).unwrap().2;
-        for k in keys(pt) {
-            assert!(get(a2, &k).is_some(), "item key {k} lost after edit+merge");
-        }
-        let fb = get(pt, "fields").unwrap().as_array().unwrap();
-        let fa = get(a2, "fields").unwrap().as_array().unwrap();
-        for f in fb {
-            let name = get(f, "name").unwrap();
-            let g = fa
-                .iter()
-                .find(|x| get(x, "name") == Some(name))
-                .unwrap_or_else(|| panic!("field {name:?} lost"));
-            assert_eq!(
-                get(g, "kind"),
-                get(f, "kind"),
-                "field kind string preserved for {name:?}"
-            );
-            for k in keys(f) {
-                assert!(get(g, &k).is_some(), "field key {k} lost on {name:?}");
-            }
-        }
-    }
-}
-
 /// 01 §2/§4 (spec update 2026-10-30): every new vault is stamped, so splicing any slot into its
 /// header (opaque, password-shaped, enclave-shaped; at the start or the end) fails the manifest's
 /// header_digest -> Tampered(Manifest) on every unlock path (password, kek, key).
@@ -1009,4 +864,107 @@ fn f18_slot_splice_into_stamped_vault_is_tampered() {
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): f14 ran its "everything kept" half on
+// `v3-meta.vault` and f17 on `v1-forward.vault`. The same sentences at 5 on `v5-meta.vault` (01 §9
+// "unknown keys at all eight sites of `v4-meta.vault`") and `v5-from-v3-meta.vault` ("the unknown
+// keys of `v3-meta` at its seven sites, bound at 5").
+// ---------------------------------------------------------------------------------------------
+
+/// f14 at 5: 01 §9 forward compatibility, "everything in a version 3 file" (and later) kept:
+/// every header key, the ItemPlain maps verbatim, every record-level and manifest-level unknown
+/// key, through a read-write cycle (compared on decrypted CBOR); the version stays 5.
+#[test]
+fn f14_forward_fixture_preserved_at_5() {
+    for name in ["v5-meta.vault", "v5-from-v3-meta.vault"] {
+        let b = fixture(name);
+        assert_eq!(version_of(&b), 5, "{name}");
+        forward_round_trip(name, true);
+    }
+}
+
+/// f17 at 5: 01 §4/§9 editing an item of a format 5 file with unknown keys (a field edit, a title
+/// change on a second device, a merge of the two) keeps every item and field key, and the kind
+/// string of every field.
+#[test]
+fn f17_forward_preserved_through_edit_and_merge_at_5() {
+    for name in ["v5-meta.vault", "v5-from-v3-meta.vault"] {
+        let b = fixture(name);
+        let before = indep::open_file(&b, PW);
+        assert!(
+            before.items.iter().any(|(_, _, p)| w1129::has_x_key(p)),
+            "{name}: ItemPlain carries unknown keys"
+        );
+        let l = LockedVault::parse(&b).unwrap();
+        let mut a = l.unlock(&pw(PW)).unwrap();
+        let mut other = l
+            .unlock_with_key(&a.export_vault_key(), Uuid::new_v4())
+            .unwrap();
+        let ids: Vec<Uuid> = a.items_including_deleted().map(|i| i.id).collect();
+        let mut touched = 0;
+        for id in &ids {
+            let it = a.items_including_deleted().find(|i| i.id == *id).unwrap();
+            if it.deleted_at.is_some() {
+                continue;
+            }
+            let f = it
+                .fields
+                .iter()
+                .find(|f| f.kind_raw.is_some())
+                .or_else(|| it.fields.first());
+            if let Some(f) = f {
+                let fid = f.id;
+                a.set_field(*id, fid, pw("edited at 5"), 9_000_000_000_000)
+                    .unwrap();
+                touched += 1;
+            }
+            other
+                .update(*id, 9_000_000_000_001, |i| {
+                    i.title = format!("{} (b)", i.title)
+                })
+                .unwrap();
+        }
+        assert!(touched > 0, "{name}: an item with a field");
+        let theirs = LockedVault::parse(&other.serialize())
+            .unwrap()
+            .unlock_with_key(&a.export_vault_key(), a.device_id())
+            .unwrap();
+        a.merge_from(&theirs).unwrap();
+        let out = a.serialize();
+        assert_eq!(version_of(&out), 5, "{name}");
+        let after = indep::open_file(&out, PW);
+        let keys = |m: &Value| -> Vec<String> {
+            match m {
+                Value::Map(e) => e
+                    .iter()
+                    .filter_map(|(k, _)| k.as_text().map(String::from))
+                    .collect(),
+                _ => vec![],
+            }
+        };
+        for (id, _, pt) in &before.items {
+            let a2 = &after.items.iter().find(|(i, _, _)| i == id).unwrap().2;
+            for k in keys(pt) {
+                assert!(
+                    get(a2, &k).is_some(),
+                    "{name}: item key {k} lost after edit+merge"
+                );
+            }
+            let fb = get(pt, "fields").unwrap().as_array().unwrap();
+            let fa = get(a2, "fields").unwrap().as_array().unwrap();
+            for f in fb {
+                let fid = get(f, "id").unwrap();
+                let g = fa
+                    .iter()
+                    .find(|x| get(x, "id") == Some(fid))
+                    .unwrap_or_else(|| panic!("{name}: a field was lost"));
+                assert_eq!(get(g, "kind"), get(f, "kind"), "{name}: kind string kept");
+                for k in keys(f) {
+                    assert!(get(g, &k).is_some(), "{name}: field key {k} lost");
+                }
+            }
+        }
+    }
 }

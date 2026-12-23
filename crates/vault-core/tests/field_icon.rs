@@ -191,34 +191,6 @@ fn icon_key_is_written_only_when_non_empty_and_sorts_after_id() {
 }
 
 #[test]
-fn fields_differing_only_in_icon_serialise_differently() {
-    let base = field("username", None, 10);
-    let mut with = base.clone();
-    with.icon = Some("key".into());
-    let mut other = base.clone();
-    other.icon = Some("lock".into());
-    let mut empty = base.clone();
-    empty.icon = Some("".into());
-
-    let bytes = |f: &Field| format::encode_item_plain(&item_with(vec![f.clone()], 10));
-    assert_ne!(
-        bytes(&base).as_slice(),
-        bytes(&with).as_slice(),
-        "None vs Some(\"key\")"
-    );
-    assert_ne!(
-        bytes(&with).as_slice(),
-        bytes(&other).as_slice(),
-        "two different icon names"
-    );
-    assert_eq!(
-        bytes(&base).as_slice(),
-        bytes(&empty).as_slice(),
-        "Some(\"\") is None on the wire"
-    );
-}
-
-#[test]
 fn debug_prints_the_icon_and_still_redacts_the_value() {
     let f = field("username", Some("key"), 10);
     let dbg = format!("{f:?}");
@@ -519,9 +491,15 @@ fn merge_equal_stamp_and_device_breaks_the_tie_on_canonical_bytes_symmetrically(
 
 // --- forward compatibility -----------------------------------------------------------------
 
+/// The `v5-from-*` rows (2026-12-22, removal of formats 1 to 4, package 4c): files at 5
+/// whose fields carry no `icon` key, so the rule stays pinned once the older files go.
 #[test]
 fn pre_icon_fixtures_read_every_field_as_icon_less() {
-    for name in ["v1-meta.vault", "v2-meta.vault", "v2-basic.vault"] {
+    for name in [
+        "v5-from-v1-basic.vault",
+        "v5-from-v4-basic.vault",
+        "v5-from-v4-meta.vault",
+    ] {
         let bytes = std::fs::read(format!("{FIXTURE_DIR}/{name}")).unwrap();
         let v = unlock(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
         let mut fields = 0;

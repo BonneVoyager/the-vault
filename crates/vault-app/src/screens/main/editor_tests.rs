@@ -2936,8 +2936,7 @@ fn field_icon_search_picks_a_catalog_icon(cx: &mut TestAppContext) {
 /// stamps by the second) take all of them, removal being per stamp. At format 5 (package 6)
 /// an entry is removed by its id: trashing one marks that one, the note counts one, and the
 /// other two stay after Save. Which value sits at row 1 is a tie order (random ids), so the
-/// test reads it from the staged removal. The per-stamp rule below 5 is
-/// `state::edit::history5_tests::at_4_a_removal_still_takes_every_entry_of_its_stamp`.
+/// test reads it from the staged removal.
 #[gpui::test]
 fn trashing_one_of_three_same_stamp_entries_removes_only_that_one(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();

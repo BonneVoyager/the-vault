@@ -390,57 +390,8 @@ fn sy04_rotate_key_quarantine_password_and_v3() {
             bad.push("password not changed with the rotation".into());
         }
     }
-    {
-        // a version 3 package (ledger re-wrap of a fresh vault with password PW)
-        let d = tempdir();
-        let pkg = d.path().join("rot4b.vault");
-        let v = vault_core::UnlockedVault::create(
-            &pw(PW),
-            vault_core::KdfParams::for_tests(),
-            Uuid::new_v4(),
-        );
-        let b = v.serialize();
-        let raw = split(&b);
-        let o = indep::open_file(&b, PW);
-        let mut h = raw.header.clone();
-        w1127::rewrap_password_slots(&mut h, &o.vault_key, 3, PW);
-        let f3 = w1127::seal_file(3, &canon(h), &o.vault_key, &[], &[]);
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(primary(&pkg), &f3).unwrap();
-        let mut a = Dev::open(&pkg);
-        let item = a.add_login("x", now_ms());
-        a.s.add_attachment(
-            item,
-            "a",
-            std::io::Cursor::new(b"abc".to_vec()),
-            3,
-            now_ms(),
-        )
-        .unwrap();
-        a.s.save().unwrap();
-        let mid = std::fs::read(primary(&pkg)).unwrap();
-        if version_of(&mid) != 3 {
-            bad.push(format!(
-                "plain save changed the version to {}",
-                version_of(&mid)
-            ));
-        }
-        let mut log = vec![];
-        let r =
-            a.s.rotate_key(&pw(PW), None, None, now_ms(), &mut logger(&mut log, None));
-        let f = std::fs::read(primary(&pkg)).unwrap();
-        if !matches!(r, Ok(RotateOutcome::Rotated { resealed: 1, .. }))
-            // 2026-12-19, format 5 (01 §1, §9 "Version 5"): a rotation below 4 moves the vault to the current version, 5.
-            || version_of(&f) != 5
-            || epoch_of(&f) != Some(1)
-        {
-            bad.push(format!(
-                "v3 package rotation: {r:?}, version {}, epoch {:?}",
-                version_of(&f),
-                epoch_of(&f)
-            ));
-        }
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the version 3 package (a rotation below
+    // 4 ends at the current version, epoch 1) removed.
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 

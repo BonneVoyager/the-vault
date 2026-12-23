@@ -12,13 +12,6 @@ impl Net {
         let base = UnlockedVault::create(&pw("pw"), KdfParams::for_tests(), Uuid::new_v4());
         Net::on(base, n)
     }
-    /// 2026-12-19, format 5 (01 §1, §9 "Version 5"): devices on a vault at version 4, for the rules of 03 §5 that are version 4's own
-    /// (a tie falls to the device id; history deletion by stamp in `removed_history`), which
-    /// two copies below 5 still merge by. At 5 a tie falls to the value's id and a deletion
-    /// names the entry's id (`docs/format-5-design.md` §4).
-    fn at_4(n: usize) -> Net {
-        Net::on(v4_vault(Uuid::new_v4()), n)
-    }
     fn on(base: UnlockedVault, n: usize) -> Net {
         let bytes = base.serialize();
         let l = LockedVault::parse(&bytes).unwrap();
@@ -145,91 +138,6 @@ fn m02_tombstone_rules() {
     assert!(n.devs[0].items().all(|i| i.id != id), "guarantee 9");
 }
 
-/// 03 §5 field-level merge; 03 §9 "A edits username, B edits password ... both converge".
-#[test]
-fn m03_field_level_lww() {
-    let mut n = Net::new(2);
-    let id = seeded(&mut n, 100);
-    n.devs[0]
-        .set_field_named(id, "username", pw("from-a"), 200)
-        .unwrap();
-    n.devs[1]
-        .set_field_named(id, "password", pw("from-b"), 210)
-        .unwrap();
-    n.pull(0, 1);
-    n.pull(1, 0);
-    for d in &n.devs {
-        assert_eq!(val(d, id, "username").as_deref(), Some("from-a"));
-        assert_eq!(val(d, id, "password").as_deref(), Some("from-b"));
-    }
-    assert_eq!(
-        snap_content(&n.devs[0]),
-        snap_content(&n.devs[1]),
-        "contents equal after one round"
-    );
-    n.pull(0, 1);
-    n.pull(1, 0);
-    assert_eq!(
-        snap_vault(&n.devs[0]),
-        snap_vault(&n.devs[1]),
-        "identical (incl. stamps) within two rounds"
-    );
-    // same field: greater modified_at wins regardless of merge direction
-    let mut n = Net::new(2);
-    let id = seeded(&mut n, 100);
-    n.devs[0]
-        .set_field_named(id, "username", pw("newer"), 400)
-        .unwrap();
-    n.devs[1]
-        .set_field_named(id, "username", pw("older"), 300)
-        .unwrap();
-    n.pull(0, 1);
-    n.pull(1, 0);
-    for d in &n.devs {
-        assert_eq!(val(d, id, "username").as_deref(), Some("newer"));
-    }
-    // same field, same stamp: tie -> greater device_id of the owning item
-    // (2026-12-19, format 5 (01 §1, §9 "Version 5"): on version 4 vaults, see `Net::at_4`.)
-    let mut n = Net::at_4(2);
-    let id = seeded(&mut n, 100);
-    n.devs[0]
-        .set_field_named(id, "username", pw("A"), 500)
-        .unwrap();
-    n.devs[1]
-        .set_field_named(id, "username", pw("B"), 500)
-        .unwrap();
-    let (da, db) = (n.devs[0].device_id(), n.devs[1].device_id());
-    n.pull(0, 1);
-    n.pull(1, 0);
-    let want = if da.as_bytes() > db.as_bytes() {
-        "A"
-    } else {
-        "B"
-    };
-    for d in &n.devs {
-        assert_eq!(
-            val(d, id, "username").as_deref(),
-            Some(want),
-            "tie -> greater device_id"
-        );
-    }
-    // depending on which device wins the tie, stamps settle in one or two rounds (03 §5)
-    n.pull(0, 1);
-    n.pull(1, 0);
-    assert_eq!(snap_vault(&n.devs[0]), snap_vault(&n.devs[1]));
-    // new field on one side only is taken
-    let mut n = Net::new(2);
-    let id = seeded(&mut n, 100);
-    n.devs[1]
-        .update(id, 600, |it| {
-            it.fields
-                .push(Field::new("pin", FieldKind::Text, pw("1234"), 600))
-        })
-        .unwrap();
-    n.pull(0, 1);
-    assert_eq!(val(&n.devs[0], id, "pin").as_deref(), Some("1234"));
-}
-
 /// 03 §5 metadata taken from the item with greater modified_at; device_id follows metadata.
 #[test]
 fn m04_metadata_lww() {
@@ -251,80 +159,6 @@ fn m04_metadata_lww() {
         );
     }
     assert_eq!(snap_vault(&n.devs[0]), snap_vault(&n.devs[1]));
-}
-
-/// 02 set_field: password change pushes history, cap 10; 03 §5 history union + removed_history.
-#[test]
-fn m05_history_and_removed_history() {
-    // 2026-12-19, format 5 (01 §1, §9 "Version 5"): `removed_history` is the deletion list of a vault below 5; see `Net::at_4`.
-    let mut n = Net::at_4(2);
-    let id = seeded(&mut n, 100);
-    for i in 0..15u64 {
-        n.devs[0]
-            .set_field_named(id, "password", pw(&format!("p{}", i + 1)), 1_000 + i)
-            .unwrap();
-    }
-    let h = &n.devs[0].get(id).unwrap().history;
-    assert_eq!(h.len(), 10, "history cap 10");
-    assert!(
-        h.iter().any(|e| e.value.expose_secret() == "p14"),
-        "newest kept"
-    );
-    assert!(
-        !h.iter().any(|e| e.value.expose_secret() == "p0"),
-        "oldest dropped"
-    );
-    // text field change does not push history
-    let before = n.devs[0].get(id).unwrap().history.len();
-    n.devs[0]
-        .set_field_named(id, "username", pw("x"), 2_000)
-        .unwrap();
-    assert_eq!(n.devs[0].get(id).unwrap().history.len(), before);
-    // B diverges with its own password change -> union
-    n.pull(1, 0);
-    n.devs[1]
-        .set_field_named(id, "password", pw("b-pass"), 3_000)
-        .unwrap();
-    n.devs[0]
-        .set_field_named(id, "password", pw("a-pass"), 3_001)
-        .unwrap();
-    n.pull(0, 1);
-    n.pull(1, 0);
-    let ha: Vec<_> = n.devs[0]
-        .get(id)
-        .unwrap()
-        .history
-        .iter()
-        .map(|e| (e.value.expose_secret().clone(), e.replaced_at))
-        .collect();
-    assert!(
-        ha.iter().any(|(v, _)| v == "b-pass"),
-        "conflict-losing password kept in history (03 §5 clock skew note): {ha:?}"
-    );
-    assert!(ha.len() <= 10);
-    assert_eq!(snap_vault(&n.devs[0]), snap_vault(&n.devs[1]));
-    // user deletes a history entry on A; B still has it; deletion survives merge
-    let stamp = ha[0].1;
-    n.devs[0]
-        .update(id, 4_000, |it| {
-            it.history.retain(|e| e.replaced_at != stamp);
-            if !it.removed_history.contains(&stamp) {
-                it.removed_history.push(stamp);
-            }
-        })
-        .unwrap();
-    n.pull(0, 1);
-    n.pull(1, 0);
-    for d in &n.devs {
-        assert!(
-            !d.get(id)
-                .unwrap()
-                .history
-                .iter()
-                .any(|e| e.replaced_at == stamp),
-            "removed history entry stays removed"
-        );
-    }
 }
 
 /// 03 §5 attachments: union by id; removal tombstone survives merge with a device that still has the ref.

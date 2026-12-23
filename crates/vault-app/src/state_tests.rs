@@ -1599,76 +1599,105 @@ fn freshness_compares_stamps_and_record_count() {
     );
 }
 
-const V2_BASIC: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v2-basic.vault");
-/// The password of core's fixtures (vault-core/tests/fixtures.rs).
-const FIXTURE_PW: &str = "correct horse battery staple";
-
 fn fixture_unlock(state: &Entity<AppState>, pw: &str, cx: &mut TestAppContext) {
     state.update(cx, |s, cx| s.unlock(SecretString::new(pw.into()), cx));
     cx.run_until_parked();
     state.read_with(cx, |s, _| assert!(!s.locked, "{:?}", s.error));
 }
 
-/// The stale check judges the file as the unlock opened it, not the copy the format upgrade
-/// rewrites right after; its toast replaces the upgrade toast, and the anchor only moves
-/// past the rolled-back file with the next save.
+/// The ids of the enclave slots in the file at `file`, read without a key.
+fn enclave_slots_in(file: &Path) -> Vec<Uuid> {
+    let bytes = std::fs::read(file).unwrap();
+    vault_core::LockedVault::parse(&bytes)
+        .unwrap()
+        .slots()
+        .filter(|(_, kind)| *kind == vault_core::SlotKind::Enclave)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The stale check judges the file as the unlock opened it, not the copy the unlock itself
+/// rewrites right after: a password unlock's stale Touch ID clean-up removes this Mac's
+/// enclave slot and saves, which stamps the header's slots now. The file is rolled back
+/// only in its slots (another Mac's enrolment undone), so that save makes the rewritten
+/// copy pass the anchor; judged as opened, the strip shows, and the anchor only moves past
+/// the rolled-back file with the next save.
 #[gpui::test]
-fn rolled_back_old_format_file_is_judged_before_the_upgrade(cx: &mut TestAppContext) {
+fn rolled_back_file_is_judged_as_the_unlock_opened_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let pkg = dir.path().join("t.vault");
-    std::fs::create_dir(&pkg).unwrap();
-    let file = pkg.join(VAULT_FILE_NAME);
-    std::fs::write(&file, V2_BASIC).unwrap();
+    let path = create(dir.path()).path().to_owned();
+    let file = path.join(VAULT_FILE_NAME);
+    let bio = crate::biometric::fake::FakeBiometrics::new();
     let state = new_state(cx);
+    let (b, p) = (bio.clone(), path.clone());
     state.update(cx, |s, cx| {
-        s.set_biometrics(crate::biometric::fake::FakeBiometrics::new());
-        s.open_vault(pkg.clone(), cx);
+        s.set_biometrics(b);
+        s.open_vault(p, cx);
     });
     cx.run_until_parked();
-    fixture_unlock(&state, FIXTURE_PW, cx);
-    state.read_with(cx, |s, _| {
-        assert_eq!(
-            s.toast.as_ref().unwrap().message.as_ref(),
-            upgraded_message()
-        );
-        assert!(s.sync.stale_file.is_none());
+    fixture_unlock(&state, PW, cx);
+    // This Mac enables Touch ID: its enclave slot in the header, the entry sealed for it.
+    state.update(cx, |s, cx| s.enable_touch_id(cx));
+    cx.run_until_parked();
+    let ours = state.read_with(cx, |s, _| {
+        assert!(s.touch_enabled(), "{:?}", s.toast);
+        let id = s.vault_id.unwrap();
+        assert!(s.settings.touch_id[&id].slot_sealed);
+        s.settings.touch_id[&id].slot_id
     });
+    state.update(cx, |s, cx| s.lock(cx));
+    let rolled_back = std::fs::read(&file).unwrap();
+    assert_eq!(enclave_slots_in(&file), vec![ours]);
 
-    // Another copy changes the password; this Mac sees that file at its next unlock.
-    let mut other = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
-    other.unlock(&SecretString::new(FIXTURE_PW.into())).unwrap();
-    other
-        .edit(|v| {
-            v.change_password(
-                &SecretString::new(FIXTURE_PW.into()),
-                &SecretString::new(PW.into()),
-                KdfParams::for_tests(),
-                wall_ms(),
-            )
-        })
+    // Another Mac enrols too (only the header's slots change); this Mac's next unlock
+    // raises the anchor to that file.
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let mut other = SyncedVault::open(&path, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+    other.unlock(&SecretString::new(PW.into())).unwrap();
+    let kek = vault_core::SecretVec::new(vec![7; 32]);
+    let peer = other
+        .edit(|v| v.try_add_enclave_slot(&kek, wall_ms()))
         .unwrap()
         .unwrap();
     other.save().unwrap();
-    state.update(cx, |s, cx| s.lock(cx));
+    drop(other);
     fixture_unlock(&state, PW, cx);
     let seen = anchor(&state, cx);
-
-    // Rolled back to the version 2 file: the old password opens it and upgrades it.
-    state.update(cx, |s, cx| s.lock(cx));
-    plant(&file, V2_BASIC);
-    fixture_unlock(&state, FIXTURE_PW, cx);
     state.read_with(cx, |s, _| {
-        // Judged as opened (the upgraded copy is newer and would pass); the strip, so
-        // the upgrade toast is no longer dropped (L-37).
-        assert!(s.stale_strip(), "judged the file as opened");
-        assert_eq!(
-            s.toast.as_ref().unwrap().message.as_ref(),
-            upgraded_message()
-        );
-        let v = s.unlocked_vault().unwrap();
-        assert_eq!(v.header().format_version, vault_core::FORMAT_VERSION);
+        assert!(!s.stale_strip());
+        assert!(s.touch_enabled(), "our slot is still there");
     });
-    assert_eq!(anchor(&state, cx), seen, "not raised to the upgraded copy");
+
+    // Rolled back to before the other Mac's enrolment, and this Mac's Touch ID setup has
+    // gone stale meanwhile: the password unlock removes our slot and saves.
+    state.update(cx, |s, cx| s.lock(cx));
+    plant(&file, &rolled_back);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    state.update(cx, |s, _| {
+        let id = s.vault_id.unwrap();
+        s.settings.touch_id.get_mut(&id).unwrap().value.stale = true;
+    });
+    fixture_unlock(&state, PW, cx);
+    let id = state.read_with(cx, |s, _| s.vault_id.unwrap());
+    assert!(
+        enclave_slots_in(&file).is_empty(),
+        "the clean-up removed our slot ({ours}) and saved; the peer's ({peer}) was rolled back"
+    );
+    assert!(!bio.with(|i| i.enrolled.contains_key(&id)));
+    // The precondition that makes this test about the rule: the rewritten copy on disk is
+    // not below the anchor, so judging it would hide the rollback.
+    state.read_with(cx, |s, _| {
+        let rewritten = s.vault.as_ref().unwrap().on_disk_freshness().unwrap();
+        assert!(
+            !seen.is_newer_than(&rewritten),
+            "the clean-up's save passes"
+        );
+        assert!(!s.settings.touch_id.contains_key(&id), "cleaned up");
+        assert!(s.stale_strip(), "judged the file as opened");
+    });
+    // The clean-up toast of the same unlock hides nothing.
+    state.read_with(cx, |s, _| assert!(no_stale_toast(s), "{:?}", s.toast));
+    assert_eq!(anchor(&state, cx), seen, "not raised to the rewritten copy");
     add_and_save(&state, "After", cx);
     let after = anchor(&state, cx);
     assert!(after.max_item_modified_at > seen.max_item_modified_at);
@@ -2465,16 +2494,14 @@ fn a_snapshot_failing_on_a_linked_folder_is_silent(cx: &mut TestAppContext) {
     }
 }
 
-/// Review of finding 43: a task that took the vault swapped two same-stamp, same-length
-/// history entries (the old Vec freed, a new one allocated) and returned WITHOUT a
-/// `vault_changed`: after the thaw the stored revision is the new history's, so the reveal
-/// made before goes and an old key reveals and copies nothing.
-///
-/// On a vault at format 4: two entries of one stamp change places only there (format 5
-/// keeps a history in the order of its ids), and the swap is made by a replacing `insert`.
+/// Sibling at 5 (package 4f) of the test above: a task that took the vault changed the
+/// item's history (an entry added through `update`; at 5 a history keeps the order of its
+/// ids, so no swap) and returned WITHOUT a `vault_changed`: after the thaw the stored
+/// revision is the new history's, the reveal made before goes, and an old key reveals and
+/// copies nothing.
 #[gpui::test]
-fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestAppContext) {
-    use vault_core::{ExposeSecret as _, HistoryEntry};
+fn history_revision_is_fresh_after_a_task_without_vault_changed_at_5(cx: &mut TestAppContext) {
+    use vault_core::HistoryEntry;
     let dir = tempfile::tempdir().unwrap();
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
     let entry = |v: &str| HistoryEntry {
@@ -2484,15 +2511,7 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
         rev: None,
     };
     state.update(cx, |s, cx| {
-        let pkg = dir.path().join("t.vault");
-        std::fs::create_dir_all(&pkg).unwrap();
-        let v4 = include_bytes!("../../vault-core/tests/fixtures/v4-empty.vault");
-        std::fs::write(pkg.join(VAULT_FILE_NAME), v4).unwrap();
-        let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
-        vault
-            .unlock(&SecretString::new("correct horse battery staple".into()))
-            .unwrap();
-        assert_eq!(vault.vault().unwrap().header().format_version, 4);
+        let mut vault = create(dir.path());
         let device = vault.device_id();
         let id = vault
             .edit(|v| {
@@ -2501,6 +2520,7 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
                 v.insert(item, 1)
             })
             .unwrap();
+        assert_eq!(vault.vault().unwrap().header().format_version, 5);
         s.install_unlocked_for_tests(vault);
         s.select(id, cx);
         s.toggle_history(cx);
@@ -2511,23 +2531,19 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
         s.toggle_reveal_history(key, cx);
         assert_eq!(s.revealed_history.len(), 1);
 
-        // The task: takes the vault, rewrites the item's history, returns, thaws.
+        // The task: takes the vault, changes the item's history, returns, thaws.
         let task = (s.epoch, s.lock_gen);
         let mut vault = s.take_vault().unwrap();
         vault
-            .edit(|v| {
-                let mut item = v.get(id).unwrap().clone();
-                item.history = vec![entry("bb"), entry("aa")];
-                item.modified_at += 1;
-                v.insert(item, 2)
-            })
+            .edit(|v| v.update(id, 2, |it| it.history.push(entry("cc"))))
+            .unwrap()
             .unwrap();
         s.vault = Some(vault);
         s.thaw(task);
         s.refresh();
 
         let history = s.shown_item().unwrap().history.clone();
-        assert_eq!(history[1].value.expose_secret(), "aa", "swapped");
+        assert_eq!(history.len(), 3, "changed");
         assert_eq!(
             s.shown_history_rev(),
             Some(history_rev(&history)),
@@ -2538,4 +2554,131 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed(cx: &mut TestApp
         assert!(s.revealed_history.is_empty(), "an old key reveals nothing");
         assert!(key.find(&history).is_none(), "an old key copies nothing");
     });
+}
+
+/// Sibling at 5 (package 4f) of `upgrade_tests::a_backup_failure_never_replaces_the_upgrade_
+/// toast`, on the instruction toast that stays (the key taken from a copy, "Touch ID needs
+/// to be enabled again"): a "backup failed" follows it in the same toast instead of
+/// replacing it, and the toast stays up for the appended text's full time: the timer
+/// scheduled for the original toast fires and leaves it, the new one closes it. Copy
+/// feedback is never appended: it is the detail pill.
+#[gpui::test]
+fn a_backup_failure_never_replaces_an_instruction_toast(cx: &mut TestAppContext) {
+    use std::time::Duration;
+    let notice = format!("{} {}", sync::KEY_FROM_COPY, local::TOUCH_ID_AGAIN);
+    let dir = tempfile::tempdir().unwrap();
+    let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+    state.update(cx, |s, cx| {
+        s.install(create(dir.path()), false);
+        s.unlocked();
+        s.set_toast(Toast {
+            keep: true,
+            ..Toast::window(notice.clone())
+        });
+        // Shown now with its own dismissal, as when a window releases it.
+        s.toast_held = true;
+        s.release_held_toast(cx);
+    });
+    let one = Duration::from_secs(1);
+    cx.executor().advance_clock(toast_ttl(&notice) - one);
+    let joined = state.update(cx, |s, cx| {
+        s.handle_sync_event(
+            vault_sync::SyncEvent::BackupFailed {
+                unsafe_dir: false,
+                message: "backup failed: Permission denied".into(),
+            },
+            cx,
+        );
+        let toast = s.toast.as_ref().expect("a toast");
+        let message = toast.message.to_string();
+        assert!(message.starts_with(&notice), "{message}");
+        assert!(message.contains("Permission denied"), "{message}");
+        assert!(toast.keep && !toast.danger);
+        // The joined text's own time, from now (05 §3: 60 ms per character).
+        assert_eq!(toast.ttl, toast_ttl(&message));
+        toast.ttl
+    });
+    // Past the original dismissal: still up, with the appended text.
+    cx.executor().advance_clock(one * 2);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        let message = s.toast.as_ref().map(|t| t.message.to_string());
+        assert!(
+            message.is_some_and(|m| m.contains("Permission denied")),
+            "the original timer left it"
+        );
+    });
+    // Past the extended time: gone.
+    cx.executor().advance_clock(joined - one * 2);
+    cx.run_until_parked();
+    state.read_with(cx, |s, _| {
+        assert!(s.toast.is_none(), "closed after its full time")
+    });
+
+    // A copy while the notice is up: the detail pill, not appended to the notice.
+    state.update(cx, |s, cx| {
+        s.set_toast(Toast {
+            keep: true,
+            ..Toast::window(notice.clone())
+        });
+        s.copy_secret(SecretString::new("x".into()), cx);
+        let toast = s.toast.as_ref().expect("the pill");
+        assert_eq!(toast.place, crate::state::ToastPlace::Detail);
+        assert!(
+            !toast.message.contains(sync::KEY_FROM_COPY),
+            "{}",
+            toast.message
+        );
+    });
+}
+
+/// Package 6: the card's block and text for a file labelled with a format this build no
+/// longer reads, next to the newer-version ones; a foreign vault or an L-02 block is none.
+#[test]
+fn older_version_block_maps_to_its_own_card_text() {
+    assert_eq!(UnlockBlocked::OlderVersion.text(), OLDER_VERSION);
+    assert_eq!(UnlockBlocked::NewerVersion.text(), NEWER_VERSION);
+    assert_ne!(OLDER_VERSION, DAMAGED);
+    assert_eq!(
+        UnlockBlocked::from_save_blocked(SaveBlocked::OlderVersion(4)),
+        Some(UnlockBlocked::OlderVersion)
+    );
+    assert_eq!(
+        UnlockBlocked::from_save_blocked(SaveBlocked::NewerVersion(99)),
+        Some(UnlockBlocked::NewerVersion)
+    );
+    for other in [
+        SaveBlocked::ForeignVault,
+        SaveBlocked::PasswordUnlockRequired,
+    ] {
+        assert_eq!(UnlockBlocked::from_save_blocked(other), None);
+    }
+    // Today no label is older: 0 stays damage, a newer one newer.
+    let unsupported = |v| SyncError::Vault(VaultError::UnsupportedVersion(v));
+    for v in 0..=vault_core::FORMAT_VERSION {
+        let older = vault_sync::is_older_format(v);
+        assert_eq!(
+            unlock_blocked(&unsupported(v)),
+            older.then_some(UnlockBlocked::OlderVersion),
+            "label {v}"
+        );
+        let text = error_message(&unsupported(v));
+        assert_eq!(
+            text,
+            if older { OLDER_VERSION } else { DAMAGED },
+            "label {v}"
+        );
+    }
+}
+
+/// After `MIN_FORMAT_VERSION = 5` an open or unlock refused for labels 1 to 4 blocks the
+/// card with the older text, never the damage one.
+#[test]
+#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+fn labels_one_to_four_block_the_card_after_the_switch() {
+    for v in 1..=4 {
+        let e = SyncError::Vault(VaultError::UnsupportedVersion(v));
+        assert_eq!(unlock_blocked(&e), Some(UnlockBlocked::OlderVersion));
+        assert_eq!(error_message(&e), OLDER_VERSION);
+    }
 }

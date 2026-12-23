@@ -180,7 +180,9 @@ fn pb01_header_len_bounds() {
 #[test]
 fn pb02_indefinite_top_levels() {
     let mut bad = vec![];
-    for version in [3u16, 4] {
+    // 2026-12-23 (package 4g): a row at 5, the version these bounds must keep checking.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 3 and 4 removed.
+    for version in [5u16] {
         let (_, h, key) = empty_base(version);
         let item = (
             *Uuid::new_v4().as_bytes(),
@@ -260,193 +262,6 @@ fn pb02_indefinite_top_levels() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §1: "a body array that declares more than `body_len / 64` records (`MIN_RECORD_LEN`...)"
-/// is `Malformed`, refused before decoding. A real file whose body head declares 2^32 − 1 records,
-/// and one declaring body_len/64 + 1, are Malformed within a second; the true count opens.
-#[test]
-fn pb03_record_count_bound() {
-    let (_, h, key) = empty_base(4);
-    let items: Vec<_> = (0..3)
-        .map(|k| {
-            (
-                *Uuid::new_v4().as_bytes(),
-                5_000u64 + k,
-                item_plain("t", [1; 16], vec![]),
-            )
-        })
-        .collect();
-    let b = build_file(4, &h, &key, &items);
-    let raw = split(&b);
-    let hend = 10 + raw.header_len as usize;
-    let recs: Vec<u8> = raw.body.iter().flat_map(enc).collect();
-    let mut bad = vec![];
-    for (label, head) in [
-        ("2^32-1", vec![0x9a, 0xff, 0xff, 0xff, 0xff]),
-        (
-            "2^64-1",
-            vec![0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
-        ),
-        ("body_len/64 + 1", {
-            let n = (recs.len() + 2) / 64 + 1;
-            assert!(n > 4);
-            vec![0x98, n as u8]
-        }),
-    ] {
-        let mut f = b[..hend].to_vec();
-        f.extend(&head);
-        f.extend(&recs);
-        let t0 = std::time::Instant::now();
-        let r = parse(&f);
-        let el = t0.elapsed();
-        if !is_malformed(&r) || el.as_secs() >= 1 {
-            bad.push(format!(
-                "{label} records declared: {} in {el:?} (want Malformed)",
-                kind(&r)
-            ));
-        }
-    }
-    let mut f = b[..hend].to_vec();
-    f.push(0x84);
-    f.extend(&recs);
-    if unlock_pw(&f, FPW).is_err() {
-        bad.push("true count re-spelled opens".into());
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 01 §1: "unknown entries of one plaintext map that together exceed 64 KiB as encoded, 4 096
-/// CBOR items or a nesting of 16 ... an entry is exempt only when its key is a known name of that
-/// map and its value holds no array or map, so a ciphertext of any size passes". Checked in the
-/// header top level, the `kdf` map, a password slot (v3: kept), an item record and the manifest
-/// record, at parse. Clear values each side of each cap (60 KiB / 70 KiB; 4 000 / 5 000 items;
-/// depth 14 / 18); the exact edges are reported as INFO. A 5 MiB `ct` passes.
-#[test]
-fn pb04_unknown_entry_caps_per_map() {
-    let (_, h0, key) = empty_base(3);
-    let item = (
-        *Uuid::new_v4().as_bytes(),
-        5_000u64,
-        item_plain("t", [1; 16], vec![]),
-    );
-    let base = build_file(3, &h0, &key, &[item]);
-    let nested = |d: usize| {
-        let mut v = i(1);
-        for _ in 0..d {
-            v = Value::Array(vec![v]);
-        }
-        v
-    };
-    let ints = |n: usize| Value::Array((0..n).map(|k| i((k % 20) as u64)).collect());
-    let values: Vec<(&str, Value, bool)> = vec![
-        ("60 KiB bytes", Value::Bytes(vec![1; 60 * 1024]), true),
-        ("70 KiB bytes", Value::Bytes(vec![1; 70 * 1024]), false),
-        ("4 000 items", ints(4_000), true),
-        ("5 000 items", ints(5_000), false),
-        ("depth 14", nested(14), true),
-        ("depth 18", nested(18), false),
-    ];
-    let mut bad = vec![];
-    for site in ["header", "kdf", "slot", "item record", "manifest record"] {
-        for (label, val, want_ok) in &values {
-            let raw = split(&base);
-            let mut h = raw.header.clone();
-            let mut body = raw.body.clone();
-            match site {
-                "header" => set(&mut h, "x_big", val.clone()),
-                "kdf" => set(get_mut(&mut h, "kdf").unwrap(), "x_big", val.clone()),
-                "slot" => set(&mut slots_mut(&mut h)[0], "x_big", val.clone()),
-                "item record" => set(&mut body[0], "x_big", val.clone()),
-                _ => {
-                    let n = body.len();
-                    set(&mut body[n - 1], "x_big", val.clone())
-                }
-            }
-            let f = join(
-                3,
-                &canon(h),
-                &body.into_iter().map(canon).collect::<Vec<_>>(),
-            );
-            let r = parse(&f);
-            let ok = r.is_ok();
-            if ok != *want_ok {
-                bad.push(format!(
-                    "{site}: {label}: {} (want {})",
-                    kind(&r),
-                    if *want_ok { "parse" } else { "Malformed" }
-                ));
-            }
-            if !ok && !is_malformed(&r) {
-                bad.push(format!(
-                    "{site}: {label}: refused as {} (want Malformed)",
-                    kind(&r)
-                ));
-            }
-        }
-    }
-    // exact edges, header site, INFO only
-    let parses = |v: Value| {
-        let raw = split(&base);
-        let mut h = raw.header.clone();
-        set(&mut h, "x_big", v);
-        parse(&join(3, &canon(h), &raw.body)).is_ok()
-    };
-    let max_bytes = max_ok(0, 70 * 1024, |n| parses(Value::Bytes(vec![1; n])));
-    let max_items = max_ok(0, 5_000, |n| parses(ints(n)));
-    let max_depth = max_ok(0, 18, |d| parses(nested(d)));
-    eprintln!(
-        "INFO header unknown-entry edges: largest byte string {max_bytes}, largest int array {max_items}, deepest nesting {max_depth}"
-    );
-    // a ciphertext of any size passes (known key, no array or map)
-    let raw = split(&base);
-    let mut body = raw.body.clone();
-    set(&mut body[0], "ct", Value::Bytes(vec![7; 5 << 20]));
-    let r = parse(&join(3, &raw.header, &body));
-    if r.is_err() {
-        bad.push(format!("5 MiB ct: {}", kind(&r)));
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
-/// 01 §1: "unknown entries of the whole file that together exceed 1 048 576 CBOR items" are
-/// `Malformed`. Item records each carrying an unknown 4 000-int array (under the per-map cap):
-/// 200 records (~0.8 M items) parse, 300 (~1.2 M) are Malformed.
-#[test]
-fn pb05_whole_file_unknown_item_cap() {
-    let (_, h, key) = empty_base(3);
-    let item = (
-        *Uuid::new_v4().as_bytes(),
-        5_000u64,
-        item_plain("t", [1; 16], vec![]),
-    );
-    let base = build_file(3, &h, &key, &[item]);
-    let raw = split(&base);
-    let tmpl = raw.body[0].clone();
-    let man = raw.body[1].clone();
-    let arr = Value::Array((0..4_000).map(|k| i((k % 20) as u64)).collect());
-    let mut bad = vec![];
-    for (n, want_ok) in [(200usize, true), (300, false)] {
-        let mut body = vec![];
-        for _ in 0..n {
-            let mut r = tmpl.clone();
-            set(&mut r, "id", Value::Bytes(rnd(16)));
-            set(&mut r, "x_many", arr.clone());
-            body.push(canon(r));
-        }
-        body.push(man.clone());
-        let f = join(3, &raw.header, &body);
-        let t0 = std::time::Instant::now();
-        let r = parse(&f);
-        if r.is_ok() != want_ok || (!want_ok && !is_malformed(&r)) {
-            bad.push(format!(
-                "{n} records x 4 000 unknown items: {} in {:?}",
-                kind(&r),
-                t0.elapsed()
-            ));
-        }
-    }
-    assert!(bad.is_empty(), "{}", bad.join("\n"));
-}
-
 /// 01 §1: "A header holds at most 256 key slots of all kinds together, opaque ones included
 /// (`MAX_SLOTS`; more is `Malformed`, and no call adds a slot past 256: `try_add_enclave_slot`
 /// returns an error there, while the older `add_enclave_slot` has no error channel and panics)";
@@ -454,7 +269,9 @@ fn pb05_whole_file_unknown_item_cap() {
 #[test]
 fn pb06_slot_cap_and_try_add() {
     let mut bad = vec![];
-    for version in [3u16, 4] {
+    // 2026-12-23 (package 4g): a row at 5, the version these bounds must keep checking.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 3 and 4 removed.
+    for version in [5u16] {
         for pad in [Pad::Opaque, Pad::FakePassword] {
             for (total, want_ok) in [(256usize, true), (257, false)] {
                 let (_, mut h, key) = empty_base(version);
@@ -500,25 +317,74 @@ fn pb06_slot_cap_and_try_add() {
             }
         }
     }
-    // 255 slots: try_add succeeds and the 256-slot result re-parses
-    let (_, mut h, key) = empty_base(4);
-    for _ in 1..255 {
-        slots_mut(&mut h).push(opaque(4));
-    }
-    let f = w1127::seal_file(4, &h, &key, &[], &[]);
-    let mut u = unlock_pw(&f, FPW).unwrap();
-    match u.try_add_enclave_slot(&secrecy::SecretVec::new(vec![3u8; 32]), 9_000) {
-        Ok(_) => {
-            let out = u.serialize();
-            if slot_count(&out) != 256 || unlock_pw(&out, FPW).is_err() {
-                bad.push(format!(
-                    "255 + 1 slots: {} slots, reopens {}",
-                    slot_count(&out),
-                    unlock_pw(&out, FPW).is_ok()
-                ));
-            }
+    // 2026-12-23: the 255-slot part (at 4) removed; checked at 5 by
+    // `pb06_at_5_try_add_fills_the_last_of_256_slots`.
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// 01 §1: "A header holds at most 256 key slots of all kinds together, opaque ones included
+/// (`MAX_SLOTS`; more is `Malformed`, and no call adds a slot past 256: `try_add_enclave_slot`
+/// returns an error there ...)". At 5 (2026-12-23, replacing pb06's part at 4): with 255 slots
+/// (the real password slot and 254 padding slots of either kind), `try_add_enclave_slot`
+/// succeeds; the saved file holds 256 slots, parses, opens with the password and through the
+/// new slot with its KEK; a further `try_add_enclave_slot` is `Malformed` and changes nothing.
+#[test]
+fn pb06_at_5_try_add_fills_the_last_of_256_slots() {
+    let mut bad = vec![];
+    let kek = || secrecy::SecretVec::new(vec![3u8; 32]);
+    for pad in [Pad::Opaque, Pad::FakePassword] {
+        let (version, mut h, key) = empty_base(5);
+        for _ in 1..255 {
+            slots_mut(&mut h).push(match pad {
+                Pad::Opaque => opaque(4),
+                Pad::FakePassword => fake_password(None),
+            });
         }
-        Err(e) => bad.push(format!("255 slots: try_add_enclave_slot {e:?}")),
+        let f = w1127::seal_file(version, &h, &key, &[], &[]);
+        if slot_count(&f) != 255 || version_of(&f) != 5 {
+            bad.push(format!(
+                "{pad:?}: base {} slots at {}",
+                slot_count(&f),
+                version_of(&f)
+            ));
+        }
+        let mut u = match unlock_pw(&f, FPW) {
+            Ok(u) => u,
+            Err(e) => {
+                bad.push(format!("{pad:?}: 255 slots do not open: {e:?}"));
+                continue;
+            }
+        };
+        let added = match u.try_add_enclave_slot(&kek(), 9_000) {
+            Ok(id) => id,
+            Err(e) => {
+                bad.push(format!("{pad:?}, 255 slots: try_add_enclave_slot {e:?}"));
+                continue;
+            }
+        };
+        let out = u.serialize();
+        if slot_count(&out) != 256 || version_of(&out) != 5 || parse(&out).is_err() {
+            bad.push(format!(
+                "{pad:?}, 255 + 1: {} slots at {}, parses {}",
+                slot_count(&out),
+                version_of(&out),
+                parse(&out).is_ok()
+            ));
+        }
+        if let Err(e) = unlock_pw(&out, FPW) {
+            bad.push(format!("{pad:?}, 256 slots: password {e:?}"));
+        }
+        if let Err(e) = parse(&out).and_then(|l| l.unlock_with_kek(added, &kek())) {
+            bad.push(format!("{pad:?}, 256 slots: the added slot {e:?}"));
+        }
+        let more = u.try_add_enclave_slot(&kek(), 9_001);
+        if !is_malformed(&more) || slot_count(&u.serialize()) != 256 {
+            bad.push(format!(
+                "{pad:?}, 256 slots: a further try_add {} leaves {}",
+                kind(&more),
+                slot_count(&u.serialize())
+            ));
+        }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
@@ -553,11 +419,7 @@ fn closure_failures(label: &str, f: &[u8]) -> Vec<String> {
             Err(e) => bad.push(format!("{label}: try_add_enclave_slot {e:?}")),
         }
     }
-    {
-        let mut u = open();
-        u.upgrade_format(&pw(FPW), 9_000).unwrap();
-        reopen("upgrade_format", u.serialize(), FPW, &mut bad);
-    }
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the `upgrade_format` step removed.
     {
         let mut u = open();
         u.rotate_vault_key(&pw(FPW), 9_000).unwrap();
@@ -628,15 +490,11 @@ fn closure_failures(label: &str, f: &[u8]) -> Vec<String> {
 /// and runs every named call on the largest file.
 #[test]
 fn pb07_header_margin_edge_and_closure() {
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 1 to 4 removed.
     let shapes: Vec<(u16, bool, usize, Pad)> = vec![
-        (3, true, 255, Pad::Opaque),
-        (3, true, 254, Pad::Opaque),
-        (3, false, 255, Pad::FakePassword),
-        (4, true, 255, Pad::Opaque),
-        (4, false, 255, Pad::FakePassword),
-        (2, false, 255, Pad::FakePassword),
-        (2, true, 255, Pad::Opaque),
-        (1, false, 255, Pad::Opaque),
+        // 2026-12-23 (package 4g): rows at 5 (a header at 5 is always stamped, 01 §9 fixtures).
+        (5, true, 255, Pad::Opaque),
+        (5, true, 255, Pad::FakePassword),
     ];
     let mut bad = vec![];
     for (version, stamped, extra, pad) in shapes {
@@ -700,7 +558,9 @@ fn kd01_m_cost_at_least_8_p_cost() {
         (16, 2, true),
         (15, 2, false),
     ];
-    for version in [1u16, 3, 4] {
+    // 2026-12-23 (package 4g): a row at 5.
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows at 1, 3 and 4 removed.
+    for version in [5u16] {
         let (_, h, key) = empty_base(version);
         for (m, p, want_ok) in &cases {
             let mut hh = h.clone();
@@ -749,120 +609,189 @@ fn kd01_m_cost_at_least_8_p_cost() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// 01 §2: "an unlock of a file below version 3 whose header carries no `slots_modified_at` drops
-/// its opaque slots from the unlocked vault ... If no usable slot would remain (only reachable
-/// through `unlock_with_key`), nothing is removed. `NoUsableSlot` is still decided from the file as
-/// it is on disk." A v2 unstamped file whose only slot is opaque, sealed under a known key:
-/// the password path is NoUsableSlot; the key path opens and keeps the opaque slot, and the
-/// `LockedVault` still lists it. With a password slot beside it, the password unlock drops it.
+// ---------------------------------------------------------------------------------------------
+// 2026-12-23 (removal of formats 1 to 4, package 4g): the parse bounds of 01 §1 hold "in every
+// version"; pb03, pb04, pb05 and pb09 ran on files at 3 or 4 only. The same rules on a file at 5
+// written by the ledger's own writer under the real key (items without fields, so no value id is
+// needed).
+// ---------------------------------------------------------------------------------------------
+
+fn base5(n: u64) -> Vec<u8> {
+    let (_, h, key) = empty_base(5);
+    let items: Vec<_> = (0..n)
+        .map(|k| {
+            (
+                *Uuid::new_v4().as_bytes(),
+                5_000u64 + k,
+                item_plain("t", [1; 16], vec![]),
+            )
+        })
+        .collect();
+    let b = build_file(5, &h, &key, &items);
+    assert_eq!(version_of(&b), 5);
+    assert!(unlock_pw(&b, FPW).is_ok(), "base at 5 opens");
+    b
+}
+
+/// pb03 at 5: 01 §1 "a body array that declares more than `body_len / 64` records" is
+/// `Malformed` before decoding; the true count re-spelled opens.
 #[test]
-fn pb08_opaque_drop_keeps_last_slot_on_key_path() {
-    let dev = Uuid::new_v4();
-    let v = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), dev);
-    let b = v.serialize();
-    let o = indep::open_file(&b, FPW);
+fn pb03_record_count_bound_at_5() {
+    let b = base5(3);
     let raw = split(&b);
-    let mut h = raw.header.clone();
-    unstamp(&mut h);
+    let hend = 10 + raw.header_len as usize;
+    let recs: Vec<u8> = raw.body.iter().flat_map(enc).collect();
     let mut bad = vec![];
-    // only an opaque slot
-    let mut only = h.clone();
-    *slots_mut(&mut only) = vec![opaque(8)];
-    let f = build_file(2, &only, &o.vault_key, &[]);
-    let r = unlock_pw(&f, FPW);
-    if !matches!(r, Err(VaultError::NoUsableSlot)) {
-        bad.push(format!("only an opaque slot, password path: {}", kind(&r)));
-    }
-    let lv = parse(&f).unwrap();
-    match lv.unlock_with_key(&v.export_vault_key(), dev) {
-        Ok(u) => {
-            let out = u.serialize();
-            if slot_count(&out) != 1 {
-                bad.push(format!(
-                    "key path removed the last slot: {} slots written",
-                    slot_count(&out)
-                ));
-            }
+    for (label, head) in [
+        ("2^32-1", vec![0x9a, 0xff, 0xff, 0xff, 0xff]),
+        (
+            "2^64-1",
+            vec![0x9b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
+        ("body_len/64 + 1", {
+            let n = (recs.len() + 2) / 64 + 1;
+            assert!(n > 4);
+            vec![0x98, n as u8]
+        }),
+    ] {
+        let mut f = b[..hend].to_vec();
+        f.extend(&head);
+        f.extend(&recs);
+        let t0 = std::time::Instant::now();
+        let r = parse(&f);
+        let el = t0.elapsed();
+        if !is_malformed(&r) || el.as_secs() >= 1 {
+            bad.push(format!("{label} records declared: {} in {el:?}", kind(&r)));
         }
-        Err(e) => bad.push(format!("only an opaque slot, key path: {e:?}")),
     }
-    // password slot + opaque slot
-    let mut two = h.clone();
-    w1127::rewrap_password_slots(&mut two, &o.vault_key, 2, FPW);
-    slots_mut(&mut two).push(opaque(8));
-    let f = build_file(2, &two, &o.vault_key, &[]);
-    let lv = parse(&f).unwrap();
-    match lv.unlock(&pw(FPW)) {
-        Ok(u) => {
-            let out = u.serialize();
-            if slot_count(&out) != 1 {
-                bad.push(format!(
-                    "unstamped v2: opaque slot kept after password unlock ({} slots)",
-                    slot_count(&out)
-                ));
-            }
-        }
-        Err(e) => bad.push(format!("password + opaque: {e:?}")),
-    }
-    if slot_count(&f) != 2 {
-        bad.push("file changed".into());
+    let mut f = b[..hend].to_vec();
+    f.push(0x84);
+    f.extend(&recs);
+    if unlock_pw(&f, FPW).is_err() {
+        bad.push("true count re-spelled opens".into());
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
-/// Found in the step-4 source read (format.rs `scan::Site::Record`: the five record keys are
-/// exempt from the unknown-entry caps at any size and in any number): 01 §1 "before any part of a
-/// file is decoded into a value tree, and before any key is used, an allocation-free walk ...
-/// rejects"; "the worst structurally valid 64 MiB files parse in about 1 s at under 100 MiB". An
-/// item record map that repeats the known key `"t": 0` N times (3 bytes per entry, under the
-/// 64 MiB read cap of 03 §2) is a duplicate-key file (`Malformed`), but it is only refused after
-/// the whole record is decoded into a value tree. Run in a child with a 1.5 GiB RSS limit; the
-/// check asserts Malformed within 5 s and under 200 MiB (twice the spec's figure).
+/// pb04 at 5: 01 §1 unknown entries of one plaintext map over 64 KiB, 4 096 CBOR items or a
+/// nesting of 16 are `Malformed`, in the header, the `kdf` map, a password slot, an item record
+/// and the manifest record; below each cap the file parses; a 5 MiB `ct` passes.
 #[test]
-fn pb09_record_with_repeated_known_keys_is_refused_cheaply() {
-    let (_, h, key) = empty_base(4);
-    let item = (
-        *Uuid::new_v4().as_bytes(),
-        5_000u64,
-        item_plain("t", [1; 16], vec![]),
-    );
-    let b = build_file(4, &h, &key, &[item]);
-    let raw = split(&b);
-    let hend = 10 + raw.header_len as usize;
-    let d = tempdir();
-    let mut bad = vec![];
-    for n in [1_000_000u32, 20_000_000] {
-        let mut rec = vec![0xba];
-        rec.extend(n.to_be_bytes());
-        for _ in 0..n {
-            rec.extend([0x61, b't', 0x00]);
+fn pb04_unknown_entry_caps_per_map_at_5() {
+    let base = base5(1);
+    let nested = |d: usize| {
+        let mut v = i(1);
+        for _ in 0..d {
+            v = Value::Array(vec![v]);
         }
-        let mut f = b[..hend].to_vec();
-        f.push(0x82);
-        f.extend(&rec);
-        f.extend(enc(&raw.body[1]));
-        let p = d.path().join(format!("dup-{n}.bin"));
-        std::fs::write(&p, &f).unwrap();
-        let t0 = std::time::Instant::now();
-        let (out, st) = run_child("open_file", &[p.to_str().unwrap(), FPW], 60, 6144);
-        let el = t0.elapsed();
-        let peak: u64 = st
-            .split("peak=")
-            .nth(1)
-            .and_then(|s| {
-                s.trim_end_matches(|c: char| !c.is_ascii_digit())
-                    .split("MB")
-                    .next()
-            })
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(u64::MAX);
-        eprintln!(
-            "INFO record with {n} repeated \"t\" keys ({} MiB file): {out} [{st}] in {el:?}",
-            f.len() >> 20
-        );
-        if !out.starts_with("ERR Malformed") || el.as_secs() >= 5 || peak > 200 {
-            bad.push(format!("{n} repeated known keys: {out} [{st}] in {el:?}"));
+        v
+    };
+    let ints = |n: usize| Value::Array((0..n).map(|k| i((k % 20) as u64)).collect());
+    let values: Vec<(&str, Value, bool)> = vec![
+        ("60 KiB bytes", Value::Bytes(vec![1; 60 * 1024]), true),
+        ("70 KiB bytes", Value::Bytes(vec![1; 70 * 1024]), false),
+        ("4 000 items", ints(4_000), true),
+        ("5 000 items", ints(5_000), false),
+        ("depth 14", nested(14), true),
+        ("depth 18", nested(18), false),
+    ];
+    let mut bad = vec![];
+    for site in ["header", "kdf", "slot", "item record", "manifest record"] {
+        for (label, val, want_ok) in &values {
+            let raw = split(&base);
+            let mut h = raw.header.clone();
+            let mut body = raw.body.clone();
+            match site {
+                "header" => set(&mut h, "x_big", val.clone()),
+                "kdf" => set(get_mut(&mut h, "kdf").unwrap(), "x_big", val.clone()),
+                "slot" => set(&mut slots_mut(&mut h)[0], "x_big", val.clone()),
+                "item record" => set(&mut body[0], "x_big", val.clone()),
+                _ => {
+                    let n = body.len();
+                    set(&mut body[n - 1], "x_big", val.clone())
+                }
+            }
+            let f = join(
+                5,
+                &canon(h),
+                &body.into_iter().map(canon).collect::<Vec<_>>(),
+            );
+            let r = parse(&f);
+            if r.is_ok() != *want_ok || (r.is_err() && !is_malformed(&r)) {
+                bad.push(format!("{site}: {label}: {}", kind(&r)));
+            }
+        }
+    }
+    let raw = split(&base);
+    let mut body = raw.body.clone();
+    set(&mut body[0], "ct", Value::Bytes(vec![7; 5 << 20]));
+    let r = parse(&join(5, &raw.header, &body));
+    if r.is_err() {
+        bad.push(format!("5 MiB ct: {}", kind(&r)));
+    }
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// pb05 at 5: 01 §1 "unknown entries of the whole file that together exceed 1 048 576 CBOR items"
+/// are `Malformed`: 200 records with 4 000 unknown items each parse, 300 do not.
+#[test]
+fn pb05_whole_file_unknown_item_cap_at_5() {
+    let base = base5(1);
+    let raw = split(&base);
+    let tmpl = raw.body[0].clone();
+    let man = raw.body[1].clone();
+    let arr = Value::Array((0..4_000).map(|k| i((k % 20) as u64)).collect());
+    let mut bad = vec![];
+    for (n, want_ok) in [(200usize, true), (300, false)] {
+        let mut body = vec![];
+        for _ in 0..n {
+            let mut r = tmpl.clone();
+            set(&mut r, "id", Value::Bytes(rnd(16)));
+            set(&mut r, "x_many", arr.clone());
+            body.push(canon(r));
+        }
+        body.push(man.clone());
+        let r = parse(&join(5, &raw.header, &body));
+        if r.is_ok() != want_ok || (!want_ok && !is_malformed(&r)) {
+            bad.push(format!("{n} records x 4 000 unknown items: {}", kind(&r)));
         }
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// pb09 at 5: 01 §1 a known record key that appears a second time "is `Malformed` at that entry,
+/// before its value is read" (bug hunt 2026-11-30 F1). An item record repeating `"t": 0` 20 million
+/// times in a file at 5, opened in a child: `Malformed` within 5 s and under 200 MiB.
+#[test]
+fn pb09_record_with_repeated_known_keys_is_refused_cheaply_at_5() {
+    let b = base5(1);
+    let raw = split(&b);
+    let hend = 10 + raw.header_len as usize;
+    let d = tempdir();
+    let n = 20_000_000u32;
+    let mut rec = vec![0xba];
+    rec.extend(n.to_be_bytes());
+    for _ in 0..n {
+        rec.extend([0x61, b't', 0x00]);
+    }
+    let mut f = b[..hend].to_vec();
+    f.push(0x82);
+    f.extend(&rec);
+    f.extend(enc(&raw.body[1]));
+    let p = d.path().join("dup5.bin");
+    std::fs::write(&p, &f).unwrap();
+    let t0 = std::time::Instant::now();
+    let (out, st) = run_child("open_file", &[p.to_str().unwrap(), FPW], 60, 6144);
+    let el = t0.elapsed();
+    let peak: u64 = st
+        .split("peak=")
+        .nth(1)
+        .and_then(|s| s.split("MB").next())
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(u64::MAX);
+    eprintln!("INFO at 5: {out} [{st}] in {el:?}");
+    assert!(
+        out.starts_with("ERR Malformed") && el.as_secs() < 5 && peak <= 200,
+        "{n} repeated known keys at 5: {out} [{st}] in {el:?}"
+    );
 }

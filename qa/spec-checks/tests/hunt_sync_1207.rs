@@ -1273,62 +1273,6 @@ fn hs7_15_backlog_junk_does_not_hide_a_good_copy() {
 // 01 §2 through vault-sync; 03 §5 history deletion through a conflict copy
 // ---------------------------------------------------------------------------------------------
 
-/// 01 §2 finding 25 through a `SyncedVault`: a never-stamped `v1-basic` package with 200 planted
-/// enclave and recovery slots; a password unlock, an edit and a save write a header without them,
-/// version unchanged; a second Mac's password unlock of the saved file sees one slot.
-#[test]
-fn hs7_16_synced_password_unlock_drops_planted_slots_on_save() {
-    let d = tempdir();
-    let pkg = d.path().join("ns.vault");
-    std::fs::create_dir_all(&pkg).unwrap();
-    let orig = fixture("v1-basic.vault");
-    let raw = split(&orig);
-    let mut h = raw.header.clone();
-    if let Some(ciborium::Value::Array(a)) = get_mut(&mut h, "slots") {
-        for k in 0..200u32 {
-            let mut id = [0u8; 16];
-            rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut id);
-            let kind = if k % 2 == 0 { "enclave" } else { "recovery" };
-            a.push(map(vec![
-                ("id", ciborium::Value::Bytes(id.to_vec())),
-                ("kind", t(kind)),
-                ("nonce", ciborium::Value::Bytes(vec![1; 24])),
-                ("wrapped_key", ciborium::Value::Bytes(vec![2; 48])),
-                ("created_at", i(1_700_000_000)),
-            ]));
-        }
-    }
-    std::fs::write(primary(&pkg), join(raw.version, &canon(h), &raw.body)).unwrap();
-    let mut s = fresh(&pkg, &d.path().join("root"));
-    s.unlock(&pw(FIXTURE_PW)).unwrap();
-    let dev = Uuid::new_v4();
-    s.edit(|v| v.insert(Item::new("edit", dev, now_ms()), now_ms()))
-        .unwrap();
-    let r = s.save();
-    let saved = std::fs::read(primary(&pkg)).unwrap();
-    let kinds: Vec<String> = get(&split(&saved).header, "slots")
-        .unwrap()
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| get(x, "kind").unwrap().as_text().unwrap().to_string())
-        .collect();
-    let mut bad = vec![];
-    if r.is_err() {
-        bad.push(format!("save: {r:?}"));
-    }
-    if kinds.iter().any(|k| k != "password") {
-        bad.push(format!(
-            "saved header keeps {} planted slots",
-            kinds.iter().filter(|k| *k != "password").count()
-        ));
-    }
-    if version_of(&saved) != 1 {
-        bad.push(format!("version moved to {}", version_of(&saved)));
-    }
-    assert!(bad.is_empty(), "{bad:#?}");
-}
-
 /// 03 §5 finding 46 (B1) through vault-sync: a provider conflict copy holding the state from before
 /// a password change and a history deletion must not bring the deleted value back. A: p1 (entry p0),
 /// saved; that file is kept as the stale copy. A: p2 (entry p1), deletes entry p1, saves. The stale

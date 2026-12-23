@@ -7,8 +7,8 @@ use std::io::Write;
 use std::path::Path;
 use vault_core::attachment::seal;
 use vault_core::format::{
-    ManifestEntry, VALUE_ID_VERSION, VaultFile, encode_item_plain, encode_item_plain_for,
-    encode_manifest_entries, item_record_digest, record_hash,
+    ManifestEntry, VALUE_ID_VERSION, VaultFile, encode_item_plain_for, encode_manifest_entries,
+    item_record_digest, record_hash,
 };
 use vault_core::{HistoryTombstone, LockedVault, Rev, SecretString};
 
@@ -32,11 +32,16 @@ fn main() {
             continue;
         }
         let bytes = std::fs::read(&p).unwrap();
+        // 2026-12-23 (removal of formats 1 to 4, package 5c): fixtures below 5 give no seed.
+        if u16::from_be_bytes([bytes[4], bytes[5]]) < VALUE_ID_VERSION {
+            continue;
+        }
         let locked = LockedVault::parse(&bytes).unwrap();
         let v = locked.unlock(&pw).unwrap();
         let stem = p.file_stem().unwrap().to_str().unwrap().to_owned();
         for (i, item) in v.items_including_deleted().enumerate() {
-            let out = encode_item_plain(item).to_vec();
+            // The item's own payload at 5 (2026-12-23, package 5c: was the payload below 5).
+            let out = encode_item_plain_for(VALUE_ID_VERSION, item).to_vec();
             std::fs::write(inner.join(format!("{stem}-item{i}")), out).unwrap();
             // The same item as a format 5 payload, where every field and entry must carry
             // an id: placeholder ids, one lineage pair and one marker, so the fuzzer starts
@@ -58,8 +63,7 @@ fn main() {
             std::fs::write(inner.join(format!("{stem}-item{i}-v5")), out).unwrap();
         }
         // The manifest plaintext exactly as the file's version shapes it (01 section 4):
-        // `[id, modified_at]`, v3 `(, extras_digest)`, v4 `[id, modified_at, record_hash(,
-        // extras_digest)]`, rebuilt from the stored records (2026-11-30, format 4).
+        // `[id, modified_at, record_hash(, extras_digest)]`, rebuilt from the stored records.
         let file = VaultFile::parse(&bytes).unwrap();
         let version = file.header.format_version;
         let mut entries: Vec<ManifestEntry> = file
@@ -221,8 +225,9 @@ fn repeat_key(b: &[u8], map: usize, key: &str, wide: bool) -> Vec<u8> {
 
 /// One file per covered map (header, `kdf`, a slot, an item record, the manifest record),
 /// each with one known key repeated, plus the wide spelling of the key for two of them.
+/// 2026-12-23 (removal of formats 1 to 4, package 5c): the base was `v3-basic.vault`.
 fn write_repeat_seeds(fixtures: &Path, seeds: &Path) {
-    let base = std::fs::read(fixtures.join("v3-basic.vault")).unwrap();
+    let base = std::fs::read(fixtures.join("v5-basic.vault")).unwrap();
     let header_len = u32::from_be_bytes(base[6..10].try_into().unwrap()) as usize;
     let header = 10;
     let body = 10 + header_len;

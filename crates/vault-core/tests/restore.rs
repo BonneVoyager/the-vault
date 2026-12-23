@@ -47,17 +47,6 @@ fn vault_a(n: u64) -> (UnlockedVault, Vec<Uuid>) {
     (v, ids)
 }
 
-/// An empty vault on device A at format 4, for the history stamp rules of a restore into
-/// a vault below 5 (one free stamp per replaced value, removal by stamp, entries stamped
-/// ahead of their item). They are frozen and still what such a vault does; at 5 a
-/// replaced value is recorded at the restore stamp under its id and no entry is ahead of
-/// its item (`docs/format-5-design.md` §4 "Restore"; the in-crate `restore5_tests`).
-fn vault_a_at_4() -> UnlockedVault {
-    let mut v = v4_vault();
-    v.set_device_id(dev_a());
-    v
-}
-
 fn value(v: &UnlockedVault, item: Uuid, field: &str) -> String {
     let item = v.get(item).expect("item");
     let field = item.field(field).expect("field");
@@ -734,9 +723,34 @@ fn a_restore_restarts_the_trash_window_and_beats_a_peers_unseen_permanent_delete
 // History
 // ---------------------------------------------------------------------------------------
 
+// The two tests above at 5 (2026-12-22, removal of formats 1 to 4, package 4b): what format
+// 5 inherits of them. What stays format 4's own, with the tests above: one free stamp per
+// replaced value and the removal marker by stamp (at 5 a replaced value is recorded at the
+// restore stamp under its id, and a removal marks the entry's id; `docs/format-5-design.md`
+// §4 "Restore" and "Deletion").
+
+/// `(value, replaced_at, field_id)` of every entry of `item`, sorted: two entries at one
+/// stamp are ordered at 5 by their ids, which are random.
+fn entry_set(v: &UnlockedVault, item: Uuid) -> Vec<(String, u64, Option<Uuid>)> {
+    let mut out: Vec<_> = v
+        .get(item)
+        .expect("item")
+        .history
+        .iter()
+        .map(|h| (h.value.expose_secret().clone(), h.replaced_at, h.field_id))
+        .collect();
+    out.sort();
+    out
+}
+
+/// [`password_history_keeps_the_replaced_values_and_loses_nothing`] at 5: the values the
+/// restore replaces are recorded (each with its field id, at the restore stamp), everything
+/// either side held stays, a text field leaves nothing, the fields carry the restore stamp,
+/// and merging the pre-restore state adds nothing.
 #[test]
-fn password_history_keeps_the_replaced_values_and_loses_nothing() {
-    let mut a = vault_a_at_4();
+fn password_history_keeps_the_replaced_values_and_loses_nothing_at_5() {
+    let (mut a, _) = vault_a(0);
+    assert_eq!(a.header().format_version, 5);
     let mut item = sample_item(1, T0);
     item.fields
         .push(Field::new("pin", FieldKind::Pin, secret("1111"), T0));
@@ -766,38 +780,34 @@ fn password_history_keeps_the_replaced_values_and_loses_nothing() {
     let report = a
         .restore_content_from(&backup, RestoreSource::SameKey, now)
         .unwrap();
-    assert_eq!(report.stamp, now + 1, "the second replaced value's stamp");
+    assert_eq!(report.stamp, now);
     assert_eq!(value(&a, id, "password"), "second");
     assert_eq!(value(&a, id, "pin"), "1111");
     assert_eq!(value(&a, id, "username"), "user1@example.com");
-    // Newest first: the two replaced values, one stamp each in field order (the
-    // `set_field` rule), then everything either side held. The text field left nothing.
     assert_eq!(
-        history_values(&a, id),
+        entry_set(&a, id),
         vec![
-            ("2222".to_owned(), now + 1),
-            ("fourth".to_owned(), now),
-            ("1111".to_owned(), T0 + 30),
-            ("third".to_owned(), T0 + 20),
-            ("second".to_owned(), T0 + 10),
-            ("p\u{e4}ss-1-hunter2".to_owned(), T0 + 1),
+            ("1111".to_owned(), T0 + 30, Some(pin)),
+            ("2222".to_owned(), now, Some(pin)),
+            ("fourth".to_owned(), now, Some(pw)),
+            ("p\u{e4}ss-1-hunter2".to_owned(), T0 + 1, Some(pw)),
+            ("second".to_owned(), T0 + 10, Some(pw)),
+            ("third".to_owned(), T0 + 20, Some(pw)),
         ]
     );
     let item = a.get(id).unwrap();
-    assert_eq!(item.history[0].field_id, Some(pin));
-    assert_eq!(item.history[1].field_id, Some(pw));
-    // The fields themselves carry the restore stamp.
     assert!(item.fields.iter().all(|f| f.modified_at == now));
 
-    // Merging the pre-restore state adds nothing: the replaced values are already there.
     let mut again = reopen(&a, dev_a());
     assert!(!again.merge_from(&before).unwrap().changed());
     assert_eq!(history_values(&again, id), history_values(&a, id));
 }
 
+/// [`a_history_entry_deleted_on_either_side_stays_deleted`] at 5: an entry deleted after
+/// the backup stays deleted through the restore, its marker stays, and the rest is there.
 #[test]
-fn a_history_entry_deleted_on_either_side_stays_deleted() {
-    let mut a = vault_a_at_4();
+fn a_history_entry_deleted_on_either_side_stays_deleted_at_5() {
+    let (mut a, _) = vault_a(0);
     let id = a.insert(sample_item(0, T0), T0);
     a.set_field_named(id, "password", secret("second"), T0 + 1)
         .unwrap();
@@ -805,10 +815,11 @@ fn a_history_entry_deleted_on_either_side_stays_deleted() {
         .unwrap();
     let backup = reopen(&a, dev_a());
     a.remove_history_entry(id, T0 + 1, T0 + 10).unwrap();
+    assert_eq!(a.get(id).unwrap().removed_history_ids.len(), 1);
 
     a.restore_content_from(&backup, RestoreSource::SameKey, T0 + HOUR)
         .unwrap();
-    assert_eq!(a.get(id).unwrap().removed_history, vec![T0 + 1]);
+    assert_eq!(a.get(id).unwrap().removed_history_ids.len(), 1);
     assert!(history_values(&a, id).iter().all(|(_, at)| *at != T0 + 1));
     assert!(history_values(&a, id).iter().any(|(v, _)| v == "second"));
 }
@@ -891,73 +902,6 @@ fn a_backup_from_before_a_key_replacement_does_not_bring_the_old_key_back() {
         },
         true,
     );
-}
-
-#[test]
-fn a_backup_from_an_older_format_version_leaves_the_current_version() {
-    // Current: version 4 after the upgrade; backup: the version 3 file it came from.
-    let backup = v3_vault();
-    let mut a = v3_vault();
-    a.upgrade_format(&pw(), T0).unwrap();
-    assert_eq!(a.header().format_version, vault_core::FORMAT_VERSION);
-    let id = a.items().next().unwrap().id;
-    a.update(id, T0 + 1, |i| i.title = "after the upgrade".into())
-        .unwrap();
-    let header = a.header().clone();
-
-    a.restore_content_from(&backup, RestoreSource::SameKey, T0 + HOUR)
-        .unwrap();
-    assert_eq!(a.header(), &header);
-    let opened = unlock(&a.serialize()).unwrap();
-    assert_eq!(opened.header().format_version, vault_core::FORMAT_VERSION);
-    assert_eq!(visible_of(&opened), visible_of(&backup));
-}
-
-#[test]
-fn vaults_of_every_older_version_restore_and_reopen_at_their_own_version() {
-    let fixtures: [(&[u8], u16); 3] = [
-        (include_bytes!("fixtures/v1-basic.vault"), 1),
-        (include_bytes!("fixtures/v2-basic.vault"), 2),
-        (include_bytes!("fixtures/v3-basic.vault"), 3),
-    ];
-    // Past every stamp the fixtures carry.
-    let later = 4_000_000_000_000;
-    for (bytes, version) in fixtures {
-        let backup = unlock(bytes).unwrap();
-        let mut a = unlock(bytes).unwrap();
-        a.set_device_id(dev_a());
-        assert_eq!(a.header().format_version, version);
-        let ids: Vec<Uuid> = a.items().map(|i| i.id).collect();
-        a.update(ids[0], later, |i| {
-            i.title = "changed after the backup".into();
-            i.fields
-                .push(Field::new("added", FieldKind::Text, secret("x"), later));
-            if let Some(first) = i.fields.first_mut() {
-                first.value = secret("changed after the backup");
-            }
-        })
-        .unwrap();
-        a.delete(ids[1], later + 1).unwrap();
-        a.insert(sample_item(4, later + 2), later + 2);
-        let before = reopen(&a, dev_a());
-
-        let report = a
-            .restore_content_from(&backup, RestoreSource::SameKey, later + HOUR)
-            .unwrap();
-        assert_eq!(
-            (report.restored, report.revived, report.trashed),
-            (1, 1, 1),
-            "version {version}"
-        );
-        let opened = reopen(&a, dev_a());
-        assert_eq!(opened.header().format_version, version);
-        let mut shown = visible_of(&opened);
-        shown.retain(|_, v| v.state == State::Live);
-        let mut old = visible_of(&backup);
-        old.retain(|_, v| v.state == State::Live);
-        assert_eq!(shown, old, "version {version}");
-        assert_wins_over(&opened, &before);
-    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1703,9 +1647,19 @@ fn other_key_on_a_backup_under_the_same_key_is_the_same_as_same_key() {
         .unwrap();
     assert_eq!(same, vouched);
     // Each restore gives the values it brings back ids of its own (format 5), so the two
-    // vaults are compared by everything else: the payload as written below 5.
+    // vaults are compared by everything else: the payload at 5 of the item without its ids
+    // (each written under the id derived from its content), the payload below 5 until
+    // 2026-12-23.
     let content = |v: &UnlockedVault| -> Records {
-        let payload = |i: &Item| vault_core::format::encode_item_plain(i).to_vec();
+        let payload = |i: &Item| {
+            let mut bare = i.clone();
+            for f in &mut bare.fields {
+                (f.rev, f.prior) = (None, Vec::new());
+            }
+            bare.history.iter_mut().for_each(|h| h.rev = None);
+            bare.removed_history_ids.clear();
+            encode_item_plain_for(v.header().format_version, &bare).to_vec()
+        };
         let items = v.items_including_deleted();
         items.map(|i| (i.id, i.modified_at, payload(i))).collect()
     };
@@ -1974,127 +1928,6 @@ fn one_far_future_item_does_not_lift_the_others() {
     assert_eq!(value(&a, plain, "password"), "later");
 }
 
-/// A vault on device A with one sample item that carries a history entry stamped
-/// `u64::MAX`, as an import by a build from before 2026-12-06 could leave one, and a second
-/// plain item. Returns the vault, the poisoned item's id and the other's.
-///
-/// At format 4: from 5 on no entry is stamped ahead of its item (clamped by every write
-/// and on read), so the state exists only below 5.
-fn vault_with_a_history_stamp_at_the_ceiling() -> (UnlockedVault, Uuid, Uuid) {
-    let mut a = vault_a_at_4();
-    let mut item = sample_item(1, T0);
-    item.history.push(vault_core::HistoryEntry {
-        value: secret("imported long ago"),
-        replaced_at: u64::MAX,
-        field_id: None,
-        rev: None,
-    });
-    let poisoned = a.insert(item, T0);
-    let plain = a.insert(sample_item(2, T0), T0);
-    assert_eq!(a.get(poisoned).unwrap().modified_at, T0, "an item stamp");
-    assert_eq!(history_values(&a, poisoned)[0].1, u64::MAX);
-    (a, poisoned, plain)
-}
-
-/// Security review 2026-12-11 L-63: a history stamp is not a stamp the restore has to pass
-/// (the merge unions history and matches removals by equality), so an entry at `u64::MAX`
-/// refuses nothing. The item is restored under the clock's stamp and stays editable.
-#[test]
-fn a_history_entry_at_the_last_stamp_does_not_refuse_a_restore() {
-    let (mut a, poisoned, plain) = vault_with_a_history_stamp_at_the_ceiling();
-    let backup = reopen(&a, dev_a());
-    a.set_field_named(poisoned, "password", secret("after the backup"), T0 + 1)
-        .unwrap();
-    a.set_field_named(plain, "password", secret("y"), T0 + 2)
-        .unwrap();
-    let before = reopen(&a, dev_a());
-
-    let now = T0 + HOUR;
-    let report = a
-        .restore_content_from(&backup, RestoreSource::SameKey, now)
-        .unwrap();
-    assert_eq!((report.restored, report.trashed), (2, 0));
-    assert_eq!(
-        report.stamp, now,
-        "the old entry is not a stamp this call wrote"
-    );
-    let item = a.get(poisoned).unwrap();
-    assert_eq!(item.modified_at, now);
-    assert!(item.fields.iter().all(|f| f.modified_at == now));
-    assert_eq!(value(&a, poisoned, "password"), "p\u{e4}ss-1-hunter2");
-    // The old entry stays, and the replaced value is recorded under the restore stamp.
-    assert_eq!(
-        history_values(&a, poisoned)[..2],
-        [
-            ("imported long ago".to_owned(), u64::MAX),
-            ("after the backup".to_owned(), now)
-        ]
-    );
-    assert_eq!(visible_of(&a), visible_of(&backup));
-    assert_wins_over(&a, &before);
-    assert!(!a.merge_from(&before).unwrap().changed());
-
-    // Usable afterwards: a password change gets an ordinary stamp and its own entry, and
-    // the entry at the ceiling can be deleted.
-    a.set_field_named(poisoned, "password", secret("next"), now + 5)
-        .unwrap();
-    let item = a.get(poisoned).unwrap();
-    assert_eq!(item.modified_at, now + 5);
-    assert_eq!(
-        history_values(&a, poisoned)[1],
-        ("p\u{e4}ss-1-hunter2".to_owned(), now + 5)
-    );
-    a.remove_history_entry(poisoned, u64::MAX, now + 6).unwrap();
-    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
-    assert_eq!(a.get(poisoned).unwrap().modified_at, now + 6);
-
-    // A second restore of the first backup, which still holds the entry, now against the
-    // marker: accepted as well, and the deleted entry stays deleted.
-    let report = a
-        .restore_content_from(&backup, RestoreSource::SameKey, now + HOUR)
-        .unwrap();
-    assert_eq!(report.stamp, now + HOUR);
-    assert!(
-        history_values(&a, poisoned)
-            .iter()
-            .all(|(_, at)| *at != u64::MAX)
-    );
-    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
-}
-
-/// L-63, the part that made the state permanent: deleting the entry leaves a
-/// `removed_history` marker with the same stamp, so a backup taken afterwards was refused
-/// like every one before it.
-#[test]
-fn a_removed_history_marker_at_the_last_stamp_does_not_refuse_a_restore() {
-    let (mut a, poisoned, _) = vault_with_a_history_stamp_at_the_ceiling();
-    a.remove_history_entry(poisoned, u64::MAX, T0 + 1).unwrap();
-    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
-    let fresh = reopen(&a, dev_a());
-    a.set_field_named(poisoned, "password", secret("after the backup"), T0 + 2)
-        .unwrap();
-    let before = reopen(&a, dev_a());
-
-    let now = T0 + HOUR;
-    let report = a
-        .restore_content_from(&fresh, RestoreSource::SameKey, now)
-        .unwrap();
-    assert_eq!(
-        (report.restored, report.unchanged, report.stamp),
-        (1, 1, now)
-    );
-    let item = a.get(poisoned).unwrap();
-    assert_eq!(item.modified_at, now);
-    assert_eq!(item.removed_history, vec![u64::MAX]);
-    assert_eq!(value(&a, poisoned, "password"), "p\u{e4}ss-1-hunter2");
-    assert_eq!(
-        history_values(&a, poisoned)[0],
-        ("after the backup".to_owned(), now)
-    );
-    assert_wins_over(&a, &before);
-    assert!(!a.merge_from(&before).unwrap().changed());
-}
-
 /// L-63: an item the backup does not hold is deleted at the clock's stamp, not at a history
 /// stamp's: at `u64::MAX` it could never be recovered or edited again.
 #[test]
@@ -2122,59 +1955,12 @@ fn an_item_with_a_history_stamp_at_the_ceiling_is_trashed_at_the_clocks_stamp() 
     assert_eq!(a.get(created).unwrap().modified_at, now + 1);
 }
 
-/// The history entries a restore adds take free stamps: history stamps are no longer part
-/// of the restore stamp (L-63), so an entry or a removal marker of either side can sit at
-/// or just past it. An entry under a removed stamp would be dropped by the next merge, and
-/// one sharing a stamp would be removed together with the other.
-#[test]
-fn a_replaced_value_is_recorded_past_a_used_or_removed_history_stamp() {
-    let now = T0 + HOUR;
-    let mut a = vault_a_at_4();
-    let mut item = sample_item(1, T0);
-    item.fields
-        .push(Field::new("pin", FieldKind::Pin, secret("1111"), T0));
-    // Stamped ahead of the clock the restore will run under: one entry at the restore
-    // stamp, and one right after it that the user then deletes.
-    for (value, replaced_at) in [("ahead", now), ("ahead and deleted", now + 1)] {
-        item.history.push(vault_core::HistoryEntry {
-            value: secret(value),
-            replaced_at,
-            field_id: None,
-            rev: None,
-        });
-    }
-    let id = a.insert(item, T0);
-    a.remove_history_entry(id, now + 1, T0 + 1).unwrap();
-    let backup = reopen(&a, dev_a());
-    a.set_field_named(id, "password", secret("x"), T0 + 2)
-        .unwrap();
-    a.set_field_named(id, "pin", secret("2"), T0 + 3).unwrap();
-    let before = reopen(&a, dev_a());
-
-    let report = a
-        .restore_content_from(&backup, RestoreSource::SameKey, now)
-        .unwrap();
-    let item = a.get(id).unwrap();
-    assert_eq!(item.modified_at, now, "history stamps do not lift the item");
-    // `now` is used and `now + 1` is removed: the two replaced values land on the next two.
-    assert_eq!(
-        history_values(&a, id)[..3],
-        [
-            ("2".to_owned(), now + 3),
-            ("x".to_owned(), now + 2),
-            ("ahead".to_owned(), now)
-        ]
-    );
-    assert_eq!(report.stamp, now + 3, "the greatest stamp written");
-    assert_eq!(item.removed_history, vec![now + 1]);
-    assert_wins_over(&a, &before);
-    assert!(!a.merge_from(&before).unwrap().changed());
-}
-
 /// What still refuses (L-63 narrowed the test, it did not remove it): the greatest stamp
 /// as an item, attribute, field, field-marker or attachment stamp of an item the backup
 /// holds. `an_item_at_the_last_stamp_refuses_the_restore_whole` covers a field stamp on
-/// the current side.
+/// the current side. (On a vault at 5 since 2026-12-22, removal of formats 1 to 4, package
+/// 4b; until then on [`vault_with_a_history_stamp_at_the_ceiling`], at 4, whose entry at the
+/// ceiling refuses nothing and cannot exist at 5.)
 #[test]
 fn every_other_stamp_at_the_ceiling_still_refuses_the_restore() {
     type Plant = fn(&mut Item);
@@ -2206,7 +1992,9 @@ fn every_other_stamp_at_the_ceiling_still_refuses_the_restore() {
     for (what, plant) in plant {
         // On the current side, and on the backup's side.
         for in_backup in [false, true] {
-            let (mut a, poisoned, _) = vault_with_a_history_stamp_at_the_ceiling();
+            let (mut a, ids) = vault_a(2);
+            assert_eq!(a.header().format_version, 5);
+            let poisoned = ids[1];
             let mut backup = reopen(&a, dev_a());
             let side = if in_backup { &mut backup } else { &mut a };
             side.update(poisoned, T0 + 1, plant).unwrap();
@@ -2220,42 +2008,6 @@ fn every_other_stamp_at_the_ceiling_still_refuses_the_restore() {
             assert_eq!(records(&a), before, "all or nothing");
         }
     }
-}
-
-/// The documented edge (03 §4, "Stated limits"): a restore's free-stamp walk for a history
-/// entry ends on a deleted-history marker at the greatest value and records nothing. Pinned as
-/// the current behaviour: the restore is `Ok` and the replaced value is in no history.
-#[test]
-fn a_free_stamp_walk_ending_on_a_removed_marker_at_the_ceiling_records_nothing() {
-    let (mut a, poisoned, _) = vault_with_a_history_stamp_at_the_ceiling();
-    a.remove_history_entry(poisoned, u64::MAX, T0 + 1).unwrap();
-    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
-    let backup = reopen(&a, dev_a());
-    a.set_field_named(
-        poisoned,
-        "password",
-        secret("replaced by the restore"),
-        T0 + 2,
-    )
-    .unwrap();
-
-    // A clock at the greatest value: the restore stamp, and the walk, start on the marker.
-    let report = a
-        .restore_content_from(&backup, RestoreSource::SameKey, u64::MAX)
-        .expect("restore is accepted");
-    assert_eq!(report.restored, 1);
-    assert_eq!(value(&a, poisoned, "password"), "p\u{e4}ss-1-hunter2");
-    assert!(
-        history_values(&a, poisoned)
-            .iter()
-            .all(|(v, _)| v != "replaced by the restore"),
-        "the replaced value is recorded nowhere: {:?}",
-        history_values(&a, poisoned)
-            .iter()
-            .map(|(_, at)| *at)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(a.get(poisoned).unwrap().removed_history, vec![u64::MAX]);
 }
 
 #[test]

@@ -66,8 +66,6 @@ pub(crate) mod five;
 mod model5;
 #[cfg(test)]
 mod model5_tests;
-#[cfg(test)]
-mod oracle;
 
 /// Whether a field of this kind keeps its previous values in the item's `history`:
 /// [`UnlockedVault::set_field`] pushes the replaced value and [`merge_live`] records a true

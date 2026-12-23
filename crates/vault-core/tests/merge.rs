@@ -22,16 +22,6 @@ fn two_devices(n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
     two_devices_on(new_vault(), n)
 }
 
-/// [`two_devices`] on a vault at format 4, for the rules that are format 4's own and that
-/// two copies below 5 still merge by (frozen): an exact tie falls to the device id, a
-/// conflict loser is recorded at the first free stamp past its own, the history is cut to
-/// ten per item. Format 5 breaks ties by the value's id, records a loser at the winner's
-/// stamp and keeps ten per field (`docs/format-5-design.md` §4; the in-crate
-/// `merge5_tests`, `merge_from5_tests`, `probes5_tests`).
-fn two_devices_at_4(n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
-    two_devices_on(v4_vault(), n)
-}
-
 fn two_devices_on(mut a: UnlockedVault, n: u64) -> (UnlockedVault, UnlockedVault, Vec<Uuid>) {
     a.set_device_id(dev_a());
     let ids: Vec<Uuid> = (0..n)
@@ -166,43 +156,6 @@ fn field_level_merge_is_commutative() {
 }
 
 #[test]
-fn metadata_from_newer_side_tie_breaks_on_device_id() {
-    // Same modified_at on both sides, different content: the greater device_id wins.
-    let (mut a, mut b, ids) = two_devices_at_4(1);
-    let id = ids[0];
-    a.update(id, 5_000, |i| {
-        i.title = "from A".into();
-        i.favorite = true;
-        i.tags = vec!["a".into()];
-        i.fields[0].value = secret("A-user");
-    })
-    .unwrap();
-    b.update(id, 5_000, |i| {
-        i.title = "from B".into();
-        i.favorite = false;
-        i.tags = vec!["b".into()];
-        i.fields[0].value = secret("B-user");
-    })
-    .unwrap();
-    converge(&mut a, &mut b);
-    let item = a.get(id).unwrap();
-    assert_eq!(item.title, "from B");
-    assert_eq!(item.device_id, dev_b());
-    assert_eq!(item.tags, vec!["b".to_owned()]);
-    assert_eq!(value(&a, id, "username"), "B-user");
-    assert_eq!(item.field("username").unwrap().modified_at, 5_000);
-
-    // Newer modified_at beats a greater device_id.
-    let (mut a, mut b, ids) = two_devices_at_4(1);
-    let id = ids[0];
-    a.update(id, 6_000, |i| i.title = "from A".into()).unwrap();
-    b.update(id, 5_000, |i| i.title = "from B".into()).unwrap();
-    converge(&mut a, &mut b);
-    assert_eq!(a.get(id).unwrap().title, "from A");
-    assert_eq!(a.get(id).unwrap().device_id, dev_a());
-}
-
-#[test]
 fn field_present_on_one_side_only_is_taken() {
     let (mut a, mut b, ids) = two_devices(1);
     let id = ids[0];
@@ -235,84 +188,6 @@ fn field_present_on_one_side_only_is_taken() {
         item.modified_at, 3_001,
         "B's content changed at max 3000 -> 3001"
     );
-}
-
-#[test]
-fn history_union_and_cap() {
-    let (mut a, mut b, ids) = two_devices_at_4(1);
-    let id = ids[0];
-    for i in 0..7u64 {
-        a.set_field_named(id, "password", secret(format!("a{i}")), 2_000 + i)
-            .unwrap();
-    }
-    for i in 0..7u64 {
-        b.set_field_named(id, "password", secret(format!("b{i}")), 2_100 + i)
-            .unwrap();
-    }
-    // One entry shared verbatim on both sides must not be duplicated.
-    a.update(id, 2_000, |i| {
-        i.history.push(HistoryEntry {
-            value: secret("shared"),
-            replaced_at: 1_999,
-            field_id: None,
-            rev: None,
-        });
-    })
-    .unwrap();
-    b.update(id, 2_000, |i| {
-        i.history.push(HistoryEntry {
-            value: secret("shared"),
-            replaced_at: 1_999,
-            field_id: None,
-            rev: None,
-        });
-    })
-    .unwrap();
-    converge(&mut a, &mut b);
-    let h = &a.get(id).unwrap().history;
-    assert_eq!(h.len(), 10);
-    assert!(h.windows(2).all(|w| w[0].replaced_at >= w[1].replaced_at));
-    assert_eq!(h[0].replaced_at, 2_106);
-    let values: Vec<&str> = h.iter().map(|e| e.value.expose_secret().as_str()).collect();
-    // 7 from b (2100..2106) are the newest, then a's losing *current* password a6 (its own
-    // modified_at 2006 is used by the entry of a5, so it is recorded at 2007; 03 §5,
-    // finding 46b), then a5 and a4.
-    assert_eq!(
-        values,
-        vec![
-            "b5",
-            "b4",
-            "b3",
-            "b2",
-            "b1",
-            "b0",
-            "p\u{e4}ss-0-hunter2",
-            "a6",
-            "a5",
-            "a4"
-        ]
-    );
-    assert!(
-        !values.contains(&"shared"),
-        "oldest entries fall off the cap"
-    );
-
-    // Smaller union: dedupe is exact on (value, replaced_at).
-    let (mut a, mut b, ids) = two_devices_at_4(1);
-    let id = ids[0];
-    a.set_field_named(id, "password", secret("x"), 2_000)
-        .unwrap();
-    b.set_field_named(id, "password", secret("x"), 2_000)
-        .unwrap();
-    b.set_field_named(id, "password", secret("y"), 2_001)
-        .unwrap();
-    let b_snap = unlock(&b.serialize()).unwrap();
-    a.merge_from(&b_snap).unwrap();
-    let h = &a.get(id).unwrap().history;
-    assert_eq!(h.len(), 3, "x@2001, x@2000 and the sample entry @900");
-    assert_eq!(h[0].value.expose_secret(), "x");
-    assert_eq!(h[0].replaced_at, 2_001);
-    assert_eq!(h[1].replaced_at, 2_000);
 }
 
 #[test]
@@ -588,15 +463,139 @@ fn update_on_tombstone_converges() {
     assert!(a.get(id).unwrap().is_deleted());
 }
 
+// ---------------------------------------------------------------------------------------------
+// The four tests above on `two_devices_at_4`, at 5 (2026-12-22, removal of formats 1 to 4,
+// package 4b): the parts of their rules that format 5 inherits. What stays format 4's own,
+// and with the tests above: an exact tie falls to the device id (at 5: an attribute to its
+// canonical bytes, a field to the greater value id), a loser is recorded at the first free
+// stamp past its own (at 5: at the winner's stamp, under its value id, so the replaced value
+// both sides held is one entry), entries are equal by (value, stamp) and cut to ten per item
+// (at 5: by id, ten per field and ten for the entries of no field). `docs/format-5-design.md`
+// §4 and §8 "Who wins an exact tie changes".
+// ---------------------------------------------------------------------------------------------
+
+/// `(value, replaced_at, field_id)` of every entry of item `id`, sorted: the history as a set
+/// (at 5 two entries at one stamp are ordered by their ids, which are random).
+fn entry_set(v: &UnlockedVault, id: Uuid) -> Vec<(String, u64, Option<Uuid>)> {
+    let mut out: Vec<_> = v
+        .get(id)
+        .unwrap()
+        .history
+        .iter()
+        .map(|h| (h.value.expose_secret().clone(), h.replaced_at, h.field_id))
+        .collect();
+    out.sort();
+    out
+}
+
+/// [`metadata_from_newer_side_tie_breaks_on_device_id`] at 5: an exact tie converges on both
+/// sides (by the canonical bytes for the title and the tags), and a newer `modified_at`
+/// beats a greater device id.
 #[test]
-fn password_conflict_loser_lands_in_history_on_both_sides() {
-    let (mut a, mut b, ids) = two_devices_at_4(1);
+fn metadata_from_newer_side_and_an_exact_tie_converges_at_5() {
+    let (mut a, mut b, ids) = two_devices(1);
+    assert_eq!(a.header().format_version, 5);
+    let id = ids[0];
+    a.update(id, 5_000, |i| {
+        i.title = "from A".into();
+        i.favorite = true;
+        i.tags = vec!["a".into()];
+        i.fields[0].value = secret("A-user");
+    })
+    .unwrap();
+    b.update(id, 5_000, |i| {
+        i.title = "from B".into();
+        i.favorite = false;
+        i.tags = vec!["b".into()];
+        i.fields[0].value = secret("B-user");
+    })
+    .unwrap();
+    converge(&mut a, &mut b);
+    let item = a.get(id).unwrap();
+    assert_eq!(item.title, "from B");
+    assert_eq!(item.tags, vec!["b".to_owned()]);
+    assert!(["A-user", "B-user"].contains(&value(&a, id, "username").as_str()));
+    assert_eq!(item.field("username").unwrap().modified_at, 5_000);
+
+    // Newer modified_at beats a greater device_id.
+    let (mut a, mut b, ids) = two_devices(1);
+    let id = ids[0];
+    a.update(id, 6_000, |i| i.title = "from A".into()).unwrap();
+    b.update(id, 5_000, |i| i.title = "from B".into()).unwrap();
+    converge(&mut a, &mut b);
+    assert_eq!(a.get(id).unwrap().title, "from A");
+    assert_eq!(a.get(id).unwrap().device_id, dev_a());
+}
+
+/// [`history_union_and_cap`] at 5: both sides' entries are unioned, an entry both sides hold
+/// is kept once, the history is newest first, and the password's entries are cut to the ten
+/// newest (the same ten values as at 4). The shared entry is one both hold from a sync: at 5
+/// an entry is its id, and two independent writes of one value are two entries.
+#[test]
+fn history_union_and_cap_at_5() {
+    let (mut a, mut b, ids) = two_devices(1);
+    let id = ids[0];
+    a.update(id, 1_500, |i| {
+        i.history.push(HistoryEntry {
+            value: secret("shared"),
+            replaced_at: 1_499,
+            field_id: None,
+            rev: None,
+        });
+    })
+    .unwrap();
+    b.merge_from(&unlock(&a.serialize()).unwrap()).unwrap();
+    for i in 0..7u64 {
+        a.set_field_named(id, "password", secret(format!("a{i}")), 2_000 + i)
+            .unwrap();
+    }
+    for i in 0..7u64 {
+        b.set_field_named(id, "password", secret(format!("b{i}")), 2_100 + i)
+            .unwrap();
+    }
+    converge(&mut a, &mut b);
+    let item = a.get(id).unwrap();
+    let pw = item.field("password").unwrap().id;
+    let h = &item.history;
+    assert!(h.windows(2).all(|w| w[0].replaced_at >= w[1].replaced_at));
+    assert_eq!(h[0].replaced_at, 2_106);
+    let shared = h.iter().filter(|e| e.value.expose_secret() == "shared");
+    assert_eq!(shared.count(), 1, "one entry both sides held");
+    let mut values: Vec<&str> = h
+        .iter()
+        .filter(|e| e.field_id == Some(pw))
+        .map(|e| e.value.expose_secret().as_str())
+        .collect();
+    values.sort_unstable();
+    assert_eq!(
+        values,
+        vec![
+            "a4",
+            "a5",
+            "a6",
+            "b0",
+            "b1",
+            "b2",
+            "b3",
+            "b4",
+            "b5",
+            "p\u{e4}ss-0-hunter2"
+        ],
+        "the ten newest of the password"
+    );
+}
+
+/// [`password_conflict_loser_lands_in_history_on_both_sides`] at 5: the losing password is
+/// recorded on both sides, a non-password loser is not, and equal values on both sides are
+/// no conflict.
+#[test]
+fn password_conflict_loser_lands_in_history_on_both_sides_at_5() {
+    let (mut a, mut b, ids) = two_devices(1);
     let id = ids[0];
     a.set_field_named(id, "password", secret("from-A"), 5_000)
         .unwrap();
     b.set_field_named(id, "password", secret("from-B"), 6_000)
         .unwrap();
-    // Non-password conflict: loser is simply dropped.
     a.set_field_named(id, "username", secret("uA"), 5_000)
         .unwrap();
     b.set_field_named(id, "username", secret("uB"), 6_000)
@@ -604,38 +603,22 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
 
     converge(&mut a, &mut b);
     for v in [&a, &b] {
-        let item = v.get(id).unwrap();
+        let pw = v.get(id).unwrap().field("password").unwrap().id;
         assert_eq!(value(v, id, "password"), "from-B");
         assert_eq!(value(v, id, "username"), "uB");
-        let entries: Vec<(&str, u64)> = item
-            .history
-            .iter()
-            .map(|h| (h.value.expose_secret().as_str(), h.replaced_at))
-            .collect();
-        assert!(
-            entries.contains(&("from-A", 5_001)),
-            "losing current password recorded one past its own modified_at, which the \
-             entry of the value it replaced uses: {entries:?}"
-        );
-        // Original value replaced on each side at its own time: deduped to two entries, plus
-        // the sample item's seeded entry.
         assert_eq!(
-            entries,
+            entry_set(v, id),
             vec![
-                ("p\u{e4}ss-0-hunter2", 6_000),
-                ("from-A", 5_001),
-                ("p\u{e4}ss-0-hunter2", 5_000),
-                ("old-0", 900),
-            ]
-        );
-        assert!(
-            !entries.iter().any(|(v, _)| *v == "uA"),
-            "non-password losers are not recorded"
+                ("from-A".to_owned(), 6_000, Some(pw)),
+                ("old-0".to_owned(), 900, None),
+                ("p\u{e4}ss-0-hunter2".to_owned(), 6_000, Some(pw)),
+            ],
+            "the loser at the winner's stamp; the value both replaced is one entry"
         );
     }
+    assert_vaults_eq(&a, &b);
 
-    // Equal values on both sides are not a conflict and leave no history entry.
-    let (mut a, mut b, ids) = two_devices_at_4(1);
+    let (mut a, mut b, ids) = two_devices(1);
     let id = ids[0];
     a.set_field_named(id, "password", secret("same"), 5_000)
         .unwrap();
@@ -651,10 +634,11 @@ fn password_conflict_loser_lands_in_history_on_both_sides() {
     );
 }
 
+/// [`pin_conflict_loser_lands_in_history_on_both_sides`] at 5: a `pin` loser is kept like a
+/// `password` one, with its field id, and equal values are no conflict.
 #[test]
-fn pin_conflict_loser_lands_in_history_on_both_sides() {
-    // 03 §5 (2026-11-15): a `pin` true-conflict loser is kept like a `password` one.
-    let (mut a, mut b, ids) = two_devices_at_4(1);
+fn pin_conflict_loser_lands_in_history_on_both_sides_at_5() {
+    let (mut a, mut b, ids) = two_devices(1);
     let id = ids[0];
     let pin = Field::new("pin", FieldKind::Pin, secret("0000"), 1_000);
     let pin_id = pin.id;
@@ -666,32 +650,22 @@ fn pin_conflict_loser_lands_in_history_on_both_sides() {
     b.set_field(id, pin_id, secret("2222"), 6_000).unwrap();
     converge(&mut a, &mut b);
     for v in [&a, &b] {
-        let item = v.get(id).unwrap();
-        let f = item.field_by_id(pin_id).unwrap();
+        let f = v.get(id).unwrap().field_by_id(pin_id).unwrap();
         assert_eq!(f.kind, FieldKind::Pin);
         assert_eq!(f.value.expose_secret(), "2222");
         assert_eq!(f.modified_at, 6_000);
-        let entries: Vec<(&str, u64, Option<Uuid>)> = item
-            .history
-            .iter()
-            .map(|h| (h.value.expose_secret().as_str(), h.replaced_at, h.field_id))
-            .collect();
         assert_eq!(
-            entries,
+            entry_set(v, id),
             vec![
-                ("0000", 6_000, Some(pin_id)),
-                // 5_000 is used by the entry A's own change made: the loser gets 5_001.
-                ("1111", 5_001, Some(pin_id)),
-                ("0000", 5_000, Some(pin_id)),
-                ("old-0", 900, None),
+                ("0000".to_owned(), 6_000, Some(pin_id)),
+                ("1111".to_owned(), 6_000, Some(pin_id)),
+                ("old-0".to_owned(), 900, None),
             ],
-            "losing pin recorded at the first free stamp from its own modified_at, with \
-             its field id"
+            "losing pin recorded at the winner's stamp, with its field id"
         );
     }
 
-    // Equal values on both sides are not a conflict and leave no history entry.
-    let (mut a, mut b, ids) = two_devices_at_4(1);
+    let (mut a, mut b, ids) = two_devices(1);
     let id = ids[0];
     let pin = Field::new("pin", FieldKind::Pin, secret("0000"), 1_000);
     let pin_id = pin.id;

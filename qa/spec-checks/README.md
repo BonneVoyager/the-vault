@@ -260,6 +260,60 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   `cli/hunt_1222.sh` (`k01`..`k07`: init at 5, the 256-byte tag limit, `--set-env` warning and
   non-UTF-8 refusals, the v4 hint and upgrade, v4/v5 conflict copies of both shapes, an
   attachment across `vault upgrade`).
+- 2026-12-23 removal of formats 1 to 4, package 4g: every rule format 5 inherits that a check
+  ran only below 5 now has a check at 5, before anything below 5 is deleted. New `_at_5` checks
+  beside their originals (originals untouched): `binding_v3` bd06, `v4_format_1130` v4g and v4k,
+  `upgrade` u11, `v5_format_1222` f5_09, `bounds_1130` pb03, pb04, pb05, pb09, `realign_1121`
+  ra05, ra07, ra08, ra09, ra21, `field_ids` fi04, fi09, fi10, `field_icon` fi01 to fi05, `format`
+  f14, f17, `review_1128` pv02 (accepted half), pv03, pv05, `mac_1205` mac_02, `corruption` c03,
+  c11, `sweep_1130` sw03, sw04, `icon_catalog` ic04, ic10, `hostile_stamps` hs02, hs03, `trash`
+  tr04; rows at 5 in `bounds_1130` pb02, pb06, pb07, kd01, `l52_1205` l52_05, l52_06,
+  `review_1128` pv01, pv02 (its `build` writes a `rev` at 5 only), `freshness_1127` fr01,
+  `mac_1205` mac_01. `src/lib.rs`: `V5_FIXTURES`, `field5`, `hentry5`. `run_all.sh`: `c5f-01..05`
+  (`v5-from-v1-basic` through the CLI), `c5i-01..06` (field icons on `v5-from-v2-field-icon`),
+  `c5h-01` (hostile files from `v5-basic`); `hunt_1222.sh`: `k04a5..c5`. No check passes only
+  below 5 any more without a twin, except those whose subject goes with formats 1 to 4.
+- 2026-12-23: exception to "Keep every existing check" (removal of formats 1 to 4, package 5c).
+  Owner, 2026-12-22: "We don't need to support old format nor keep legacy code. App will just say
+  previous version is not supported." Deleted, by group (130 checks, 691 → 561; `cli/run_all.sh`
+  30, `cli/hunt_1222.sh` 12): the upgrade and `vault upgrade` (`upgrade` u01–u04; `cli_bridge`
+  b02–b04, b09; `hunt_1222` c01–c04, c17, c21, k02, k05, s01, s08; `v5_format_1222` f5_02–f5_04,
+  f5_39, f5_45; `v3_format_1127` v3j; `v4_format_1130` v4f; `field_icon` fi08, fi14; `api_1130`
+  ap06; `binding_v3` bd05; `hunt_core_1205` hc11; `l52_1205` l52_02); mixed fleets, merges and
+  restores between versions and key epochs across versions (`hunt_1222` m01, m02, s03–s07, s09,
+  s10, s13, s14, s16, s17, c09, c10; `v5_format_1222` f5_15, f5_16, f5_34, f5_35, f5_37, f5_38,
+  f5_40–f5_44; `upgrade` u05–u09, u06b; `sync_v3_1127` sv02, sv04; `v4_format_1130` v4l–v4n); format 4
+  rules format 5 replaced by design (`field_order` fo04, `merge` m03, m05, `hunt_core_1207` hc7_11
+  to hc7_18, hc7_22); never-stamped headers and the pre-3 slot rules (`merge_g6_1127` hg01–hg03,
+  `hunt_core_1207` hc7_01–hc7_03, `hunt_sync_1207` hs7_16, `l52_1205` l52_01, l52_03, l52_04,
+  `bounds_1130` pb08, `review_1128` pv03); checks of a file below 5 whose rule has a check at 5
+  (`binding_v3` bd06, `bounds_1130` pb03–pb05, pb09, `corruption` c10, c11, `field_icon` fi01–fi05,
+  `field_ids` fi01–fi04, fi11, `format` f13, f14, f17, `hostile_stamps` hs02, hs03, `icon_catalog`
+  ic04, ic10, `mac_1205` mac_02, `realign_1121` ra05, ra07, ra08, ra21, `review_1128` pv05,
+  `sweep_1130` sw03_v4, sw04_v4, `trash` tr04, `upgrade` u11, `v3_format_1127` v3f, `v4_format_1130`
+  v4e, v4g, `v5_format_1222` f5_09). Each inherited rule is now checked at 5 by the 4g `…_at_5`
+  sibling of the same name, or as follows: created_at tamper `binding_v3` bd01; every fixture
+  opens `v4_format_1130` v4g_at_5, `binding_v3` bd06_at_5; cuts and flips `hunt_1222` c14,
+  `corruption` c01/c02; entry shapes `v4_format_1130` v4b; field ids required `field_ids`
+  fi04_at_5; concurrent CLI writers `hunt_1222` k04; history at 5 `v5_format_1222` f5_13, f5_14,
+  f5_19–f5_29; field-form markers `hunt_1222` c16; restore at 5 `v5_format_1222` f5_36,
+  `hunt_core_1205` hc01–hc05; first snapshot and password-change events at 5 `hunt_sync_1207`,
+  `hunt_sync_1205`; a removed blob not published again `hunt_sync_1207` hs7_23; a stale primary
+  written back `freshness_1127` fr03; per-attribute merge through two handles `upgrade` u10;
+  enclave slots kept at a password unlock `keys` k01/k03; CLI at 5 `v5_format_1222` f5_46,
+  `cli_bridge` b07, `run_all.sh` c5f, c5i, c5h. Trimmed (rows or branches below 5 removed, the
+  part at 5 unchanged): 51 checks, each marked with a dated comment. Kept for the flip (they
+  relabel a file at 5 below 5 and their verdict changes when the minimum version becomes 5):
+  `v3_format_1127` v3d, v3h, `field_ids` fi12, `sync_v3_1127` sv05, `l47_1205` l47_01,
+  `hunt_sync_1205` hs04 (LowerVersion row), `hunt_sync_1207` hs7_15 and hs7_01 (its `v1-basic` row), `sync_nfc` sn05, `modes` m01,
+  `corruption` c02, c04, `format` f08, `realign_1121` ra06, `sweep_1130` sw02, sw03_at_5. Kept
+  although at 4: `bounds_1130` pb06's 255-slot part (no check of that rule at 5). `src/lib.rs`:
+  `v4_vault`, `derived_field_id` and the version 1 base of `empty_base` removed.
+- 2026-12-23: `bounds_1130` pb06's 255-slot part at 4 replaced by
+  `pb06_at_5_try_add_fills_the_last_of_256_slots` (both pad kinds, the new slot opens, a further
+  add is refused; shown failing with 256 slots already present). `empty_base` no longer re-wraps
+  below 5 (no caller asks for another version). It was the last check that built a file at 4
+  (the flip checks above only relabel files at 5).
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

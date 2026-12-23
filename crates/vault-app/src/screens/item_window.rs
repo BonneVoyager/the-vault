@@ -413,24 +413,8 @@ mod tests {
 
     const TOTP_URI: &str = "otpauth://totp/x?secret=JBSWY3DPEHPK3PXP";
 
-    /// The committed empty vault at format 4 and its password (`vault-core/tests/fixtures`).
-    const V4_EMPTY: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-empty.vault");
+    /// The password of the committed format 5 twins (`vault-core/tests/fixtures`).
     const V4_PW: &str = "correct horse battery staple";
-
-    /// An unlocked vault at format 4 in `dir`: [`V4_EMPTY`] as the package's file. New vaults
-    /// are at format 5 since 2026-12-19; the tests of the history list as it is keyed today (by
-    /// stamp, field and rank among equal stamps, with a history in the order format 4 keeps
-    /// it, entries stamped ahead of their item, a replace by `insert`) run on a vault below 5,
-    /// where all of that still exists. Keying by the entry's id at 5 is its own work.
-    fn synced_at_4(dir: &std::path::Path) -> SyncedVault {
-        let pkg = dir.join("t.vault");
-        std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(pkg.join(vault_sync::VAULT_FILE_NAME), V4_EMPTY).unwrap();
-        let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
-        vault.unlock(&SecretString::new(V4_PW.into())).unwrap();
-        assert_eq!(vault.vault().unwrap().header().format_version, 4);
-        vault
-    }
 
     /// An unlocked state with a plain item and an item with a TOTP field.
     fn setup(dir: &std::path::Path, cx: &mut TestAppContext) -> (Entity<AppState>, Uuid, Uuid) {
@@ -443,14 +427,6 @@ mod tests {
         )
         .unwrap();
         setup_in(vault, cx)
-    }
-
-    /// [`setup`] over a vault at format 4 ([`synced_at_4`]).
-    fn setup_at_4(
-        dir: &std::path::Path,
-        cx: &mut TestAppContext,
-    ) -> (Entity<AppState>, Uuid, Uuid) {
-        setup_in(synced_at_4(dir), cx)
     }
 
     fn setup_in(mut vault: SyncedVault, cx: &mut TestAppContext) -> (Entity<AppState>, Uuid, Uuid) {
@@ -1037,77 +1013,15 @@ mod tests {
         assert!(state.read_with(cx, |s, _| s.item_windows.is_empty()));
     }
 
-    /// Finding 43: a merge that reorders the pinned item's same-stamp history entries
-    /// clears the window's history reveals and voids keys minted before it; an unchanged
-    /// history keeps them.
-    #[gpui::test]
-    fn reordered_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
-        use vault_core::HistoryEntry;
-        let dir = tempfile::tempdir().unwrap();
-        let (state, plain, _) = setup_at_4(dir.path(), cx);
-        let entry = |v: &str| HistoryEntry {
-            value: SecretString::new(v.into()),
-            replaced_at: 2000,
-            field_id: None,
-            rev: None,
-        };
-        let set_history = |order: [&str; 2], title: &str, cx: &mut TestAppContext| {
-            state.update(cx, |s, cx| {
-                let mut item = s.unlocked_vault().unwrap().get(plain).unwrap().clone();
-                item.history = order.iter().map(|v| entry(v)).collect();
-                item.title = title.into();
-                item.modified_at += 1;
-                s.vault
-                    .as_mut()
-                    .unwrap()
-                    .edit(|v| v.insert(item, 50))
-                    .unwrap();
-                s.vault_changed();
-                cx.notify();
-            });
-            cx.run_until_parked();
-        };
-        set_history(["aa", "bb"], "Plain", cx);
-        let handle = open(&state, plain, cx);
-        let view = item_view(handle, cx);
-        let key = |cx: &mut TestAppContext| {
-            state.read_with(cx, |s, _| {
-                let item = s.shown(plain).unwrap();
-                let all: Vec<&HistoryEntry> = item.history.iter().collect();
-                HistoryKey::of(&all, 1, crate::state::history_rev(&item.history)).unwrap()
-            })
-        };
-        let first = key(cx);
-        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
-        cx.run_until_parked();
-        assert_eq!(view.read_with(cx, |w, _| w.revealed_history.len()), 1);
-
-        // A merge that changes the title only: kept.
-        set_history(["aa", "bb"], "Plain 2", cx);
-        assert_eq!(
-            view.read_with(cx, |w, _| w.revealed_history.len()),
-            1,
-            "kept"
-        );
-
-        // The swap: cleared, and the old key toggles nothing.
-        set_history(["bb", "aa"], "Plain 2", cx);
-        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
-        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
-        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
-        let shown = state.read_with(cx, |s, _| s.shown(plain).unwrap().history.clone());
-        assert!(first.find(&shown).is_none(), "an old key names nothing");
-        assert!(key(cx).find(&shown).is_some());
-    }
-
     /// Finding 43 round 3: the autosave's pre-write merge brings in another Mac's entry of
     /// the pinned item's stamp and length, with no poll after it: the window's next render
-    /// keeps nothing revealed.
+    /// keeps nothing revealed. At 5 since package 4f (entries set and added through
+    /// `update`; at 4 by a replacing `insert`).
     #[gpui::test]
     fn a_save_that_merges_history_clears_the_item_windows_reveals(cx: &mut TestAppContext) {
         use vault_core::HistoryEntry;
         let dir = tempfile::tempdir().unwrap();
-        let (state, plain, totp) = setup_at_4(dir.path(), cx);
+        let (state, plain, totp) = setup(dir.path(), cx);
         let entry = |v: &str| HistoryEntry {
             value: SecretString::new(v.into()),
             replaced_at: 2000,
@@ -1116,10 +1030,10 @@ mod tests {
         };
         state.update(cx, |s, _| {
             let vault = s.vault.as_mut().unwrap();
-            let mut item = vault.vault().unwrap().get(plain).unwrap().clone();
-            item.history = vec![entry("h1"), entry("h2")];
-            item.modified_at += 1;
-            vault.edit(|v| v.insert(item, 20)).unwrap();
+            vault
+                .edit(|v| v.update(plain, 20, |it| it.history = vec![entry("h1"), entry("h2")]))
+                .unwrap()
+                .unwrap();
             vault.save().unwrap();
             s.vault_changed();
         });
@@ -1141,11 +1055,10 @@ mod tests {
             Arc::new(NoopHooks),
         )
         .unwrap();
-        peer.unlock(&SecretString::new(V4_PW.into())).unwrap();
-        let mut item = peer.vault().unwrap().get(plain).unwrap().clone();
-        item.history.push(entry("h0"));
-        item.modified_at += 10;
-        peer.edit(|v| v.insert(item, 60)).unwrap();
+        peer.unlock(&SecretString::new("pw".into())).unwrap();
+        peer.edit(|v| v.update(plain, 60, |it| it.history.push(entry("h0"))))
+            .unwrap()
+            .unwrap();
         peer.save().unwrap();
 
         // This Mac: dirty elsewhere, then what `save_now` does, with no poll after it.
@@ -1268,15 +1181,123 @@ mod tests {
         assert!(ticking(totp_window, cx));
     }
 
-    /// 05 §2.3 history in an item window (bug 2026-12-04): entries sharing a stamp copy
-    /// their own values; the eye reveals one entry, hold-⌥ (key window) all of them, and
-    /// closing the disclosure masks them again.
+    /// Sibling at 5 (package 4f) of `reordered_history_clears_the_item_windows_reveals` (at
+    /// 5 a history keeps the order of its ids, so the change is an added entry): a change
+    /// of the title only keeps the window's history reveal; a history change clears it, and
+    /// a key minted before toggles and names nothing.
     #[gpui::test]
-    fn history_entries_copy_and_reveal_in_the_item_window(cx: &mut TestAppContext) {
+    fn a_changed_history_clears_the_item_windows_reveals_at_5(cx: &mut TestAppContext) {
+        use vault_core::HistoryEntry;
         let dir = tempfile::tempdir().unwrap();
-        let (state, plain, _) = setup_at_4(dir.path(), cx);
+        let (state, plain, _) = setup(dir.path(), cx);
+        let entry = |v: &str| HistoryEntry {
+            value: SecretString::new(v.into()),
+            replaced_at: 2000,
+            field_id: None,
+            rev: None,
+        };
+        let change = |f: &dyn Fn(&mut vault_core::Item), cx: &mut TestAppContext| {
+            state.update(cx, |s, cx| {
+                s.vault
+                    .as_mut()
+                    .unwrap()
+                    .edit(|v| v.update(plain, 50, f))
+                    .unwrap()
+                    .unwrap();
+                s.vault_changed();
+                cx.notify();
+            });
+            cx.run_until_parked();
+        };
+        change(&|it| it.history = vec![entry("aa"), entry("bb")], cx);
+        let handle = open(&state, plain, cx);
+        let view = item_view(handle, cx);
+        let key = |cx: &mut TestAppContext| {
+            state.read_with(cx, |s, _| {
+                let item = s.shown(plain).unwrap();
+                let all: Vec<&HistoryEntry> = item.history.iter().collect();
+                HistoryKey::of(&all, 1, crate::state::history_rev(&item.history)).unwrap()
+            })
+        };
+        let first = key(cx);
+        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |w, _| w.revealed_history.len()), 1);
+
+        // A change of the title only: kept.
+        change(&|it| it.title = "Plain 2".into(), cx);
+        assert_eq!(
+            view.read_with(cx, |w, _| w.revealed_history.len()),
+            1,
+            "kept"
+        );
+
+        // A history change: cleared, and the old key toggles nothing.
+        change(&|it| it.history.push(entry("cc")), cx);
+        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
+        view.update(cx, |w, cx| w.act(DetailAction::RevealHistory(first), cx));
+        assert!(view.read_with(cx, |w, _| w.revealed_history.is_empty()));
+        let shown = state.read_with(cx, |s, _| s.shown(plain).unwrap().history.clone());
+        assert_eq!(shown.len(), 3, "the change landed");
+        assert!(first.find(&shown).is_none(), "an old key names nothing");
+        assert!(key(cx).find(&shown).is_some());
+    }
+
+    /// Opens `handle`'s window, shows its first password row's history and checks each row:
+    /// a copy hands over `values[j]`, the eye reveals one row, hold-⌥ all of them, and
+    /// closing the disclosure masks them again.
+    fn copy_and_reveal_rows(
+        handle: AnyWindowHandle,
+        board: &crate::clipboard::fake::FakePasteboard,
+        values: &[String],
+        cx: &mut TestAppContext,
+    ) {
+        let mut item = gpui::VisualTestContext::from_window(handle, cx);
+        item.update(|window, _| window.activate_window());
+        item.run_until_parked();
+        let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
+            let at = vcx.debug_bounds(key).expect(key).center();
+            vcx.simulate_click(at, gpui::Modifiers::none());
+            vcx.run_until_parked();
+        };
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        click("history-toggle", &mut item);
+        for (j, want) in values.iter().enumerate() {
+            click(leak(format!("history-copy {j}")), &mut item);
+            assert_eq!(board.contents().as_deref(), Some(want.as_str()), "row {j}");
+        }
+        assert!(item.debug_bounds("detail-copy-feedback").is_some());
+        let n = values.len();
+        let plain_entries = |vcx: &mut gpui::VisualTestContext| -> Vec<bool> {
+            (0..n)
+                .map(|j| shown(leak(format!("history-plain {j}")), vcx))
+                .collect()
+        };
+        let one: Vec<bool> = (0..n).map(|j| j == 1).collect();
+        assert_eq!(
+            plain_entries(&mut item),
+            vec![false; n],
+            "masked by default"
+        );
+        click("history-reveal 1", &mut item);
+        assert_eq!(plain_entries(&mut item), one);
+        hold(option(), &mut item);
+        assert_eq!(plain_entries(&mut item), vec![true; n]);
+        hold(gpui::Modifiers::none(), &mut item);
+        assert_eq!(plain_entries(&mut item), one);
+        click("history-toggle", &mut item);
+        click("history-toggle", &mut item);
+        assert_eq!(plain_entries(&mut item), vec![false; n], "closing masks");
+    }
+
+    /// Sibling at 5 (package 4f) of `history_entries_copy_and_reveal_in_the_item_window`: at
+    /// 5 the order among equal stamps is random, so each row's expected value is its entry's.
+    #[gpui::test]
+    fn history_entries_copy_and_reveal_in_the_item_window_at_5(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, plain, _) = setup(dir.path(), cx);
         let board = crate::clipboard::fake::FakePasteboard::default();
-        state.update(cx, |s, _| {
+        let values = state.update(cx, |s, _| {
             s.set_pasteboard(Box::new(board.clone()));
             s.vault
                 .as_mut()
@@ -1297,41 +1318,67 @@ mod tests {
                 .unwrap()
                 .unwrap();
             s.vault_changed();
+            let item = s.unlocked_vault().unwrap().get(plain).unwrap();
+            let stamps: HashSet<u64> = item.history.iter().map(|h| h.replaced_at).collect();
+            assert_eq!(stamps.len(), 1, "one stamp");
+            item.history
+                .iter()
+                .map(|h| h.value.expose_secret().to_owned())
+                .collect::<Vec<_>>()
         });
+        let mut sorted = values.clone();
+        sorted.sort();
+        assert_eq!(sorted, ["a", "b", "c"]);
         let handle = open(&state, plain, cx);
-        let mut item = gpui::VisualTestContext::from_window(handle, cx);
-        item.update(|window, _| window.activate_window());
-        item.run_until_parked();
-        let click = |key: &'static str, vcx: &mut gpui::VisualTestContext| {
-            let at = vcx.debug_bounds(key).expect(key).center();
-            vcx.simulate_click(at, gpui::Modifiers::none());
-            vcx.run_until_parked();
-        };
-        click("history-toggle", &mut item);
-        for (key, want) in [
-            ("history-copy 0", "a"),
-            ("history-copy 1", "b"),
-            ("history-copy 2", "c"),
-        ] {
-            click(key, &mut item);
-            assert_eq!(board.contents().as_deref(), Some(want), "{key}");
-        }
-        assert!(item.debug_bounds("detail-copy-feedback").is_some());
-        let plain_entries = |vcx: &mut gpui::VisualTestContext| -> Vec<bool> {
-            ["history-plain 0", "history-plain 1", "history-plain 2"]
-                .into_iter()
-                .map(|k| shown(k, vcx))
-                .collect()
-        };
-        assert_eq!(plain_entries(&mut item), [false; 3], "masked by default");
-        click("history-reveal 1", &mut item);
-        assert_eq!(plain_entries(&mut item), [false, true, false]);
-        hold(option(), &mut item);
-        assert_eq!(plain_entries(&mut item), [true; 3]);
-        hold(gpui::Modifiers::none(), &mut item);
-        assert_eq!(plain_entries(&mut item), [false, true, false]);
-        click("history-toggle", &mut item);
-        click("history-toggle", &mut item);
-        assert_eq!(plain_entries(&mut item), [false; 3], "closing masks");
+        copy_and_reveal_rows(handle, &board, &values, cx);
+    }
+
+    /// The committed vault at 5 upgraded from a format 4 ancestor (see `vault-core/tests/
+    /// fixtures_v5.rs`): "Shared login" holds password entries with DERIVED ids.
+    const V5_TWIN_BASE: &[u8] =
+        include_bytes!("../../../vault-core/tests/fixtures/v5-twin-base.vault");
+
+    /// Package 4f: an item window over an upgraded vault's item (entries with derived ids,
+    /// keyed by their ids) copies and reveals each password entry as its own row. (An item
+    /// window has no editor: history is removed in the main window only.)
+    #[gpui::test]
+    fn derived_history_entries_copy_and_reveal_in_the_item_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("t.vault");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join(vault_sync::VAULT_FILE_NAME), V5_TWIN_BASE).unwrap();
+        let mut vault = SyncedVault::open(&pkg, Uuid::new_v4(), Arc::new(NoopHooks)).unwrap();
+        vault.unlock(&SecretString::new(V4_PW.into())).unwrap();
+        assert_eq!(vault.vault().unwrap().header().format_version, 5);
+        let (state, _, _) = setup_in(vault, cx);
+        let board = crate::clipboard::fake::FakePasteboard::default();
+        let (id, values) = state.update(cx, |s, _| {
+            s.set_pasteboard(Box::new(board.clone()));
+            let item = s
+                .unlocked_vault()
+                .unwrap()
+                .items()
+                .find(|i| i.title == "Shared login")
+                .unwrap();
+            let field = item
+                .fields
+                .iter()
+                .find(|f| f.name == "password")
+                .unwrap()
+                .id;
+            let values: Vec<String> = item
+                .history
+                .iter()
+                .filter(|h| h.field_id == Some(field))
+                .map(|h| {
+                    assert!(h.rev.is_some(), "an id at 5");
+                    h.value.expose_secret().to_owned()
+                })
+                .collect();
+            (item.id, values)
+        });
+        assert_eq!(values.len(), 2, "two password entries");
+        let handle = open(&state, id, cx);
+        copy_and_reveal_rows(handle, &board, &values, cx);
     }
 }

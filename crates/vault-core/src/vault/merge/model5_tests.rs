@@ -64,14 +64,7 @@ fn differing(real: &Item, model: &Item) -> &'static str {
 /// record `ours.merge_from(peer)` holds against `model5::merge_record`. An item of a vault
 /// below 5 goes to the model as a format 5 merge reads it.
 fn agree(ours: &UnlockedVault, peer: &UnlockedVault) -> Result<(), TestCaseError> {
-    let read = |v: &UnlockedVault, item: &Item| {
-        let mut item = item.clone();
-        if v.header.format_version < V5 {
-            lineage::forget_ids(&mut item);
-            lineage::enter_format_5(&mut item);
-        }
-        item
-    };
+    let read = |_: &UnlockedVault, item: &Item| item.clone();
     let mut merged = copy(ours);
     merged.merge_from(peer).unwrap();
     for (id, x) in &ours.items {
@@ -106,12 +99,9 @@ fn agree(ours: &UnlockedVault, peer: &UnlockedVault) -> Result<(), TestCaseError
     Ok(())
 }
 
-/// A vault at format 5 to plant items in.
-static FIVE: LazyLock<UnlockedVault> = LazyLock::new(|| {
-    let mut fleet = Fleet::new(2, 0);
-    fleet.step(&(11, 0, 0, (1, 0, 0, 0, 0, 0)));
-    fleet.devices.remove(0)
-});
+/// A vault at format 5 to plant items in: the fleet's first device at 5 (until 2026-12-22,
+/// package 4d, the fleet's format 4 base upgraded by that device; the same vault).
+static FIVE: LazyLock<UnlockedVault> = LazyLock::new(|| Fleet::at_five(2, 0).devices.remove(0));
 
 /// Two vaults at format 5 that hold `x` and `y`.
 fn holding(x: Item, y: Item) -> (UnlockedVault, UnlockedVault) {
@@ -191,22 +181,6 @@ proptest! {
     #![proptest_config(cases(64))]
 
     #[test]
-    fn the_merge_is_the_models_on_every_pair_a_fleet_brings_together(
-        count in 2usize..5, skew in any::<u64>(), walk in steps(ALL, 64),
-    ) {
-        let mut fleet = Fleet::new(count, skew);
-        for step in &walk {
-            if let (d, Some((peer, _))) = fleet.source(step) {
-                let ours = &fleet.devices[d];
-                if ours.header.format_version.max(peer.header.format_version) >= V5 {
-                    agree(ours, peer)?;
-                }
-            }
-            fleet.step(step);
-        }
-    }
-
-    #[test]
     fn the_merge_is_the_models_on_planted_pairs(
         (x, y) in any::<bool>().prop_flat_map(|stamped| (planted(stamped), planted(stamped))),
     ) {
@@ -278,4 +252,25 @@ fn ten_thousand_conflicting_fields_merge_in_bounded_time() {
         took < Duration::from_secs(5),
         "merging 10,000 fields took {took:?}"
     );
+}
+
+proptest! {
+    #![proptest_config(cases(64))]
+
+    /// [`the_merge_is_the_models_on_every_pair_a_fleet_brings_together`] on a fleet at 5
+    /// from the start (package 4d, 2026-12-22): every pair is judged.
+    #[test]
+    fn at_5_the_merge_is_the_models_on_every_pair_a_fleet_brings_together(
+        count in 2usize..5, skew in any::<u64>(), walk in steps(ALL, 64),
+    ) {
+        let mut fleet = Fleet::at_five(count, skew);
+        for step in &walk {
+            if let (d, Some((peer, _))) = fleet.source(step) {
+                let ours = &fleet.devices[d];
+                prop_assert!(ours.header.format_version.min(peer.header.format_version) >= V5);
+                agree(ours, peer)?;
+            }
+            fleet.step(step);
+        }
+    }
 }

@@ -2175,4 +2175,59 @@ mod tests {
         lock(&again, cx);
         assert!(notice(&again, cx).is_none());
     }
+
+    /// Package 6: a file labelled with a previous format is never offered Touch ID (the
+    /// policy wants the current format), and the older card holds Touch ID back like the
+    /// newer one.
+    #[gpui::test]
+    fn older_version_gets_no_touch_id(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, _) = setup(dir.path(), cx);
+        enable(&state, cx);
+        lock(&state, cx);
+        let unlock_calls = || {
+            bio.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Unlock(..)))
+                .count()
+        };
+        let before = unlock_calls();
+        state.update(cx, |s, cx| {
+            assert_eq!(s.touch_policy(), Ok(()));
+            let current = s.touch.disk_format;
+            s.touch.disk_format = Some(DiskFormat::Version(4));
+            assert_eq!(s.touch_policy(), Err(TouchDenied::NotEnrolled));
+            s.touch.disk_format = current;
+            s.unlock_blocked = Some(crate::state::UnlockBlocked::OlderVersion);
+            s.touch_unlock(cx);
+            assert!(s.busy.is_none(), "manual Touch ID held back");
+            s.touch.auto = TouchAuto::OnAppear;
+            s.auto_touch_unlock(false, cx);
+            assert!(s.busy.is_none(), "automatic Touch ID held back");
+        });
+        cx.run_until_parked();
+        assert_eq!(unlock_calls(), before, "no Touch ID prompt");
+    }
+
+    /// After the switch, a Touch ID unlock refused for an older label blocks the card like
+    /// the newer one: no error, failed attempt or stale mark.
+    #[gpui::test]
+    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
+    fn touch_unlock_older_version_blocks_the_card(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _, _) = setup(dir.path(), cx);
+        enable(&state, cx);
+        lock(&state, cx);
+        state.update(cx, |s, _| {
+            s.touch_unlock_result(Ok(Err(SyncError::Vault(VaultError::UnsupportedVersion(4)))));
+            assert_eq!(
+                s.unlock_blocked,
+                Some(crate::state::UnlockBlocked::OlderVersion)
+            );
+            assert!(s.error.is_none() && s.toast.is_none());
+            let p = s.policy().unwrap();
+            assert!(!p.stale);
+            assert_eq!(p.failed_touch_attempts, 0);
+        });
+    }
 }

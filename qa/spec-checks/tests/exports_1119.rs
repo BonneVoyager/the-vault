@@ -20,7 +20,8 @@ fn ex01_also_exported_names_resolve() {
     let _ = UnlockedVault::slots;
     let _ = VaultKeyHandle::duplicate;
     let _ = MergeReport::changed;
-    let _ = vault_core::merge::merge_items;
+    // 2026-12-23 (removal of formats 1 to 4, package 5c): `merge::merge_items` (the frozen format 4
+    // merge) removed from the list.
     let _ = vault_core::merge::item_eq;
     let _ = vault_core::kdf::KdfParams::validate;
     let _ = vault_core::generator::PasswordSpec::min_length;

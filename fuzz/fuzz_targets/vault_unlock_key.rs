@@ -1,13 +1,17 @@
-//! `unlock_with_key` on a mutated copy of a valid v3, a valid v4 and a valid v5 vault
-//! (security review 2026-11-28 I-23; v4 added 2026-11-30 with format 4, M-06; v5 added
-//! 2026-12-19 with format 5: `v5-history.vault`, whose items carry value ids, a lineage,
-//! id markers, a legacy stamp, a tombstone and a stripped shell).
+//! `unlock_with_key` on a mutated copy of three valid format 5 vaults (security review
+//! 2026-11-28 I-23): `v5-meta.vault` (unknown keys at every site, so record-level keys and their
+//! extras digests), `v5-from-v4-basic.vault` (record hashes, derived value ids) and
+//! `v5-history.vault` (value ids, a lineage, id markers, a legacy stamp, a tombstone and a
+//! stripped shell).
+//! 2026-12-23 (removal of formats 1 to 4, package 5c): the bases were `v3-basic.vault`,
+//! `v4-basic.vault` and `v5-history.vault`; the first two moved to `v5-meta.vault` and
+//! `v5-from-v4-basic.vault`.
 //!
 //! `vault_parse` rarely gets past the header with a real key, because any change to a
-//! record breaks its tag. Here the input is a patch list applied to `v3-basic.vault` and,
-//! separately, to `v4-basic.vault` and `v5-history.vault` (3 bytes each: u16 LE offset modulo the file length, then
-//! an XOR mask; a zero mask is a no-op), so the fuzzer walks the record, manifest (v3 extras
-//! digests, v4 record hashes) and extras decoders with each fixture's real key.
+//! record breaks its tag. Here the input is a patch list applied to each base separately
+//! (3 bytes each: u16 LE offset modulo the file length, then an XOR mask; a zero mask is a
+//! no-op), so the fuzzer walks the record, manifest (extras digests, record hashes) and extras
+//! decoders with each fixture's real key.
 //! The base is the committed fixture, not a vault built per process: a fresh vault would carry a
 //! random salt and nonces, so a crashing input would not reproduce in another process.
 //!
@@ -21,8 +25,9 @@ use libfuzzer_sys::fuzz_target;
 use vault_core::format::encode_item_plain_for;
 use vault_core::{LockedVault, SecretString, Uuid, VaultError, VaultKeyHandle};
 
-const BASE_V3: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v3-basic.vault");
-const BASE_V4: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v4-basic.vault");
+const BASE_META: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v5-meta.vault");
+const BASE_FROM_V4: &[u8] =
+    include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v4-basic.vault");
 const BASE_V5: &[u8] = include_bytes!("../../crates/vault-core/tests/fixtures/v5-history.vault");
 const PASSWORD: &str = "correct horse battery staple";
 
@@ -38,7 +43,7 @@ fn key_of(base: &[u8]) -> VaultKeyHandle {
 
 fn bases() -> &'static [(&'static [u8], VaultKeyHandle); 3] {
     static KEYS: OnceLock<[(&'static [u8], VaultKeyHandle); 3]> = OnceLock::new();
-    KEYS.get_or_init(|| [BASE_V3, BASE_V4, BASE_V5].map(|base| (base, key_of(base))))
+    KEYS.get_or_init(|| [BASE_META, BASE_FROM_V4, BASE_V5].map(|base| (base, key_of(base))))
 }
 
 fn bounded(err: &VaultError) {

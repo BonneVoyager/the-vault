@@ -36,6 +36,11 @@
 //! The starting files are built once per shape and cached (the build runs Argon2; the test
 //! itself only does for the occasional `upgrade_format` step). `VAULT_PROPTEST_CASES`
 //! overrides the case count.
+//!
+//! `devices_at_5_with_record_level_keys_reach_a_fixpoint` (2026-12-22, removal of formats 1
+//! to 4, package 4a) is the same property on a fleet created at 5, with bound keys only and
+//! no upgrade step: what format 5 inherits from the version 3 half of the above, kept when
+//! the version 1 starts and the upgrade go.
 
 mod common;
 
@@ -51,7 +56,6 @@ use vault_core::{Item, LockedVault, UnlockedVault, Uuid, VaultError, VaultKeyHan
 
 /// Record-level keys of a version 3 start (bound) and of a version 1 start (unbound).
 const BOUND: [&[(&str, u64)]; 3] = [&[], &[("x", 1)], &[("x", 2)]];
-const UNBOUND: [&[(&str, u64)]; 3] = [&[], &[("evil", 1)], &[("evil", 2)]];
 const CREATED: [Option<u64>; 3] = [Some(1_000), Some(400), None];
 const FIELDS: [&str; 3] = ["username", "url", "notes"];
 
@@ -87,79 +91,77 @@ struct Start {
     v3: bool,
 }
 
-fn vault_key() -> &'static VaultKeyHandle {
-    static KEY: OnceLock<VaultKeyHandle> = OnceLock::new();
-    KEY.get_or_init(|| unstamped_vault().export_vault_key())
-}
-
 fn open(bytes: &[u8], d: usize) -> Result<UnlockedVault, VaultError> {
-    LockedVault::parse(bytes)?.unlock_with_key(vault_key(), dev_id(d))
+    let locked = LockedVault::parse(bytes)?;
+    locked.unlock_with_key(&five().key, dev_id(d))
 }
 
-/// The manifest key every device shares (they all descend from the fixture).
-fn shared_manifest_key() -> &'static [u8; 32] {
-    static KEY: OnceLock<zeroize::Zeroizing<[u8; 32]>> = OnceLock::new();
-    KEY.get_or_init(|| manifest_key(unstamped_bytes()))
+/// The manifest key of the fleet: the one of [`five`] (the fleet of the fixture below 5
+/// went with formats 1 to 4, package 5a).
+fn fleet_manifest_key() -> &'static [u8; 32] {
+    &five().manifest_key
 }
 
-/// The starting file for `start`, built once: the version 1 fixture with the base items
-/// (written as device 0), then either the unbound keys planted, or the upgrade to version
-/// 3 followed by the bound keys. Every file wraps the fixture's vault key; independently
-/// upgraded files differ in their headers, which the header merge settles.
-fn start_file(mut start: Start) -> Vec<u8> {
+/// The fleet of [`devices_at_5_with_record_level_keys_reach_a_fixpoint`]: one vault
+/// created at 5 (`new_vault`, another vault id and key than the fixture's), the base item
+/// 0 inserted into it as device 0 (`first`), and that file with base item 1 inserted as
+/// well (`both`), so item 0 is the same record, value ids included, in both.
+struct Five {
+    key: VaultKeyHandle,
+    manifest_key: zeroize::Zeroizing<[u8; 32]>,
+    first: Vec<u8>,
+    both: Vec<u8>,
+}
+
+static FIVE: OnceLock<Five> = OnceLock::new();
+
+fn five() -> &'static Five {
+    FIVE.get_or_init(|| {
+        let mut v = new_vault();
+        v.set_device_id(dev_id(0));
+        v.insert(base_item(0), 1_000);
+        let first = v.serialize();
+        v.insert(base_item(1), 1_000);
+        let both = v.serialize();
+        assert_eq!((&first[4..6], &both[4..6]), (&[0, 5][..], &[0, 5][..]));
+        Five {
+            key: v.export_vault_key(),
+            manifest_key: manifest_key(&first),
+            first,
+            both,
+        }
+    })
+}
+
+/// [`start_file`] at 5, for a `start` with `v3` set: [`five`]'s file with item 0's record
+/// written again by a holder of the vault key with `created_at` of the shape (its stamp
+/// unchanged, so a different record under the same pair where the shapes differ), then the
+/// bound keys. Built once per shape.
+fn start_file_at_5(mut start: Start) -> Vec<u8> {
     static POOL: OnceLock<Mutex<BTreeMap<Start, Vec<u8>>>> = OnceLock::new();
+    assert!(start.v3);
     if !start.has_second {
         start.keys[1] = 0;
     }
     let mut pool = POOL.get_or_init(Mutex::default).lock().unwrap();
     pool.entry(start)
         .or_insert_with(|| {
-            let mut v = unstamped_vault();
-            v.set_device_id(dev_id(0));
-            let mut first = base_item(0);
-            first.created_at = CREATED[usize::from(start.created)];
-            v.insert(first, 1_000);
-            if start.has_second {
-                v.insert(base_item(1), 1_000);
-            }
-            let keys_of = |i: u8, sets: [&'static [(&'static str, u64)]; 3]| {
-                sets[usize::from(start.keys[usize::from(i)])]
+            let five = five();
+            let bytes = if start.has_second {
+                &five.both
+            } else {
+                &five.first
             };
-            if start.v3 {
-                v.upgrade_format(&pw(), 5_000).unwrap();
-                for i in 0..=u8::from(start.has_second) {
-                    v = with_record_keys(&v, item_id(i), keys_of(i, BOUND), dev_id(0));
-                }
-                return v.serialize();
-            }
-            // Version 1: planted keys at every plaintext site of the saved file (an open
-            // vault holds none, so each is an edit of the bytes). Version 1 binds neither
-            // the record-level keys, nor the header's top-level ones, nor the manifest
-            // record's. The kdf and slot maps of this (already saved, hence stamped) file
-            // are under the v1.1 digest, so they are written the way a build before
-            // 2026-11-28 bound planted keys with its blind first save: by a key holder.
-            let evil = || (Value::Text("evil".into()), Value::Integer(1.into()));
-            let bytes = rewrite_with_key(&v.serialize(), |f| {
-                for i in 0..=u8::from(start.has_second) {
-                    let rec = f.items.iter_mut().find(|r| r.id == item_id(i)).unwrap();
-                    let keys = keys_of(i, UNBOUND).iter();
-                    rec.extras = keys
-                        .map(|(k, n)| (Value::Text((*k).to_owned()), Value::Integer((*n).into())))
-                        .collect();
-                }
-                f.header.extras.push(evil());
-                f.manifest.extras.push(evil());
-                f.header.kdf_extras.push(evil());
-                for slot in f.header.slots.iter_mut().filter_map(|s| s.as_key_mut()) {
-                    slot.extras.push(evil());
-                }
-            });
-            let planted = VaultFile::parse(&bytes).unwrap();
+            let mut first = unlock(bytes).unwrap().get(item_id(0)).unwrap().clone();
+            first.created_at = CREATED[usize::from(start.created)];
+            let mut v = unlock(&reseal_item(bytes, &first)).unwrap();
+            v.set_device_id(dev_id(0));
+            assert!(v.get(item_id(0)).unwrap().created_at == first.created_at);
             for i in 0..=u8::from(start.has_second) {
-                let rec = planted.items.iter().find(|r| r.id == item_id(i)).unwrap();
-                assert_eq!(rec.extras.len(), keys_of(i, UNBOUND).len(), "start file");
+                let keys = BOUND[usize::from(start.keys[usize::from(i)])];
+                v = with_record_keys(&v, item_id(i), keys, dev_id(0));
             }
-            bytes
+            v.serialize()
         })
         .clone()
 }
@@ -171,7 +173,6 @@ enum Op {
     Delete { item: u8 },
     Strip { item: u8 },
     Recover { item: u8 },
-    Upgrade,
     Merge { from: u8 },
 }
 
@@ -198,28 +199,30 @@ fn start_strategy() -> impl Strategy<Value = Start> {
         })
 }
 
-fn step_strategy(n: u8) -> impl Strategy<Value = Step> {
+type Scenario = (usize, Vec<Start>, Vec<u64>, Vec<Step>, Vec<Vec<u32>>);
+
+/// [`step_strategy`] without `Upgrade`, which has nothing to do at 5.
+fn step_strategy_at_5(n: u8) -> impl Strategy<Value = Step> {
     let op = prop_oneof![
         4 => (0u8..2, 0u8..3, 0u8..3).prop_map(|(item, field, v)| Op::Edit { item, field, v }),
         2 => (0u8..2).prop_map(|item| Op::Touch { item }),
         3 => (0u8..2).prop_map(|item| Op::Delete { item }),
         2 => (0u8..2).prop_map(|item| Op::Strip { item }),
         2 => (0u8..2).prop_map(|item| Op::Recover { item }),
-        1 => Just(Op::Upgrade),
         3 => (0u8..n).prop_map(|from| Op::Merge { from }),
     ];
     (0..n, -30i16..120, op).prop_map(|(dev, dt, op)| Step { dev, dt, op })
 }
 
-type Scenario = (usize, Vec<Start>, Vec<u64>, Vec<Step>, Vec<Vec<u32>>);
-
-fn scenario() -> impl Strategy<Value = Scenario> {
-    prop_oneof![Just(2u8), Just(3u8)].prop_flat_map(|n| {
+/// [`scenario`] for a fleet at 5: every start bound (`v3`), no upgrade step.
+fn scenario_at_5() -> impl Strategy<Value = Scenario> {
+    let start = || start_strategy().prop_map(|s| Start { v3: true, ..s });
+    prop_oneof![Just(2u8), Just(3u8)].prop_flat_map(move |n| {
         (
             Just(usize::from(n)),
-            prop::collection::vec(start_strategy(), 3),
+            prop::collection::vec(start(), 3),
             prop::collection::vec(0u64..2_000, 3),
-            prop::collection::vec(step_strategy(n), 0..=14),
+            prop::collection::vec(step_strategy_at_5(n), 0..=14),
             prop::collection::vec(prop::collection::vec(any::<u32>(), 6), 4),
         )
     })
@@ -297,7 +300,7 @@ fn no_unbound_key_is_bound(bytes: &[u8]) -> Result<(), TestCaseError> {
     for slot in file.header.slots.iter().filter_map(|s| s.as_key()) {
         prop_assert!(!evil(&slot.extras), "planted key in a version 3 slot map");
     }
-    let entries = manifest_entries(shared_manifest_key(), bytes);
+    let entries = manifest_entries(fleet_manifest_key(), bytes);
     for rec in &file.items {
         prop_assert!(
             !evil(&rec.extras),
@@ -404,10 +407,6 @@ fn run_script(
             Op::Delete { item } => drop(devs[d].delete(item_id(item), now)),
             Op::Strip { item } => drop(devs[d].delete_permanently(item_id(item), now)),
             Op::Recover { item } => drop(devs[d].recover(item_id(item), now)),
-            Op::Upgrade => {
-                devs[d].upgrade_format(&pw(), now).unwrap();
-                no_unbound_key_is_bound(&devs[d].serialize())?;
-            }
             Op::Merge { from } => {
                 let from = usize::from(from);
                 if from != d {
@@ -440,20 +439,22 @@ fn cases() -> u32 {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(cases()))]
 
-    /// N devices reach a fixpoint within N rounds of pairwise merges in any order,
-    /// whatever the mix of format versions: a device below 3 holds no record-level key
-    /// (dropped at unlock) and so contributes none, before or after it moves to version
-    /// 3, and nothing waits for its upgrade.
+    /// The part of [`devices_with_record_level_keys_reach_a_fixpoint`] format 5 inherits,
+    /// on a fleet that never was below 5 (2026-12-22, removal of formats 1 to 4, package
+    /// 4a): every start a file at 5 with bound keys ([`start_file_at_5`]), the same script
+    /// without the upgrade, the same per-merge checks (every file opens, no stamp
+    /// decreases, a digest for exactly the records with keys, guarantee 6 against both
+    /// inputs), and a fixpoint within N rounds with equal items and keys.
     #[test]
-    fn devices_with_record_level_keys_reach_a_fixpoint(
-        (n, starts, skews, steps, orders) in scenario(),
+    fn devices_at_5_with_record_level_keys_reach_a_fixpoint(
+        (n, starts, skews, steps, orders) in scenario_at_5(),
     ) {
         let mut devs = Vec::with_capacity(n);
         for (d, start) in starts.iter().take(n).enumerate() {
-            devs.push(open(&start_file(*start), d).unwrap());
+            devs.push(open(&start_file_at_5(*start), d).unwrap());
         }
-        // The first save of every device, before anything else happens to it.
         for dev in &devs {
+            prop_assert_eq!(dev.header().format_version, 5);
             no_unbound_key_is_bound(&dev.serialize())?;
         }
         run_script(&mut devs, &skews, &steps)?;
@@ -463,12 +464,10 @@ proptest! {
                 checked_merge(&mut devs, i, j)?;
             }
         }
-        // Fixpoint: nothing left to do, in any direction.
         for (i, j) in ordered(n, &orders[0]) {
             prop_assert!(!checked_merge(&mut devs, i, j)?, "{i} <- {j} still changes");
         }
-        let all_bound = devs.iter().all(bound);
-        prop_assert!(all_bound || !devs.iter().any(bound), "versions differ at the fixpoint");
+        prop_assert!(devs.iter().all(|v| v.header().format_version == 5));
         for pair in devs.windows(2) {
             let (a, b) = (&pair[0], &pair[1]);
             let (xs, ys): (Vec<_>, Vec<_>) =

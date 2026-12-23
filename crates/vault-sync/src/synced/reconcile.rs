@@ -524,13 +524,23 @@ impl SyncedVault {
     /// this vault in a supported format (which also lifts any [`SaveBlocked`]).
     fn vet_primary(&mut self, bytes: &[u8]) -> Option<LockedVault> {
         match LockedVault::parse(bytes) {
-            // Version 0 (or anything not above ours) is damage, not "newer" (01 §1): it
-            // falls to the corruption arm below.
-            Err(VaultError::UnsupportedVersion(v)) if v > vault_core::FORMAT_VERSION => {
-                // Written by a newer build: never overwrite it (that would downgrade the
-                // other device's file), and unlike corruption do not schedule a rewrite.
-                tracing::warn!(version = v, "primary written by a newer format version");
-                self.set_save_blocked(SaveBlocked::NewerVersion(v));
+            // Version 0 is damage, not "newer" or "older" (01 §1): it falls to the
+            // corruption arm below.
+            Err(VaultError::UnsupportedVersion(v))
+                if let Some(blocked) = SaveBlocked::for_version(v) =>
+            {
+                // Labelled newer (written by a newer build) or older (a format this build no
+                // longer reads, which an older build may): never overwrite it, and unlike
+                // corruption do not schedule a rewrite. The label is what the file claims.
+                if v > vault_core::FORMAT_VERSION {
+                    tracing::warn!(version = v, "primary written by a newer format version");
+                } else {
+                    tracing::warn!(
+                        version = v,
+                        "primary labelled with a previous format version no longer supported"
+                    );
+                }
+                self.set_save_blocked(blocked);
                 None
             }
             Err(e) => {
@@ -2049,25 +2059,8 @@ mod tests {
         assert!(!slots_tampered(&verified, &rotated));
     }
 
-    const V4_EMPTY: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-empty.vault");
-
     fn fixture_pw() -> SecretString {
         SecretString::new("correct horse battery staple".to_owned())
-    }
-
-    /// The fixture rotated at 4 ((4, 1)) and its stale twin upgraded to 5 ((5, 0)).
-    fn rotated_and_stale() -> (UnlockedVault, UnlockedVault) {
-        let open = || {
-            LockedVault::parse(V4_EMPTY)
-                .unwrap()
-                .unlock(&fixture_pw())
-                .unwrap()
-        };
-        let mut rotated = open();
-        rotated.rotate_vault_key(&fixture_pw(), 10).unwrap();
-        let mut stale = open();
-        stale.upgrade_format(&fixture_pw(), 20).unwrap();
-        (rotated, stale)
     }
 
     fn state(v: &UnlockedVault) -> (u16, u64, [u8; 32]) {
@@ -2078,66 +2071,100 @@ mod tests {
         )
     }
 
-    /// The one helper every merge goes through: without a usable password the refusal is a
-    /// distinct error and neither vault changes; with one, the older vault is upgraded and
-    /// the rotated key wins whichever side merges into which.
-    #[test]
-    fn merge_across_versions_upgrades_the_older_side_once() {
-        let (mut rotated, mut stale) = rotated_and_stale();
-        let before = (state(&rotated), state(&stale));
-        let wrong = SecretString::new("wrong".to_owned());
-        for password in [None, Some(&wrong)] {
-            let refused = merge_across_versions(&mut stale, &mut rotated, password);
-            assert!(matches!(
-                refused,
-                Err(SyncError::StaleKeyEpoch { upgraded: false })
-            ));
-            assert_eq!((state(&rotated), state(&stale)), before);
-        }
-        let key = before.0.2;
-
-        let m = merge_across_versions(&mut stale, &mut rotated, Some(&fixture_pw())).unwrap();
-        assert!(!m.into_upgraded && m.report.header_updated);
-        assert_eq!(state(&stale), (5, 1, key));
-        assert_eq!(state(&rotated), (5, 1, key));
-
-        let (mut rotated, mut stale) = rotated_and_stale();
-        let key = rotated.local_state_tag();
-        let m = merge_across_versions(&mut rotated, &mut stale, Some(&fixture_pw())).unwrap();
-        assert!(m.into_upgraded && !m.report.header_updated);
-        assert_eq!(state(&rotated), (5, 1, key));
-        assert_eq!(state(&stale).0, 5);
-    }
-
-    /// The fixture in a package, unlocked, its key rotated at 4 and saved ((4, 1)).
+    /// A package created at 5, unlocked, its key rotated and saved ((5, 1)). Package 4e: was
+    /// the format 4 fixture rotated at 4.
     fn rotated_package() -> (tempfile::TempDir, SyncedVault) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.vault");
-        fs::create_dir(&path).unwrap();
-        fs::write(package::vault_file(&path), V4_EMPTY).unwrap();
-        let mut v = SyncedVault::open(
+        let mut v = SyncedVault::create(
             &path,
+            &fixture_pw(),
+            KdfParams::for_tests(),
             Uuid::from_u128(0xD1),
             std::sync::Arc::new(crate::NoopHooks),
         )
         .unwrap();
         v.set_backups_dir(Some(dir.path().join("backups")));
-        v.unlock(&fixture_pw()).unwrap();
         v.edit(|u| u.rotate_vault_key(&fixture_pw(), 10))
             .unwrap()
             .unwrap();
         v.save().unwrap();
+        let (version, epoch, _) = state(v.vault().unwrap());
+        assert_eq!((version, epoch), (5, 1));
         (dir, v)
     }
 
-    /// Review N1: a primary that `merge_in` cannot merge (here the stale upgrade beside a
-    /// rotated session, handed over as if our key had opened it: no honest file gets there)
-    /// is recorded as seen by the read. The session stands in a key mismatch, so the next save
-    /// refuses instead of writing over the unmerged file.
+    /// A vault at 5 that core refuses to merge with [`rotated_package`]'s: another vault id.
+    /// Between two files of one vault at 5 core refuses nothing (no key-epoch refusal at one
+    /// version), so since package 4e this stands for the merge refused across versions.
+    fn foreign_at_5() -> UnlockedVault {
+        UnlockedVault::create(&fixture_pw(), KdfParams::for_tests(), Uuid::from_u128(0xF))
+    }
+
+    /// Package 6: the block an older-labelled primary sets (`vet_primary` reaches it only
+    /// after `MIN_FORMAT_VERSION = 5`; package 7 adds the end-to-end case by relabelling a
+    /// format 5 file): reported once, every save refused with the file untouched, a lock
+    /// keeps the unsaved edit, and a valid file of this vault lifts it.
+    #[test]
+    fn older_version_block_refuses_saves_until_a_valid_file_returns() {
+        let (dir, mut v) = rotated_package();
+        let on_disk = fs::read(&v.file).unwrap();
+        let events = v.subscribe();
+        v.set_save_blocked(SaveBlocked::OlderVersion(4));
+        v.set_save_blocked(SaveBlocked::OlderVersion(4));
+        let blocked = SyncEvent::SaveBlocked(SaveBlocked::OlderVersion(4));
+        assert_eq!(events.try_iter().collect::<Vec<_>>(), [blocked]);
+        assert_eq!(v.save_blocked(), Some(SaveBlocked::OlderVersion(4)));
+        assert!(
+            !v.dirty_from_corrupt && !v.rewrite_on_unlock,
+            "not corruption"
+        );
+
+        v.edit(|u| u.insert(vault_core::Item::new("edit", Uuid::nil(), 30), 30))
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                v.save(),
+                Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(4)))
+            ));
+            assert_eq!(fs::read(&v.file).unwrap(), on_disk);
+        }
+        // Locked under the block: the edit is kept as an Unsaved backup, the file untouched.
+        let _ = v.lock();
+        assert_eq!(v.save_blocked(), Some(SaveBlocked::OlderVersion(4)));
+        assert!(
+            v.backups()
+                .unwrap()
+                .iter()
+                .any(|b| b.kind == crate::BackupKind::Unsaved && b.path.starts_with(dir.path()))
+        );
+        assert_eq!(fs::read(&v.file).unwrap(), on_disk);
+
+        // A valid file of this vault lands (new bytes, new inode): the block lifts.
+        v.unlock(&fixture_pw()).unwrap();
+        let valid = v.vault().unwrap().serialize();
+        let tmp = dir.path().join("landing");
+        fs::write(&tmp, &valid).unwrap();
+        fs::rename(&tmp, &v.file).unwrap();
+        v.edit(|u| u.insert(vault_core::Item::new("later", Uuid::nil(), 40), 40))
+            .unwrap();
+        v.save().unwrap();
+        assert_eq!(v.save_blocked(), None);
+        assert_ne!(
+            fs::read(&v.file).unwrap(),
+            valid,
+            "the new edit was written"
+        );
+    }
+
+    /// Review N1: a primary that `merge_in` cannot merge (here a vault core refuses to merge,
+    /// handed over as if our key had opened it: no honest file gets there) is recorded as
+    /// seen by the read. The session stands in a key mismatch, so the next save refuses
+    /// instead of writing over the unmerged file.
     #[test]
     fn refused_primary_merge_is_never_overwritten() {
         let (_dir, mut v) = rotated_package();
-        let (_, stale) = rotated_and_stale();
+        let stale = foreign_at_5();
         let bytes = stale.serialize();
         fs::write(&v.file, &bytes).unwrap();
         assert!(v.read_primary_if_changed().unwrap().is_some());
@@ -2157,7 +2184,7 @@ mod tests {
     #[test]
     fn refused_conflict_merge_is_not_absorbed() {
         let (_dir, mut v) = rotated_package();
-        let (_, mut stale) = rotated_and_stale();
+        let mut stale = foreign_at_5();
         let path = v.path.join("vault 2.bin");
         let before = state(v.vault().unwrap());
         let events = v.subscribe();

@@ -271,10 +271,12 @@ fn add_templates_tag_items() {
     );
 }
 
+/// On `v5-from-v3-meta.vault` since package 4e (`v1-forward.vault` upgraded through 3 to 5;
+/// the same item and unknown field kind; was `v1-forward.vault` itself).
 #[test]
 fn forward_fixture_masks_unknown_fields() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vault-core/tests/fixtures/v1-forward.vault");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../vault-core/tests/fixtures/v5-from-v3-meta.vault");
     let dir = tempfile::tempdir().unwrap();
     let f = dir.path().join("fwd.vault");
     std::fs::create_dir(&f).unwrap();
@@ -743,46 +745,6 @@ fn terminal_control_characters_are_escaped() {
     let al = ok(&vault(&f, PW, &["attach", "list", "Plain Title"]));
     assert!(al.contains("a\\u{1b}[2Jb.bin"), "{al}");
     assert!(!al.contains('\u{1b}'), "{al}");
-}
-
-#[test]
-fn upgrade_v1_fixture_then_noop() {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../vault-core/tests/fixtures/v1-basic.vault");
-    let dir = tempfile::tempdir().unwrap();
-    let f = dir.path().join("old.vault");
-    std::fs::create_dir(&f).unwrap();
-    std::fs::copy(&fixture, f.join("vault.bin")).unwrap();
-
-    let before = vault(&f, PW, &["list"]);
-    assert!(before.status.success());
-    let hint = String::from_utf8_lossy(&before.stderr);
-    let expected = format!(
-        "Vault is format 1; upgrade available (to {}): run `vault upgrade`",
-        vault_core::FORMAT_VERSION
-    );
-    assert!(hint.contains(&expected), "{hint}");
-
-    let up = ok(&vault(&f, PW, &["upgrade"]));
-    let upgraded = format!("upgraded to version {}", vault_core::FORMAT_VERSION);
-    assert!(up.contains(&upgraded), "{up}");
-    assert!(up.contains("Touch ID"), "{up}");
-
-    let after = vault(&f, PW, &["list"]);
-    assert!(after.status.success());
-    assert!(
-        !String::from_utf8_lossy(&after.stderr).contains("run `vault upgrade`"),
-        "hint must disappear"
-    );
-    let bytes_before = std::fs::read(f.join("vault.bin")).unwrap();
-    let again = ok(&vault(&f, PW, &["upgrade"]));
-    assert_eq!(
-        std::fs::read(f.join("vault.bin")).unwrap(),
-        bytes_before,
-        "no-op upgrade must not rewrite the file"
-    );
-    let already = format!("already at version {}", vault_core::FORMAT_VERSION);
-    assert!(again.contains(&already), "{again}");
 }
 
 fn core_item(pkg: &Path, title: &str) -> vault_core::Item {

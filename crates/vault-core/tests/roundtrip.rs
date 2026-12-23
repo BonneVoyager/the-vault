@@ -63,20 +63,6 @@ fn insert_stamps_modified_at_and_device_id() {
     );
     assert_eq!(v.get(id).unwrap().modified_at, 1000);
     assert_eq!(v.items_including_deleted().count(), 2);
-
-    // Below 5 it replaces, as it always did, and keeps the newer stamp.
-    let mut four = v4_vault();
-    item.modified_at = 500;
-    let id = four.insert(item.clone(), 1000);
-    assert_eq!(four.get(id).unwrap().modified_at, 1000);
-    item.modified_at = 2000;
-    four.insert(item, 1000);
-    assert_eq!(four.get(id).unwrap().modified_at, 2000);
-    assert_eq!(
-        four.items_including_deleted().count(),
-        1,
-        "same id replaces"
-    );
 }
 
 #[test]
@@ -213,13 +199,17 @@ fn canonical_cbor_header_is_stable_and_sorted() {
 #[test]
 fn canonical_cbor_item_plain() {
     let item = sample_item(3, 42);
-    let plain = format::encode_item_plain(&item);
+    // At 5 the item map has these keys (no id marker, so no `removed_history_ids`) and
+    // every field and history entry carries its `rev`; this hand-built item has none in
+    // memory, so the writer's backstop derives them and the reader returns them. (Until
+    // 2026-12-23 the list was the payload below 5's and this one was compared with it.)
+    let plain = format::encode_item_plain_for(FORMAT_VERSION, &item);
     let value: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     assert!(format::is_canonical(&value));
     let Value::Map(entries) = &value else {
         panic!("ItemPlain is a map")
     };
-    let keys: Vec<&str> = entries
+    let keys_5: Vec<&str> = entries
         .iter()
         .map(|(k, _)| match k {
             Value::Text(s) => s.as_str(),
@@ -227,7 +217,7 @@ fn canonical_cbor_item_plain() {
         })
         .collect();
     assert_eq!(
-        keys,
+        keys_5,
         [
             "tags",
             "title",
@@ -240,21 +230,6 @@ fn canonical_cbor_item_plain() {
             "attachments"
         ]
     );
-    // That is the payload of every version below 5, and it reads back as the item.
-    let back = format::decode_item_plain(&plain, item.id, item.modified_at, 4).unwrap();
-    assert_item_eq(&item, &back);
-
-    // At 5 the item map has the same keys (no id marker, so no `removed_history_ids`) and
-    // every field and history entry carries its `rev`; this hand-built item has none in
-    // memory, so the writer's backstop derives them and the reader returns them.
-    let plain = format::encode_item_plain_for(FORMAT_VERSION, &item);
-    let value: Value = ciborium::from_reader(plain.as_slice()).unwrap();
-    assert!(format::is_canonical(&value));
-    let Value::Map(entries) = &value else {
-        panic!("ItemPlain is a map")
-    };
-    let keys_5: Vec<&str> = entries.iter().filter_map(|(k, _)| k.as_text()).collect();
-    assert_eq!(keys_5, keys);
     let back =
         format::decode_item_plain(&plain, item.id, item.modified_at, FORMAT_VERSION).unwrap();
     assert_item_content_eq(&item, &back);
@@ -267,7 +242,7 @@ fn canonical_cbor_item_plain() {
 fn unknown_keys_survive_roundtrip() {
     // 01 §9 forward compatibility, as it stands since 2026-11-28: a version 3 file keeps
     // every unknown key through a save by this build; below version 3 the plaintext ones are
-    // dropped at unlock (`pre_v3_unknown_keys.rs`), the encrypted ones are kept as ever.
+    // dropped at unlock (tests gone with formats 1 to 4), the encrypted ones are kept as ever.
     // So this is a fresh vault (version 4, which keeps and binds them exactly as version 3
     // does), and the plaintext keys this build has no API for (kdf
     // map, slot, item record, manifest record) are written by a newer writer that holds the
@@ -363,8 +338,8 @@ fn unknown_keys_survive_roundtrip() {
     let u2 = unlock(&out).unwrap();
     assert_vaults_eq(&u, &u2);
     // Exactly one attachments array, holding the real reference (with its extra), not the
-    // colliding junk.
-    let plain = format::encode_item_plain(u2.get(id).unwrap());
+    // colliding junk. (Read off the payload below 5 until 2026-12-23; the vault's own now.)
+    let plain = format::encode_item_plain_for(u2.header().format_version, u2.get(id).unwrap());
     let pv: Value = ciborium::from_reader(plain.as_slice()).unwrap();
     let Value::Map(entries) = pv else { panic!() };
     let att: Vec<_> = entries

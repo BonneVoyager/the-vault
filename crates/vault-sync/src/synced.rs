@@ -1868,7 +1868,8 @@ impl SyncedVault {
     /// or its saved state no longer on disk) as an Unsaved backup; a failure refuses the
     /// restore. A restore that began locked and is refused after unlocking locks the session
     /// again, writing nothing (only state that exists solely in memory is kept, as `lock`
-    /// keeps it). A newer-format primary is refused with [`SaveBlocked::NewerVersion`].
+    /// keeps it). A newer-format primary is refused with [`SaveBlocked::NewerVersion`], one
+    /// labelled with a format this build no longer reads with [`SaveBlocked::OlderVersion`].
     ///
     /// Same as [`restore_from_with`](SyncedVault::restore_from_with) with
     /// [`RestoreMode::KeepUnopenable`].
@@ -2057,7 +2058,7 @@ impl SyncedVault {
     /// Whether [`SyncedVault::save_blocked`] currently reports [`SaveBlocked::ForeignVault`]
     /// BECAUSE the vault's package folder was moved or replaced since it was opened (finding
     /// 23), and not because of the file on disk: `false` whenever a file-based block
-    /// (`NewerVersion`, or `ForeignVault` for another vault id in `vault.bin`) takes
+    /// (`NewerVersion`, `OlderVersion`, or `ForeignVault` for another vault id in `vault.bin`) takes
     /// precedence. Becomes `true` once a save, poll, unlock or other write noticed the
     /// replacement; while `true`, every call re-checks the folder (one lstat), so it turns
     /// `false` as soon as the original folder is back at the path, without a save or event.
@@ -2605,91 +2606,6 @@ fn holds_items(copy: &UnlockedVault, live: &UnlockedVault) -> bool {
 mod tests {
     use super::*;
     use std::os::unix::fs::MetadataExt;
-
-    /// v1.0-era fixture: never-stamped header, one password slot.
-    const UNSTAMPED: &[u8] = include_bytes!("../../vault-core/tests/fixtures/v1-basic.vault");
-
-    fn fixture_pw() -> SecretString {
-        SecretString::new("correct horse battery staple".to_owned())
-    }
-
-    /// A package holding the unstamped fixture, opened locked.
-    fn unstamped_package() -> (tempfile::TempDir, SyncedVault) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("legacy.vault");
-        fs::create_dir(&path).unwrap();
-        fs::write(package::vault_file(&path), UNSTAMPED).unwrap();
-        let mut v =
-            SyncedVault::open(&path, Uuid::from_u128(0xD1), Arc::new(crate::NoopHooks)).unwrap();
-        v.set_backups_dir(Some(dir.path().join("backups")));
-        (dir, v)
-    }
-
-    fn add_item(v: &mut SyncedVault) {
-        v.edit(|vault| vault.insert(vault_core::Item::new("new", Uuid::nil(), 1), 1))
-            .unwrap();
-    }
-
-    fn on_disk_stamp(v: &SyncedVault) -> Option<u64> {
-        let bytes = fs::read(v.vault_file()).unwrap();
-        LockedVault::parse(&bytes)
-            .unwrap()
-            .header()
-            .slots_modified_at
-    }
-
-    /// L-02: the key-slot (Touch ID) path over a never-stamped header refuses saves until a
-    /// password unlock; `unlock_with_kek` itself needs an enclave slot this fixture lacks, so
-    /// the test drives the same `open_with(None, ..)`.
-    #[test]
-    fn key_slot_open_of_an_unstamped_vault_blocks_saving() {
-        let (_dir, mut v) = unstamped_package();
-        let events = v.subscribe();
-        let pw = fixture_pw();
-        v.open_with(None, |l| l.unlock(&pw), |_| true).unwrap();
-        let blocked = SaveBlocked::PasswordUnlockRequired;
-        assert!(
-            events
-                .try_iter()
-                .any(|e| e == SyncEvent::SaveBlocked(blocked))
-        );
-        assert_eq!(v.save_blocked(), Some(blocked));
-        add_item(&mut v);
-        assert!(matches!(v.save(), Err(SyncError::SaveBlocked(b)) if b == blocked));
-        assert_eq!(on_disk_stamp(&v), None, "nothing written");
-        // Lock keeps the edit in an Unsaved backup.
-        assert!(matches!(v.lock(), LockOutcome::Snapshotted(_)));
-
-        // One password unlock clears it; the next save stamps the header.
-        v.unlock(&pw).unwrap();
-        assert_eq!(v.save_blocked(), None);
-        add_item(&mut v);
-        v.save().unwrap();
-        assert!(on_disk_stamp(&v).is_some());
-    }
-
-    #[test]
-    fn password_open_of_an_unstamped_vault_saves_stamped() {
-        let (_dir, mut v) = unstamped_package();
-        v.unlock(&fixture_pw()).unwrap();
-        assert_eq!(v.save_blocked(), None);
-        add_item(&mut v);
-        v.save().unwrap();
-        assert!(on_disk_stamp(&v).is_some());
-    }
-
-    /// Already unlocked via the key slot: verifying the password lifts the block too.
-    #[test]
-    fn password_verify_while_unlocked_lifts_the_block() {
-        let (_dir, mut v) = unstamped_package();
-        let pw = fixture_pw();
-        v.open_with(None, |l| l.unlock(&pw), |_| true).unwrap();
-        add_item(&mut v);
-        assert!(v.save().is_err());
-        v.unlock(&pw).unwrap();
-        v.save().unwrap();
-        assert!(on_disk_stamp(&v).is_some());
-    }
 
     /// The path is replaced (rename, new inode) between open and fstat: the stat and the
     /// bytes still both describe the file that was opened.
