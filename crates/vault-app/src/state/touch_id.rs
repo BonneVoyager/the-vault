@@ -71,40 +71,40 @@ pub struct TouchIdPolicy {
     /// The sealed fields of 04 §2 ("Authenticated policy entry", `touch_seal.rs`). Each
     /// one that does not parse reads as absent (an unsealed entry: password required).
     /// Failed attempts at the seal (0); the policy counts this plus the running count.
-    #[serde(deserialize_with = "super::lenient")]
+    #[serde(deserialize_with = "super::settings::lenient")]
     pub sealed_failed_attempts: u32,
     /// Boot time (Unix seconds) the seal was written under; `None`: sysctl failed.
     #[serde(
-        deserialize_with = "super::lenient",
+        deserialize_with = "super::settings::lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub boot_time: Option<u64>,
     /// Always false when sealed (a password unlock clears the requirement).
-    #[serde(deserialize_with = "super::lenient")]
+    #[serde(deserialize_with = "super::settings::lenient")]
     pub password_changed: bool,
     /// The header's `password` slot ids at the seal, sorted.
     #[serde(
-        deserialize_with = "super::lenient",
+        deserialize_with = "super::settings::lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub password_slots: Option<Vec<Uuid>>,
     /// SHA-256 of the header's KDF salt at the seal.
     #[serde(
-        deserialize_with = "super::lenient",
+        deserialize_with = "super::settings::lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub salt_sha256: Option<Hex32>,
     /// The seal's layout ([`touch_seal::SEAL_VERSION`]); an older one (or none) reads as
     /// unsealed. Not in the MAC: a wrong value only makes the MAC fail.
-    #[serde(deserialize_with = "super::lenient")]
+    #[serde(deserialize_with = "super::settings::lenient")]
     pub seal_version: u8,
     /// `slot_id` is sealed (covered by the MAC). False until it is proven: enabled here,
     /// or adopted from the Keychain item at a Touch ID unlock (finding 78).
-    #[serde(deserialize_with = "super::lenient")]
+    #[serde(deserialize_with = "super::settings::lenient")]
     pub slot_sealed: bool,
     /// `local_state_mac` over [`touch_seal::encode`] of the sealed fields.
     #[serde(
-        deserialize_with = "super::lenient",
+        deserialize_with = "super::settings::lenient",
         skip_serializing_if = "Option::is_none"
     )]
     pub mac: Option<Hex32>,
@@ -208,7 +208,7 @@ pub struct TouchUi {
 fn touch_reason(name: &str) -> String {
     format!(
         "Unlock {}",
-        crate::text::sanitize_line(name, super::sync::DISK_NAME_MAX)
+        crate::text::sanitize_line(name, super::bounded_text::DISK_NAME_MAX)
     )
 }
 
@@ -742,11 +742,11 @@ impl AppState {
                 self.touch.suspect = true;
                 self.error = TouchDenied::Stale.hint().map(SharedString::from);
             }
-            Ok(Err(e)) if let Some(blocked) = super::unlock_blocked(&e) => {
+            Ok(Err(e)) if let Some(blocked) = super::unlock::unlock_blocked(&e) => {
                 self.unlock_blocked = Some(blocked);
             }
             // Tampered, unreadable, ...: say so; the enrollment is fine.
-            Ok(Err(e)) => self.error = Some(super::error_message(&e).into()),
+            Ok(Err(e)) => self.error = Some(super::open::error_message(&e).into()),
             Err(MacError::UserCancelled) => {}
             // Sensor temporarily unreachable (lid closed, ...): the enrollment is
             // fine and this is not a failed attempt.

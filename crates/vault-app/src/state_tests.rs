@@ -1,9 +1,13 @@
 use super::*;
 use gpui::{AppContext as _, Entity, TestAppContext};
+use open::error_message;
 use security::{FILE_CHANGED_SINCE_VERIFIED, KDF_CHANGED};
+use std::path::Path;
 use std::sync::Arc;
-use vault_core::{Item, SecretString};
-use vault_sync::NoopHooks;
+use toast::{TOAST_MAX, TOAST_MIN};
+use unlock::unlock_blocked;
+use vault_core::{Item, KdfParams, SecretString, VaultError};
+use vault_sync::{Freshness, LockOutcome, NoopHooks, SaveBlocked, SyncError, VAULT_FILE_NAME};
 
 fn create(dir: &Path) -> SyncedVault {
     SyncedVault::create(
@@ -1316,7 +1320,7 @@ fn lock_keeps_edits_on_this_mac_and_a_linked_folder_is_a_plain_error(cx: &mut Te
         let error = s.sync.restore.as_ref().and_then(|r| r.error.clone());
         assert_eq!(
             error.as_deref(),
-            Some(sync::LOCAL_BACKUPS_UNUSABLE),
+            Some(backups::LOCAL_BACKUPS_UNUSABLE),
             "the prompt shows why"
         );
         assert!(
@@ -1815,7 +1819,7 @@ fn hostile_error(dir: &Path) -> String {
 
 fn assert_clean(text: &str, dir: &Path) {
     assert!(
-        text.chars().count() <= sync::ERROR_TEXT_MAX + 1,
+        text.chars().count() <= bounded_text::ERROR_TEXT_MAX + 1,
         "{}",
         text.len()
     );
@@ -1856,7 +1860,7 @@ fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppC
                     .unwrap_or_else(|| panic!("{toast}"));
                 assert_eq!(
                     detail.chars().count(),
-                    sync::TOAST_DETAIL_MAX + 1,
+                    bounded_text::TOAST_DETAIL_MAX + 1,
                     "{toast}"
                 );
                 assert!(detail.starts_with("vault \u{fffd}kcolnu"), "{toast}");
@@ -1881,7 +1885,9 @@ fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppC
                 );
                 assert_eq!(
                     toast.chars().count(),
-                    "Sync problem: \u{201c}\u{201d}".chars().count() + sync::TOAST_DETAIL_MAX + 1
+                    "Sync problem: \u{201c}\u{201d}".chars().count()
+                        + bounded_text::TOAST_DETAIL_MAX
+                        + 1
                 );
             }
         });
@@ -1889,7 +1895,7 @@ fn sync_error_text_is_sanitised_and_capped_locked_and_unlocked(cx: &mut TestAppC
 }
 
 /// L-53: the planted name of the security review (a 64 MiB + 1 byte `vault <text>.bin`):
-/// nothing of it on the unlock screen, at most [`sync::TOAST_DETAIL_MAX`] characters of
+/// nothing of it on the unlock screen, at most [`bounded_text::TOAST_DETAIL_MAX`] characters of
 /// it unlocked; the status line keeps the cleaned text for Settings.
 #[gpui::test]
 fn planted_file_name_never_reaches_the_unlock_screen(cx: &mut TestAppContext) {
@@ -1923,7 +1929,7 @@ fn planted_file_name_never_reaches_the_unlock_screen(cx: &mut TestAppContext) {
                         "{}",
                         t.message
                     );
-                    assert!(t.message.chars().count() <= 16 + sync::TOAST_DETAIL_MAX + 1);
+                    assert!(t.message.chars().count() <= 16 + bounded_text::TOAST_DETAIL_MAX + 1);
                     assert!(!t.message.contains("vault-login"), "{}", t.message);
                 }
                 (toast, _) => panic!("locked {locked}: {toast:?}"),
@@ -1954,7 +1960,7 @@ fn lock_toast_cuts_the_save_error() {
     assert!(toast.message.starts_with("Could not save before locking ("));
     assert!(
         toast.message.chars().count()
-            <= "Could not save before locking ().".len() + sync::TOAST_DETAIL_MAX + 1,
+            <= "Could not save before locking ().".len() + bounded_text::TOAST_DETAIL_MAX + 1,
         "{}",
         toast.message
     );
@@ -2002,7 +2008,7 @@ fn hostile_package_name_is_cleaned_everywhere_it_shows(cx: &mut TestAppContext) 
 
 #[test]
 fn error_text_cuts_paths_controls_and_length() {
-    use sync::error_text;
+    use bounded_text::error_text;
     assert_eq!(
         error_text("could not merge /a/b c/vault 2.bin into /a/b c/vault.bin"),
         "could not merge vault 2.bin into vault.bin"
@@ -2058,7 +2064,7 @@ fn error_text_cuts_paths_controls_and_length() {
     // A multi-megabyte `Malformed` text (I-17) is read only up to its cap.
     let huge = vault_core::VaultError::Malformed("\u{2066}".repeat(2_000_000));
     let text = error_text(&huge);
-    assert_eq!(text.chars().count(), sync::ERROR_TEXT_MAX + 1);
+    assert_eq!(text.chars().count(), bounded_text::ERROR_TEXT_MAX + 1);
     assert!(!text.contains('\u{2066}'));
 }
 
@@ -2183,7 +2189,7 @@ fn choose_screen_error_cleans_a_hostile_file_name(cx: &mut TestAppContext) {
     ] {
         assert!(!message.contains('\u{202e}'), "{message}");
         assert!(!message.contains("sub dir"), "no folders");
-        assert!(message.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+        assert!(message.chars().count() <= bounded_text::ERROR_TEXT_MAX + 1);
     }
     // Through the real open: the error line under the choose screen.
     let state = new_state(cx);
@@ -2193,7 +2199,7 @@ fn choose_screen_error_cleans_a_hostile_file_name(cx: &mut TestAppContext) {
         let error = s.error.as_ref().expect("an error is shown");
         assert!(!error.contains('\u{202e}'), "{error}");
         assert!(!error.contains("sub dir"), "{error}");
-        assert!(error.chars().count() <= sync::ERROR_TEXT_MAX + 1);
+        assert!(error.chars().count() <= bounded_text::ERROR_TEXT_MAX + 1);
     });
 }
 
@@ -2291,7 +2297,7 @@ fn keep_this_version_saves_first_and_says_when_it_cannot(cx: &mut TestAppContext
     state.update(cx, |s, cx| {
         s.sync.key_mismatch = true;
         s.keep_this_version(cx);
-        assert_eq!(toast(s).as_deref(), Some(sync::KEEP_NOT_YET));
+        assert_eq!(toast(s).as_deref(), Some(freshness::KEEP_NOT_YET));
         assert!(s.stale_strip());
         s.sync.key_mismatch = false;
     });
@@ -2311,7 +2317,7 @@ fn keep_this_version_saves_first_and_says_when_it_cannot(cx: &mut TestAppContext
     });
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
     state.read_with(cx, |s, _| {
-        assert_eq!(toast(s).as_deref(), Some(sync::KEEP_NOT_YET));
+        assert_eq!(toast(s).as_deref(), Some(freshness::KEEP_NOT_YET));
         assert!(s.stale_strip());
         assert!(s.vault.as_ref().unwrap().is_dirty());
     });
@@ -2565,7 +2571,7 @@ fn history_revision_is_fresh_after_a_task_without_vault_changed_at_5(cx: &mut Te
 #[gpui::test]
 fn a_backup_failure_never_replaces_an_instruction_toast(cx: &mut TestAppContext) {
     use std::time::Duration;
-    let notice = format!("{} {}", sync::KEY_FROM_COPY, local::TOUCH_ID_AGAIN);
+    let notice = format!("{} {}", key_mismatch::KEY_FROM_COPY, local::TOUCH_ID_AGAIN);
     let dir = tempfile::tempdir().unwrap();
     let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
     state.update(cx, |s, cx| {
@@ -2625,7 +2631,7 @@ fn a_backup_failure_never_replaces_an_instruction_toast(cx: &mut TestAppContext)
         let toast = s.toast.as_ref().expect("the pill");
         assert_eq!(toast.place, crate::state::ToastPlace::Detail);
         assert!(
-            !toast.message.contains(sync::KEY_FROM_COPY),
+            !toast.message.contains(key_mismatch::KEY_FROM_COPY),
             "{}",
             toast.message
         );

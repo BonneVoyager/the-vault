@@ -391,7 +391,7 @@ mod tests {
             s.handle_sync_event(vault_sync::SyncEvent::Error(leaky.clone()), cx);
             s.sync_status = SyncStatus::Error(leaky.clone().into());
             s.sync.save_failing = true;
-            s.sync.save_blocked = Some(super::super::sync::SaveBlockedNotice {
+            s.sync.save_blocked = Some(super::super::save_blocked::SaveBlockedNotice {
                 message: leaky.clone().into(),
                 offers_trash: false,
                 offers_repair: false,

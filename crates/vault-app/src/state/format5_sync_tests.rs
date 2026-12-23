@@ -11,10 +11,11 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use vault_core::{Item, KdfParams, LockedVault, SecretString, SecretVec, Uuid};
 use vault_sync::{BackupKind, NoopHooks, SyncError, SyncEvent, SyncedVault, VAULT_FILE_NAME};
 
-use super::sync::{
+use super::backups::RestorePrompt;
+use super::key_mismatch::{
     KEY_FROM_COPY, LOCKED_COPY_ACROSS, LOCKED_KEEP_THIS_MAC, LOCKED_KEPT_COPY, LOCKED_NOT_KEPT,
-    RestorePrompt,
 };
+use super::open::error_message;
 use super::*;
 use crate::biometric::fake::{Call, FakeBiometrics};
 

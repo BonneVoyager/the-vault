@@ -12,7 +12,7 @@ use gpui::{AppContext as _, Entity, TestAppContext};
 use vault_core::{Item, KdfParams, SecretString, Uuid};
 use vault_sync::{NoopHooks, SaveBlocked, SyncedVault, VAULT_FILE_NAME};
 
-use super::sync::OLDER_VERSION_SAVE;
+use super::save_blocked::OLDER_VERSION_SAVE;
 use super::*;
 use crate::biometric::fake::{Call, FakeBiometrics};
 

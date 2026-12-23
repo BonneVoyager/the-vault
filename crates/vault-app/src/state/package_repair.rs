@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use gpui::{Context, SharedString};
 use vault_sync::{SyncError, SyncedVault, VAULT_FILE_NAME};
 
-use super::{AppState, Busy, Outcome, sync};
+use super::{AppState, Busy, Outcome, bounded_text, sync};
 
 /// The package's save-lock file (vault-sync's `lock.rs`).
 const LOCK_FILE_NAME: &str = ".lock";
@@ -17,6 +17,9 @@ const LOCK_FILE_NAME: &str = ".lock";
 pub const REPAIRED_NO_VAULT: &str = "The damaged entry was moved aside, but this package has no \
      vault file. Restore a backup from ~/Library/Application Support/dev.vault.app/backups in \
      Finder, or open another vault.";
+
+/// Toast when Repair found nothing to move.
+pub const NOTHING_TO_REPAIR: &str = "Nothing to repair.";
 
 /// The choose card's Repair offer.
 #[derive(Debug, Clone, PartialEq)]
@@ -50,7 +53,7 @@ pub(super) fn repairable_package(entry: &Path, opened: &Path) -> Option<PathBuf>
 
 /// Strip text for a broken `.lock` or `vault.bin` in the open vault's package.
 pub fn unsafe_package_entry_message(entry: &Path) -> String {
-    let name = sync::disk_name(entry);
+    let name = bounded_text::disk_name(entry);
     format!(
         "Not saving: \u{201c}{name}\u{201d} inside the vault package is not a regular file. \
          Repair moves it aside."
@@ -64,7 +67,7 @@ pub(super) fn repair_failed_message(e: &SyncError) -> String {
         SyncError::SaveLockTimeout(_) => sync::SAVE_BUSY.into(),
         e => format!(
             "Could not repair the vault package: {}",
-            sync::error_text(e)
+            bounded_text::error_text(e)
         ),
     }
 }
@@ -117,13 +120,43 @@ impl AppState {
                         this.error = Some(offer.message.clone());
                         this.open_repair = Some(offer);
                         match other {
-                            Ok(_) => this.show_toast(sync::NOTHING_TO_REPAIR, cx),
+                            Ok(_) => this.show_toast(NOTHING_TO_REPAIR, cx),
                             Err(e) => this.show_toast(repair_failed_message(&e), cx),
                         }
                     }
                 }
             },
         );
+    }
+
+    /// "Repair" on the save-blocked strip (L-05, L-33): vault-sync renames a planted
+    /// non-folder `backups` or `attachments` entry, or a non-regular `.lock` or `vault.bin`,
+    /// aside (never deletes), then the dirty vault saves (recreating a moved `vault.bin`).
+    /// Runs on the main thread like delete: one or two renames, under the save lock (which
+    /// can wait up to its 10 s timeout if another process is writing).
+    pub fn repair_vault_package(&mut self, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        let result = vault.repair_package();
+        self.refresh_backups();
+        match result {
+            Ok(moved) if !moved.is_empty() => {
+                self.sync.save_failing = false;
+                self.clear_save_blocked();
+                let n = moved.len();
+                self.show_toast(format!("Moved {n} item(s) aside; saving again."), cx);
+                if !self.locked {
+                    self.save_now(cx);
+                }
+            }
+            Ok(_) => self.show_toast(NOTHING_TO_REPAIR, cx),
+            Err(e) => self.show_toast(super::package_repair::repair_failed_message(&e), cx),
+        }
+        cx.notify();
     }
 }
 

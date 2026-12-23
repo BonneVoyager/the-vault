@@ -262,7 +262,7 @@ fn reset_log_line(error: &LoadError) -> String {
 /// Parses settings.json straight into [`Settings`], with no generic `Value` pass over the
 /// document (APP-1): the top level must be a JSON object (a list, which serde's derive
 /// would also take positionally, is refused); unknown keys are skipped and so dropped by
-/// the next save, as before; the per-key leniency lives in `state.rs`'s `lenient*`
+/// the next save, as before; the per-key leniency lives in `state/settings.rs`'s `lenient*`
 /// deserializers. serde_json's nesting limit (128) bounds the depth everywhere, so a deeply
 /// nested file is a parse error, not a stack overflow.
 fn parse_settings(bytes: &[u8]) -> serde_json::Result<Settings> {

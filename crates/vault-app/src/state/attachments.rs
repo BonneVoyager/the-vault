@@ -1015,7 +1015,9 @@ fn add_error(e: &SyncError) -> String {
             "the file changed while it was being added".into()
         }
         // The strip's wording (W2). Only the package-folder check gives `ForeignVault` here.
-        SyncError::SaveBlocked(blocked) => super::sync::save_blocked_message(blocked, true).into(),
+        SyncError::SaveBlocked(blocked) => {
+            super::save_blocked::save_blocked_message(blocked, true).into()
+        }
         other => other.to_string(),
     }
 }

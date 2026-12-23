@@ -284,7 +284,7 @@ impl AppState {
         match self.busy {
             None => QuitWait::Nothing,
             Some(_) if switching => QuitWait::Unbounded,
-            Some(_) => QuitWait::Bounded(super::BACKGROUND_QUIT_WAIT),
+            Some(_) => QuitWait::Bounded(super::lifecycle::BACKGROUND_QUIT_WAIT),
         }
     }
 

@@ -286,7 +286,7 @@ fn unopenable_file_is_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
         assert!(s.locked, "{form:?}: Replaced stays locked");
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(sync::RESTORE_REPLACED)
+            Some(backups::RESTORE_REPLACED)
         );
         assert!(s.unlock_restore.is_none() && !s.unlock_restore_offered());
         assert!(s.local.is_some(), "claimed as the Settings restore does");
@@ -419,7 +419,7 @@ fn a_raced_restamp_is_a_password_unlock_plus_the_restore(cx: &mut TestAppContext
             s.toast.as_ref().map(|t| t.message.to_string()),
             Some(format!(
                 "Restored from {}. 1 item not in the backup moved to Recently Deleted.",
-                sync::disk_name(&backup)
+                bounded_text::disk_name(&backup)
             ))
         );
         assert!(s.unlocked_with_password_at.is_some(), "a password unlock");
@@ -447,7 +447,7 @@ fn a_raced_restamp_locked_meanwhile_is_held_for_the_unlock(cx: &mut TestAppConte
     cx.run_until_parked();
     let message = format!(
         "Restored from {}. 1 item not in the backup moved to Recently Deleted.",
-        sync::disk_name(&backup)
+        bounded_text::disk_name(&backup)
     );
     let owner_root = local.path().join(local_backups::BACKUPS);
     state.update(cx, |s, _| {
@@ -750,7 +750,7 @@ fn the_confirm_obeys_the_guard(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(sync::RESTORE_REPLACED)
+            Some(backups::RESTORE_REPLACED)
         );
     });
 }
@@ -795,7 +795,7 @@ fn cancel_lock_and_close_reset_the_root(cx: &mut TestAppContext) {
         assert_eq!(v.backups_vault_dir(), None);
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(sync::RESTORE_REPLACED)
+            Some(backups::RESTORE_REPLACED)
         );
     });
 
@@ -1013,7 +1013,7 @@ fn events_mid_flow(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert_eq!(
             s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-            Some(sync::RESTORE_REPLACED)
+            Some(backups::RESTORE_REPLACED)
         );
     });
 

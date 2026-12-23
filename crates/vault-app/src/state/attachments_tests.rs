@@ -892,7 +892,7 @@ fn no_file_added_under_an_older_vault_file(cx: &mut TestAppContext) {
     let toast = state.read_with(cx, |s, _| s.toast.as_ref().map(|t| t.message.to_string()));
     let want = format!(
         "Could not add \u{2018}a.txt\u{2019}: {}",
-        crate::state::sync::OLDER_VERSION_SAVE
+        crate::state::save_blocked::OLDER_VERSION_SAVE
     );
     assert_eq!(toast, Some(want));
     assert!(refs(&state, ids[0], cx).is_empty(), "no phantom attachment");

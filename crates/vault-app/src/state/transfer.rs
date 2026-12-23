@@ -25,8 +25,9 @@ use vault_core::{CsvMapping, export_csv, import_csv};
 #[cfg(test)]
 use vault_core::{ExposeSecret as _, SecretVec};
 
+use super::bounded_text::disk_name;
 use super::edit::edit_result;
-use super::sync::{TRANSFER_TAB, disk_name};
+use super::sync::TRANSFER_TAB;
 use super::{AppState, Busy, Outcome};
 use crate::bounded_read::{MAX_1PUX_FILE_SIZE, MAX_IMPORT_FILE_SIZE, read_capped};
 use crate::{cloud, plain_temps, text, ui};

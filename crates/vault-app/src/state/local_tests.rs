@@ -11,12 +11,13 @@ use std::sync::Arc;
 
 use gpui::{AppContext as _, Entity, TestAppContext};
 use vault_core::{Item, KdfParams, SecretString, Uuid};
-use vault_sync::{NoopHooks, SyncedVault, VAULT_FILE_NAME};
+use vault_sync::{NoopHooks, SyncError, SyncedVault, VAULT_FILE_NAME};
 
 use super::local::{
     FOREIGN_ROLLBACK, FOREIGN_STRIP, StaleMark, TOUCH_ID_AGAIN, TOUCH_ID_FOREIGN, Tagged,
     USE_FILE_CONFIRM, USE_FILE_CONFIRM_OLDER, USED_THIS_VAULT,
 };
+use super::unlock::unlock_blocked;
 use super::*;
 use crate::biometric::fake::{Call, FakeBiometrics};
 use crate::text;

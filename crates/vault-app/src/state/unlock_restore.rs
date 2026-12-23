@@ -20,10 +20,9 @@ use gpui::{Context, SharedString};
 use vault_core::{SecretString, VaultError};
 use vault_sync::{BackupInfo, RestoreMode, RestoreOutcome, SyncError, SyncedVault};
 
-use super::{
-    AfterUnlock, AppState, Busy, Outcome, Toast, after_password_unlock, error_message, lock_vault,
-    sync,
-};
+use super::open::error_message;
+use super::unlock::{AfterUnlock, after_password_unlock};
+use super::{AppState, Busy, Outcome, Toast, backups, bounded_text, lock_vault};
 
 /// The unlock card's link.
 pub const RESTORE_LINK: &str = "Restore from a backup\u{2026}";
@@ -223,7 +222,7 @@ impl AppState {
         } else {
             eprintln!(
                 "vault: unlock before restore failed: {}",
-                sync::error_text(e)
+                bounded_text::error_text(e)
             );
             flow.step = UnlockRestoreStep::Password { backup };
             flow.error = Some(RESTORE_FAILED.into());
@@ -373,7 +372,7 @@ impl AppState {
         if let Err(e) = &result {
             eprintln!(
                 "vault: restore from the unlock screen failed: {}",
-                sync::error_text(e)
+                bounded_text::error_text(e)
             );
         }
         match (outcome, result, after) {
@@ -383,8 +382,11 @@ impl AppState {
             // and the restore's toast held for the next unlock.
             (Outcome::Locked, Ok(RestoreOutcome::Restamped { report, .. }), Some(after)) => {
                 self.password_unlock_locked(vault, after, cx);
-                let name = sync::disk_name(backup);
-                self.hold_for_unlock(Toast::window(sync::restored_message(&name, report.trashed)));
+                let name = bounded_text::disk_name(backup);
+                self.hold_for_unlock(Toast::window(backups::restored_message(
+                    &name,
+                    report.trashed,
+                )));
             }
             // Locked meanwhile otherwise: the flow is gone, the vault locked again under
             // the session's root, and the result said in the app's own words.
@@ -393,7 +395,7 @@ impl AppState {
                 vault.set_backups_dir(self.session_backups_root());
                 self.vault = Some(vault);
                 let message = match result {
-                    Ok(_) => sync::RESTORE_REPLACED,
+                    Ok(_) => backups::RESTORE_REPLACED,
                     Err(_) => RESTORE_FAILED,
                 };
                 self.set_toast(Toast::window(message));

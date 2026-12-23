@@ -416,7 +416,7 @@ fn quit_cancels_while_cancel_is_live(cx: &mut TestAppContext) {
         let control = s.security.replacing.as_ref().unwrap().control.clone();
         assert_eq!(
             s.quit_wait(),
-            QuitWait::Bounded(crate::state::BACKGROUND_QUIT_WAIT)
+            QuitWait::Bounded(crate::state::lifecycle::BACKGROUND_QUIT_WAIT)
         );
         assert!(control.cancel_requested());
     });

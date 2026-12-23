@@ -218,7 +218,7 @@ impl AppState {
                 KDF_CHANGED.into()
             }
             (SyncError::FileChangedSinceVerified(_), ..) => FILE_CHANGED_SINCE_VERIFIED.into(),
-            _ => super::error_message(e),
+            _ => super::open::error_message(e),
         }
     }
 
@@ -452,7 +452,7 @@ impl AppState {
                             this.set_toast(Toast::window(message));
                             None
                         }
-                        Err(Failure::Save(e)) => Some(super::error_message(&e)),
+                        Err(Failure::Save(e)) => Some(super::open::error_message(&e)),
                         Err(Failure::Refused(_)) => None,
                     };
                     // Last, so what happened to the unsaved change is what the user sees.

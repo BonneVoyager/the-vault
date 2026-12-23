@@ -343,13 +343,13 @@ fn retag_in<T>(
 pub(super) fn lenient_stale<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<Uuid, Tagged<StaleMark>>, D::Error> {
-    Ok(match super::Loose::deserialize(d)? {
-        super::Loose::List(ids) => ids
+    Ok(match super::settings::Loose::deserialize(d)? {
+        super::settings::Loose::List(ids) => ids
             .into_iter()
             .filter_map(|v| v.into_str()?.parse().ok())
             .map(|id| (id, Tagged::unclaimed(StaleMark {})))
             .collect(),
-        super::Loose::Map(map) => super::entries_of(map),
+        super::settings::Loose::Map(map) => super::settings::entries_of(map),
         _ => BTreeMap::new(),
     })
 }
