@@ -919,7 +919,6 @@ impl UnlockedVault {
         f: F,
     ) -> Result<(), VaultError> {
         let device_id = self.device_id;
-        let version = self.header.format_version;
         let item = self.items.get_mut(&id).ok_or_else(|| unknown_item(id))?;
         let before = item.clone();
         f(item);
@@ -1003,7 +1002,7 @@ impl UnlockedVault {
                 *stamp = None;
             }
         }
-        lineage::settle_write(version, item, Some(&before));
+        lineage::settle_write(item, Some(&before));
         Ok(())
     }
 
@@ -1089,7 +1088,7 @@ impl UnlockedVault {
         }
         restamp(item, item_floor, device_id);
         if let Some(before) = &before {
-            lineage::settle_write(version, item, Some(before));
+            lineage::settle_write(item, Some(before));
         }
         Ok(())
     }
@@ -1748,9 +1747,9 @@ impl UnlockedVault {
     /// Everything an upgrade does to the vault besides wrapping the slots for the new
     /// version: the drops, then the version itself. Infallible. `upgrade_format`, its
     /// first caller, was removed on 2026-12-23 (no vault below [`FORMAT_VERSION`] can be
-    /// opened any more). Two callers are left, neither reachable for the same reason: a
-    /// rotation of a vault below version 4 ([`UnlockedVault::commit_rotation`]) and a
-    /// merge that adopts a later version (`merge_from_5`). It goes when both calls are gone.
+    /// opened any more). One caller is left, not reachable for the same reason: a
+    /// rotation of a vault below version 4 ([`UnlockedVault::commit_rotation`]; the merge
+    /// that adopted a later version went the same day). It goes when that call is gone.
     /// The caller installs slots wrapped for `version` and stamps the header.
     fn enter_version(&mut self, version: u16) {
         let from = self.header.format_version;
@@ -1786,36 +1785,6 @@ impl UnlockedVault {
             }
         }
         self.header.format_version = version;
-    }
-
-    /// The guard that keeps a rule of format 4 off a vault at [`format::VALUE_ID_VERSION`]
-    /// (`docs/format-5-design.md` §10). One caller is left:
-    /// [`UnlockedVault::restore_content_from`] of a vault below 5, on its backup.
-    ///
-    /// Every mutator has been open at 5 since 2026-12-19. The last nine needed no rule of
-    /// their own (design §3: header, key slots and attachments are unchanged by format 5):
-    ///
-    /// - `add_attachment_ref`, `remove_attachment_ref`, `replace_attachment_refs` write
-    ///   references, their markers, the icon and stamps, as `delete` and `recover` write
-    ///   stamps: no value, history entry, `rev`, `prior` or id marker is read or written.
-    ///   The item's stamp only rises, and the normal form bounds its members from above
-    ///   by that stamp (`lineage::normalize`), so the item stays in it.
-    /// - `change_password`, the enclave-slot calls and `remove_slot` write the header
-    ///   only; a slot is wrapped under the AAD of the header's own version.
-    /// - the three rotations keep the version from 4 on (`stage_rotation`), so 5 stays 5,
-    ///   and touch no item beyond what the reference swap does; `serialize` then seals
-    ///   every item as held, ids included, under the new key.
-    ///
-    /// # Errors
-    ///
-    /// `UnsupportedVersion` with the vault's version.
-    pub(crate) fn format_4_rules_only(&self) -> Result<(), VaultError> {
-        match self.header.format_version {
-            version if version >= format::VALUE_ID_VERSION => {
-                Err(VaultError::UnsupportedVersion(version))
-            }
-            _ => Ok(()),
-        }
     }
 
     /// Drop every plaintext unknown key that a file below
@@ -2820,7 +2789,7 @@ fn prepare_insert(
             *stamp = Some(at);
         }
     }
-    lineage::settle_write(version, item, None);
+    lineage::settle_write(item, None);
     Ok(())
 }
 

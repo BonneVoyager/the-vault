@@ -17,7 +17,8 @@ tail); the `password_kek` parameter of `unlock_with_vault_key` (now two argument
 it derives dies inside it). Module docs: unlock steps are now 1 to 5.
 
 **Left in place, by the package cut (do not delete in a package that does not own the
-caller):**
+caller). State after 11b + 11c: see [[merge-removal-11bc-decisions]] (the `five.rs` call,
+`entering`, `format_4_rules_only` and the `settle_write` gate are gone):**
 - `enter_version`: still called by `five.rs` `merge_from_5` (`if ours_at < peer_at`, 11b)
   and by `commit_rotation` (`rotation.format_version != header.format_version`, 11d).
   The task named it for 11a, but deleting it means editing the live merge and the rotation,

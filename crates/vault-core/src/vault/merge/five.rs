@@ -1,8 +1,8 @@
 //! The format 5 item merge (`docs/format-5-design.md` §4): what two copies of one item
-//! become once either vault is at [`VALUE_ID_VERSION`]. The format 4 merge in the parent
-//! module is frozen and stays the rule between two vaults below it.
+//! become. The format 4 merge the parent module held beside it was removed on 2026-12-23
+//! (no vault below [`VALUE_ID_VERSION`] is read any more).
 //!
-//! Against 03 §5 as the parent implements it:
+//! Against 03 §5 as that merge implemented it:
 //!
 //! - **No device id decides anything.** Two tombstones and the item winner (the side whose
 //!   unknown keys, `device_id` and field order the result takes) fall to the greater
@@ -13,8 +13,7 @@
 //!   whole (owner decision 2026-12-18, security review W2). A strip or an expiry restamps
 //!   a tombstone without moving its `deleted_at`; taken as it is, such a tombstone dropped
 //!   a peer's later deletion, and a copy that peer had edited before deleting then counted
-//!   as an edit after the delete and brought the item back live. The frozen merge still
-//!   does that.
+//!   as an edit after the delete and brought the item back live.
 //! - **A field** held by both sides is taken whole from the greater `modified_at`. At one
 //!   stamp the greater `rev` wins; two copies of one `rev` are the same value, and the
 //!   greater [`format::field_tie_bytes`] (the written field without `prior`) win. The kept
@@ -32,14 +31,14 @@
 //!   or derived under that field's id, and an entry takes its field's); a hand-made file
 //!   can, and there the first pass may cut the later entry so that the earlier one stands.
 //! - **A dropped copy that is no ancestor of the kept one is recorded** ([`losers`]),
-//!   which replaces the stamp rules B1 to B3 of the parent.
+//!   which replaces the stamp rules B1 to B3 of format 4.
 //! - **Id markers are capped** only here, where both sides are known ([`cap_markers`]).
 //!
 //! - **An attachment id both sides hold** resolves to the item winner's copy, not to
 //!   ours' as in 03 §5: a reference is meant to be immutable, but `update` accepts a
 //!   changed one, and "ours" then gave each direction its own result, which the restamp
 //!   turned into two devices stamping past each other for ever (security review
-//!   2026-12-18 W1; the frozen merge still has it).
+//!   2026-12-18 W1).
 //! - **An attribute without a stamp of its own** (an item from before 2026-10-31) gets the
 //!   stamp it implicitly had, its copy's `modified_at`, whenever the result's
 //!   `modified_at` ends above that ([`raise`]; review W3): as in every write
@@ -49,11 +48,9 @@
 //! markers included), field removal markers, attachment markers, the two caps on them,
 //! `created_at`.
 //!
-//! Both inputs should be format 5 items in the normal form: every item of a vault at 5 is,
-//! and one of an older vault is brought into it first (`lineage::forget_ids`, then
-//! `lineage::enter_format_5`). The result is in the normal form again.
+//! Both inputs should be format 5 items in the normal form, as every item of a vault is.
+//! The result is in the normal form again.
 
-use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -81,19 +78,10 @@ use crate::vault::{
 const MARKER_CAP: usize = 256;
 
 impl UnlockedVault {
-    /// [`UnlockedVault::merge_from`] as soon as either vault is at format 5 (design §6
-    /// "rules by version"): the items merge by [`merge_items`] and the result is a format
-    /// 5 vault. Everything [`UnlockedVault::merge_from`] documents about the header, the
-    /// keys and the record-level unknown keys holds as written there; what differs:
+    /// The body of [`UnlockedVault::merge_from`]: the items merge by [`merge_items`].
+    /// Everything [`UnlockedVault::merge_from`] documents about the header, the keys and
+    /// the record-level unknown keys is what this does. In short:
     ///
-    /// - **Ours below 5** takes the peer's header, as the header rule already says (the
-    ///   greater version wins), and enters that version the way
-    ///   `upgrade_format` did (`enter_version`): every item of ours is
-    ///   converted, ids derived, nothing restamped, and what the versions in between drop
-    ///   is dropped. Adoption by merge and an upgrade are the same step.
-    /// - **A peer below 5** keeps its version; each of its items is read as format 5
-    ///   holds it (a clone: its ids forgotten, then derived), whether we hold the item or
-    ///   not. The header rule keeps ours.
     /// - **The stamp of a merged record** (design §4 "Restamp"): unchanged when it is our
     ///   record; theirs' stamp when it is theirs' record at a strictly greater stamp;
     ///   otherwise, and whenever the two records differ at ONE stamp, `max + 1` on both
@@ -103,50 +91,7 @@ impl UnlockedVault {
     ///
     /// # Errors
     ///
-    /// `Malformed("vault_id mismatch")` as before. `Malformed` also when ours is below 5
-    /// and the peer's format 5 header carries no stamp: such a header is never adopted
-    /// (L-02), and without it our slots, wrapped for our version, would open nothing under
-    /// the new one. No writer makes that header.
-    ///
-    /// [`VaultError::StaleKeyEpoch`] when the two versions differ and the side
-    /// at the greater one carries the lesser `key_epoch`, in either direction (owner
-    /// decision 2026-12-18, security review W1). The version ranks before the epoch in
-    /// the header tuple, and 5 is the first version a device can reach without the key
-    /// its fleet rotated to: the upgrade of a device still on the old key would outrank
-    /// the rotation and put the rotated device back on the key that was replaced. The
-    /// rotated vault upgrades itself first and then wins by the epoch as ever. Stricter
-    /// reading: the check asks for no header stamp and comes before every other rule but
-    /// the vault id.
-    ///
-    /// [`VaultError::StaleKeyEpoch`] also when the two versions differ, the two
-    /// `key_epoch`s are EQUAL and the two vaults run on different vault keys, in either
-    /// direction (owner decision 2026-12-21, security review W2). With equal epochs the
-    /// version alone decided, so a rotation made at 5 took the header of a device that
-    /// had changed its password with a rotation at 4, later: the new password no longer
-    /// opened the file and the old one did. Between two vaults at one version the later
-    /// stamp wins, and that is the rule this pair is sent back to: the vault at the lower
-    /// version upgrades itself (`upgrade_format`, which stamped its header
-    /// past its own last stamp), then the merge goes through by the header tuple.
-    ///
-    /// What is compared is `local_state_tag` (01 §3) of the two UNLOCKED vaults, not a
-    /// header field: `HKDF(vault_key, salt = vault_id, ..)`, derived in memory from the key
-    /// each vault was opened with and seals its records under. The vault ids are equal by
-    /// the first check, so the tags are equal exactly when the vault keys are; the tag is
-    /// public by design, hence a plain `==` as in
-    /// [`UnlockedVault::restore_content_from`]. Nothing in the header itself can say it: a
-    /// slot is the key under a KEK and a random nonce, so a password change, an upgrade
-    /// and a Touch ID enrolment each rewrite the slot set over one unchanged key, and
-    /// slot ids, the KDF salt and the stamps move with them. The key is also exactly
-    /// what an adoption would replace (`self.keys` below). Equal epochs over different
-    /// keys mean two rotations no device has both seen: every rotation draws a fresh
-    /// random key and counts one, so two honest vaults that share their rotations hold one
-    /// key at one count. (A rotation by a build from before format 4 was not counted: its
-    /// vault and an upgraded copy from before it meet here at epoch 0 with two keys and
-    /// are refused too, where the version used to bring the replaced key back.) Vaults on
-    /// one key merge as before whatever their slot sets: the upgrade of a twin, a
-    /// password or slot change without a rotation, a rotation both have seen.
-    ///
-    /// Nothing is changed in any of these cases.
+    /// `Malformed("vault_id mismatch")`; nothing is changed then.
     pub(super) fn merge_from_5(
         &mut self,
         other: &UnlockedVault,
@@ -154,30 +99,9 @@ impl UnlockedVault {
         if self.header.vault_id != other.header.vault_id {
             return Err(VaultError::Malformed("vault_id mismatch".into()));
         }
-        // Both versions as they came in: the header step below can raise ours.
-        let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
-        let (ours_epoch, peer_epoch) = (self.header.key_epoch, other.header.key_epoch);
-        if ours_at != peer_at {
-            let newer_is_behind = ours_at.cmp(&peer_at) == peer_epoch.cmp(&ours_epoch);
-            // Not secrets, and one HKDF salt (the vault id): equal tags, equal keys.
-            let same_key = *self.keys.local_state_tag == *other.keys.local_state_tag;
-            if newer_is_behind || (ours_epoch == peer_epoch && !same_key) {
-                return Err(VaultError::StaleKeyEpoch);
-            }
-        }
-        let adopt = peer_header_wins(&self.header, &other.header);
-        if ours_at < VALUE_ID_VERSION && !adopt {
-            let refusal = "a format 5 peer without a header stamp cannot be merged in";
-            return Err(VaultError::Malformed(refusal.into()));
-        }
         let mut report = MergeReport::default();
-        let peer_keys_bound = peer_at >= format::PLAINTEXT_BINDING_VERSION;
-        if adopt {
-            // Our own items and unbound keys first, by the rules of every version we
-            // cross; then the peer's header whole, with the key its slots wrap.
-            if ours_at < peer_at {
-                self.enter_version(peer_at);
-            }
+        if peer_header_wins(&self.header, &other.header) {
+            // The peer's header whole, with the key its slots wrap.
             self.header.key_epoch = other.header.key_epoch;
             self.header.slots = other.header.slots.clone();
             self.header.kdf = other.header.kdf.clone();
@@ -190,43 +114,33 @@ impl UnlockedVault {
         }
         let none = Extras::new();
         for (id, theirs) in &other.items {
-            let theirs = entering(peer_at, theirs);
             let Some(ours) = self.items.get(id) else {
-                self.items.insert(*id, theirs.into_owned());
-                // Unbound keys must not become bound by our manifest. (The frozen rule
-                // also takes them while ours are unbound too; here ours never are: a
-                // vault below 5 has adopted a header that binds them by now.)
-                let keys = other.record_extras.get(id);
-                if let Some(keys) = keys.filter(|_| peer_keys_bound) {
+                self.items.insert(*id, theirs.clone());
+                if let Some(keys) = other.record_extras.get(id) {
                     self.record_extras.insert(*id, keys.clone());
                 }
                 report.added += 1;
                 continue;
             };
             let ours_keys = self.record_extras.get(id).unwrap_or(&none);
-            // An unbound peer's keys read as ours': they cannot differ, win or restamp.
-            let theirs_keys = match peer_keys_bound {
-                true => other.record_extras.get(id).unwrap_or(&none),
-                false => ours_keys,
-            };
-            let mut merged = merge_items(ours, &theirs);
+            let theirs_keys = other.record_extras.get(id).unwrap_or(&none);
+            let mut merged = merge_items(ours, theirs);
             let keys_order = || record_keys_bytes(ours_keys).cmp(&record_keys_bytes(theirs_keys));
-            let keys_from_ours = !peer_keys_bound
-                || item_winner(ours, &theirs).then_with(keys_order) != Ordering::Less;
+            let keys_from_ours = item_winner(ours, theirs).then_with(keys_order) != Ordering::Less;
             let merged_keys = if keys_from_ours {
                 ours_keys
             } else {
                 theirs_keys
             };
             let tie = ours.modified_at == theirs.modified_at
-                && !same_record(ours, ours_keys, &theirs, theirs_keys);
+                && !same_record(ours, ours_keys, theirs, theirs_keys);
             // Our record stays as it is, and theirs' record at a strictly greater stamp is
             // adopted as it is. Any other result is a record no file holds under its pair
             // `(id, modified_at)` yet, or one of two that share the pair: one past both
             // (02 guarantee 6).
             let kept = !tie && same_record(ours, ours_keys, &merged, merged_keys);
             let verbatim = theirs.modified_at > ours.modified_at
-                && same_record(&theirs, theirs_keys, &merged, merged_keys);
+                && same_record(theirs, theirs_keys, &merged, merged_keys);
             if !(kept || verbatim) {
                 let later = ours.modified_at.max(theirs.modified_at).saturating_add(1);
                 raise(&mut merged, later);
@@ -255,9 +169,8 @@ impl UnlockedVault {
     }
 
     /// The item with this id as [`UnlockedVault::merge_from`] of `other` would leave it,
-    /// computed without merging: the item only one side holds, or the two copies merged by
-    /// the rules the two vaults' versions call for (03 §5 between two vaults below format
-    /// 5, the format 5 rules otherwise, an older side's item read as format 5 holds it).
+    /// computed without merging: the item only one side holds, or the two copies merged
+    /// (`five::merge_items`).
     /// `modified_at` is the greater of the two copies'. `merge_from` saves a record that
     /// is neither side's one past that, and the saved record then differs from this item
     /// in a second way: each of title, favorite, tags and icon that has no stamp of its
@@ -266,26 +179,16 @@ impl UnlockedVault {
     /// must know the merged content beforehand, such as which attachment references
     /// survive (03 §6). `None` when neither vault holds the id.
     pub fn merged_item(&self, other: &UnlockedVault, id: Uuid) -> Option<Item> {
-        let (ours_at, peer_at) = (self.header.format_version, other.header.format_version);
-        let at_five = ours_at.max(peer_at) >= VALUE_ID_VERSION;
-        let read = |version, item| match at_five {
-            true => entering(version, item),
-            false => Cow::Borrowed(item),
-        };
-        let ours = self.items.get(&id).map(|item| read(ours_at, item));
-        let theirs = other.items.get(&id).map(|item| read(peer_at, item));
-        match (ours, theirs) {
-            (Some(ours), Some(theirs)) if at_five => Some(merge_items(&ours, &theirs)),
-            (Some(ours), Some(theirs)) => Some(super::merge_items(&ours, &theirs)),
-            (one, other) => one.or(other).map(Cow::into_owned),
+        match (self.items.get(&id), other.items.get(&id)) {
+            (Some(ours), Some(theirs)) => Some(merge_items(ours, theirs)),
+            (one, other) => one.or(other).cloned(),
         }
     }
 }
 
-/// The header rule of [`UnlockedVault::merge_from`], unchanged: a stamped peer header wins
+/// The header rule of [`UnlockedVault::merge_from`]: a stamped peer header wins
 /// when its `(format_version, key_epoch, slots stamp, slots device id, canonical slot
-/// bytes)` is the greater tuple. Written again here because the frozen function holds it
-/// inline.
+/// bytes)` is the greater tuple.
 fn peer_header_wins(ours: &Header, peer: &Header) -> bool {
     let rank = |h: &Header| {
         let (stamp, device) = (h.slots_stamp(), h.slots_device_id);
@@ -300,28 +203,14 @@ fn peer_header_wins(ours: &Header, peer: &Header) -> bool {
     peer.slots_modified_at.is_some() && rank(peer) > rank(ours)
 }
 
-/// An item of a vault at `version` as a format 5 merge reads it: as it is from format 5
-/// on; from an older vault a copy converted as the upgrade converts it (design §6: "a
-/// reader derives the same ids when a format 4 peer file is merged into a format 5
-/// vault"). Ids such an item carries in memory are not its vault's state and go first.
-pub(crate) fn entering(version: u16, item: &Item) -> Cow<'_, Item> {
-    if version >= VALUE_ID_VERSION {
-        return Cow::Borrowed(item);
-    }
-    let mut item = item.clone();
-    lineage::forget_ids(&mut item);
-    lineage::enter_format_5(&mut item);
-    Cow::Owned(item)
-}
-
-/// Merge two copies of one item by the format 5 rules. Pure. As with the parent's
-/// `merge_items`, the result carries `modified_at = max` of the two and the earliest
+/// Merge two copies of one item by the format 5 rules. Pure. The result carries
+/// `modified_at = max` of the two and the earliest
 /// `created_at`; whether it is saved under a later stamp is the vault's rule.
 ///
 /// A field or history entry without its id is given the one the conversion to format 5
 /// gives it before anything is compared (review N3): two copies that both lack a `rev`
-/// would otherwise read as one value and the dropped one would be recorded nowhere. The
-/// caller converts the items of an older vault itself; this is what holds if it did not.
+/// would otherwise read as one value and the dropped one would be recorded nowhere. No
+/// item of a vault lacks one (`lineage::has_ids`); this is what holds if one did.
 pub(crate) fn merge_items(ours: &Item, theirs: &Item) -> Item {
     debug_assert_eq!(ours.id, theirs.id);
     if !(lineage::has_ids(ours) && lineage::has_ids(theirs)) {
@@ -528,8 +417,8 @@ fn cap_markers(item: &mut Item, ours: &Item, theirs: &Item) {
 }
 
 /// Bring a newest-first marker list down to `cap` by dropping, oldest first (from the
-/// end), only markers `droppable` allows; fewer are dropped when not enough may go. What
-/// the parent's `cap_tombstones` does, in one pass whatever the numbers (review N2).
+/// end), only markers `droppable` allows; fewer are dropped when not enough may go. One
+/// pass whatever the numbers (review N2).
 fn cap_oldest<T>(markers: &mut Vec<T>, cap: usize, droppable: impl Fn(&T) -> bool) {
     let mut excess = markers.len().saturating_sub(cap);
     if excess == 0 {

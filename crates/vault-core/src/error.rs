@@ -2,10 +2,8 @@
 //! the later additions included: [`VaultError::NoUsableSlot`] (forward compatibility, 01
 //! §9), the field-identity pair [`VaultError::FieldNotFound`] /
 //! [`VaultError::AmbiguousField`] (02 `set_field`, `set_field_named`, `remove_field`),
-//! [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02),
-//! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35) and
-//! [`VaultError::StaleKeyEpoch`] (02 "merge", 2026-12-19), which only a merge with a
-//! format 5 vault returns.
+//! [`VaultError::RestoreRefused`] (02 "restore", 2026-12-02) and
+//! [`VaultError::ResealRefused`] (02 "attachments", security review 2026-12-04 I-35).
 
 use uuid::Uuid;
 
@@ -61,20 +59,6 @@ pub enum VaultError {
     /// apart from a damaged file by type instead of by message text.
     #[error("re-seal refused: {0}")]
     ResealRefused(ResealRefusal),
-    /// `UnlockedVault::merge_from` refused the pair; nothing was changed. The two vaults
-    /// are at different format versions and the one at the newer version does not hold a
-    /// key rotation the other vault made: either it carries the lesser `key_epoch` (it was
-    /// upgraded on a device that has not seen the rotation; owner decision 2026-12-18,
-    /// typed 2026-12-19), or the epochs are equal and the two vault keys differ (each side
-    /// rotated without the other; owner decision 2026-12-21). Merging in either direction
-    /// would let the version alone decide which key stays. Not a damaged file: the vault
-    /// at the OLDER format version is upgraded first, then the merge goes through (by the
-    /// epoch in the first case, by the later header stamp in the second). No payload; the
-    /// text holds nothing read from either file.
-    #[error(
-        "merge refused: the vault at the newer format version does not hold the key the other vault rotated to; upgrade the vault at the older format version first"
-    )]
-    StaleKeyEpoch,
 }
 
 /// Why `UnlockedVault::replace_attachment_refs_and_rotate` refused its swap set. Each

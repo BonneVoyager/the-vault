@@ -19,7 +19,7 @@ use secrecy::ExposeSecret;
 use uuid::Uuid;
 
 use super::{HISTORY_CAP, LINEAGE_CAP, merge};
-use crate::format::{VALUE_ID_VERSION, history_order_key};
+use crate::format::history_order_key;
 use crate::item::{Field, HistoryEntry, HistoryTombstone, Item, Millis, Rev};
 
 /// Bring every format 5 member of `item` to its normal form. Nothing else is touched, and
@@ -36,8 +36,9 @@ pub(crate) fn normalize(item: &mut Item) {
     normalize_history(item);
 }
 
-/// Bring an item written before format 5 into it (design §6): what the upgrade does to
-/// every item, and what a format 5 merge or restore does to an item of a format 4 file.
+/// Bring an item written before format 5 into it (design §6): what the upgrade did to
+/// every item, and what the merge still does to an item that lacks an id (the backstop
+/// of `merge::five::merge_items`).
 /// Deterministic, so two devices converting equal items hold equal items. In this order:
 ///
 /// 1. the three names format 5 owns stop being unknown keys: an extra called `rev` or
@@ -83,9 +84,8 @@ fn drop_reserved_names(item: &mut Item) {
 /// The last step of a write (`insert`, `update`, `set_field`): what the format 5 members of
 /// `item` are once the caller's change is in it and every stamp is final. `before` is the
 /// item as the vault held it when the call began; `None` for an insert, which at format 5
-/// is only ever of an id the vault does not hold (`prepare_insert`). Below format 5 the ids
-/// are not state and are taken off ([`forget_ids`]). At 5 (design §4 "Writes") **no id, pair
-/// or marker is taken from the caller**:
+/// is only ever of an id the vault does not hold (`prepare_insert`). **No id, pair or marker
+/// is taken from the caller** (design §4 "Writes"):
 ///
 /// - markers and legacy stamps are the ones held before; only the deletion calls write a
 ///   marker, and nothing is ever added to the legacy list (§3);
@@ -109,10 +109,7 @@ fn drop_reserved_names(item: &mut Item) {
 /// index on an item of 4,000 password fields and 40,000 entries: about 35 ms per write in
 /// a release build and 0.28 s in a debug build, the same whether one field changed or all
 /// of them; most of it is the two [`normalize`] passes and the caller's clone.
-pub(crate) fn settle_write(version: u16, item: &mut Item, before: Option<&Item>) {
-    if version < VALUE_ID_VERSION {
-        return forget_ids(item);
-    }
+pub(crate) fn settle_write(item: &mut Item, before: Option<&Item>) {
     drop_reserved_names(item);
     item.removed_history_ids = before.map_or_else(Vec::new, |b| b.removed_history_ids.clone());
     item.removed_history = before.map_or_else(Vec::new, |b| b.removed_history.clone());

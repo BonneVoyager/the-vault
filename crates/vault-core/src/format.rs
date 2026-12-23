@@ -2488,14 +2488,6 @@ fn field_to_value(f: &Field, format_version: u16) -> Value {
     build_map_reserving(known, reserved, &f.extras)
 }
 
-/// Canonical CBOR bytes of one field map (the exact bytes the writer emits for it inside
-/// `fields`). Used by the merge as the final, symmetric tie-break between two versions of
-/// the same field (03 §5). Holds the plaintext value, hence zeroizing. The shape below
-/// [`VALUE_ID_VERSION`], always: this is the frozen format 4 merge's tie-break.
-pub(crate) fn field_canonical_bytes(f: &Field) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(encode(&canonicalize(field_to_value(f, PRE_VALUE_ID))))
-}
-
 /// The format 5 merge's tie-break between two copies of one field that carry the same `rev`
 /// at the same stamp (`docs/format-5-design.md` §4 "Field merge"): the canonical CBOR bytes
 /// of the field map exactly as the writer emits it at [`VALUE_ID_VERSION`], `rev` included,
@@ -2741,8 +2733,8 @@ fn field_tombstone_from_value(value: Value) -> Result<FieldTombstone, VaultError
 /// re-emitted from there, unchanged.
 ///
 /// This is the payload of every format version **below [`VALUE_ID_VERSION`]**: no `rev`,
-/// `prior` or `removed_history_ids` is written, whatever the item holds. It is also the
-/// frozen format 4 merge's item tie-break. [`encode_item_plain_for`] writes the payload of
+/// `prior` or `removed_history_ids` is written, whatever the item holds.
+/// [`encode_item_plain_for`] writes the payload of
 /// a given version.
 pub fn encode_item_plain(item: &Item) -> Zeroizing<Vec<u8>> {
     encode_item_plain_for(PRE_VALUE_ID, item)
