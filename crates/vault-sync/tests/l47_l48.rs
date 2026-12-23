@@ -13,8 +13,8 @@ use tempfile::TempDir;
 use vault_core::format::{Slot, VaultFile};
 use vault_core::{Item, KdfParams, LockedVault, SecretString, SlotKind, Uuid, VaultError};
 use vault_sync::{
-    BackupKind, NoopHooks, ResealControl, RestoreMode, RestoreOutcome, SyncError, SyncEvent,
-    SyncedVault, VAULT_FILE_NAME,
+    BackupKind, LockOutcome, NoopHooks, ResealControl, RestoreMode, RestoreOutcome, SaveBlocked,
+    SyncError, SyncEvent, SyncedVault, VAULT_FILE_NAME,
 };
 
 const DEV_A: Uuid = Uuid::from_u128(0xA);
@@ -121,45 +121,36 @@ fn flip_at(bytes: &mut [u8], needle: &[u8]) {
     bytes[at + needle.len() / 2] ^= 0x01;
 }
 
-/// The three edits of the report, each without the key.
+/// The edits of the report, each without the key, that still parse. The report's third
+/// form, the prefix version relabelled one version down (5 -> 4 since format 5), is no
+/// longer tampering since `MIN_FORMAT_VERSION = 5` (package 7b): such a file is in a previous
+/// format, refused and left alone; its rows are the `relabel_*` tests below.
 #[derive(Debug, Clone, Copy)]
 enum Form {
-    /// The prefix version relabelled one version down (5 -> 4 since format 5; the report
-    /// had 4 -> 3). Either way the label no longer matches what every AAD was sealed under.
-    Relabel,
     /// One bit in the password slot's wrapped key.
     Slot,
     /// One bit in the password slot plus one in the first item record.
     SlotAndRecord,
 }
 
-const FORMS: [Form; 3] = [Form::Relabel, Form::Slot, Form::SlotAndRecord];
+const FORMS: [Form; 2] = [Form::Slot, Form::SlotAndRecord];
 
 fn tamper(path: &Path, form: Form) -> Vec<u8> {
     let file = bin(path);
     let mut bytes = fs::read(&file).unwrap();
     let parsed = VaultFile::parse(&bytes).unwrap();
-    match form {
-        Form::Relabel => {
-            let version = vault_core::FORMAT_VERSION;
-            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), version);
-            bytes[4..6].copy_from_slice(&(version - 1).to_be_bytes());
-        }
-        Form::Slot | Form::SlotAndRecord => {
-            let wrapped = parsed
-                .header
-                .slots
-                .iter()
-                .find_map(|s| match s {
-                    Slot::Key(k) if k.kind == SlotKind::Password => Some(k.wrapped_key),
-                    _ => None,
-                })
-                .unwrap();
-            flip_at(&mut bytes, &wrapped);
-            if matches!(form, Form::SlotAndRecord) {
-                flip_at(&mut bytes, &parsed.items[0].ct);
-            }
-        }
+    let wrapped = parsed
+        .header
+        .slots
+        .iter()
+        .find_map(|s| match s {
+            Slot::Key(k) if k.kind == SlotKind::Password => Some(k.wrapped_key),
+            _ => None,
+        })
+        .unwrap();
+    flip_at(&mut bytes, &wrapped);
+    if matches!(form, Form::SlotAndRecord) {
+        flip_at(&mut bytes, &parsed.items[0].ct);
     }
     assert!(LockedVault::parse(&bytes).is_ok(), "{form:?}: still parses");
     replace(&file, &bytes);
@@ -207,7 +198,7 @@ fn unlocked_forms_heal_on_the_password() {
                 v.save().unwrap();
                 assert!(corrupt_reported(&drain(&events)), "{form:?}");
             }
-            Form::Relabel | Form::SlotAndRecord => {
+            Form::SlotAndRecord => {
                 let e = v.save().unwrap_err();
                 assert!(matches!(e, SyncError::KeyMismatch), "{form:?}: {e:?}");
                 let e = v.restore_from(&backup, &pw()).unwrap_err();
@@ -241,22 +232,22 @@ fn unlocked_forms_heal_on_the_password() {
 }
 
 /// Unlocked with the opt-in: the password re-verifies the file as `unlock` does, so rule 2
-/// keeps ours and the backup is restamped in (nothing replaced verbatim).
+/// keeps ours and the backup is restamped in (nothing replaced verbatim). (The relabel row
+/// is `relabel_unlocked_with_the_opt_in_is_refused_and_nothing_is_written`.)
 #[test]
 fn unlocked_forms_with_the_opt_in_restamp() {
-    for form in [Form::Relabel, Form::SlotAndRecord] {
-        let (_dir, path, mut v, backup) = setup();
-        tamper(&path, form);
-        insert(&mut v, "edit after the plant");
-        assert!(matches!(v.save(), Err(SyncError::KeyMismatch)));
-        let outcome = v.restore_from_with(&backup, &pw(), REPLACE).unwrap();
-        assert!(
-            matches!(outcome, RestoreOutcome::Restamped { saved: true, .. }),
-            "{form:?}: {outcome:?}"
-        );
-        assert_eq!(titles(&v), ["bank"]);
-        assert_eq!(titles_in(&bin(&path), &pw()).unwrap(), ["bank"], "{form:?}");
-    }
+    let form = Form::SlotAndRecord;
+    let (_dir, path, mut v, backup) = setup();
+    tamper(&path, form);
+    insert(&mut v, "edit after the plant");
+    assert!(matches!(v.save(), Err(SyncError::KeyMismatch)));
+    let outcome = v.restore_from_with(&backup, &pw(), REPLACE).unwrap();
+    assert!(
+        matches!(outcome, RestoreOutcome::Restamped { saved: true, .. }),
+        "{form:?}: {outcome:?}"
+    );
+    assert_eq!(titles(&v), ["bank"]);
+    assert_eq!(titles_in(&bin(&path), &pw()).unwrap(), ["bank"], "{form:?}");
 }
 
 // ---- L-47: locked in the same process ----
@@ -360,6 +351,159 @@ fn fresh_process_forms_restore_only_with_the_opt_in() {
         again.unlock(&pw()).unwrap();
         assert_eq!(titles(&again), ["bank"]);
     }
+}
+
+// ---- the report's relabel form since `MIN_FORMAT_VERSION = 5` (package 7b) ----
+//
+// Until the switch a format 5 file relabelled 4 still parsed, failed every AAD, and was
+// judged as tampering: healed (rewritten from the session under our key) or restored over.
+// Now it is a file in a previous format: refused and left alone, like a file labelled 6.
+// The old point of these rows, "a relabel cannot make us rewrite the vault key under it",
+// holds more strongly: nothing is written at all, in any state, with or without the opt-in.
+
+/// `vault.bin` relabelled 4 (5 -> 4, as the report's form), returning those bytes.
+fn relabel(path: &Path) -> Vec<u8> {
+    let file = bin(path);
+    let mut bytes = fs::read(&file).unwrap();
+    assert_eq!(
+        u16::from_be_bytes([bytes[4], bytes[5]]),
+        vault_core::FORMAT_VERSION
+    );
+    bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
+    replace(&file, &bytes);
+    bytes
+}
+
+fn older_blocked<T: std::fmt::Debug>(r: Result<T, SyncError>) -> bool {
+    matches!(r, Err(SyncError::SaveBlocked(SaveBlocked::OlderVersion(4))))
+}
+
+/// Unlocked (was `unlocked_forms_heal_on_the_password`, verdict "healed"): the save and a
+/// restore are refused; a wrong password is still wrong; the right one is no longer "proof
+/// of tampering": no `CorruptOnDisk`, nothing healed, still blocked, the edit kept in memory.
+/// The file never changes; once a valid file of this vault is back the edit is saved and the
+/// restore works again.
+#[test]
+fn relabel_unlocked_is_blocked_never_healed_and_nothing_is_written() {
+    let (_dir, path, mut v, backup) = setup();
+    let valid = fs::read(bin(&path)).unwrap();
+    let events = v.subscribe();
+    let planted = relabel(&path);
+    insert(&mut v, "edit after the plant");
+    assert!(older_blocked(v.save()));
+    assert!(older_blocked(v.restore_from(&backup, &pw())));
+    let e = v.unlock(&wrong()).unwrap_err();
+    assert!(
+        matches!(e, SyncError::Vault(VaultError::WrongPassword)),
+        "{e:?}"
+    );
+    v.unlock(&pw()).unwrap();
+    assert!(older_blocked(v.save()));
+    assert!(v.is_dirty());
+    assert!(!corrupt_reported(&drain(&events)), "not judged as damage");
+    assert_eq!(fs::read(bin(&path)).unwrap(), planted, "never healed");
+    assert!(damaged(&v).is_empty());
+
+    replace(&bin(&path), &valid);
+    v.save().unwrap();
+    assert_eq!(
+        titles_in(&bin(&path), &pw()).unwrap(),
+        ["bank", "edit after the plant"]
+    );
+    let outcome = v.restore_from(&backup, &pw()).unwrap();
+    assert!(matches!(
+        outcome,
+        RestoreOutcome::Restamped { saved: true, .. }
+    ));
+}
+
+/// Unlocked with the opt-in (was `unlocked_forms_with_the_opt_in_restamp`, verdict
+/// "restamped"): refused; the file stays and no copy of it is made.
+#[test]
+fn relabel_unlocked_with_the_opt_in_is_refused_and_nothing_is_written() {
+    let (_dir, path, mut v, backup) = setup();
+    let planted = relabel(&path);
+    insert(&mut v, "edit after the plant");
+    assert!(older_blocked(v.save()));
+    assert!(unsaved(&v).is_empty());
+    assert!(older_blocked(v.restore_from_with(&backup, &pw(), REPLACE)));
+    assert_eq!(fs::read(bin(&path)).unwrap(), planted);
+    // The only thing written: the session's unsaved edit, kept aside before the refusal as
+    // `restore_from` documents ("only state that exists solely in memory"), never the file.
+    let kept = unsaved(&v);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        titles_in(&kept[0], &pw()).unwrap(),
+        ["bank", "edit after the plant"]
+    );
+    assert_eq!(titles(&v), ["bank", "edit after the plant"]);
+}
+
+/// Locked (was `locked_forms_heal_and_restore`, verdict "healed, `CorruptOnDisk`, restored,
+/// kept as a damaged copy"): a restore with or without the opt-in is refused and leaves the
+/// session locked; no damaged copy; the plain unlock opens the verified copy with saving
+/// blocked and heals nothing; a lock with the edit keeps it aside. The file never changes.
+#[test]
+fn relabel_locked_is_neither_healed_nor_restored_and_nothing_is_written() {
+    for opt_in in [false, true] {
+        let (_dir, path, mut v, backup) = setup();
+        let _ = v.lock();
+        let planted = relabel(&path);
+        let events = v.subscribe();
+        let mode = if opt_in {
+            REPLACE
+        } else {
+            RestoreMode::KeepUnopenable
+        };
+        assert!(older_blocked(v.restore_from_with(&backup, &pw(), mode)));
+        assert!(v.vault().is_none(), "{opt_in}: locked again");
+        assert!(!corrupt_reported(&drain(&events)), "{opt_in}");
+        assert!(damaged(&v).is_empty(), "{opt_in}");
+        assert_eq!(fs::read(bin(&path)).unwrap(), planted, "{opt_in}");
+        assert!(
+            v.backups()
+                .unwrap()
+                .iter()
+                .all(|b| fs::read(&b.path).unwrap() != planted),
+            "{opt_in}"
+        );
+    }
+    // Tampered while unlocked, then locked and unlocked: nothing healed.
+    let (_dir, path, mut v, _backup) = setup();
+    insert(&mut v, "kept");
+    v.save().unwrap();
+    let planted = relabel(&path);
+    insert(&mut v, "unsaved");
+    assert!(older_blocked(v.save()));
+    let LockOutcome::Snapshotted(kept) = v.lock() else {
+        panic!("the edit was not kept aside");
+    };
+    assert_eq!(
+        titles_in(&kept, &pw()).unwrap(),
+        ["bank", "kept", "unsaved"]
+    );
+    v.unlock(&pw()).unwrap();
+    assert!(!v.is_dirty(), "nothing to rewrite");
+    assert!(older_blocked(v.save()));
+    assert_eq!(v.save_blocked(), Some(SaveBlocked::OlderVersion(4)));
+    assert_eq!(fs::read(bin(&path)).unwrap(), planted);
+}
+
+/// Fresh process (was `fresh_process_forms_restore_only_with_the_opt_in`, verdict
+/// "replaced by the backup with the opt-in"): the package does not open at all, so there is
+/// no session to restore through, with or without the opt-in; the file stays.
+#[test]
+fn relabel_in_a_fresh_process_does_not_open_and_nothing_is_written() {
+    let (_dir, path, v, _backup) = setup();
+    drop(v);
+    let planted = relabel(&path);
+    let r = SyncedVault::open(&path, DEV_A, Arc::new(NoopHooks));
+    assert!(
+        matches!(r, Err(SyncError::Vault(VaultError::UnsupportedVersion(4)))),
+        "{:?}",
+        r.map(|_| ())
+    );
+    assert_eq!(fs::read(bin(&path)).unwrap(), planted);
 }
 
 /// The opt-in never reaches past the backups folder: a symlink in it and a copy elsewhere are

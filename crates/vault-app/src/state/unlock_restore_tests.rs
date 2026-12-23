@@ -122,41 +122,35 @@ fn the_backup(s: &AppState) -> PathBuf {
         .clone()
 }
 
+/// The report's edits that still parse, made without the key. The report's other form, the
+/// prefix version relabelled one version down (5 -> 4), is a file in a previous format since
+/// `MIN_FORMAT_VERSION = 5` (package 7b): refused and never replaced, see
+/// `relabelled_file_is_refused_and_never_replaced_from_a_fresh_app`.
 #[derive(Debug, Clone, Copy)]
 enum Form {
     /// One bit in the password slot's wrapped key.
     Slot,
-    /// The prefix version relabelled one version down (5 -> 4 since format 5).
-    Relabel,
 }
 
 /// The report's edits, made without the key. Returns the bytes now on disk.
 fn tamper(pkg: &Path, form: Form) -> Vec<u8> {
     let mut bytes = std::fs::read(bin(pkg)).unwrap();
-    match form {
-        Form::Relabel => {
-            let version = vault_core::FORMAT_VERSION;
-            assert_eq!(u16::from_be_bytes([bytes[4], bytes[5]]), version);
-            bytes[4..6].copy_from_slice(&(version - 1).to_be_bytes());
-        }
-        Form::Slot => {
-            let parsed = VaultFile::parse(&bytes).unwrap();
-            let wrapped = parsed
-                .header
-                .slots
-                .iter()
-                .find_map(|s| match s {
-                    Slot::Key(k) if k.kind == SlotKind::Password => Some(k.wrapped_key),
-                    _ => None,
-                })
-                .unwrap();
-            let at = bytes
-                .windows(wrapped.len())
-                .position(|w| w == wrapped)
-                .unwrap();
-            bytes[at + wrapped.len() / 2] ^= 1;
-        }
-    }
+    let Form::Slot = form;
+    let parsed = VaultFile::parse(&bytes).unwrap();
+    let wrapped = parsed
+        .header
+        .slots
+        .iter()
+        .find_map(|s| match s {
+            Slot::Key(k) if k.kind == SlotKind::Password => Some(k.wrapped_key),
+            _ => None,
+        })
+        .unwrap();
+    let at = bytes
+        .windows(wrapped.len())
+        .position(|w| w == wrapped)
+        .unwrap();
+    bytes[at + wrapped.len() / 2] ^= 1;
     assert!(LockedVault::parse(&bytes).is_ok(), "{form:?}: still parses");
     std::fs::write(bin(pkg), &bytes).unwrap();
     bytes
@@ -263,64 +257,109 @@ fn owner_files(local: &Path, state: &Entity<AppState>, cx: &mut TestAppContext) 
     files
 }
 
-/// Both forms of L-47 from a fresh app: the password fails, the link shows, the flow
-/// replaces the file with the backup, the unopenable file is kept as an Unsaved copy, and
-/// the vault then unlocks with the backup's password. The handle has no root outside the
-/// listing and the task.
+/// L-47 from a fresh app: the password fails, the link shows, the flow replaces the file
+/// with the backup, the unopenable file is kept as an Unsaved copy, and the vault then
+/// unlocks with the backup's password. The handle has no root outside the listing and the
+/// task. (The relabel form: `relabelled_file_is_refused_and_never_replaced_from_a_fresh_app`.)
 #[gpui::test]
 fn unopenable_file_is_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
-    for form in [Form::Slot, Form::Relabel] {
+    let form = Form::Slot;
+    let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (path, backup) = owner(dir.path(), local.path(), cx);
+    let planted = tamper(&path, form);
+    let state = new_state(local.path(), cx);
+    open(&state, &path, cx);
+    state.read_with(cx, |s, _| {
+        assert!(!s.unlock_restore_offered(), "{form:?}: before")
+    });
+    try_unlock(&state, PW, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.locked && s.error.is_some(), "{form:?}");
+        assert!(s.unlock_restore_offered(), "{form:?}");
+        // The unlock's snapshot and the save's (03 §4), both listed.
+        assert_eq!(s.unlock_restore_backups().len(), 2);
+        assert_eq!(the_backup(s), backup);
+    });
+    assert_eq!(handle_root(&state, cx), None, "{form:?}: listing only");
+    run_flow(&state, PW, cx);
+    state.read_with(cx, |s, _| {
+        assert!(s.locked, "{form:?}: Replaced stays locked");
+        assert_eq!(
+            s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
+            Some(sync::RESTORE_REPLACED)
+        );
+        assert!(s.unlock_restore.is_none() && !s.unlock_restore_offered());
+        assert!(s.local.is_some(), "claimed as the Settings restore does");
+    });
+    assert_eq!(
+        std::fs::read(bin(&path)).unwrap(),
+        std::fs::read(&backup).unwrap(),
+        "{form:?}: the backup's bytes"
+    );
+    let kept: Vec<PathBuf> = state.read_with(cx, |s, _| {
+        s.vault
+            .as_ref()
+            .unwrap()
+            .backups()
+            .unwrap()
+            .into_iter()
+            .filter(|b| b.kind == BackupKind::Unsaved)
+            .map(|b| b.path)
+            .collect()
+    });
+    assert_eq!(kept.len(), 1, "{form:?}");
+    assert_eq!(
+        std::fs::read(&kept[0]).unwrap(),
+        planted,
+        "{form:?}: byte for byte"
+    );
+    try_unlock(&state, PW, cx);
+    state.read_with(cx, |s, _| assert!(!s.locked, "{form:?}: {:?}", s.error));
+}
+
+/// Package 7b, the former `Form::Relabel` row of `unopenable_file_is_replaced_from_a_fresh_app`
+/// (verdict was "replaced by the backup after the confirm"). A file relabelled 4 is in a
+/// previous format: the fresh app shows the older-version card, offers no password field,
+/// no Touch ID and no restore link, and an attempt to start the flow anyway does nothing.
+/// The file and the owner's backups folder stay byte for byte; the same with the real
+/// format 4 fixture.
+#[gpui::test]
+fn relabelled_file_is_refused_and_never_replaced_from_a_fresh_app(cx: &mut TestAppContext) {
+    const V4_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-basic.vault");
+    for fixture in [false, true] {
         let (dir, local) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        let (path, backup) = owner(dir.path(), local.path(), cx);
-        let planted = tamper(&path, form);
+        let (path, _backup) = owner(dir.path(), local.path(), cx);
+        let mut planted = std::fs::read(bin(&path)).unwrap();
+        planted[4..6].copy_from_slice(&4u16.to_be_bytes());
+        if fixture {
+            planted = V4_BASIC.to_vec();
+        }
+        std::fs::write(bin(&path), &planted).unwrap();
+        let (pkg_before, local_before) = (tree(&path), tree(local.path()));
         let state = new_state(local.path(), cx);
         open(&state, &path, cx);
-        state.read_with(cx, |s, _| {
-            assert!(!s.unlock_restore_offered(), "{form:?}: before")
-        });
         try_unlock(&state, PW, cx);
-        state.read_with(cx, |s, _| {
-            assert!(s.locked && s.error.is_some(), "{form:?}");
-            assert!(s.unlock_restore_offered(), "{form:?}");
-            // The unlock's snapshot and the save's (03 §4), both listed.
-            assert_eq!(s.unlock_restore_backups().len(), 2);
-            assert_eq!(the_backup(s), backup);
+        state.update(cx, |s, cx| {
+            assert_eq!(s.screen, Screen::Unlock, "{fixture}");
+            assert_eq!(s.unlock_blocked, Some(UnlockBlocked::OlderVersion));
+            assert!(s.vault.is_none(), "nothing opened");
+            assert!(s.error.is_none(), "{:?}", s.error);
+            assert!(!s.unlock_restore_offered(), "{fixture}: no restore link");
+            assert!(s.unlock_restore_backups().is_empty());
+            assert!(s.touch_policy().is_err());
+            s.open_unlock_restore(cx);
         });
-        assert_eq!(handle_root(&state, cx), None, "{form:?}: listing only");
-        run_flow(&state, PW, cx);
+        cx.run_until_parked();
         state.read_with(cx, |s, _| {
-            assert!(s.locked, "{form:?}: Replaced stays locked");
-            assert_eq!(
-                s.toast.as_ref().map(|t| t.message.to_string()).as_deref(),
-                Some(sync::RESTORE_REPLACED)
+            assert!(
+                s.unlock_restore.is_none(),
+                "{fixture}: the flow did not start"
             );
-            assert!(s.unlock_restore.is_none() && !s.unlock_restore_offered());
-            assert!(s.local.is_some(), "claimed as the Settings restore does");
+            assert!(s.toast.is_none(), "{fixture}");
         });
-        assert_eq!(
-            std::fs::read(bin(&path)).unwrap(),
-            std::fs::read(&backup).unwrap(),
-            "{form:?}: the backup's bytes"
-        );
-        let kept: Vec<PathBuf> = state.read_with(cx, |s, _| {
-            s.vault
-                .as_ref()
-                .unwrap()
-                .backups()
-                .unwrap()
-                .into_iter()
-                .filter(|b| b.kind == BackupKind::Unsaved)
-                .map(|b| b.path)
-                .collect()
-        });
-        assert_eq!(kept.len(), 1, "{form:?}");
-        assert_eq!(
-            std::fs::read(&kept[0]).unwrap(),
-            planted,
-            "{form:?}: byte for byte"
-        );
-        try_unlock(&state, PW, cx);
-        state.read_with(cx, |s, _| assert!(!s.locked, "{form:?}: {:?}", s.error));
+        assert_eq!(std::fs::read(bin(&path)).unwrap(), planted, "{fixture}");
+        assert_eq!(tree(&path), pkg_before, "{fixture}");
+        assert_eq!(tree(local.path()), local_before, "{fixture}");
     }
 }
 

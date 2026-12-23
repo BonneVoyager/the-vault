@@ -2653,7 +2653,7 @@ fn older_version_block_maps_to_its_own_card_text() {
     ] {
         assert_eq!(UnlockBlocked::from_save_blocked(other), None);
     }
-    // Today no label is older: 0 stays damage, a newer one newer.
+    // Labels 1 to 4 are older since `MIN_FORMAT_VERSION = 5`; 0 stays damage, 5 opens.
     let unsupported = |v| SyncError::Vault(VaultError::UnsupportedVersion(v));
     for v in 0..=vault_core::FORMAT_VERSION {
         let older = vault_sync::is_older_format(v);
@@ -2674,7 +2674,6 @@ fn older_version_block_maps_to_its_own_card_text() {
 /// After `MIN_FORMAT_VERSION = 5` an open or unlock refused for labels 1 to 4 blocks the
 /// card with the older text, never the damage one.
 #[test]
-#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
 fn labels_one_to_four_block_the_card_after_the_switch() {
     for v in 1..=4 {
         let e = SyncError::Vault(VaultError::UnsupportedVersion(v));

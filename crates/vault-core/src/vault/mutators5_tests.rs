@@ -187,7 +187,7 @@ fn at_5_a_rotation_keeps_the_version_and_every_id_and_wins_the_header_merge() {
         let opened = file.unlock(&password()).unwrap();
         assert!(state(&opened) == state(&v), "{n}");
         let old_key = before.keys.vault_key.clone();
-        assert!(file.unlock_with_vault_key(old_key, false, None).is_err());
+        assert!(file.unlock_with_vault_key(old_key, false).is_err());
 
         let mut stale = copy(&before);
         stale.add_enclave_slot(&kek(), 99_000);

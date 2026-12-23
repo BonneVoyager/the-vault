@@ -241,8 +241,7 @@ pub fn claim(
         None => Claim::Adopt,
         Some(t) if t == mine.tag => Claim::Mine,
         // Strictly later (security review 2026-12-04 I-30): a key replacement always adds
-        // 1 to the epoch (an upgrade below format 4 first moves to 4 at epoch 0, then the
-        // replacement makes it 1), so another key at the same epoch is another file.
+        // 1 to the epoch, so another key at the same epoch is another file.
         Some(t) if password && prev.is_some_and(|p| p.tag == t && mine.epoch > p.epoch) => {
             Claim::Reclaim
         }

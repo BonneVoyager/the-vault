@@ -861,6 +861,46 @@ fn one_toast_for_skipped_drops() {
     );
 }
 
+/// Review 2026-12-23 W2: with the main file labelled 4 (the block known), adding a file is
+/// refused with the strip's wording; no reference on the item, no blob in the package.
+#[gpui::test]
+fn no_file_added_under_an_older_vault_file(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, ids) = setup(dir.path(), sync_store(), cx);
+    let pkg = dir.path().join("t.vault");
+    let bin = pkg.join(vault_sync::VAULT_FILE_NAME);
+    let mut bytes = std::fs::read(&bin).unwrap();
+    bytes[4..6].copy_from_slice(&4u16.to_be_bytes());
+    std::fs::write(&bin, &bytes).unwrap();
+    state.update(cx, |s, _| {
+        let v = s.vault.as_mut().unwrap();
+        v.edit(|u| u.insert(Item::new("edit", Uuid::nil(), 2), 2))
+            .unwrap();
+        assert!(v.save().is_err(), "the block is known");
+    });
+    let listing = || {
+        let mut names: Vec<_> = std::fs::read_dir(&pkg)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        names
+    };
+    let before = listing();
+    add(&state, vec![file(dir.path(), "a.txt", b"bytes")], cx);
+    let toast = state.read_with(cx, |s, _| s.toast.as_ref().map(|t| t.message.to_string()));
+    let want = format!(
+        "Could not add \u{2018}a.txt\u{2019}: {}",
+        crate::state::sync::OLDER_VERSION_SAVE
+    );
+    assert_eq!(toast, Some(want));
+    assert!(refs(&state, ids[0], cx).is_empty(), "no phantom attachment");
+    assert_eq!(listing(), before);
+    assert!(!pkg.join("attachments").exists(), "no blob");
+    assert_eq!(std::fs::read(&bin).unwrap(), bytes);
+}
+
 /// The real vault-sync store end to end: seal, state, preview, missing blob.
 #[gpui::test]
 fn real_store_round_trip(cx: &mut TestAppContext) {

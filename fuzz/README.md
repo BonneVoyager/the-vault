@@ -33,6 +33,8 @@ cargo +nightly install cargo-fuzz --locked
 2026-12-23: exception to "keep every existing check" (removal of formats 1 to 4, package 5c). Owner, 2026-12-22: "We don't need to support old format nor keep legacy code. App will just say previous version is not supported."
 The targets keep every oracle that concerns format 5 and lose their legs below 5: `vault_parse` takes its keys from `v5-basic` and `v5-from-v4-basic` (was `v2-basic`, `v4-basic`); `vault_unlock_key` patches `v5-meta`, `v5-from-v4-basic` and `v5-history` (was `v3-basic`, `v4-basic`, `v5-history`); `vault_unlock_password` runs on six format 5 fixtures (was six version 1 and 2 fixtures) and drops its one oracle below 3 (a never-stamped header keeps only `password` slots); `inner_payload` decodes from version 5 only; `src/bin/seed.rs` builds the `dup-*` seeds from `v5-basic` and no seed from a fixture below 5. `merge_pair` was moved to 5 on 2026-12-22.
 
+2026-12-23, package 7a (`MIN_FORMAT_VERSION` = 5: versions 1 to 4 are refused at parse): `vault_parse` gained the oracle `label_rule`: for every input with the magic and the whole ten-byte prefix, a label other than 5 is `UnsupportedVersion` with that label and nothing else, and what parses is labelled 5. The seeds still hold the fixtures of formats 1 to 4, as refused inputs; no other target's oracle depended on an older file opening.
+
 Not fuzzed: QR decoding in `vault-macos`. It needs ImageIO on the main thread and a GUI
 session, which a libFuzzer process does not have.
 

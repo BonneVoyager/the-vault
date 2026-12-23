@@ -532,10 +532,6 @@ impl Render for UnlockScreen {
                 let key = format!("unlock-status {notice}");
                 controls = controls.child(status_line(key, notice, cx));
             }
-            // A file below the current format: informational, muted (I-27).
-            if let Some(notice) = state.unlock_upgrade_notice() {
-                controls = controls.child(notice_line(notice, cx));
-            }
             // Locked while a key mismatch stood: where this Mac's changes went.
             if let Some(notice) = state.unlock_mismatch_notice() {
                 controls = controls.child(notice_line(notice, cx));
@@ -1061,7 +1057,6 @@ mod tests {
     /// After the switch, opening a file labelled 4 shows the older card, as a newer label
     /// shows the newer one.
     #[gpui::test]
-    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
     fn older_version_replaces_the_password_field(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let older = |b: &mut Vec<u8>| b[4..6].copy_from_slice(&4u16.to_be_bytes());
@@ -1262,12 +1257,15 @@ mod tests {
         assert!(state.read_with(&vcx, |s, _| s.unlock_notice().is_none()));
     }
 
-    /// I-27: a file below the current format shows one informational line under the field,
-    /// at the status line's size in the muted colour (not the danger colour), above Unlock,
-    /// and no Touch ID button or hint although Touch ID is set up; relabelled current again,
-    /// the button is back.
+    /// I-27 until `MIN_FORMAT_VERSION = 5`: a file below the current format showed the
+    /// upgrade line ("Enter your master password once to upgrade this vault.") under the
+    /// field in the muted colour, and no Touch ID. Package 7b: a file labelled 3 is in a
+    /// previous format nothing reads; the upgrade line is gone for good (no line under the
+    /// field), Touch ID is still not offered, and once vault-sync's locked watcher reports
+    /// it the card shows the older-version text in place of the controls, with nothing about
+    /// an integrity check. The muted line itself is kept for the other notices.
     #[gpui::test]
-    fn old_format_line_under_the_field_in_the_muted_colour(cx: &mut TestAppContext) {
+    fn old_format_label_shows_no_upgrade_line_and_no_touch_id(cx: &mut TestAppContext) {
         use crate::biometric::fake::FakeBiometrics;
         let dir = tempfile::tempdir().unwrap();
         let (state, _, mut vcx) = open(dir.path(), cx);
@@ -1291,45 +1289,50 @@ mod tests {
                 .unwrap()
                 .join(vault_sync::VAULT_FILE_NAME)
         });
-        let relabel = |version: u16, vcx: &mut VisualTestContext| {
-            let mut bytes = std::fs::read(&file).unwrap();
-            bytes[4..6].copy_from_slice(&version.to_be_bytes());
-            std::fs::write(&file, bytes).unwrap();
-            state.update(vcx, |s, cx| {
-                s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);
-                cx.notify();
-            });
-            vcx.run_until_parked();
-        };
-        relabel(3, &mut vcx);
-        let notice = state.read_with(&vcx, |s, _| s.unlock_upgrade_notice());
-        assert_eq!(
-            notice,
-            Some("Enter your master password once to upgrade this vault.")
-        );
-        let notice = notice.unwrap();
-        let key: &'static str = Box::leak(format!("unlock-notice {notice}").into());
-        let line = vcx.debug_bounds(key).expect("the line");
-        let field = vcx.debug_bounds("unlock-password").unwrap();
-        let button = vcx.debug_bounds("unlock-button").unwrap();
-        assert!(line.top() >= field.bottom() && line.bottom() <= button.top());
+        let mut bytes = std::fs::read(&file).unwrap();
+        bytes[4..6].copy_from_slice(&3u16.to_be_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+        state.update(&mut vcx, |s, cx| {
+            s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        let upgrade = "Enter your master password once to upgrade this vault.";
+        let key: &'static str = Box::leak(format!("unlock-notice {upgrade}").into());
+        assert!(vcx.debug_bounds(key).is_none(), "no upgrade line");
         assert!(vcx.debug_bounds("unlock-touch-id").is_none(), "no button");
         assert_eq!(
             state.read_with(&vcx, |s, _| s.touch_policy()),
             Err(TouchDenied::NotEnrolled),
             "no hint"
         );
-        relabel(vault_core::FORMAT_VERSION, &mut vcx);
-        assert!(vcx.debug_bounds("unlock-touch-id").is_some(), "back");
-        assert!(vcx.debug_bounds(key).is_none());
+
+        // vault-sync's locked watcher reports the label: the older card.
+        state.update(&mut vcx, |s, cx| {
+            s.handle_sync_event(
+                vault_sync::SyncEvent::SaveBlocked(vault_sync::SaveBlocked::OlderVersion(3)),
+                cx,
+            );
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| {
+            assert_eq!(s.unlock_blocked, Some(UnlockBlocked::OlderVersion));
+            assert!(s.error.is_none(), "{:?}", s.error);
+            let text = s.unlock_blocked.unwrap().text();
+            assert_eq!(text, OLDER_VERSION);
+            assert!(!text.contains("integrity") && !text.contains("upgrade"));
+        });
+        assert!(vcx.debug_bounds("unlock-blocked").is_some());
+        for gone in ["unlock-password", "unlock-button", "unlock-touch-id", key] {
+            assert!(vcx.debug_bounds(gone).is_none(), "{gone} hidden");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), bytes, "nothing written");
+        // The muted line is still the one other notices use.
         vcx.update(|_, cx| {
-            let mut el = notice_line(notice, cx);
+            let mut el = notice_line(upgrade, cx);
             let style = gpui::Styled::style(&mut el);
             assert_eq!(style.text.color, Some(cx.theme().muted_foreground));
-            assert_ne!(style.text.color, Some(crate::theme::danger_text(cx)));
-            let mut status = status_line(String::new(), notice, cx);
-            let size = gpui::Styled::style(&mut status).text.font_size;
-            assert_eq!(style.text.font_size, size, "the status line's size");
         });
     }
 

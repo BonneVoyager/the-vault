@@ -828,8 +828,7 @@ impl Expect<'_> {
 /// copies. Per field, not per item: a holder whose item carries a later stamp (a title edit
 /// after a rollback) but an older password field does not hold the snapshot's password. A
 /// merge that changes anything leaves `holder` altered: the caller must not reuse it. A
-/// merge core refuses (files at two format versions, `StaleKeyEpoch`) holds nothing: the
-/// snapshot is kept.
+/// merge core refuses holds nothing: the snapshot is kept.
 fn holds_everything(holder: &mut UnlockedVault, lost: &UnlockedVault) -> bool {
     holder.merge_from(lost).is_ok_and(|r| !r.changed())
 }

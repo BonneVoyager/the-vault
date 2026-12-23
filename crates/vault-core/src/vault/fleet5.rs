@@ -33,7 +33,7 @@ static FIVE: LazyLock<(&[u8], Key32)> = LazyLock::new(|| {
 
 fn read(bytes: &[u8], key: &Key32, device: Uuid) -> UnlockedVault {
     let file = VaultFile::parse(bytes).unwrap();
-    let unlocked = LockedVault { file }.unlock_with_vault_key(key.clone(), false, None);
+    let unlocked = LockedVault { file }.unlock_with_vault_key(key.clone(), false);
     let mut v = unlocked.unwrap();
     v.set_device_id(device);
     v

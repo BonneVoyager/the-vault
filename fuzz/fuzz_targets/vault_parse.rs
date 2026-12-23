@@ -8,14 +8,17 @@
 //! key is not expressible through the public API.
 //! 2026-12-23 (removal of formats 1 to 4, package 5c): the keys were those of `v2-basic.vault`
 //! and `v4-basic.vault`; both bases moved to format 5 fixtures.
+//! 2026-12-23 (package 7a, `MIN_FORMAT_VERSION` = 5): the oracle [`label_rule`]. The seeds
+//! still hold the fixtures of formats 1 to 4; they are refused inputs now.
 #![no_main]
 
 use std::sync::OnceLock;
 
 use libfuzzer_sys::fuzz_target;
-use vault_core::format::VaultFile;
+use vault_core::format::{PREFIX_LEN, VaultFile};
 use vault_core::{
-    KdfParams, LockedVault, SecretString, SecretVec, Uuid, VaultError, VaultKeyHandle,
+    FORMAT_VERSION, KdfParams, LockedVault, MAGIC, SecretString, SecretVec, Uuid, VaultError,
+    VaultKeyHandle,
 };
 
 /// Known keys per map the pre-scan walks, mirrored from `Site::known` in
@@ -68,6 +71,32 @@ fn bounded(err: &VaultError) {
     }
 }
 
+/// Only format 5 is read (01 section 1). For every input that has the magic and the whole
+/// ten-byte prefix, the version bytes decide alone: a label other than 5 is
+/// `UnsupportedVersion` with that label, whatever follows the prefix, and nothing else is;
+/// what parses is labelled 5.
+fn label_rule(data: &[u8], verdict: &Result<LockedVault, VaultError>) {
+    if data.len() < PREFIX_LEN || data[..MAGIC.len()] != MAGIC {
+        assert!(
+            !matches!(verdict, Ok(_) | Err(VaultError::UnsupportedVersion(_))),
+            "a version verdict without a whole prefix"
+        );
+        return;
+    }
+    let label = u16::from_be_bytes([data[4], data[5]]);
+    match verdict {
+        Ok(vault) => {
+            assert_eq!(label, FORMAT_VERSION, "a file labelled {label} parsed");
+            assert_eq!(vault.header().format_version, FORMAT_VERSION);
+        }
+        Err(VaultError::UnsupportedVersion(refused)) => {
+            assert_eq!(*refused, label, "refused under another label");
+            assert_ne!(label, FORMAT_VERSION, "the current label refused");
+        }
+        Err(_) => assert_eq!(label, FORMAT_VERSION, "label {label} was read past"),
+    }
+}
+
 const SEED_VAULTS: [&[u8]; 2] = [
     include_bytes!("../../crates/vault-core/tests/fixtures/v5-basic.vault"),
     include_bytes!("../../crates/vault-core/tests/fixtures/v5-from-v4-basic.vault"),
@@ -92,7 +121,9 @@ fn seed_keys() -> &'static [VaultKeyHandle] {
 
 fuzz_target!(|data: &[u8]| {
     let keys = seed_keys();
-    let vault = match LockedVault::parse(data) {
+    let verdict = LockedVault::parse(data);
+    label_rule(data, &verdict);
+    let vault = match verdict {
         Ok(vault) => vault,
         Err(err) => {
             bounded(&err);

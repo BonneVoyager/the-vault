@@ -143,6 +143,13 @@ fn hs7_01_disk_format_matrix() {
     };
     let cases: Vec<(&str, Vec<u8>, String)> = vec![
         ("v1 fixture", fixture("v1-basic.vault"), "Version(1)".into()),
+        // 2026-12-23 (package 7c; 03 §8 `disk_format`: "any u16 as read"): the label is reported as
+        // the file claims it, also for 1 to 4, which this build no longer reads (the unlock card
+        // uses it to say so, 05 §2.2).
+        ("version 2", with_version(2), "Version(2)".into()),
+        ("version 3", with_version(3), "Version(3)".into()),
+        ("v4 fixture", fixture("v4-basic.vault"), "Version(4)".into()),
+        ("version 4", with_version(4), "Version(4)".into()),
         ("version 0", with_version(0), "Version(0)".into()),
         ("version 9", with_version(9), "Version(9)".into()),
         (
@@ -1257,6 +1264,23 @@ fn hs7_15_backlog_junk_does_not_hide_a_good_copy() {
         if n_unread > 256 * 2 {
             bad.push(format!(
                 "locked={locked}: {n_unread} UnreadableConflict events"
+            ));
+        }
+        // 2026-12-23 (removal of formats 1 to 4, package 7c; 03 §6 step 1 "carries an unsupported
+        // format version", which since that date includes 1 to 4): the junk copies are labelled 4,
+        // so each is an unreadable copy, reported (at least the first ones; the report map is
+        // capped at 256) and left in place, whatever follows them.
+        if n_unread == 0 {
+            bad.push(format!(
+                "locked={locked}: copies labelled 4 were not reported as unreadable"
+            ));
+        }
+        let left = (2..302)
+            .filter(|k| pkg.join(format!("vault {k}.bin")).exists())
+            .count();
+        if left != 300 {
+            bad.push(format!(
+                "locked={locked}: {left} of 300 copies labelled 4 left in place"
             ));
         }
         let t = Instant::now();

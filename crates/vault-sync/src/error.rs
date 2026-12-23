@@ -170,26 +170,6 @@ pub enum SyncError {
     /// than `cap`. Refused before anything is read.
     #[error("{} is too large ({len} bytes, limit {cap})", .path.display())]
     FileTooLarge { path: PathBuf, len: u64, cap: u64 },
-    /// vault-core refused a merge across format versions (`VaultError::StaleKeyEpoch`, 03 §5)
-    /// and upgrading the vault at the older version in memory did not clear it. `upgraded:
-    /// false`: the upgrade could not run (no password at this call, or the password given
-    /// does not open that vault: it was changed on one Mac while the key was replaced on the
-    /// other); `true`: it ran and the merge was refused again, which vault-core's rules
-    /// exclude. Nothing was merged; after a key mismatch the session stays in it.
-    #[error(
-        "the vault file and this session could not be merged across format versions{}",
-        if *.upgraded { " even after the upgrade" } else { "; unlock with the password of the vault at the older format version" }
-    )]
-    StaleKeyEpoch { upgraded: bool },
-    /// A password entered while a key mismatch stands did not open the vault file, but it
-    /// opened this session's vault, which was at an older format version than the file:
-    /// that vault was upgraded with it in memory (03 §5 "Key epoch"), so that the next
-    /// `unlock` with the password that opens the file merges the two at one version. The
-    /// key mismatch still stands and nothing was written.
-    #[error(
-        "this Mac's copy of the vault was brought up to the current format; enter the password that opens the vault file to merge the two"
-    )]
-    SessionUpgraded,
 }
 
 impl SyncError {
@@ -282,9 +262,8 @@ mod tests {
         );
     }
 
-    /// After the switch the four old labels are older; ignored until then.
+    /// Since `MIN_FORMAT_VERSION = 5` the four old labels are older.
     #[test]
-    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
     fn labels_one_to_four_are_older_after_the_switch() {
         for v in 1..=4 {
             assert_eq!(

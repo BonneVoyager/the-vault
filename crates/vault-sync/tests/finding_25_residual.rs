@@ -319,3 +319,26 @@ fn rotation_phase_1_in_a_key_slot_session_saves_stamped_at_5() {
     fresh.unlock(&pw()).unwrap();
     assert!(has_item(&fresh, "edit"), "phase 1 saved the edit");
 }
+
+/// Review 2026-12-23 W2: `PasswordUnlockRequired` does not stop `add_attachment` (unlike the
+/// two version blocks): a password unlock lifts it and the next save references the blob.
+#[test]
+fn an_attachment_added_before_the_password_is_saved_at_5() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, enclave) = unstamped(&dir);
+    let mut v = open(&path, &dir);
+    v.unlock_with_kek(enclave, &kek()).unwrap();
+    assert_eq!(v.save_blocked(), Some(BLOCKED));
+    let item = v.vault().unwrap().items().next().unwrap().id;
+    let id = v
+        .add_attachment(item, "a.txt", &b"bytes"[..], 5, 1)
+        .unwrap();
+    let blob = vault_core::attachment::blob_file_name(id);
+    assert!(path.join("attachments").join(blob).exists());
+    v.unlock(&pw()).unwrap();
+    v.save().unwrap();
+    let _ = v.lock();
+    let mut fresh = open(&path, &dir);
+    fresh.unlock(&pw()).unwrap();
+    assert!(fresh.vault().unwrap().attachment_ids().any(|a| a == id));
+}

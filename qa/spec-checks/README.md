@@ -314,6 +314,54 @@ cargo fmt --all -- --check                     # formatting is part of the manua
   add is refused; shown failing with 256 slots already present). `empty_base` no longer re-wraps
   below 5 (no caller asks for another version). It was the last check that built a file at 4
   (the flip checks above only relabel files at 5).
+- 2026-12-23 the switch (removal of formats 1 to 4, package 7c; owner, 2026-12-22: "I want to leave
+  just format 5, the 1-4 needs to be gone"): this build reads format 5 only, a label 1 to 4 is
+  refused at parse with the label the file claims, and an older main file is a save block, never
+  damage (01 §1 "Versions read", 03 §3 "An older main file", 03 §4, 03 §6 step 1, 05 §2.2, all dated
+  2026-12-23). Written from those sentences. New `older_1223` (13 checks incl. `c02b`; `o01` the
+  accepted range is exactly {5} over all 65,536 labels, `o01b` the label is refused before the
+  rest is read, `o02`/`o03` every committed fixture labelled 1 to 4 and a format 5 file relabelled
+  0 to 4, 6, 0xFFFF through the library and `open` / the CLI line and exit 1, `o04` to `o07` an older
+  main file under an unlocked watching device and without a watcher: reported once, never damage,
+  save, password change, `rotate_key`, every restore path and `lock` write nothing to it, the
+  block lifts with the valid file, locked handles, `o08` label 0 stays damage, `o09` backups
+  labelled 1 to 4 are unvalidated, unrestorable and survive a retention that prunes 115 of 120
+  planted snapshots, `o10` they never cover (hourly rule, Unsaved copy), `o11` conflicted copies
+  and siblings labelled 1 to 4 are reported once and left); `cli/run_all.sh` "older file" block (11
+  checks, 15 commands per file over four relabelled and four committed files); `corruption`
+  `c02b`. Retargeted, each from the new sentence (old verdict -> new): `v3_format_1127` v3d (a
+  relabel to 1 to 4 gave `WrongPassword` -> `UnsupportedVersion(label)` at parse on both paths) and
+  v3h (flips in the version bytes), `field_ids` fi12 (parse accepted label 1 -> refused with 1),
+  `sync_v3_1127` sv05 (a relabelled primary "healed" by the next save -> one
+  `SaveBlocked(OlderVersion(2))`, save refused, bytes unchanged, lifts), `l47_1205` l47_01
+  ("healed", relabelled file kept as `-damaged` -> blocked, no heal, no `-damaged`, no restore even
+  with `ReplaceUnopenable`, lifts), `hunt_sync_1205` hs04 LowerVersion row (healed, one
+  `-damaged` copy -> last verified copy opens save-blocked, no rewrite, no damage copy),
+  `hunt_sync_1207` hs7_15 (junk copies labelled 4 now also asserted reported and all 300 left in
+  place) and hs7_01 (rows for labels 2 to 4 as read), `sync_nfc` sn05 and `modes` m01 (the save is
+  refused first, one Unsaved copy at 0600, primary unchanged; m01 now looks in the local backups
+  folder), `corruption` c02 (a flip that leaves the label other than 5 must be
+  `UnsupportedVersion(label)`) and c04 (written at 5: indefinite header `Malformed`, at 1 the label
+  decides), `format` f08, `realign_1121` ra06, `sweep_1130` sw02 and sw03_at_5 (flips of the
+  version bytes are `UnsupportedVersion(flipped label)`). No check deleted; no fixture deleted.
+- 2026-12-23 (security review of packages 6 and 7, W1 and W2): `older_1223` gains `o12` (a main file
+  one byte past the 64 MiB cap labelled 1, 4 or 6 blocks the save and every restore with its
+  label, no `CorruptOnDisk`, bytes unchanged; label 5 past the cap is still rewritten as damage)
+  and `o13` (`add_attachment` returns the version block, labels 3 and 6, and the package gains no
+  blob), from the two sentences of 03 §3 "An older main file" dated 2026-12-23.
+- 2026-12-23 (removal of formats 1 to 4, package 9): `vault upgrade` and the CLI's "upgrade
+  available" hint are gone (no session below format 5 exists since `MIN_FORMAT_VERSION = 5`), so
+  `cli/run_all.sh` loses c4-01b (no hint on a current vault) and the `upgrade` row of the older-file
+  command loop, and c5f-02 no longer greps for the hint; `cli/hunt_1222.sh` k04a5 no longer greps
+  for the hint. The rest of each check is unchanged.
+- 2026-12-23 (removal of formats 1 to 4, package 11a): `UnlockedVault::upgrade_format` is gone from
+  vault-core, with the unlock step that dropped unverified slots and unbound plaintext keys of a
+  file below version 3. No check called either any more (packages 5c and 7c removed the calls;
+  `upgrade.rs`, `bounds_1130.rs`, `hunt_core_1207.rs`, `l52_1205.rs` and `v5_format_1222.rs` name
+  the function in comments only), so no check was deleted, rebased or edited, and no fixture
+  changed. The upgraded format 5 files (`v5-from-*`, `v5-twin-*`) can no longer be made again from
+  the old ones: the committed bytes are the source of truth, and the last build that can
+  regenerate them is commit `bc31ec9`.
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.

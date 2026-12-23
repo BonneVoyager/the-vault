@@ -418,6 +418,19 @@ fn f08_header_tamper() {
     for pos in 4..(10 + raw.header_len as usize) {
         let mut m = b.clone();
         m[pos] ^= 0x01;
+        // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): the flip in
+        // the version bytes (positions 4 and 5) names another label, which is refused at parse
+        // with that label. Before, 4 -> 5 flips gave `WrongPassword` and "never Ok" was all the
+        // check said.
+        if pos < 6 {
+            let label = u16::from_be_bytes([m[4], m[5]]);
+            assert!(
+                matches!(unlock(&m), Err(VaultError::UnsupportedVersion(x)) if x == label),
+                "version byte {pos}: label {label}: {:?}",
+                unlock(&m).err()
+            );
+            continue;
+        }
         let r = with_timeout(30, move || {
             std::panic::catch_unwind(|| unlock(&m).map(|u| snap_vault(&u))).map_err(|_| ())
         });

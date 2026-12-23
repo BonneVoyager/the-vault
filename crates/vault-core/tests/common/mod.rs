@@ -20,33 +20,10 @@ pub fn new_vault() -> UnlockedVault {
     UnlockedVault::create_with_created_at(&pw(), KdfParams::for_tests(), device(), 1_700_000_000)
 }
 
-/// A **version 3** vault: the committed `v3-basic.vault` (two items stamped `T0 + 120`, a
-/// header stamped at creation, no unknown keys) unlocked as `device()`. `create` makes
-/// version 4 vaults since 2026-11-30 and nothing moves a vault down, so this is where the
-/// tests get the previous version from; a plain save keeps it at 3.
-pub fn v3_vault() -> UnlockedVault {
-    let mut v = unlock(include_bytes!("../fixtures/v3-basic.vault")).expect("v3-basic opens");
-    assert_eq!(v.header().format_version, 3);
-    v.set_device_id(device());
-    v
-}
-
-/// A **version 4** vault that holds nothing: the committed `v4-empty.vault` (made by
-/// [`new_vault`] while that created version 4, so the same password, KDF, `created_at`
-/// and header stamp) unlocked as `device()`. `create` makes version 5 vaults since
-/// 2026-12-19 and nothing moves a vault down, so this is where a test of the format 4
-/// rules gets its vault from: two copies at 4 still merge, write and restore by those
-/// rules (frozen), and a plain save keeps the file at 4. Every vault from here has the
-/// same `vault_id` and key.
-pub fn v4_vault() -> UnlockedVault {
-    let mut v = unlock(include_bytes!("../fixtures/v4-empty.vault")).expect("v4-empty opens");
-    assert_eq!(v.header().format_version, 4);
-    assert_eq!(v.items().count(), 0);
-    v.set_device_id(device());
-    v
-}
-
-/// `bytes` with the prefix version replaced by `version`, nothing else touched.
+/// `bytes` with the prefix version replaced by `version`, nothing else touched. Since
+/// 2026-12-23 only version 5 is read, so the result of relabelling a file at 5 is refused
+/// at parse (`UnsupportedVersion(version)`); an older file relabelled 5 parses and opens
+/// nothing (every AAD binds the label).
 pub fn relabel(bytes: &[u8], version: u16) -> Vec<u8> {
     let mut out = bytes.to_vec();
     out[4..6].copy_from_slice(&version.to_be_bytes());

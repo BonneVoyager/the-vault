@@ -203,13 +203,13 @@ export FPW="correct horse battery staple"
 fv() { xxd -s 4 -l 2 -p "$1"; }
 # ---- 2026-12-23 (removal of formats 1 to 4, package 4g): the rules above that hold at 5, on the committed
 # `v5-from-v1-basic.vault` (01 §9: "the three items of `v1-basic` with derived ids only"): it opens through
-# the CLI with no upgrade hint, a save keeps it at 5 (01 §9 "A plain save keeps the file's version"), items
+# the CLI, a save keeps it at 5 (01 §9 "A plain save keeps the file's version"), items
 # are kept, and `get --ids` prints a derived (v5) field id of an item that came from version 1.
 mkdir -p "$T/up5.vault"; cp "$FIX/v5-from-v1-basic.vault" "$T/up5.vault/vault.bin"; chmod 600 "$T/up5.vault/vault.bin"
 [ "$(fv "$T/up5.vault/vault.bin")" = "0005" ] && ok "c5f-01 fixture v5-from-v1-basic is version 5" || bad "c5f-01 fixture version" "$(fv "$T/up5.vault/vault.bin")"
 "$V" --vault "$T/up5.vault" --password-env FPW list >"$T/l5" 2>"$T/e"; rc=$?
 n5=$(grep -c . "$T/l5")
-if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/l5" "$T/e" && [ "$n5" -ge 3 ]; then ok "c5f-02 a version 5 file opens through the CLI, no upgrade hint ($n5 lines)"; else bad "c5f-02 list at 5" "rc=$rc $(head -3 "$T/l5")"; fi
+if [ $rc -eq 0 ] && [ "$n5" -ge 3 ]; then ok "c5f-02 a version 5 file opens through the CLI ($n5 lines)"; else bad "c5f-02 list at 5" "rc=$rc $(head -3 "$T/l5")"; fi
 "$V" --vault "$T/up5.vault" --password-env FPW add --title AfterV5 --username z >"$T/o" 2>&1
 [ "$(fv "$T/up5.vault/vault.bin")" = "0005" ] && ok "c5f-03 a save keeps a version 5 file at 5" || bad "c5f-03 add changed version" "$(fv "$T/up5.vault/vault.bin")"
 "$V" --vault "$T/up5.vault" --password-env FPW list >"$T/o2" 2>/dev/null
@@ -870,10 +870,9 @@ fv4() { xxd -s 4 -l 2 -p "$1"; }
 export VAULT_FILE="$T/i4.vault"
 v init --kdf-test-params >/dev/null 2>&1
 [ "$(fv4 "$VAULT_FILE/vault.bin")" = "0005" ] && ok "c4-01 vault init writes version 5 (current since 2026-12-19)" || bad "c4-01 vault init version" "$(fv4 "$VAULT_FILE/vault.bin")"
-v list >"$T/o" 2>&1
-grep -q "upgrade available" "$T/o" && bad "c4-01b a current (v4) vault prints an upgrade hint" "$(head -2 "$T/o")" || ok "c4-01b no upgrade hint on a version 4 vault"
 # 2026-12-23 (removal of formats 1 to 4, package 5c): c4-02..c4-04 (hint and `vault upgrade` on
-# v2-basic and v3-basic) removed.
+# v2-basic and v3-basic) removed. 2026-12-23 (package 9): c4-01b (no upgrade hint) removed with
+# the hint and `vault upgrade`.
 # ---- old `<pkg>/backups` entry (2026-12-01): never read, written or reported; the CLI backs up to the root
 export VAULT_FILE="$T/pb.vault"
 export VAULT_BACKUPS_DIR="$T/bk-pb"
@@ -1417,6 +1416,63 @@ if [ -e "$T/c7/shim/env.txt" ]; then
   if ! grep -q -e notary-secret-7 -e appleid-7 -e profile-7 -e '^VAULT_NOTARY' "$T/c7/shim/env.txt"; then ok "c7-11 package.sh: cargo sees no VAULT_NOTARY_* value"; else bad "c7-11 notary values reach cargo" "$(grep -e NOTARY -e notary "$T/c7/shim/env.txt" | sed 's/=.*/=<redacted>/' | head -4)"; fi
 else echo "INFO c7-11 skipped: package.sh did not reach cargo (rc=$rc): $(head -2 "$T/o" | cut -c1-160)"; fi
 rm -rf "$T/c7/shim"
+export VAULT_FILE="$T/main.vault"
+
+# ---- 2026-12-23 (removal of formats 1 to 4, package 7c): an older file ----------------------------
+# 03 §3 "An older main file" (CLI sentence): "The CLI prints one line for such a file from every
+# command that opens a vault (all but `init`, which refuses an existing path, and `gen`): `this vault
+# uses format version <v>, which is no longer supported (this build reads version 5)`, and exits 1;
+# `vault sync` reports a save block as `save blocked: <that sentence>; not overwriting it`; nothing
+# is written." Files: a vault made at 5 and relabelled 1, 2, 3, 4, and the committed fixtures
+# labelled 1 to 4. Per file and command: the line (with the file's own label), exit code 1, no panic,
+# `vault.bin` unchanged byte for byte, no `backups` or other entry added to the package (an empty
+# `.lock` is the open lock, not a write).
+export VAULT_FILE="$T/o23.vault"
+v init --kdf-test-params >/dev/null 2>&1
+v add --title Old23 --username u >/dev/null 2>&1
+printf 'a,b\n1,2\n' >"$T/o23.csv"
+printf 'attach me' >"$T/o23.bin"
+older_case() {   # $1 = label (0001..0004), $2 = source vault.bin
+  local lbl="$1" src="$2" dec cmd rc n=0 badn=0 detail=""
+  dec=$((16#${lbl}))
+  rm -rf "$T/o23x.vault"; mkdir -p "$T/o23x.vault"; chmod 700 "$T/o23x.vault"
+  cp "$src" "$T/o23x.vault/vault.bin"
+  if [ "$src" = "$VAULT_FILE/vault.bin" ]; then printf "\\x${lbl:0:2}\\x${lbl:2:2}" | dd of="$T/o23x.vault/vault.bin" bs=1 seek=4 conv=notrunc 2>/dev/null; fi
+  [ "$(xxd -s 4 -l 2 -p "$T/o23x.vault/vault.bin")" = "$lbl" ] || { bad "older $lbl: setup" "label is $(xxd -s 4 -l 2 -p "$T/o23x.vault/vault.bin")"; return; }
+  local before; before=$(shasum "$T/o23x.vault/vault.bin")
+  local want="format version $dec, which is no longer supported (this build reads version 5)"
+  for cmd in "list" "get Old23" "get Old23 --reveal" "add --title X" "edit Old23 --title Y" "rm Old23" "totp Old23" \
+             "export --out $T/o23-out.csv --yes" "sync" "attach add Old23 $T/o23.bin" "attach list Old23" \
+             "attach get Old23 00000000-0000-4000-8000-000000000000 $T/o23-att" "attach rm Old23 00000000-0000-4000-8000-000000000000" "import --format csv --in $T/o23.csv"; do
+    n=$((n+1))
+    VAULT_FILE="$T/o23x.vault" "$V" --password-env MPW $cmd >"$T/o" 2>&1; rc=$?
+    if [ $rc -ne 1 ] || ! grep -qF "$want" "$T/o" || grep -qi panick "$T/o"; then
+      badn=$((badn+1)); detail="$detail| '$cmd' rc=$rc $(head -c 120 "$T/o" | tr '\n' ' ')"
+    fi
+    if [ "$cmd" = "sync" ] && grep -q "save blocked" "$T/o" && ! grep -qF "not overwriting it" "$T/o"; then badn=$((badn+1)); detail="$detail| sync line"; fi
+  done
+  local ents; ents=$(ls -A "$T/o23x.vault" | grep -v '^\.lock$' | tr '\n' ' ')
+  if [ "$(shasum "$T/o23x.vault/vault.bin")" != "$before" ]; then badn=$((badn+1)); detail="$detail| vault.bin changed"; fi
+  if [ "$ents" != "vault.bin " ]; then badn=$((badn+1)); detail="$detail| package holds: $ents"; fi
+  [ -e "$T/o23-out.csv" ] && { badn=$((badn+1)); detail="$detail| export wrote a file"; rm -f "$T/o23-out.csv"; }
+  if [ $badn -eq 0 ]; then ok "older $lbl ($(basename "$src")): $n commands print the line, exit 1, vault.bin unchanged, nothing added"; else bad "older $lbl ($(basename "$src"))" "$detail"; fi
+}
+for lbl in 0001 0002 0003 0004; do older_case "$lbl" "$VAULT_FILE/vault.bin"; done
+for fx in v1-basic v2-basic v3-basic v4-basic; do
+  case $fx in v1*) l=0001;; v2*) l=0002;; v3*) l=0003;; v4*) l=0004;; esac
+  older_case "$l" "$FIXD/$fx.vault"
+done
+# `init` over an older file refuses (an existing path) and leaves it; `gen` needs no vault.
+printf '\x00\x04' | dd of="$VAULT_FILE/vault.bin" bs=1 seek=4 conv=notrunc 2>/dev/null
+b23=$(shasum "$VAULT_FILE/vault.bin")
+v init --kdf-test-params >"$T/o" 2>&1; rc=$?
+if [ $rc -ne 0 ] && [ "$(shasum "$VAULT_FILE/vault.bin")" = "$b23" ]; then ok "older: init over an existing older file refuses, file unchanged"; else bad "older: init over an older file" "rc=$rc $(head -c 160 "$T/o")"; fi
+"$V" gen >"$T/o" 2>&1; rc=$?
+[ $rc -eq 0 ] && ok "older: gen needs no vault and still works" || bad "older: gen" "rc=$rc"
+# the one line names the label as read, never more: a label of 0 is damage and says so differently
+printf '\x00\x00' | dd of="$VAULT_FILE/vault.bin" bs=1 seek=4 conv=notrunc 2>/dev/null
+v list >"$T/o" 2>&1; rc=$?
+if [ $rc -ne 0 ] && ! grep -q "no longer supported" "$T/o"; then ok "older: label 0 is not reported as a previous format"; else bad "older: label 0" "rc=$rc $(head -c 160 "$T/o")"; fi
 export VAULT_FILE="$T/main.vault"
 
 echo

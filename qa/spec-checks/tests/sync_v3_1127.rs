@@ -174,8 +174,14 @@ fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
 }
 
 /// 01 §4 v3 relabel: "A v3 file relabelled 2 or 1 opens nothing on either path". The primary
-/// relabelled to 2 under an unlocked device: no merge of it, the device's state is kept and its next
-/// save leaves an openable version 3 file (INFO: which event).
+/// relabelled to 2 under an unlocked device.
+///
+/// 2026-12-23 (removal of formats 1 to 4, package 7c): retargeted from 03 §3 "An older main file".
+/// Old verdict: no merge of it, the device's state kept and its next save leaves an openable file
+/// ("healed", `r.is_ok()` allowed). Now: a main file labelled 2 is a save block, never damage: one
+/// `SaveBlocked(OlderVersion(2))`, no `CorruptOnDisk`, the in-memory state kept, the save refused
+/// with the same block and the bytes on disk unchanged, and the block lifts, with saving working,
+/// when the valid format 5 file of this vault is back.
 #[test]
 fn sv05_relabelled_primary_under_an_unlocked_device() {
     let d = tempdir();
@@ -187,7 +193,8 @@ fn sv05_relabelled_primary_under_an_unlocked_device() {
     a.s.start_watching().unwrap();
     std::thread::sleep(std::time::Duration::from_millis(700));
     a.drain();
-    let mut b = std::fs::read(primary(&pkg)).unwrap();
+    let good = std::fs::read(primary(&pkg)).unwrap();
+    let mut b = good.clone();
     b[4..6].copy_from_slice(&2u16.to_be_bytes());
     a.seen.clear();
     deliver(st.path(), &primary(&pkg), &b);
@@ -195,19 +202,58 @@ fn sv05_relabelled_primary_under_an_unlocked_device() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     a.drain();
     eprintln!("INFO relabelled primary events: {:?}", a.seen);
+    let mut bad: Vec<String> = vec![];
+    let blocks = a
+        .seen
+        .iter()
+        .filter(|e| e.as_str() == "SaveBlocked(OlderVersion(2))")
+        .count();
+    if blocks != 1 {
+        bad.push(format!(
+            "SaveBlocked(OlderVersion(2)) reported {blocks} times"
+        ));
+    }
+    if a.seen.iter().any(|e| e.starts_with("CorruptOnDisk")) {
+        bad.push("a relabelled-to-2 file was treated as damage".into());
+    }
+    if a.s.save_blocked() != Some(vault_sync::SaveBlocked::OlderVersion(2)) {
+        bad.push(format!("save_blocked() {:?}", a.s.save_blocked()));
+    }
     a.add_login("later", now_ms());
     let r = a.s.save();
     let disk = std::fs::read(primary(&pkg)).unwrap();
-    eprintln!(
-        "INFO save over relabelled primary: {r:?}; disk version {}",
-        version_of(&disk)
-    );
-    let mut bad: Vec<String> = vec![];
+    if !matches!(
+        r,
+        Err(vault_sync::SyncError::SaveBlocked(
+            vault_sync::SaveBlocked::OlderVersion(2)
+        ))
+    ) {
+        bad.push(format!("save over the relabelled primary: {r:?}"));
+    }
+    if disk != b {
+        bad.push("the relabelled file was overwritten".into());
+    }
     if !a.v().items().any(|i| i.title == "keep me") {
         bad.push("in-memory state lost".into());
     }
-    if r.is_ok() && opens(&disk).is_err() {
-        bad.push("save reported Ok but the file does not open".into());
+    // the valid file of this vault is back: the block lifts and the edit is saved
+    deliver(st.path(), &primary(&pkg), &good);
+    let t = std::time::Instant::now();
+    while a.s.save_blocked().is_some() && t.elapsed() < std::time::Duration::from_secs(8) {
+        a.drain();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if a.s.save_blocked().is_some() {
+        bad.push("the block did not lift when the valid file came back".into());
+    }
+    match a.s.save() {
+        Ok(()) => {
+            let end = std::fs::read(primary(&pkg)).unwrap();
+            if !opens(&end).is_ok_and(|v| v.items().any(|i| i.title == "later")) {
+                bad.push("the edit made while blocked is not in the saved file".into());
+            }
+        }
+        Err(e) => bad.push(format!("save after the valid file came back: {e:?}")),
     }
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }

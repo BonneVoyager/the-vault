@@ -497,6 +497,11 @@ impl SyncedVault {
                     seen.size = meta.len();
                     seen.hash = [0; 32];
                     self.last_written = Some(seen);
+                    // W1: the size cap does not override the label. Only the prefix goes on,
+                    // to `vet_primary`'s version arm (block, no damage, nothing written).
+                    if let Some((prefix, _)) = super::oversized_block(&file) {
+                        return Ok(Some(prefix));
+                    }
                 }
                 return Err(read_error(&self.file, e));
             }
@@ -592,17 +597,17 @@ impl SyncedVault {
             return false;
         };
         let password_before = PasswordSlots::of(ours.header());
-        // Opened with our key, so a refusal across versions needs a file no honest device
-        // writes; without a password nothing is upgraded and it is reported.
-        let report = match merge_across_versions(ours, &mut theirs, None) {
-            Ok(m) => m.report,
-            Err(e) => return self.refuse_unmerged_primary(e),
+        // Opened with our key, so a refusal needs a file no honest device writes; it is
+        // reported.
+        let report = match ours.merge_from(&theirs) {
+            Ok(r) => r,
+            Err(e) => return self.refuse_unmerged_primary(e.into()),
         };
         let password_changed =
             report.header_updated && PasswordSlots::of(ours.header()) != password_before;
-        let disk_behind = match merge_across_versions(&mut theirs, ours, None) {
-            Ok(m) => m.report.changed(),
-            Err(e) => return self.refuse_unmerged_primary(e),
+        let disk_behind = match theirs.merge_from(ours) {
+            Ok(r) => r.changed(),
+            Err(e) => return self.refuse_unmerged_primary(e.into()),
         };
         tracing::debug!(?report, "merged external change");
         // A reference the merge brought back may name a quarantined blob (M-02).
@@ -622,7 +627,7 @@ impl SyncedVault {
     /// merged. Without more, the next save would find it unchanged and write over it
     /// unmerged; stand in a key mismatch instead, as for a file our key does not open: saving
     /// refuses, lock keeps an Unsaved copy, and the password unlock re-opens this file and
-    /// merges it through [`merge_across_versions`] with the password (which may upgrade).
+    /// merges it.
     /// Returns `false` (nothing to write).
     fn refuse_unmerged_primary(&mut self, e: SyncError) -> bool {
         tracing::warn!(error = %e, "on-disk vault could not be merged; saving refused until the password is entered");
@@ -650,7 +655,7 @@ impl SyncedVault {
     ///
     /// `typed`: the password just entered, at a password unlock only (`after_unlock`): a copy
     /// our key does not open is tried with it if its KDF costs no more than `typed.opened`
-    /// (M-11), and the merge may upgrade the older side with it ([`merge_across_versions`]).
+    /// (M-11).
     /// `None` from `poll`.
     fn on_candidate_conflict(&mut self, path: &Path, typed: Option<Typed<'_>>) -> bool {
         if !self.note_package_state() {
@@ -987,7 +992,7 @@ impl SyncedVault {
             .is_some_and(|(h, s)| *h == hash && *s == slots);
         let mut failed_now = false;
         let opened = self.open_with_current_key(&theirs).or_else(|e| {
-            // An older key (we rotated since, or the copy is a stale upgrade): the password
+            // An older key (we rotated since): the password
             // just entered may open it, as it opens a re-keyed primary at unlock.
             let Some(typed) = typed.filter(|_| !tried) else {
                 return Err(e);
@@ -1119,7 +1124,7 @@ impl SyncedVault {
         // Owner decision 2026-12-22 on review W-b: a plain password unlock never changes the
         // session's vault key because of a copy. Only a copy under another key (opened with
         // the password) can change it, and then only if its header wins the merge, which the
-        // merge itself decides (across format versions after an upgrade). So the session is
+        // merge itself decides. So the session is
         // kept as it is first (its own serialisation re-opened with its key, no KDF run) and
         // put back if the merge replaced the key; the copy is then offered, untouched.
         let undo = match typed {
@@ -1137,17 +1142,10 @@ impl SyncedVault {
         };
         let ours = self.unlocked.as_mut()?;
         let password_before = PasswordSlots::of(ours.header());
-        // A copy opened with our key never needs an upgrade (see `merge_in`); one opened with
-        // the password just entered may (a stale upgrade beside a rotated session).
-        let password = typed.map(|t| t.password);
-        let (report, upgraded) = match merge_across_versions(ours, opened, password) {
-            Ok(m) => (m.report, m.into_upgraded),
+        let report = match ours.merge_from(opened) {
+            Ok(r) => r,
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "conflicted copy could not be merged; left in place");
-                if let Some(before) = undo {
-                    // An upgrade of ours may have run before the refusal.
-                    self.unlocked = Some(before);
-                }
                 self.report_unmergeable(path, hash, &e);
                 return None;
             }
@@ -1176,7 +1174,7 @@ impl SyncedVault {
         if password_changed {
             self.note_password_changed_elsewhere();
         }
-        if report.changed() || upgraded {
+        if report.changed() {
             self.dirty = true;
         }
         let earlier = self.unreported_merges.remove(&package::path_key(path));
@@ -1261,7 +1259,7 @@ impl SyncedVault {
             .ok()
             .filter(|disk| disk.vault_id() == self.locked.vault_id())
             .and_then(|disk| self.open_with_current_key(&disk).ok())
-            // A refused merge (versions differ, StaleKeyEpoch) reads as "does not hold": the
+            // A refused merge reads as "does not hold": the
             // next round writes, and the copy is kept if no round proves it.
             .is_some_and(|mut disk| disk.merge_from(ours).is_ok_and(|r| !r.changed()));
         Ok(holds)
@@ -1670,26 +1668,18 @@ impl SyncedVault {
 
     /// After `KeyMismatch` / `KeyRotatedOnDisk`, the user re-entered a credential that opens the on-disk vault:
     /// make that vault (its header, slots and key) ours, folding the old in-memory items in.
-    /// Across format versions the older of the two is upgraded first with `password`
-    /// ([`merge_across_versions`]); the header rules then decide whose key the result holds.
     ///
     /// `Err` (also emitted) when the merge cannot be done: the session is left exactly as it
     /// was, key mismatch included, so the caller must not report the unlock as done.
-    pub(super) fn adopt_reverified(
-        &mut self,
-        mut theirs: UnlockedVault,
-        password: &SecretString,
-    ) -> Result<(), SyncError> {
-        let Some(mut ours) = self.unlocked.take() else {
+    pub(super) fn adopt_reverified(&mut self, mut theirs: UnlockedVault) -> Result<(), SyncError> {
+        let Some(ours) = self.unlocked.take() else {
             return Err(SyncError::Locked);
         };
         theirs.set_device_id(self.device_id);
-        let (report, upgraded) = match merge_across_versions(&mut theirs, &mut ours, Some(password))
-        {
-            Ok(m) => (m.report, m.into_upgraded),
+        let report = match theirs.merge_from(&ours) {
+            Ok(r) => r,
             Err(e) => {
-                // Unchanged unless an upgrade ran and the retry was refused (never expected):
-                // then ours holds the same content at the newer version.
+                let e = SyncError::from(e);
                 self.unlocked = Some(ours);
                 tracing::warn!(error = %e, "could not merge the session into the re-verified vault file");
                 self.emit(SyncEvent::Error(e.to_string()));
@@ -1703,8 +1693,8 @@ impl SyncedVault {
         self.locked_fallback = None;
         // The adopted file may reference blobs that cleanup quarantined (M-02).
         self.restore_quarantined_blobs();
-        // Our items that the disk lacked still need writing, and so does a file upgraded here.
-        self.dirty = was_dirty || report.changed() || upgraded;
+        // Our items that the disk lacked still need writing.
+        self.dirty = was_dirty || report.changed();
         tracing::warn!("adopted the on-disk vault's keys after a key mismatch");
         self.emit(SyncEvent::Merged(MergeEvent { report, peer }));
         Ok(())
@@ -1769,75 +1759,6 @@ impl SyncedVault {
 /// 2026-12-22 on review W-b).
 fn session_copy(ours: &UnlockedVault, device_id: Uuid) -> Result<UnlockedVault, VaultError> {
     LockedVault::parse(&ours.serialize())?.unlock_with_key(&ours.export_vault_key(), device_id)
-}
-
-/// What [`merge_across_versions`] did.
-pub(super) struct CrossMerge {
-    pub(super) report: MergeReport,
-    /// `into` was upgraded in memory to clear a refusal: it no longer equals the file it came
-    /// from even where `report` shows no change, so it must be written.
-    pub(super) into_upgraded: bool,
-}
-
-/// `into.merge_from(from)`, for every merge vault-sync makes between two unlocked vaults
-/// (format 5 package 5, security review W1; 03 §5 "Key epoch"). vault-core refuses a merge
-/// across format versions with [`VaultError::StaleKeyEpoch`] when the vault at the newer
-/// version holds the older key, or the epochs are equal and the keys differ; nothing is
-/// changed then, and the remedy is that the vault at the OLDER version upgrades first. With
-/// `password`, that side (ours or the peer's copy, whichever it is) is upgraded here, in
-/// memory, with `upgrade_format` (which needs a password that opens THAT vault: re-wraps
-/// its password slots for the new version, drops its other slots, stamps its header at its
-/// own stamp + 1, never the wall clock: review W-a),
-/// and the merge is tried exactly once more; the ordinary header rules then decide (epoch,
-/// then stamp), which may hand `into` the other side's key and slots.
-///
-/// Errors: [`SyncError::StaleKeyEpoch`] `{ upgraded: false }` without a password or when it
-/// does not open the older vault (both vaults unchanged); `{ upgraded: true }` if the retry
-/// is refused again (excluded by core's rules; the upgraded side stays upgraded). Any other
-/// merge error as [`SyncError::Vault`].
-pub(super) fn merge_across_versions(
-    into: &mut UnlockedVault,
-    from: &mut UnlockedVault,
-    password: Option<&SecretString>,
-) -> Result<CrossMerge, SyncError> {
-    match into.merge_from(from) {
-        Err(VaultError::StaleKeyEpoch) => {}
-        result => {
-            return Ok(CrossMerge {
-                report: result?,
-                into_upgraded: false,
-            });
-        }
-    }
-    let refused = SyncError::StaleKeyEpoch { upgraded: false };
-    let Some(password) = password else {
-        tracing::warn!("merge refused across format versions; no password here to upgrade");
-        return Err(refused);
-    };
-    let into_upgraded = into.header().format_version < from.header().format_version;
-    // Review W-a: `now` = 0 stamps the upgraded header at its own stamp + 1, so the upgrade
-    // done here as a merge remedy keeps the time of the change that side made. With the wall
-    // clock the side upgraded here would always be the later one, and an older rotation
-    // would outrank a newer one at equal epochs.
-    let upgrade = if into_upgraded {
-        into.upgrade_format(password, 0)
-    } else {
-        from.upgrade_format(password, 0)
-    };
-    if let Err(e) = upgrade {
-        tracing::warn!(error = %e, "merge refused across format versions; the password does not upgrade the older vault");
-        return Err(refused);
-    }
-    match into.merge_from(from) {
-        Err(VaultError::StaleKeyEpoch) => {
-            tracing::error!("merge refused again after upgrading the older vault");
-            Err(SyncError::StaleKeyEpoch { upgraded: true })
-        }
-        result => Ok(CrossMerge {
-            report: result?,
-            into_upgraded,
-        }),
-    }
 }
 
 /// Whether `theirs` (an on-disk header whose vault no longer opens with our vault key) looks
@@ -1915,9 +1836,9 @@ pub(super) fn slots_tampered(verified: &Header, file: &Header) -> bool {
 /// - the ids of the `password` slots, which `change_password` always replaces (fresh ids),
 ///   so a core caller that reuses the salt is still told.
 ///
-/// Deliberately not the nonce or wrapped key: `upgrade_format` re-wraps every password slot
-/// under the SAME KEK (same ids, same `kdf`) and is not a password change (code review
-/// 2026-12-04). Enclave, recovery and opaque slots are left out, so Touch ID enrolled or
+/// Deliberately not the nonce or wrapped key: a re-wrap of the password slots under the
+/// SAME KEK (same ids, same `kdf`) is not a password change (code review 2026-12-04).
+/// Enclave, recovery and opaque slots are left out, so Touch ID enrolled or
 /// removed on another Mac compares equal, and so does a pure re-stamp. A re-calibration
 /// (same password, new costs and salt) is indistinguishable from a password change here:
 /// both go through `change_password`, and only the KEK itself would tell them apart.
@@ -2033,16 +1954,33 @@ mod tests {
     }
 
     /// Code review 2026-12-05: only "same password slots and KDF, no higher epoch" is
-    /// tampering. A relabel keeps the slots (tampering); a lower-version file under other
-    /// slots (another Mac's verbatim restore of an old backup) is not; nor is a higher epoch.
+    /// tampering. A header that changed elsewhere but kept the slots (here a later slot
+    /// stamp) is; a file under other slots (another Mac's verbatim restore of an old backup)
+    /// is not; nor is a higher epoch.
+    ///
+    /// Package 7b: the first row was "a relabel one version down keeps the slots, so it is
+    /// tampering". Since `MIN_FORMAT_VERSION = 5` a relabelled file never reaches this rule:
+    /// it does not parse (`UnsupportedVersion`), so it is a file in a previous format that is
+    /// refused and left alone (`vet_primary`), not tampering to heal.
     #[test]
     fn tamper_rule_needs_the_same_password_slots() {
-        let verified = header();
-        let mut relabelled = verified.clone();
-        relabelled.format_version -= 1;
-        assert!(slots_tampered(&verified, &relabelled));
+        let pw = SecretString::new("pw".to_owned());
+        let mut bytes =
+            UnlockedVault::create_with_created_at(&pw, KdfParams::for_tests(), Uuid::nil(), 1)
+                .serialize();
+        bytes[4..6].copy_from_slice(&(vault_core::FORMAT_VERSION - 1).to_be_bytes());
+        assert!(matches!(
+            LockedVault::parse(&bytes),
+            Err(VaultError::UnsupportedVersion(v)) if v == vault_core::FORMAT_VERSION - 1
+        ));
 
-        let mut restored_elsewhere = relabelled.clone();
+        let verified = header();
+        let mut restamped = verified.clone();
+        assert!(verified.slots_modified_at.is_some());
+        restamped.slots_modified_at = restamped.slots_modified_at.map(|t| t + 1);
+        assert!(slots_tampered(&verified, &restamped));
+
+        let mut restored_elsewhere = restamped.clone();
         for slot in &mut restored_elsewhere.slots {
             if let Slot::Key(k) = slot {
                 k.id = Uuid::new_v4();

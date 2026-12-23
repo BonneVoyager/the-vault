@@ -74,7 +74,7 @@ cargo run -p vault-cli -- totp GitHub
 cargo run -p vault-cli -- attach add GitHub ./recovery-codes.txt
 ```
 
-Other subcommands: `list`, `rm`, `edit`, `gen`, `export`, `import`, `sync`, `upgrade`, and `attach list|get|rm`. Use `--password-env <VAR>` to read the master password from the environment in scripts. Values given on a command line are visible in process listings, so `edit` takes secrets from the environment with `--set-env <field>=<VAR>`; a field it creates is a password field. `init` refuses a master password under 50 bits unless `--allow-weak` is given.
+Other subcommands: `list`, `rm`, `edit`, `gen`, `export`, `import`, `sync`, and `attach list|get|rm`. Use `--password-env <VAR>` to read the master password from the environment in scripts. Values given on a command line are visible in process listings, so `edit` takes secrets from the environment with `--set-env <field>=<VAR>`; a field it creates is a password field. `init` refuses a master password under 50 bits unless `--allow-weak` is given.
 
 ## Packaging
 
@@ -92,21 +92,21 @@ Output goes to `target/package/` as `Vault.app`, a `.dmg`, and `Vault.app.dSYM` 
   - `attachments/`: encrypted attachment blobs, one immutable file each
 - Backups are not in the package: each Mac keeps its own rotating snapshots of `vault.bin` in `~/Library/Application Support/dev.vault.app/backups/<vault id>/`. A provider's conflicted copy is merged and then deleted.
 
-## Updating to the format 5 build
+## Updating from a build that wrote formats 1 to 4
 
-- The first unlock with your master password upgrades the vault to format 5. From then on a Mac still on an older build cannot open it until that Mac is updated, so update every Mac that syncs the vault.
-- The upgrade switches Touch ID off. Enable it again in Settings on each Mac.
-- Update every Mac before you change the master password or replace the vault key: such a change made on a Mac still on the older build can be undone when another Mac upgrades the vault.
+- This build reads and writes format 5 only. A vault still at format 1, 2, 3 or 4 is not opened: the app shows "This vault uses a previous format version that is no longer supported." and the CLI prints "this vault uses format version 4, which is no longer supported (this build reads version 5)". The file is never overwritten.
+- To bring such a vault to format 5, unlock it once with your master password in the last build that upgrades (commit `bc31ec9`), then update to this build.
+- Update every Mac that syncs the vault: a Mac still on an older build cannot open a format 5 file.
 
-More in the release notes at the end of `docs/format-5-design.md`.
+The release notes of the upgrade itself are at the end of `docs/format-5-design.md`.
 
 ## Known limitations
 
 - Attachments are not backed up. A restored backup may reference blobs that no longer exist, and the app shows them as missing.
-- Vault format 5 (since 2026-12-19: every field value carries an id, so history, deletions of history and merges follow the value and no longer its timestamp; see `docs/format-5-design.md`) is written for new vaults, on top of format 4 (since 2026-11-30: the manifest also binds the bytes of every record, and replacing the vault key raises a counter so that an older header cannot win a merge; on top of format 3's binding of every plaintext header key and every record's unknown keys, and format 2's fields identified by id with duplicate and empty field names allowed). A format 1, 2, 3 or 4 vault keeps its version until it is upgraded, which the app does automatically on the next password unlock (Touch ID must then be enabled again) and the CLI does with `vault upgrade`. After the upgrade a device still running an older build cannot open the file until it is updated. Until the upgrade, an older build opening the same format 1 file still merges fields by name and can drop a second field with the same name.
+- Vault format 5 is the only format this build reads and writes (since 2026-12-19: every field value carries an id, so history, deletions of history and merges follow the value and no longer its timestamp; see `docs/format-5-design.md`). A format 1, 2, 3 or 4 vault is refused and left unchanged; the last build that opens and upgrades one is commit `bc31ec9`. A device still running an older build cannot open a format 5 file until it is updated.
 - HEIC images have no in-app preview. PNG previews ignore the image's own colour profile and EXIF orientation.
 - CSV export is unencrypted and holds titles, usernames, passwords, one-time-code secrets, URLs and notes only. A username, URL or notes field that is masked (a password or PIN field with that name) is left out of the file.
-- In a vault below format 5, password history is merged by timestamp: a history entry you deleted can come back when a device that had not yet synced merges an older copy of that field. Format 5 records each deletion against the value's id, so it stays deleted; an item keeps at least 256 such records, and past that the oldest are dropped (`docs/format-5-design.md`, "Marker cap").
+- A deleted password-history entry stays deleted across devices because format 5 records each deletion against the value's id; an item keeps at least 256 such records, and past that the oldest are dropped (`docs/format-5-design.md`, "Marker cap").
 - After updating from a build before 2026-12-07, each Mac asks for the master password once before Touch ID is offered again.
 - A vault file is limited to 64 MiB and each field value to 1 MiB; the app refuses to save past the limit and shows a banner until large notes are removed (also from Recently Deleted). 1Password exports are read up to 1 GiB; CSV files up to 64 MiB.
 - No leaked-password checks, because the app never uses the network.

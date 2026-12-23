@@ -951,13 +951,15 @@ fn foreign_session_without_a_touch_id_entry_refuses_touch_id(cx: &mut TestAppCon
     });
 }
 
-/// The "newer version" card is for format 6 and up now; 5 is this build's own.
+/// The "newer version" card is for format 6 and up now; 5 is this build's own. Package 7b:
+/// labels 1 to 4 are the "previous format" card since `MIN_FORMAT_VERSION = 5` (they were
+/// read and upgraded before); 0 stays damage (no card); 5 opens.
 #[test]
 fn newer_version_starts_at_six() {
     use vault_core::VaultError::UnsupportedVersion;
     // The one place the current version is pinned.
     assert_eq!(vault_core::FORMAT_VERSION, 5);
-    assert_eq!(upgraded_short(), "Vault upgraded to format 5.");
+    assert_eq!(vault_core::format::MIN_FORMAT_VERSION, 5);
     assert!(newer_version(&SyncError::Vault(UnsupportedVersion(6))));
     assert!(newer_version(&SyncError::Vault(UnsupportedVersion(
         u16::MAX
@@ -967,6 +969,15 @@ fn newer_version_starts_at_six() {
             !newer_version(&SyncError::Vault(UnsupportedVersion(v))),
             "{v}"
         );
+    }
+    for v in 0..=u16::MAX {
+        let e = SyncError::Vault(UnsupportedVersion(v));
+        let card = match v {
+            0 | 5 => None,
+            1..=4 => Some(UnlockBlocked::OlderVersion),
+            _ => Some(UnlockBlocked::NewerVersion),
+        };
+        assert_eq!(unlock_blocked(&e), card, "{v}");
     }
 }
 

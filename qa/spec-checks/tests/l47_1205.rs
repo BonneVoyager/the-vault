@@ -131,10 +131,72 @@ fn unlocked_form(form: Form) {
     }
 }
 
-/// Form 1: the prefix version byte relabelled 4 to 3 while unlocked.
+/// Form 1: the prefix version relabelled to 3 while unlocked.
+///
+/// 2026-12-23 (removal of formats 1 to 4, package 7c): retargeted from 03 §3 "An older main file"
+/// and 01 §1 "Versions read". Old verdict: "healed" (the session rewrote the file from memory after
+/// keeping the relabelled one as `-damaged`; 03 §8 bug hunt N-2). Now a format 5 file labelled 3 is
+/// a save block, never damage: it is not rewritten, not kept as `-damaged`, not replaced by a
+/// restore (also not with `ReplaceUnopenable`), the session keeps its state, and saving works again
+/// when the valid file is back.
 #[test]
 fn l47_01_version_relabel_while_unlocked_ends_usable_and_preserved() {
-    unlocked_form(Form::Relabel);
+    let (_d, pkg, snap, good) = setup("uf");
+    let mut a = Dev::open(&pkg);
+    let kept = a.v().items().next().map(|i| i.id).unwrap();
+    a.s.start_watching().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    a.drain();
+    let bad = tamper(&good, Form::Relabel);
+    std::fs::write(primary(&pkg), &bad).unwrap();
+    a.add_login("edit while relabelled", now_ms());
+    let r = a.s.save();
+    a.wait_for(3, |_| false);
+    assert!(
+        matches!(
+            r,
+            Err(SyncError::SaveBlocked(
+                vault_sync::SaveBlocked::OlderVersion(3)
+            ))
+        ),
+        "save over a file labelled 3: {r:?}"
+    );
+    assert_eq!(
+        std::fs::read(primary(&pkg)).unwrap(),
+        bad,
+        "the relabelled file was healed or replaced"
+    );
+    let r =
+        a.s.restore_from_with(&snap, &pw(PW), RestoreMode::ReplaceUnopenable);
+    assert!(
+        matches!(
+            r,
+            Err(SyncError::SaveBlocked(
+                vault_sync::SaveBlocked::OlderVersion(3)
+            ))
+        ),
+        "ReplaceUnopenable over a file labelled 3: {r:?}"
+    );
+    assert_eq!(std::fs::read(primary(&pkg)).unwrap(), bad);
+    let dir = a.bk();
+    assert!(
+        ls(&dir).iter().all(|n| !n.contains("damaged")),
+        "a relabelled file is not damage, no -damaged copy: {:?}",
+        ls(&dir)
+    );
+    assert!(a.v().get(kept).is_some(), "the session lost its content");
+    // the right file is put back: the block lifts, the edit is saved
+    std::fs::write(primary(&pkg), &good).unwrap();
+    let t = std::time::Instant::now();
+    while a.s.save_blocked().is_some() && t.elapsed() < std::time::Duration::from_secs(8) {
+        a.drain();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(a.s.save_blocked(), None, "the block did not lift");
+    a.s.save().expect("save once the valid file is back");
+    let u = opens(&std::fs::read(primary(&pkg)).unwrap()).expect("opens");
+    assert!(u.get(kept).is_some());
+    assert!(u.items().any(|i| i.title == "edit while relabelled"));
 }
 /// Form 3: one bit in the password slot and one in the first record while unlocked.
 #[test]

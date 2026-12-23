@@ -54,19 +54,6 @@ pub const SLOT_GONE: &str = "Another device changed this vault's keys, so Touch 
 pub const TOUCH_UNAVAILABLE: &str =
     "Touch ID isn't available right now; enter your master password";
 
-/// The unlock card's line for a file below the current format (I-27): informational.
-pub const UPGRADE_NOTICE: &str = "Enter your master password once to upgrade this vault.";
-
-/// Settings ▸ Security: an open vault still below the current format (its upgrade failed).
-pub const UPGRADE_FIRST: &str = "Touch ID is available after this vault is upgraded. Lock Vault \
-                                 and unlock it with your master password.";
-
-/// A supported version below [`vault_core::FORMAT_VERSION`] (newer and damaged files are
-/// handled elsewhere).
-fn below_current(version: u16) -> bool {
-    (vault_core::format::MIN_FORMAT_VERSION..vault_core::FORMAT_VERSION).contains(&version)
-}
-
 /// Persisted per vault in `settings.json` under `touch_id.<vault_id>`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -232,7 +219,7 @@ fn unix(t: SystemTime) -> u64 {
 /// Unenrolls (this Mac's Keychain item and enclave key) and, when the entry's MAC proves
 /// the slot id (`slot`, [`touch_seal::proven_slot`]), removes that slot from the unlocked
 /// `vault` and saves. An unproven id never touches the header (finding 78: it may name
-/// another Mac's slot); the orphan slot is dropped by the next upgrade or key replacement.
+/// another Mac's slot); the orphan slot is dropped by the next key replacement.
 fn remove_enrollment(
     vault: &mut SyncedVault,
     bio: &dyn Biometrics,
@@ -299,25 +286,6 @@ impl TouchCheck {
     fn claim(&self, session: Option<LocalSession>) -> Option<Claim> {
         let p = self.policy?;
         Some(claim(p.tag, session?, self.prev, true))
-    }
-
-    /// Whether the unlocked vault (`session`) may remove this vault id's Keychain item: a
-    /// Touch ID entry is stored and it is this vault's (its tag, an in-session re-claim, or
-    /// an untagged entry this unlock adopts). With no entry the item, if any, is not this
-    /// session's to remove (security review 2026-12-04 I-31).
-    pub(super) fn may_unenroll(&self, session: Option<LocalSession>) -> bool {
-        self.claim(session).is_some_and(Claim::owns)
-    }
-
-    /// Whether the stored setup's enclave slot is in `vault`'s session header (false
-    /// without a setup or a session).
-    pub(super) fn slot_in(&self, vault: &SyncedVault) -> bool {
-        self.policy.is_some_and(|p| {
-            vault.vault().is_some_and(|v| {
-                v.slots()
-                    .any(|(id, kind)| id == p.slot && kind == SlotKind::Enclave)
-            })
-        })
     }
 }
 
@@ -406,16 +374,10 @@ impl AppState {
         }
     }
 
-    /// The vault is below the current format: no Touch ID until a master-password unlock
-    /// upgrades it (I-27); the card says so.
-    pub fn upgrade_required(&self) -> bool {
-        self.format_version().is_some_and(below_current)
-    }
-
     /// Whether the unlock screen may offer Touch ID now.
     pub fn touch_policy(&self) -> Result<(), TouchDenied> {
         // Only for a file known to be at the current format (I-27). Before anything else,
-        // so no hint either: an old file has the card's own line, and an unknown, newer or
+        // so no hint either: an older or newer file has the blocked card, and an unknown or
         // damaged one keeps its existing handling.
         if self.format_version() != Some(vault_core::FORMAT_VERSION) {
             return Err(TouchDenied::NotEnrolled);
@@ -458,8 +420,6 @@ impl AppState {
             Some("Touch ID is not available on this Mac")
         } else if self.locked {
             Some("Unlock the vault first")
-        } else if self.upgrade_required() {
-            Some(UPGRADE_FIRST)
         } else if self.unlocked_with_password_at.is_none() {
             Some("Lock and unlock once with your master password first")
         } else if self.local_foreign() {
@@ -679,53 +639,31 @@ impl AppState {
             cx,
             move || {
                 let mut refused = None;
-                let mut old = None;
                 let mut used = None;
                 let result = bio.unlock(vault_id, &reason).map(|(slot, kek)| {
                     used = Some(slot);
                     // 04 §2: judged on exactly the vault this unlock opened, before
                     // vault-sync merges a conflicted copy, cleans up, writes or announces
                     // anything; refused, the session stays locked.
-                    let check = |v: &vault_core::UnlockedVault| {
-                        // The file turned old-format after the card's check (I-27).
-                        let version = v.header().format_version;
-                        if below_current(version) {
-                            old = Some(version);
-                            return false;
-                        }
-                        match touch_seal::judge(entry.as_ref(), v) {
-                            Ok(()) => true,
-                            Err(owner) => {
-                                refused = Some(owner);
-                                false
-                            }
+                    let check = |v: &vault_core::UnlockedVault| match touch_seal::judge(
+                        entry.as_ref(),
+                        v,
+                    ) {
+                        Ok(()) => true,
+                        Err(owner) => {
+                            refused = Some(owner);
+                            false
                         }
                     };
                     match vault.unlock_with_kek_checked(slot, &kek, check) {
-                        Err(SyncError::UnlockRefused) if refused.is_some() || old.is_some() => {
-                            Ok(())
-                        }
+                        Err(SyncError::UnlockRefused) if refused.is_some() => Ok(()),
                         other => other,
                     }
                 });
-                (vault, result, refused, old, used)
+                (vault, result, refused, used)
             },
-            |(_, result, refused, old, _)| {
-                refused.is_none() && old.is_none() && matches!(result, Ok(Ok(())))
-            },
-            move |this, (mut vault, result, refused, old, used), outcome, cx| {
-                if let Some(version) = old {
-                    // Never unlocked; nothing counted, nothing removed: the card now asks
-                    // for the password that upgrades the file.
-                    if outcome != Outcome::Closed {
-                        this.vault = Some(vault);
-                        if this.vault_id == Some(vault_id) {
-                            this.touch.disk_format = Some(DiskFormat::Version(version));
-                            this.touch.auto = TouchAuto::Off;
-                        }
-                    }
-                    return;
-                }
+            |(_, result, refused, _)| refused.is_none() && matches!(result, Ok(Ok(()))),
+            move |this, (mut vault, result, refused, used), outcome, cx| {
                 if let Some(owner) = refused {
                     // Never unlocked: nothing of it was merged, written or shown.
                     if outcome != Outcome::Closed {
@@ -994,21 +932,6 @@ impl AppState {
         };
         if touch_seal::adopt_slot(entry, v, slot) {
             self.save_policy();
-        }
-    }
-
-    /// The format was upgraded: core dropped every enclave slot, so forget ours (never
-    /// another file's entry, L-39).
-    pub(super) fn touch_rotated(&mut self) {
-        let tag = self.local_tag();
-        if let Some(id) = self.vault_id
-            && local::remove_owned(&mut self.settings.touch_id, id, tag)
-        {
-            self.save_policy();
-        }
-        // The Keychain item went with the upgrade unless another file's setup holds it.
-        if !self.touch_foreign() {
-            self.touch.enrolled = false;
         }
     }
 }
@@ -2212,7 +2135,6 @@ mod tests {
     /// After the switch, a Touch ID unlock refused for an older label blocks the card like
     /// the newer one: no error, failed attempt or stale mark.
     #[gpui::test]
-    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
     fn touch_unlock_older_version_blocks_the_card(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (state, _, _) = setup(dir.path(), cx);

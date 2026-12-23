@@ -232,7 +232,7 @@ enum Edit {
     SlotBit,
     /// one bit of the KDF salt: "another salt"
     Salt,
-    /// the prefix version 4 -> 3: "a lower version alone"
+    /// the prefix version 5 -> 3 (2026-12-23: a file labelled 1 to 4 is a save block, 03 §3)
     LowerVersion,
     /// one bit of the password slot's id: "other slots"
     SlotId,
@@ -263,19 +263,29 @@ fn edit_file(good: &[u8], e: Edit) -> Vec<u8> {
 /// 03 §8 last paragraph, locked branch: "a password that fails on `vault.bin` but opens that copy is
 /// tampering when the file has the same password slot ids and KDF parameters and no higher key
 /// epoch: ... locked, the verified copy opens and is rewritten. Other slots, another salt, a higher
-/// epoch or a lower version alone are treated as a change elsewhere and are not healed." Before a
-/// rewrite the file is kept as `-damaged`.
+/// epoch ... are treated as a change elsewhere and are not healed." Before a rewrite the file is
+/// kept as `-damaged`.
+///
+/// 2026-12-23 (removal of formats 1 to 4, package 7c): the `LowerVersion` row is retargeted from
+/// 03 §3 "An older main file" (the 2026-12-23 note in 03 §8: a relabel to 1 to 4 is no longer
+/// healed). Old verdict: "healed" (rewritten from the verified copy, one `-damaged` copy, N-2).
+/// Now: a save block. The locked handle keeps the last copy it verified and an unlock opens that
+/// copy, save-blocked (`OlderVersion(3)`); a save is refused; the file on disk is the relabelled
+/// bytes at the end, no `-damaged` copy is kept, nothing healed.
 #[test]
 fn hs04_locked_healing_classification() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Verdict {
+        Heal,
+        ChangeElsewhere,
+        OlderBlock,
+    }
     let mut bad = vec![];
-    for (e, heal) in [
-        (Edit::SlotBit, true),
-        (Edit::Salt, false),
-        // Note N-2: 03 §8 lists "a lower version alone" as a change elsewhere, but L-47's own
-        // relabel form (4 -> 3) is healed as tampering by this build; no honest writer lowers a
-        // version (01 §9), so the check accepts both and records the outcome.
-        (Edit::LowerVersion, true),
-        (Edit::SlotId, false),
+    for (e, verdict) in [
+        (Edit::SlotBit, Verdict::Heal),
+        (Edit::Salt, Verdict::ChangeElsewhere),
+        (Edit::LowerVersion, Verdict::OlderBlock),
+        (Edit::SlotId, Verdict::ChangeElsewhere),
     ] {
         let d = tempdir();
         let pkg = d.path().join("heal.vault");
@@ -288,8 +298,10 @@ fn hs04_locked_healing_classification() {
         std::fs::write(primary(&pkg), &badf).unwrap();
         let r = a.s.unlock(&pw(PW));
         // the rewrite is made by the next save (the app autosaves a dirty vault)
+        let mut saved = None;
         if r.is_ok() {
-            let _ = a.s.save();
+            a.add_login("edit after unlock", now_ms());
+            saved = Some(a.s.save());
         }
         let disk = std::fs::read(primary(&pkg)).unwrap();
         let damaged: Vec<String> = files_in(&a.bk())
@@ -297,33 +309,69 @@ fn hs04_locked_healing_classification() {
             .filter(|(n, b)| n.contains("-damaged") && *b == badf)
             .map(|(n, _)| n)
             .collect();
-        let healed = r.is_ok() && opens(&disk, PW).is_some_and(|v| has_title(&v, "kept"));
+        let healed = r.is_ok()
+            && saved.as_ref().is_some_and(|s| s.is_ok())
+            && opens(&disk, PW).is_some_and(|v| has_title(&v, "kept"));
         eprintln!(
-            "INFO hs04 {e:?}: unlock {:?}, healed {healed}, damaged copies {}",
+            "INFO hs04 {e:?}: unlock {:?}, save {saved:?}, healed {healed}, damaged copies {}",
             r.as_ref().map(|_| ()),
             damaged.len()
         );
-        if heal {
-            if !healed {
-                bad.push(format!("{e:?}: not healed: {r:?}"));
+        match verdict {
+            Verdict::Heal => {
+                if !healed {
+                    bad.push(format!("{e:?}: not healed: {r:?} / {saved:?}"));
+                }
+                if damaged.len() != 1 {
+                    bad.push(format!(
+                        "{e:?}: {} -damaged copies of the file",
+                        damaged.len()
+                    ));
+                }
             }
-            if damaged.len() != 1 {
-                bad.push(format!(
-                    "{e:?}: {} -damaged copies of the file",
-                    damaged.len()
-                ));
+            Verdict::ChangeElsewhere => {
+                if disk != badf {
+                    bad.push(format!(
+                        "{e:?}: the file was rewritten (healed a change elsewhere)"
+                    ));
+                }
+                if r.is_ok() {
+                    bad.push(format!("{e:?}: unlock succeeded on a changed file"));
+                }
+                if !matches!(r, Err(SyncError::FileChangedSinceVerified(_))) {
+                    eprintln!("INFO hs04 {e:?}: error {r:?}");
+                }
             }
-        } else {
-            if disk != badf {
-                bad.push(format!(
-                    "{e:?}: the file was rewritten (healed a change elsewhere)"
-                ));
-            }
-            if r.is_ok() {
-                bad.push(format!("{e:?}: unlock succeeded on a changed file"));
-            }
-            if !matches!(r, Err(SyncError::FileChangedSinceVerified(_))) {
-                eprintln!("INFO hs04 {e:?}: error {r:?}");
+            Verdict::OlderBlock => {
+                if r.is_err() {
+                    bad.push(format!("{e:?}: the last verified copy did not open: {r:?}"));
+                }
+                if a.s.save_blocked() != Some(vault_sync::SaveBlocked::OlderVersion(3)) {
+                    bad.push(format!("{e:?}: save_blocked() {:?}", a.s.save_blocked()));
+                }
+                if !matches!(
+                    saved,
+                    Some(Err(SyncError::SaveBlocked(
+                        vault_sync::SaveBlocked::OlderVersion(3)
+                    )))
+                ) {
+                    bad.push(format!("{e:?}: save {saved:?}"));
+                }
+                if disk != badf {
+                    bad.push(format!("{e:?}: the relabelled file was rewritten (healed)"));
+                }
+                if !damaged.is_empty() {
+                    bad.push(format!("{e:?}: kept as damage: {damaged:?}"));
+                }
+                // the valid file back lifts the block
+                std::fs::write(primary(&pkg), &good).unwrap();
+                let _ = a.s.lock();
+                if a.s.unlock(&pw(PW)).is_err() || a.s.save_blocked().is_some() {
+                    bad.push(format!(
+                        "{e:?}: the block outlived the file: {:?}",
+                        a.s.save_blocked()
+                    ));
+                }
             }
         }
     }

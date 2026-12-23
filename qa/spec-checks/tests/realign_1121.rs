@@ -229,6 +229,17 @@ fn ra06_tamper_header_and_itemcount_never_produced() {
         let mut m = b.clone();
         m[off] ^= 0x01;
         let r = LockedVault::parse(&m);
+        // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): a flip in the
+        // version bytes names a label other than 5: `UnsupportedVersion(that label)` at parse on
+        // both paths (the sweep below only said "not Tampered").
+        if (4..6).contains(&off) {
+            let label = u16::from_be_bytes([m[4], m[5]]);
+            if !matches!(&r, Err(VaultError::UnsupportedVersion(x)) if *x == label) {
+                bad.push(format!("flip@{off}: label {label}: {:?}", r.as_ref().err()));
+            }
+            note(format!("flip@{off} label"), r.map(|_| ()), &mut bad);
+            continue;
+        }
         let r2 = r
             .as_ref()
             .ok()

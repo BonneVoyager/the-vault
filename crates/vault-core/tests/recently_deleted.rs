@@ -37,8 +37,9 @@ fn loaded_vault() -> (UnlockedVault, Uuid) {
     loaded_on(new_vault())
 }
 
-/// [`loaded_vault`] on `v`, which may be a vault below format 5 ([`v4_vault`]): there the
-/// deletion leaves a stamp in `removed_history` instead of an id marker.
+/// [`loaded_vault`] on `v`. (Until 2026-12-23 `v` could be a vault below format 5, where
+/// the deletion left a stamp in `removed_history` instead of an id marker; no such vault
+/// can be opened any more.)
 fn loaded_on(mut v: UnlockedVault) -> (UnlockedVault, Uuid) {
     v.set_device_id(dev_a());
     let mut item = sample_item(7, 1_000);

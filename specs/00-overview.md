@@ -72,7 +72,7 @@ Rules of dependency: `vault-core` depends on nothing in the workspace. `vault-sy
 | Merge | Field-level last-write-wins + tombstones | Good enough for one user on 2–3 devices; no CRDT library |
 | UI | gpui + gpui-component, pinned versions | GPU-rendered, own widgets, closest to 1Password look without a webview |
 | Unlock factors | Master password (required). Touch ID convenience unlock via Secure Enclave (phase 4). Passkey unlock via the WebAuthn PRF extension (after phase 5, macOS 15). Hardware keys and key files: dropped. | Scope |
-| Forward compatibility | Readers preserve unknown slot kinds, item kinds, field kinds, and map keys; every `FORMAT_VERSION` keeps its fixtures forever (`01` §9) | A newer app always opens an older file, and an older app opens a newer file that only added things |
+| Forward compatibility | Readers preserve unknown slot kinds, item kinds, field kinds, and map keys; every `FORMAT_VERSION` keeps its fixtures forever (`01` §9) | A newer app always opens an older file, and an older app opens a newer file that only added things (2026-12-23, owner decision of 2026-12-22: "We don't need to support old format nor keep legacy code": no longer for the first half. This build reads format 5 only and refuses a file labelled 1 to 4 as a previous format version that is no longer supported, never writing over it, and no older vault is upgraded on unlock any more; `bc31ec9` is the last build that reads and upgrades 1 to 4; 01 §1, 03 §3, 05 §2.2) |
 
 ## Phases and acceptance criteria
 

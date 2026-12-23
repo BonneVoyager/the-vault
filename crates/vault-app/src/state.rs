@@ -357,7 +357,7 @@ pub struct Toast {
     pub ttl: Duration,
     /// Drawn in the danger colour: something the user must not miss (data at risk).
     pub danger: bool,
-    /// Carries an instruction (the format upgrade's "enable Touch ID again"): while it is
+    /// Carries an instruction (a key from a copy's "enable Touch ID again"): while it is
     /// up, a later ordinary toast is appended to it instead of replacing it.
     pub keep: bool,
     /// The part of `message` a lock keeps (scan 2026-12-05 finding 76): the toast's own
@@ -1464,7 +1464,7 @@ impl AppState {
             }
             return false;
         }
-        // An instruction still up (the upgrade notice) is never replaced by an ordinary
+        // An instruction still up (the key-from-copy notice) is never replaced by an ordinary
         // window toast of the same unlock (a failed first snapshot's "backup failed", say):
         // the newer text follows it, and the toast's clock restarts so the appended text
         // gets its full time (a dismissal scheduled for the old `shown_at` then finds a
@@ -1770,12 +1770,9 @@ impl AppState {
             cx,
             move || {
                 let watch = touch_seal::ProofWatch::before_unlock(&vault);
-                let before = format_before(&vault);
                 let result = vault.unlock(&password);
                 let after = match result {
-                    Ok(()) => Some(after_password_unlock(
-                        &mut vault, &password, &env, &watch, before,
-                    )),
+                    Ok(()) => Some(after_password_unlock(&mut vault, &env, &watch)),
                     Err(_) => None,
                 };
                 // L-01: the costs the file asks for now, to compare with the last ones seen.
@@ -1824,8 +1821,6 @@ impl AppState {
         UnlockEnv {
             check: self.touch_check(),
             bio: self.biometrics.clone(),
-            device_id: self.device_id,
-            hooks: cloud::hooks(),
         }
     }
 
@@ -1847,7 +1842,6 @@ impl AppState {
         self.unlocked_from(after.opened, cx);
         self.password_unlocked(true, after.proven);
         self.stale_cleaned(after.cleaned);
-        self.format_upgraded(after.upgraded);
         // The unlock merged the file on disk: our enclave slot may be gone.
         if self.recheck_touch_slot() {
             self.set_toast(Toast::window(touch_id::SLOT_GONE));
@@ -1874,7 +1868,6 @@ impl AppState {
         }
         self.remember_kdf(seen, cx);
         self.stale_cleaned(after.cleaned);
-        self.format_upgraded(after.upgraded);
     }
 
     /// Runs `work` on the background executor, then `finish` on the main thread.
@@ -2026,13 +2019,13 @@ impl AppState {
     }
 
     /// [`Self::unlocked_cx`] judging `opened`, the file as the unlock opened it (a password
-    /// unlock may rewrite it before this runs: format upgrade, stale Touch ID cleanup).
+    /// unlock may rewrite it before this runs: stale Touch ID cleanup).
     fn unlocked_from(&mut self, opened: Option<Freshness>, cx: &mut Context<Self>) {
         if self.unlocked() > 0 {
             self.schedule_autosave(cx);
         }
-        // Once per unlock; a later toast of the same unlock (format upgrade, Touch ID
-        // slot gone) replaces it.
+        // Once per unlock; a later toast of the same unlock (Touch ID slot gone) replaces
+        // it.
         if self
             .vault
             .as_ref()
@@ -2057,7 +2050,7 @@ impl AppState {
     }
 
     /// The settings-reset notice (scan 2026-12-04 C) once the vault is unlocked and the toast
-    /// slot is free: after the unlock's own toasts (WEAK_KDF, a format upgrade, a held
+    /// slot is free: after the unlock's own toasts (WEAK_KDF, a held
     /// result, a danger toast) had their time, never in place of one. Pending until shown;
     /// the tick retries.
     fn show_settings_reset_if_free(&mut self, cx: &mut Context<Self>) {
@@ -2197,8 +2190,6 @@ impl AppState {
         }
         self.sync.key_mismatch = false;
         self.sync.key_mismatch_error = None;
-        self.sync.key_mismatch_step = None;
-        self.sync.mismatch_from = None;
         self.sync.key_rotated = false;
         self.sync.key_offer = false;
         self.sync.key_offer_error = None;
@@ -2506,74 +2497,28 @@ pub const SETTINGS_RESET: &str = "This Mac's saved settings could not be read an
 pub const WEAK_KDF: &str = "This vault's encryption settings are below the recommended \
      minimum. Re-calibrate them in Settings \u{25b8} Security.";
 
-/// Shown once after a password unlock moved a file below [`vault_core::FORMAT_VERSION`] to
-/// the current format.
-pub fn upgraded_message() -> String {
-    format!("{} {}", upgraded_short(), local::TOUCH_ID_AGAIN)
-}
-
-/// [`upgraded_message`] in a session whose vault id's local state is another file's.
-pub fn upgraded_short() -> String {
-    format!("Vault upgraded to format {}.", vault_core::FORMAT_VERSION)
-}
-
-/// What the unlock thread's format upgrade did.
-enum Upgrade {
-    /// Upgraded and saved.
-    Done,
-    /// The save reported an error but the upgraded file is on disk: `vault` was re-read
-    /// from it (so the app re-subscribes) and the upgrade counts as done.
-    DoneReopened,
-    /// Not saved. The in-memory upgrade was discarded: `vault` was re-read and re-unlocked
-    /// from disk (`reopened`, so the app re-subscribes to it), or, when even that failed,
-    /// locked. Touch ID is untouched; the next password unlock retries.
-    Failed {
-        error: String,
-        /// `None`: re-opened from disk. `Some`: could not be, so the vault was locked.
-        locked: Option<VaultLock>,
-    },
-}
-
 /// What a password unlock's thread needs after `SyncedVault::unlock` succeeded.
 pub(super) struct UnlockEnv {
     check: touch_id::TouchCheck,
     bio: Arc<dyn Biometrics>,
-    device_id: Uuid,
-    hooks: Arc<dyn vault_sync::CloudHooks>,
 }
 
 /// What a password unlock's thread did after `SyncedVault::unlock` succeeded.
 pub(super) struct AfterUnlock {
-    /// The file as opened, before the cleanup or upgrade below rewrite it (I-02).
+    /// The file as opened, before the cleanup below rewrites it (I-02).
     opened: Option<Freshness>,
     cleaned: Option<Result<(), String>>,
-    upgraded: Option<Upgrade>,
     /// The header in memory is the one the password opened: no password change adopted
     /// from another Mac by the unlock's merges (L-57). `false` withholds the seal.
     proven: bool,
 }
 
-/// The format version of `vault` before an unlock or re-entry: the session's when unlocked,
-/// otherwise the file's on disk now (a hint, for [`upgraded_by_sync`] only).
-pub(super) fn format_before(vault: &SyncedVault) -> Option<u16> {
-    match vault.vault() {
-        Some(v) => Some(v.header().format_version),
-        None => match vault.disk_format() {
-            vault_sync::DiskFormat::Version(v) => Some(v),
-            _ => None,
-        },
-    }
-}
-
 /// The thread half of every password unlock, right after `SyncedVault::unlock` succeeded
-/// (the unlock, and the unlock-screen restore whose file opened after all, L-47). `before`:
-/// [`format_before`] taken before the unlock.
+/// (the unlock, and the unlock-screen restore whose file opened after all, L-47).
 pub(super) fn after_password_unlock(
     vault: &mut SyncedVault,
-    password: &SecretString,
     env: &UnlockEnv,
     watch: &touch_seal::ProofWatch,
-    before: Option<u16>,
 ) -> AfterUnlock {
     let proven = watch.holds(vault);
     let opened = vault.on_disk_freshness();
@@ -2582,232 +2527,10 @@ pub(super) fn after_password_unlock(
     // A stale Touch ID setup of this vault goes now, while the password is fresh (04 §2);
     // another file's setup is never touched.
     let cleaned = touch_id::clean_stale(vault, &*env.bio, &env.check, session);
-    // A file below the current format moves to it now: it needs the password (only a
-    // password unlock has it; a Touch ID unlock never upgrades).
-    let unenroll = env.check.may_unenroll(session);
-    let upgraded = upgrade_format(
-        vault,
-        password,
-        &*env.bio,
-        unenroll,
-        env.device_id,
-        env.hooks.clone(),
-    )
-    .or_else(|| upgraded_by_sync(vault, before, &*env.bio, &env.check));
     AfterUnlock {
         opened,
         cleaned,
-        upgraded,
         proven,
-    }
-}
-
-/// Runs on the unlock thread after a successful password unlock: when the file is older
-/// than [`vault_core::FORMAT_VERSION`], `upgrade_format` (01 §9: re-wraps the password
-/// slots, drops enclave slots), save, and this Mac's Touch ID Keychain item goes (it can
-/// no longer open anything) unless `unenroll` is false: the Touch ID setup stored for this
-/// vault id belongs to another file (L-39). `None` when the file is current.
-///
-/// A failed save must not leave the upgrade in memory, where the next edit's save would
-/// write the new format without the Keychain cleanup, the policy reset or the toast: the
-/// upgraded instance is dropped (dropping writes nothing) and the file is opened and
-/// unlocked again with the password still in hand.
-fn upgrade_format(
-    vault: &mut SyncedVault,
-    password: &SecretString,
-    bio: &dyn Biometrics,
-    unenroll: bool,
-    device_id: Uuid,
-    hooks: Arc<dyn vault_sync::CloudHooks>,
-) -> Option<Upgrade> {
-    let id = vault.vault().map(vault_core::UnlockedVault::vault_id);
-    let h = hooks.clone();
-    let e = match upgrade_format_then(vault, password, bio, unenroll, device_id, h, |_| Ok(())) {
-        Ok(done) => return done,
-        // Not reachable after an unlock with this password; a failed upgrade as before.
-        Err(e) => e.to_string(),
-    };
-    let id = id?;
-    Some(upgrade_failed(
-        vault, password, bio, unenroll, id, device_id, hooks, e,
-    ))
-}
-
-/// [`upgrade_format`] with `then` run on the upgraded vault before its one save (review
-/// W3: Change Password, Re-calibrate and Rotate Key upgrade a session below the current
-/// format first, with the password just typed, 01 §9). `Err`: the upgrade's own password
-/// check refused and nothing changed. A refusal by `then` or a failed save discards the
-/// upgrade and `then`'s change with it, as a failed save at an unlock does.
-fn upgrade_format_then(
-    vault: &mut SyncedVault,
-    password: &SecretString,
-    bio: &dyn Biometrics,
-    unenroll: bool,
-    device_id: Uuid,
-    hooks: Arc<dyn vault_sync::CloudHooks>,
-    then: impl FnOnce(&mut vault_core::UnlockedVault) -> Result<(), VaultError>,
-) -> Result<Option<Upgrade>, VaultError> {
-    let Some(v) = vault.vault() else {
-        return Ok(None);
-    };
-    if v.header().format_version >= vault_core::FORMAT_VERSION {
-        return Ok(None);
-    }
-    let vault_id = v.vault_id();
-    // Core leaves the vault unchanged when the password unwraps no slot.
-    if let Ok(Err(e)) = vault.edit(|v| v.upgrade_format(password, crate::text::now_millis())) {
-        return Err(e);
-    }
-    let result = vault
-        .edit(then)
-        .map_err(|e| e.to_string())
-        .and_then(|r| r.map_err(|e| error_text(&e)))
-        .and_then(|()| vault.save().map_err(|e| e.to_string()));
-    Ok(Some(match result {
-        Ok(()) => upgrade_done(bio, unenroll, vault_id),
-        Err(error) => upgrade_failed(
-            vault, password, bio, unenroll, vault_id, device_id, hooks, error,
-        ),
-    }))
-}
-
-/// The upgrade in memory was not saved: the file on disk decides.
-#[allow(clippy::too_many_arguments)]
-fn upgrade_failed(
-    vault: &mut SyncedVault,
-    password: &SecretString,
-    bio: &dyn Biometrics,
-    unenroll: bool,
-    vault_id: Uuid,
-    device_id: Uuid,
-    hooks: Arc<dyn vault_sync::CloudHooks>,
-    error: String,
-) -> Upgrade {
-    let done = |bio: &dyn Biometrics| upgrade_done(bio, unenroll, vault_id);
-    // A failed save does not say whether the file was replaced (a directory fsync can
-    // fail after the rename): the file on disk decides.
-    let reopened = SyncedVault::open(vault.path(), device_id, hooks)
-        .and_then(|mut fresh| fresh.unlock(password).map(|()| fresh));
-    match reopened {
-        Ok(fresh) => {
-            let landed = fresh
-                .vault()
-                .is_some_and(|v| v.header().format_version >= vault_core::FORMAT_VERSION);
-            *vault = fresh;
-            if landed {
-                // The upgrade is on disk after all: finish it (Keychain, policy, toast).
-                done(bio);
-                return Upgrade::DoneReopened;
-            }
-            Upgrade::Failed {
-                error,
-                locked: None,
-            }
-        }
-        // Cannot get back to the file's state: lock, so nothing upgraded is saved by a
-        // later edit (the lock's unsaved snapshot goes to this Mac's backups folder, never
-        // the file).
-        Err(_) => Upgrade::Failed {
-            error,
-            locked: Some(lock_vault(vault)),
-        },
-    }
-}
-
-/// The thread half of every finished upgrade: core dropped every enclave slot, so this
-/// Mac's Touch ID Keychain item goes, unless the setup stored for this vault id is another
-/// file's (`unenroll` false, L-39). [`AppState::format_upgraded`] does the rest.
-fn upgrade_done(bio: &dyn Biometrics, unenroll: bool, vault_id: Uuid) -> Upgrade {
-    if unenroll && let Err(e) = bio.unenroll(vault_id) {
-        eprintln!("vault: could not remove the Touch ID Keychain item: {e}");
-    }
-    Upgrade::Done
-}
-
-/// vault-sync moved the session to a newer format itself during an unlock or a key-mismatch
-/// re-entry that succeeded (a merge across versions upgrades the older side, 03 §5 "Key
-/// epoch"): the header lost its enclave slots as with [`upgrade_format`], so the same
-/// follow-up runs (format 5 package 6). `before`: [`format_before`].
-///
-/// Review W1: a rise from the file's version is not proof that this Mac's enrolment went.
-/// While the stored setup's enclave slot is still in the session header, this vault was
-/// already at its version on this Mac (an upgrade drops every enclave slot) and nothing
-/// happens. Otherwise only once the upgraded header is on disk (saved here if need be; a
-/// failed save leaves everything for the next password unlock).
-fn upgraded_by_sync(
-    vault: &mut SyncedVault,
-    before: Option<u16>,
-    bio: &dyn Biometrics,
-    check: &touch_id::TouchCheck,
-) -> Option<Upgrade> {
-    let v = vault.vault()?;
-    let (version, vault_id) = (v.header().format_version, v.vault_id());
-    if !before.is_some_and(|b| b < version) || check.slot_in(vault) {
-        return None;
-    }
-    if vault.is_dirty() && vault.save().is_err() {
-        return None;
-    }
-    let unenroll = check.may_unenroll(local_of(vault));
-    Some(upgrade_done(bio, unenroll, vault_id))
-}
-
-impl AppState {
-    /// `vault` is a new instance (re-opened from disk): its events and watcher, not the
-    /// dropped one's.
-    fn resubscribe(&mut self) {
-        if let Some(vault) = self.vault.as_ref() {
-            self.sync_events = Some(vault.subscribe());
-            self.attach_vault();
-        }
-    }
-
-    /// The unlock thread's format upgrade finished: on success forget this Mac's Touch ID
-    /// setup (its slot is gone) and say so once; on failure only say so.
-    fn format_upgraded(&mut self, result: Option<Upgrade>) {
-        match result {
-            None => {}
-            Some(done @ (Upgrade::Done | Upgrade::DoneReopened)) => {
-                if matches!(done, Upgrade::DoneReopened) {
-                    self.resubscribe();
-                }
-                self.touch_rotated();
-                // Another file's session has no Touch ID to enable (L-39).
-                let message = if self.local_foreign() {
-                    upgraded_short()
-                } else {
-                    upgraded_message()
-                };
-                self.set_toast(Toast {
-                    keep: true,
-                    ..Toast::window(message)
-                });
-            }
-            Some(Upgrade::Failed { error, locked }) => {
-                match locked {
-                    None => self.resubscribe(),
-                    Some(outcome) => {
-                        // The session cannot go on: show it locked, like `lock` would.
-                        // A panel of the session closes with it, as on `lock`.
-                        (self.icon_images.cancel_chooser)();
-                        self.keep_only_danger_toast();
-                        self.report_lock(None, &outcome);
-                        self.locked = true;
-                        self.unlocked_with_password_at = None;
-                        self.clear_session();
-                        self.refresh_format();
-                        if self.screen == Screen::Main {
-                            self.screen = Screen::Unlock;
-                        }
-                    }
-                }
-                // Shown on the unlock screen when the session could not go on (L-53).
-                self.set_toast(Toast::window(format!(
-                    "Could not upgrade the vault format: {}",
-                    sync::toast_detail(&error_text(&error))
-                )));
-            }
-        }
     }
 }
 
@@ -2851,10 +2574,6 @@ fn error_message(e: &SyncError) -> String {
         SyncError::AlreadyExists(p) => format!("{} already exists.", disk_name(p)),
         // `open` and `unlock` take the package's shared lock and wait for a writer.
         SyncError::SaveLockTimeout(_) => sync::SAVE_BUSY.into(),
-        // 03 §5 "Key epoch": the next password to enter, in plain words (format 5 package 6).
-        SyncError::SessionUpgraded => sync::ENTER_FILE_PASSWORD.into(),
-        SyncError::StaleKeyEpoch { upgraded: false } => sync::ENTER_OWN_PASSWORD_FIRST.into(),
-        SyncError::StaleKeyEpoch { upgraded: true } => sync::COULD_NOT_COMBINE.into(),
         // L-36: free text that can carry file names and file data.
         other => sync::error_text(other),
     }
@@ -2982,6 +2701,10 @@ mod format5_sync_tests;
 #[cfg(test)]
 #[path = "state/local_tests.rs"]
 mod local_tests;
+
+#[cfg(test)]
+#[path = "state/older_format_tests.rs"]
+mod older_format_tests;
 
 #[cfg(test)]
 #[path = "state/unlock_restore_tests.rs"]

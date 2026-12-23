@@ -342,7 +342,6 @@ impl AppState {
             cx,
             move || {
                 let watch = super::touch_seal::ProofWatch::before_unlock(&vault);
-                let before = super::format_before(&vault);
                 let result = vault.restore_from_with(
                     &task_backup,
                     &password,
@@ -351,7 +350,7 @@ impl AppState {
                 // The file opened with this password after all (it became openable after
                 // the check): what every password unlock does next, on this thread too.
                 let after = matches!(result, Ok(RestoreOutcome::Restamped { .. }))
-                    .then(|| after_password_unlock(&mut vault, &password, &env, &watch, before));
+                    .then(|| after_password_unlock(&mut vault, &env, &watch));
                 (vault, result, after)
             },
             move |this, (vault, result, after), outcome, cx| {

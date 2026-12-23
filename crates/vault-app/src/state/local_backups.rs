@@ -24,7 +24,7 @@ const OLD_UNSAVED: &str = "unsaved";
 const FOREIGN: &str = "other";
 
 /// A vault about to be unlocked writes no backup until the unlock is judged: whatever the
-/// unlock thread writes (merge write-back, format upgrade) skips its snapshot, which the
+/// unlock thread writes (merge write-back) skips its snapshot, which the
 /// next save takes ([`AppState::claim_local`] sets the root then).
 pub(super) fn unclaimed(vault: &mut SyncedVault) {
     vault.set_backups_dir(None);

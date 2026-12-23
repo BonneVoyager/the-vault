@@ -445,35 +445,32 @@ fn v3c_case(ver: u16) {
     assert!(bad.is_empty(), "v{ver}: {}", bad.join("\n"));
 }
 
-/// 01 §4 v3: "relabelled 2 or 1 opens nothing on either path ... both report `WrongPassword`";
-/// "relabelled above `FORMAT_VERSION` it is `UnsupportedVersion`". Also for an empty vault.
+/// 01 §4 v3: "relabelled 2 or 1 opens nothing on either path"; "relabelled above `FORMAT_VERSION`
+/// it is `UnsupportedVersion`". Also for an empty vault.
+///
+/// 2026-12-23 (removal of formats 1 to 4, package 7c): retargeted from 01 §1 "Versions read" (the
+/// range of the prefix is exactly {5}). The old verdict for a relabel to 1 to 4 was `WrongPassword`
+/// (a version the build read, so the AAD mismatch decided); it is now `UnsupportedVersion(label)`
+/// at parse, on both paths, with the label the file claims, for every label but 5.
 #[test]
 fn v3d_relabels() {
-    // 2026-11-30, format 4 (01 §4 "Version 4": "same AADs with the version in them"): a v3 file
-    // (ledger-made) and a current (v4) file relabelled to any other supported version open
-    // nothing on either path (WrongPassword, the L1 rule; 3→4 and 4→3 included), and above
-    // `FORMAT_VERSION` (now 5 and 0xFFFF) they are UnsupportedVersion.
     let mut bad = vec![];
     for ver in VERSIONS {
         for n in [0usize, 2] {
             let (v, _) = core_vault_at(ver, n, false);
             let b = v.serialize();
             assert_eq!(version_of(&b), ver);
-            for to in (1..=FORMAT_VERSION).filter(|x| *x != ver) {
+            for to in [0u16, 1, 2, 3, 4, 6, FORMAT_VERSION + 1, 0x0105, 0xFFFF] {
                 let mut f = b.clone();
                 f[4..6].copy_from_slice(&to.to_be_bytes());
+                let p = LockedVault::parse(&f);
+                if !matches!(p, Err(VaultError::UnsupportedVersion(x)) if x == to) {
+                    bad.push(format!("{n} items, v{ver}→{to}: parse {:?}", p.err()));
+                }
                 for (path, r) in [("password", unlock_pw(&f)), ("key", unlock_key(&f, &v))] {
-                    if !matches!(r, Err(VaultError::WrongPassword)) {
+                    if !matches!(r, Err(VaultError::UnsupportedVersion(x)) if x == to) {
                         bad.push(format!("{n} items, v{ver}→{to}, {path} path: {}", kind(&r)));
                     }
-                }
-            }
-            for to in [FORMAT_VERSION + 1, 0xFFFF] {
-                let mut f = b.clone();
-                f[4..6].copy_from_slice(&to.to_be_bytes());
-                let r = LockedVault::parse(&f);
-                if !matches!(r, Err(VaultError::UnsupportedVersion(x)) if x == to) {
-                    bad.push(format!("{n} items, v{ver}→{to}: parse {:?}", r.err()));
                 }
             }
         }
@@ -686,6 +683,21 @@ fn v3h_bit_flip_sweep() {
         for bit in 0..8 {
             let mut f = b.clone();
             f[pos] ^= 1 << bit;
+            // 2026-12-23 (package 7c, 01 §1 "Versions read"): a flip inside the two version bytes
+            // names a label other than 5, so both paths refuse it at parse as
+            // `UnsupportedVersion(that label)`, never `WrongPassword` and never an open.
+            if (4..6).contains(&pos) {
+                let label = u16::from_be_bytes([f[4], f[5]]);
+                for (path, r) in [("key", unlock_key(&f, &v)), ("password", unlock_pw(&f))] {
+                    if !matches!(r, Err(VaultError::UnsupportedVersion(x)) if x == label) {
+                        bad.push(format!(
+                            "byte {pos} bit {bit} (label {label}), {path} path: {}",
+                            kind(&r)
+                        ));
+                    }
+                }
+                continue;
+            }
             let r = std::panic::catch_unwind(|| {
                 LockedVault::parse(&f).and_then(|l| l.unlock_with_key(&key, dev))
             });

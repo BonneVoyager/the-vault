@@ -25,8 +25,12 @@ use vault_core::{
     Uuid, VaultError,
 };
 
+/// Two genuine version 3 files. This build no longer reads them (2026-12-23): they are
+/// here as refused inputs, and relabelled 5 as files that parse and open nothing.
 const V3_BASIC: &[u8] = include_bytes!("fixtures/v3-basic.vault");
 const V3_META: &[u8] = include_bytes!("fixtures/v3-meta.vault");
+/// `v3-meta` upgraded to 5: the same vault and the same vault key.
+const V5_FROM_V3_META: &[u8] = include_bytes!("fixtures/v5-from-v3-meta.vault");
 const V5_HISTORY: &[u8] = include_bytes!("fixtures/v5-history.vault");
 const V5_META: &[u8] = include_bytes!("fixtures/v5-meta.vault");
 /// `v4-basic` and `v4-meta` upgraded to 5 (`tests/fixtures_v5.rs`): the files at 5 the tests
@@ -573,45 +577,73 @@ fn a_three_element_entry_is_read_by_the_files_own_version() {
     assert_refused(&as_v3, &v, manifest(), "v5 file, v3 meaning");
 }
 
-/// The reason the ambiguity is harmless without a key: the prefix version is in the AAD
-/// of every slot, every item record and the manifest, so a file relabelled as another
-/// version opens nothing. A version 4 file relabelled 3 (or 2, or 1) and a version 3 file
-/// relabelled 4 are `WrongPassword` on the password path (the slot fails first, 01 §7) and
+/// The reason the ambiguity is harmless without a key: a file relabelled as another
+/// version opens nothing on any path.
+///
+/// Since 2026-12-23 only version 5 is read (`MIN_FORMAT_VERSION`), so a file at 5
+/// relabelled 4, 3, 2, 1 or 0 is refused at parse, `UnsupportedVersion` with its label, as
+/// a label above `FORMAT_VERSION` always was; no slot, record or manifest is looked at.
+/// (Until then a label of 1 to 4 parsed and the file was `WrongPassword` on both paths,
+/// by the rule below.)
+///
+/// The other direction is still decided by the AADs: a genuine version 3 file relabelled 5
+/// parses (the plaintext shapes are the same) and is `WrongPassword` on the password path
+/// (the prefix version is in the AAD of every slot, and the slot fails first, 01 §7) and
 /// `WrongPassword` on the key path too: the first record fails, the manifest probe fails
 /// under the relabelled AAD, and "nothing authenticates under this key" is the 2026-11-21
-/// L1 rule. Above `FORMAT_VERSION` it is `UnsupportedVersion`.
+/// L1 rule. So the three-element entries of a version 3 manifest are never read with the
+/// meaning of version 5. The key tried on `v3-meta` is its own: `v5-from-v3-meta` is that
+/// file upgraded, and an upgrade keeps the vault key.
 #[test]
 fn a_relabelled_file_opens_nothing_on_any_path() {
     let (fresh_bytes, fresh_vault) = fresh();
     let mut files = files_at_5();
     files.push(("fresh", fresh_bytes, fresh_vault));
     files.push(("empty", new_vault().serialize(), new_vault()));
-    files.push(("empty v4", v4_vault().serialize(), v4_vault()));
-    files.push(("v3-basic", V3_BASIC.to_vec(), unlock(V3_BASIC).unwrap()));
-    files.push(("v3-meta", V3_META.to_vec(), unlock(V3_META).unwrap()));
-    let mut saved_v3 = v3_vault();
-    populate(&mut saved_v3, 2);
-    files.push(("saved v3", saved_v3.serialize(), saved_v3));
     for (name, bytes, holder) in &files {
         // The empty vault's holder is another vault: any key gives the same verdict there.
         let own = u16::from_be_bytes([bytes[4], bytes[5]]);
-        for version in (1..=FORMAT_VERSION).filter(|v| *v != own) {
+        assert_eq!(own, FORMAT_VERSION, "{name}");
+        for version in (0..=FORMAT_VERSION + 1).filter(|v| *v != own) {
             let relabelled = relabel(bytes, version);
-            let locked = LockedVault::parse(&relabelled)
-                .unwrap_or_else(|e| panic!("{name} as {version}: {e}"));
-            assert_eq!(locked.header().format_version, version);
+            assert_eq!(
+                VaultFile::parse(&relabelled).unwrap_err(),
+                VaultError::UnsupportedVersion(version),
+                "{name} relabelled {version}: file parser"
+            );
             assert_refused(
                 &relabelled,
                 holder,
-                VaultError::WrongPassword,
+                VaultError::UnsupportedVersion(version),
                 &format!("{name} relabelled {version}"),
             );
         }
-        let next = FORMAT_VERSION + 1;
-        assert_eq!(
-            LockedVault::parse(&relabel(bytes, next)).unwrap_err(),
-            VaultError::UnsupportedVersion(next),
-            "{name}"
+        if *name != "empty" {
+            assert_opens(bytes, holder, name);
+        }
+    }
+
+    let upgraded = unlock(V5_FROM_V3_META).unwrap();
+    for (name, bytes) in [("v3-basic", V3_BASIC), ("v3-meta", V3_META)] {
+        assert_eq!(&bytes[4..6], &[0, 3], "{name}");
+        assert_refused(
+            bytes,
+            &upgraded,
+            VaultError::UnsupportedVersion(3),
+            &format!("{name} as it is"),
+        );
+        let relabelled = relabel(bytes, FORMAT_VERSION);
+        let locked = LockedVault::parse(&relabelled)
+            .unwrap_or_else(|e| panic!("{name} as {FORMAT_VERSION}: {e}"));
+        assert_eq!(locked.header().format_version, FORMAT_VERSION);
+        if name == "v3-meta" {
+            assert_eq!(locked.vault_id(), upgraded.header().vault_id, "{name}");
+        }
+        assert_refused(
+            &relabelled,
+            &upgraded,
+            VaultError::WrongPassword,
+            &format!("{name} relabelled {FORMAT_VERSION}"),
         );
     }
 }
@@ -737,9 +769,13 @@ fn a_whole_body_swap_opens_only_under_an_equal_header_and_is_then_the_other_file
 /// Flip each bit of a small file at 5 in turn and open the result with the vault key
 /// (the path that unwraps no slot, so nothing but the manifest and the records stands
 /// between a flip and an open vault). No flip opens: every one is a parse error or an
-/// authentication failure. Run on a file without unknown keys (three-element entries) and
-/// on one with them at every site and an opaque slot (four-element entry). (Named
-/// `..._of_a_v4_file_...` and run on `v4-basic` and `v4-meta` until 2026-12-22.)
+/// authentication failure. A flip in the prefix is named by what it broke: the magic
+/// (`BadMagic`), the version (`UnsupportedVersion` with the label the flip left, the older
+/// formats 4 and 1 included since 2026-12-23) or the header length (`Truncated` when it
+/// grew past the file, otherwise the header no longer decodes). Run on a file without
+/// unknown keys (three-element entries) and on one with them at every site and an opaque
+/// slot (four-element entry). (Named `..._of_a_v4_file_...` and run on `v4-basic` and
+/// `v4-meta` until 2026-12-22.)
 #[cfg(feature = "sync")]
 #[test]
 fn no_single_bit_flip_of_a_v5_file_opens_with_the_vault_key() {
@@ -748,6 +784,7 @@ fn no_single_bit_flip_of_a_v5_file_opens_with_the_vault_key() {
         let open = |b: &[u8]| LockedVault::parse(b)?.unlock_with_key(&key, device());
         assert!(open(bytes).is_ok(), "{name}");
         let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+        let mut labels = std::collections::BTreeSet::<u16>::new();
         let mut flipped = bytes.to_vec();
         for bit in 0..bytes.len() * 8 {
             flipped[bit / 8] ^= 1 << (bit % 8);
@@ -757,12 +794,35 @@ fn no_single_bit_flip_of_a_v5_file_opens_with_the_vault_key() {
                 Err(VaultError::Tampered(_)) => "item",
                 Err(VaultError::WrongPassword) => "wrong key",
                 Err(VaultError::Malformed(_)) => "malformed",
-                Err(_) => "prefix",
+                // A flip in the version bytes: the label is refused as it reads, before
+                // anything else. Only these 16 bits can give this verdict.
+                Err(VaultError::UnsupportedVersion(label)) => {
+                    assert_eq!((bit / 8) / 2, 2, "{name}: bit {bit} is outside the version");
+                    assert_eq!(label, u16::from_be_bytes([flipped[4], flipped[5]]));
+                    labels.insert(label);
+                    "prefix"
+                }
+                Err(VaultError::BadMagic) => {
+                    assert!(bit / 8 < 4, "{name}: bit {bit} is outside the magic");
+                    "prefix"
+                }
+                Err(VaultError::Truncated) => {
+                    assert!((6..10).contains(&(bit / 8)), "{name}: bit {bit}");
+                    "prefix"
+                }
+                Err(other) => panic!("{name}: bit {bit}: {other:?}"),
             };
             *kinds.entry(kind).or_default() += 1;
             flipped[bit / 8] ^= 1 << (bit % 8);
         }
         assert_eq!(flipped, bytes);
+        // Every flip of the version is refused by its label: the 16 labels one bit away
+        // from 5. Two of them are older formats, 4 and 1, which parsed until 2026-12-23
+        // (`MIN_FORMAT_VERSION` is 5 since) and were then refused by the AADs instead.
+        let one_bit_from_5: std::collections::BTreeSet<u16> =
+            (0..16).map(|b| FORMAT_VERSION ^ (1 << b)).collect();
+        assert_eq!(labels, one_bit_from_5, "{name}");
+        assert!(labels.contains(&4) && labels.contains(&1), "{name}");
         // Every class of verdict occurs: the sweep reached the prefix, the header, the
         // records and the manifest.
         for kind in ["manifest", "item", "malformed", "prefix"] {

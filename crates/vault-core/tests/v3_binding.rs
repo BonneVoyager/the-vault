@@ -289,11 +289,7 @@ fn key_path_reports_the_same_tamper_kinds() {
         let key = v.export_vault_key();
         let bytes = v.serialize();
         let own = v.header().format_version;
-        let open = |b: &[u8]| {
-            LockedVault::parse(b)
-                .unwrap()
-                .unlock_with_key(&key, device())
-        };
+        let open = |b: &[u8]| LockedVault::parse(b)?.unlock_with_key(&key, device());
         assert!(open(&bytes).is_ok(), "{name}");
         let id = VaultFile::parse(&bytes).unwrap().items[1].id;
         let created = rewrite(&bytes, |f| f.header.created_at += 1);
@@ -304,16 +300,18 @@ fn key_path_reports_the_same_tamper_kinds() {
         assert_eq!(open(&record_key).unwrap_err(), item(id), "{name}");
         let manifest_key = rewrite(&bytes, |f| f.manifest.extras.push((t("x"), Value::Null)));
         assert_eq!(open(&manifest_key).unwrap_err(), manifest(), "{name}");
-        // Prefix relabel on the key path: every AAD binds the version, so the first item
-        // record fails before anything authenticated; the probe then opens the manifest
-        // under the relabelled version's AAD, which fails too, and the 2026-11-21 L1 rule
-        // maps "nothing authenticates under this key" to `WrongPassword` (vault-sync
-        // re-verifies with the password, which is `WrongPassword` as well, see below).
-        for version in (1..=FORMAT_VERSION).filter(|v| *v != own) {
+        // Prefix relabel on the key path. Since 2026-12-23 no label but 5 is read
+        // (`MIN_FORMAT_VERSION`), so the relabelled file never reaches the key: it is
+        // refused at parse with its label, 0 and the label above included. Until then a
+        // label of 1 to 4 parsed and was `WrongPassword` here (every AAD binds the
+        // version, so nothing authenticated under the key: the 2026-11-21 L1 rule); what
+        // the row guards is unchanged, a relabelled file opens nothing with the key.
+        assert_eq!(own, FORMAT_VERSION, "{name}");
+        for version in (0..=FORMAT_VERSION + 1).filter(|v| *v != own) {
             let relabelled = with_prefix_version(&bytes, version);
             assert_eq!(
                 open(&relabelled).unwrap_err(),
-                VaultError::WrongPassword,
+                VaultError::UnsupportedVersion(version),
                 "{name}: key path, relabelled {version}"
             );
         }
@@ -338,16 +336,22 @@ fn key_path_reports_the_same_tamper_kinds() {
     );
 }
 
-/// A file with its prefix relabelled as another supported version (the only way to move a
-/// file between versions by hand). It parses but nothing opens: the slot AAD binds the
-/// version, so the password path is `WrongPassword` (01 §7: a slot tag failure on a
-/// cleanly parsed header is never `Tampered`), and so is `unlock_with_kek`.
+/// `bytes` with its prefix relabelled as `version` (the only way to move a file between
+/// versions by hand), nothing else touched.
 fn with_prefix_version(bytes: &[u8], version: u16) -> Vec<u8> {
     let mut b = bytes.to_vec();
     b[4..6].copy_from_slice(&version.to_be_bytes());
     b
 }
 
+/// A file at 5 relabelled as an older version opens nothing. Since 2026-12-23 that is
+/// decided at parse: versions 1 to 4 are no longer read (`MIN_FORMAT_VERSION` is 5), so
+/// the relabelled file is `UnsupportedVersion` with its label on both parsers and no
+/// unlock path is ever reached. Until then such a file parsed and nothing opened, because
+/// the slot AAD binds the version: the password path was `WrongPassword` (01 §7: a slot
+/// tag failure on a cleanly parsed header is never `Tampered`), and so was
+/// `unlock_with_kek`. The property is the same, the refusal comes earlier.
+///
 /// (Named `prefix_downgrade_of_a_v3_file_opens_nothing` until 2026-12-22, when its committed
 /// files moved from `v3-basic` and `v3-meta` to their successors at 5.)
 #[test]
@@ -360,21 +364,30 @@ fn prefix_downgrade_of_a_v5_file_opens_nothing() {
         ("empty", new_vault().serialize()),
     ] {
         let own = u16::from_be_bytes([bytes[4], bytes[5]]);
-        for version in (1..own).rev() {
+        assert_eq!(own, FORMAT_VERSION, "{name}");
+        for version in (0..own).rev() {
             let downgraded = with_prefix_version(&bytes, version);
-            let locked = LockedVault::parse(&downgraded)
-                .unwrap_or_else(|e| panic!("{name} as {version}: {e}"));
-            assert_eq!(locked.header().format_version, version);
+            let refused = VaultError::UnsupportedVersion(version);
             assert_eq!(
-                locked.unlock(&pw()).unwrap_err(),
-                VaultError::WrongPassword,
+                VaultFile::parse(&downgraded).unwrap_err(),
+                refused,
+                "{name} relabelled {version}: file parser"
+            );
+            assert_eq!(
+                LockedVault::parse(&downgraded).unwrap_err(),
+                refused,
+                "{name} relabelled {version}: locked vault"
+            );
+            assert_eq!(
+                unlock(&downgraded).unwrap_err(),
+                refused,
                 "{name} relabelled {version}: password path"
             );
         }
+        // The genuine prefix still opens.
+        assert!(unlock(&bytes).is_ok(), "{name}");
     }
-    // The genuine prefix still opens, and a relabel above what this build reads is
-    // refused.
-    assert!(unlock(V5_FROM_V4_BASIC).is_ok());
+    // A relabel above what this build reads is refused the same way.
     let next = FORMAT_VERSION + 1;
     assert_eq!(
         LockedVault::parse(&with_prefix_version(V5_FROM_V4_BASIC, next)).unwrap_err(),

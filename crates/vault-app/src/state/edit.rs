@@ -19,15 +19,15 @@ use crate::text;
 /// A password-history removal staged in the editor and applied on Save.
 ///
 /// At format 5 an entry is named by its id ([`HistoryEntry::rev`]): one row, one record,
-/// even when another field's entry shares its stamp (both set in one save). Below 5 (a
-/// Touch ID session not yet upgraded) entries have no id and core deletes by stamp, so a
-/// removal names every entry at that stamp, exactly as before format 5. The id is only held
-/// and compared: `Debug` prints no byte of it.
+/// even when another field's entry shares its stamp (both set in one save). An entry
+/// without an id (none that a format 5 vault stores) is named by its stamp, which takes
+/// every entry at that stamp, each removed by its id. The id is only held and compared:
+/// `Debug` prints no byte of it.
 #[derive(Clone, PartialEq, Eq)]
 pub enum HistoryRemoval {
     /// The entry with this id (format 5).
     Entry(vault_core::item::Rev),
-    /// Every entry with this `replaced_at` (below format 5).
+    /// Every entry with this `replaced_at` (an entry without an id).
     Stamp(Millis),
 }
 
@@ -760,16 +760,12 @@ fn apply_edit(
 
 /// Applies the staged history removals `removed` to item `id`, one core call each.
 ///
-/// By id (format 5): `remove_history_entry_by_rev`. Its two refusals besides an unknown
-/// item are checked here first, against the stored item, and skipped as benign: no entry
-/// with that id any more (a merge took it meanwhile: already gone), or the entry now holds
-/// its field's current value (not a previous value: it is no longer listed, and a marker
-/// would name the value in use). Any error that is left is real and fails the Save.
-///
-/// By stamp (below 5): `remove_history_entry` as before format 5, skipped when no entry has
-/// the stamp any more. If the session was upgraded to 5 after the removal was staged, each
-/// stored entry at that stamp that is not a current value is removed by its id instead, so
-/// the stamp call's "current value" refusal cannot abort the Save.
+/// By id: `remove_history_entry_by_rev` for each stored entry the removal names (a stamp
+/// names every entry at it). Its two refusals besides an unknown item are checked here
+/// first, against the stored item, and skipped as benign: no entry with that id any more (a
+/// merge took it meanwhile: already gone), or the entry now holds its field's current value
+/// (not a previous value: it is no longer listed, and a marker would name the value in
+/// use). Any error that is left is real and fails the Save.
 fn remove_history(
     v: &mut UnlockedVault,
     id: Uuid,
@@ -777,7 +773,6 @@ fn remove_history(
     now: u64,
 ) -> Result<(), VaultError> {
     for removal in removed {
-        let at_5 = v.header().format_version >= vault_core::format::VALUE_ID_VERSION;
         let Some(item) = v.get(id) else {
             return Ok(());
         };
@@ -787,17 +782,8 @@ fn remove_history(
             .filter(|h| removal.names(h) && !item.is_current_value(h))
             .filter_map(|h| h.rev.clone())
             .collect();
-        match removal {
-            HistoryRemoval::Stamp(stamp) if !at_5 => {
-                if item.history.iter().any(|h| h.replaced_at == *stamp) {
-                    v.remove_history_entry(id, *stamp, now)?;
-                }
-            }
-            _ => {
-                for rev in &targets {
-                    v.remove_history_entry_by_rev(id, rev, now)?;
-                }
-            }
+        for rev in &targets {
+            v.remove_history_entry_by_rev(id, rev, now)?;
         }
     }
     Ok(())

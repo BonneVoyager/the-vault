@@ -18,7 +18,7 @@ use crate::atomic::{Mode, write_atomic_stream};
 pub(super) use crate::attachments::sealed_len;
 use crate::attachments::{self, AttachmentReader, AttachmentState, BlobCheck, Refs, Wanted};
 use crate::cloud::CloudError;
-use crate::error::SyncError;
+use crate::error::{SaveBlocked, SyncError};
 use crate::event::SyncEvent;
 use crate::package;
 
@@ -110,7 +110,8 @@ impl SyncedVault {
     /// marks the vault dirty and returns the new attachment id (01 §4, 03 §1.1).
     ///
     /// Refuses `size > MAX_ATTACHMENT_SIZE` ([`SyncError::Attachment`] `TooLarge`) before
-    /// reading anything, and an unknown `item` before writing anything. The blob is streamed
+    /// reading anything, an unknown `item` before writing anything, and likewise
+    /// [`SaveBlocked::OlderVersion`] / [`SaveBlocked::NewerVersion`] while set. The blob is streamed
     /// into `.<id>.bin.tmp-<hex>` (0600), fsynced and renamed to `<id>.bin`; if sealing fails
     /// (input not exactly `size` bytes, read or write error) the tmp is deleted and nothing
     /// changes. Until the next `save` the reference exists only in memory; a crash meanwhile
@@ -129,6 +130,13 @@ impl SyncedVault {
         }
         let r = attachment::new_ref(name, size, now)?;
         let vault_id = vault.vault_id();
+        // W2 (2026-12-23): no blob while the main file is a version this build does not read;
+        // no save of this session references it (it would be quarantined and deleted).
+        if let Some(blocked @ (SaveBlocked::OlderVersion(_) | SaveBlocked::NewerVersion(_))) =
+            self.save_blocked
+        {
+            return Err(SyncError::SaveBlocked(blocked));
+        }
 
         // Finding 23: never into a package folder that replaced the one opened.
         self.check_package()?;

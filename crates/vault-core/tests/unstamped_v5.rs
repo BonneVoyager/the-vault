@@ -130,6 +130,7 @@ fn the_file_is_v5_basic_with_an_enclave_slot_and_without_the_stamp() {
 fn a_never_stamped_header_at_5_opens_on_every_path_with_every_slot() {
     let locked = LockedVault::parse(&file()).unwrap();
     let base = open(BASE).unwrap();
+    #[allow(unused_mut)]
     let mut opened = vec![
         ("password", locked.unlock(&pw()).unwrap()),
         (

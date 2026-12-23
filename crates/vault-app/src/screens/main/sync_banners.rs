@@ -50,14 +50,11 @@ pub fn render(
             .bg(theme.warning.opacity(0.10))
             .border_1()
             .border_color(theme.warning.opacity(0.40))
-            .child(div().text_sm().child(s.sync.key_mismatch_step.unwrap_or(
-                // The next password to enter, once a re-entry moved halfway (03 §5).
-                if s.sync.key_rotated {
-                    KEY_ROTATED
-                } else {
-                    KEY_MISMATCH
-                },
-            )))
+            .child(div().text_sm().child(if s.sync.key_rotated {
+                KEY_ROTATED
+            } else {
+                KEY_MISMATCH
+            }))
             .child(
                 ui::h_flex()
                     .gap(px(8.))

@@ -15,7 +15,9 @@ pub enum VaultError {
     /// The first four bytes are not `b"RVLT"`.
     #[error("not a vault file (bad magic)")]
     BadMagic,
-    /// `format_version` is newer than this build supports.
+    /// `format_version` is outside what this build reads: above `FORMAT_VERSION` (a newer
+    /// build wrote the file), below `MIN_FORMAT_VERSION` (a previous format, no longer
+    /// read), or 0 (never existed: damage). The value is the file's unauthenticated label.
     #[error("unsupported vault format version {0}")]
     UnsupportedVersion(u16),
     /// The byte string ends before the fixed prefix or the declared header does.

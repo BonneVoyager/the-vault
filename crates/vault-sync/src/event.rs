@@ -133,8 +133,7 @@ pub enum SyncEvent {
     /// unlock asks for the new password (owner decision 2026-12-04).
     ///
     /// Emitted once per adopted header whose KDF parameters (salt, costs) or set of `password`
-    /// slot ids differ from the ones the session held before the merge (a format upgrade,
-    /// which re-wraps the same slots under the same KDF inputs, does not count; a
+    /// slot ids differ from the ones the session held before the merge (a
     /// re-calibration, same password with new costs and salt, cannot be told apart and does
     /// count): right after the
     /// [`SyncEvent::Merged`] that carried it, or for a conflicted copy as soon as it is merged,

@@ -534,13 +534,9 @@ impl SyncedVault {
     /// in-memory vault (with unsaved edits) is kept, except after [`SyncEvent::KeyMismatch`] or
     /// [`SyncEvent::KeyRotatedOnDisk`]: then the on-disk vault opened with this password
     /// becomes the in-memory vault, with the previous in-memory items merged into it
-    /// ([`SyncEvent::Merged`]), and saving is allowed again. Across format versions the older
-    /// of the two is upgraded with this password first (03 §5 "Key epoch"); when that merge
-    /// cannot be done this returns the error ([`SyncError::StaleKeyEpoch`]) and the session
-    /// stays as it was, key mismatch included. A password that does not open the file but
-    /// opens this session's vault at an older format version upgrades that vault instead
-    /// and returns [`SyncError::SessionUpgraded`] (mismatch kept): the file's password
-    /// entered next merges the two. If the on-disk vault instead fails
+    /// ([`SyncEvent::Merged`]), and saving is allowed again. When that merge cannot be done
+    /// this returns the error and the session stays as it was, key mismatch included. If the
+    /// on-disk vault instead fails
     /// its integrity check (e.g. tampering that changed the slots, so the cached key no longer
     /// opened it), the in-memory vault wins: [`SyncEvent::CorruptOnDisk`], dirty, rewritten on the
     /// next save.
@@ -647,14 +643,12 @@ impl SyncedVault {
                 if !check(&verified) {
                     return Err(SyncError::UnlockRefused);
                 }
-                if let Some(password) = password
-                    && self.needs_password_unlock
-                {
+                if password_path && self.needs_password_unlock {
                     // Finding 25 residual (owner decision 2026-12-12): the key-slot session
                     // holds the never-stamped header unfiltered; the password-opened copy
                     // holds only what the password verified. Take that one, so the save it
                     // unblocks never stamps an unverified slot.
-                    self.adopt_password_filtered(verified, password)?;
+                    self.adopt_password_filtered(verified)?;
                 }
                 if password_path {
                     self.needs_password_unlock = false;
@@ -668,7 +662,7 @@ impl SyncedVault {
                 Ok(theirs) => {
                     // M-11: the file the password just opened bounds the copies' KDF cost.
                     let opened = theirs.header().kdf.clone();
-                    self.adopt_reverified(theirs, password)?;
+                    self.adopt_reverified(theirs)?;
                     // As a password unlock does with the copies queued at lock.
                     self.retry_unmergeable(reconcile::Typed {
                         password,
@@ -695,11 +689,6 @@ impl SyncedVault {
                         "the password opens the verified copy but not the file, whose password slots were altered; keeping ours"
                     );
                     self.keep_ours_over_tampered();
-                }
-                // Review C1: the password is this session's, not the file's, and only an
-                // upgrade of this session can make the two mergeable (03 §5 "Key epoch").
-                Err(VaultError::WrongPassword) if self.upgrade_session_for_merge(password) => {
-                    return Err(SyncError::SessionUpgraded);
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -837,40 +826,6 @@ impl SyncedVault {
         self.mark_corrupt();
     }
 
-    /// Review C1 (format 5 package 5): while a key mismatch stands, `password` did not open
-    /// the vault file. If this session's vault is at an older format version than the file
-    /// and `password` opens it, upgrade it in memory: the file's password then merges the
-    /// two at one version, where the key epoch or the later stamp decides (03 §5 "Key
-    /// epoch"). Without this, a key rotated here together with a password change could never
-    /// meet a stale copy upgraded elsewhere: the file's password does not upgrade this vault
-    /// and this vault's password does not open the file.
-    ///
-    /// The upgrade stamps the header at its stamp + 1 (`now` = 0), never the wall clock, so
-    /// it does not outrank a later change made elsewhere (review W-a; same rule as
-    /// [`reconcile::merge_across_versions`]). Not marked dirty (review N1): nothing is
-    /// written while the key mismatch stands, which stays, and every way out of it judges
-    /// the upgraded vault against the file itself (the re-entry's merge report, the watcher's
-    /// `disk_behind`, the lock's copy kept for the mismatch), so a dirty flag here only made
-    /// an unchanged session look unsaved. `false` (nothing changed) when the versions do not
-    /// call for it or `password` does not open this vault.
-    fn upgrade_session_for_merge(&mut self, password: &SecretString) -> bool {
-        let file_version = self.locked.header().format_version;
-        let Some(ours) = self.unlocked.as_mut() else {
-            return false;
-        };
-        if ours.header().format_version >= file_version {
-            return false;
-        }
-        if let Err(e) = ours.upgrade_format(password, 0) {
-            tracing::debug!(error = %e, "the password opens neither the file nor this session");
-            return false;
-        }
-        tracing::warn!(
-            "upgraded this session's vault to merge it with the file; the file's password is needed next"
-        );
-        true
-    }
-
     /// A session opened through a key slot over a never-stamped header (L-02) whose password
     /// was just verified: `theirs` is the file this session last read, opened with that
     /// password, so core dropped every slot of it the password does not verify (01 §2,
@@ -881,19 +836,16 @@ impl SyncedVault {
     pub(super) fn adopt_password_filtered(
         &mut self,
         mut theirs: UnlockedVault,
-        password: &SecretString,
     ) -> Result<(), SyncError> {
-        let Some(ours) = self.unlocked.as_mut() else {
+        let Some(ours) = self.unlocked.as_ref() else {
             return Err(SyncError::Locked);
         };
         theirs.set_device_id(self.device_id);
-        // One key on both sides here, so a refusal across versions is not expected; the
-        // helper upgrades the older one with the password just verified if it comes.
-        let merged = reconcile::merge_across_versions(&mut theirs, ours, Some(password))?;
+        let report = theirs.merge_from(ours)?;
         let dropped = ours.slots().count().saturating_sub(theirs.slots().count());
         // Dropping the session's vault zeroises it.
         self.unlocked = Some(theirs);
-        self.dirty = self.dirty || merged.report.changed() || merged.into_upgraded;
+        self.dirty = self.dirty || report.changed();
         tracing::warn!(
             dropped,
             "password verified on a key-slot session of a never-stamped vault; keeping only the slots it verifies"
@@ -1048,7 +1000,7 @@ impl SyncedVault {
             let mut copy = locked.unlock_with_key(&key, self.device_id).ok()?;
             let covered = copy.slots().eq(vault.slots())
                 && holds_items(&copy, vault)
-                // A refused merge (versions differ, StaleKeyEpoch) reads as "not covered".
+                // A refused merge reads as "not covered".
                 && copy.merge_from(vault).is_ok_and(|r| !r.changed());
             Some((Freshness::of(&locked), covered))
         };
@@ -2452,6 +2404,19 @@ pub(crate) fn read_handle_capped(
         return Err(too_large());
     }
     Ok(bytes)
+}
+
+/// An oversized vault file whose label alone forbids writing over it (review 2026-12-23 W1,
+/// 03 §3 "An older main file"): its first `PREFIX_LEN` bytes (nothing more is read) and the
+/// [`SaveBlocked`] of that label. `None` without the magic, for label 0 and for a version
+/// this build reads: such a file stays damage.
+pub(crate) fn oversized_block(file: &fs::File) -> Option<(Vec<u8>, SaveBlocked)> {
+    use std::os::unix::fs::FileExt;
+    let mut prefix = vec![0u8; vault_core::format::PREFIX_LEN];
+    file.read_exact_at(&mut prefix, 0).ok()?;
+    let label = prefix.strip_prefix(&vault_core::MAGIC[..])?;
+    let blocked = SaveBlocked::for_version(u16::from_be_bytes([label[0], label[1]]))?;
+    Some((prefix, blocked))
 }
 
 /// A read error on vault file `path` as a [`SyncError`]: `FileTooLarge` (from

@@ -26,24 +26,9 @@
 //!    match the record (absent digest == no unknown keys) -> `Tampered(Item(id))`, first
 //!    mismatch in id order. Below version 3 an entry with a digest is `Malformed` (no writer
 //!    emits one).
-//! 6. Below version 3 only, after everything verified: the plaintext unknown keys the file
-//!    carries outside an AEAD are dropped from the vault that is returned (never from the
-//!    `LockedVault`), so an open pre-3 vault holds none; opaque slots stay only when the
-//!    header is stamped (a stamped header's slot set is under the v1.1 digest). See
-//!    `UnlockedVault::drop_unbound_plaintext_keys` (security review 2026-11-28 L-26, L-27).
-//!    From a never-stamped header the `password` slots go the same way, except those the
-//!    KEK that opened a password slot for this unlock unwraps to the vault key; an unlock
-//!    that opened no password slot (an `enclave` slot, the vault key) can verify none and
-//!    keeps them all. See `UnlockedVault::drop_unverified_password_slots` (security review
-//!    2026-12-04 L-52), which every rewrite of the password slots of a header below
-//!    version 3 applies too, stamped or not. The same unlock (one that opened a password
-//!    slot, never-stamped header below version 3) also drops every slot of another known
-//!    kind (`enclave`, `recovery`): no credential it holds can verify one. An unlock that
-//!    opened no password slot keeps those as well. See
-//!    `UnlockedVault::drop_unverifiable_key_slots` (security scan 2026-12-05 finding 25).
 //!
-//! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-6.
-//! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-6; because no
+//! `unlock_with_kek` replaces step 1 with a single named slot and shares steps 2-5.
+//! `unlock_with_key` (feature `sync`) skips step 1 entirely and shares steps 2-5; because no
 //! slot has verified the key, a tag failure *before anything authenticated* is settled by
 //! probing the manifest with the same key (see its docs): `Tampered(Item(id))` if the
 //! manifest opens, `WrongPassword` otherwise.
@@ -53,8 +38,7 @@
 //! re-encrypted on the next `serialize` because every item/manifest key derives from
 //! `vault_key` (01 §3). Each of them also stamps `header.slots_modified_at` with
 //! `max(now, previous + 1)` so the header merge (03 §5, [`UnlockedVault::merge_from`]) can
-//! tell which device's slot set is newer (`upgrade_format`, which changes no key and no
-//! password, stamps `previous + 1` whatever the clock). `create` stamps too (01 §2), so only files written
+//! tell which device's slot set is newer. `create` stamps too (01 §2), so only files written
 //! before v1.1 lack the stamp, and `serialize` stamps such a header (with 1) on its first
 //! save; `merge_from` never adopts a peer header that lacks it (L-02, 2026-11-26).
 
@@ -208,19 +192,18 @@ fn unwrap_any_password_slot(header: &Header, kek: &crypto::Key32) -> Option<cryp
     })
 }
 
-/// Derive the KEK for `password` and prove it unwraps a `password` slot. Returns the KEK and
-/// the unwrapped `vault_key`. `NoUsableSlot` if the header has no `password` slot (checked
+/// Derive the KEK for `password` and prove it unwraps a `password` slot. Returns the
+/// unwrapped `vault_key`. `NoUsableSlot` if the header has no `password` slot (checked
 /// before the KDF runs); `WrongPassword` if none unwraps.
 fn verify_password_slots(
     header: &Header,
     password: &SecretString,
-) -> Result<(crypto::Key32, crypto::Key32), VaultError> {
+) -> Result<crypto::Key32, VaultError> {
     if password_slots(header).next().is_none() {
         return Err(VaultError::NoUsableSlot);
     }
     let kek = crypto::derive_kek(password, &header.kdf)?;
-    let vault_key = unwrap_any_password_slot(header, &kek).ok_or(VaultError::WrongPassword)?;
-    Ok((kek, vault_key))
+    unwrap_any_password_slot(header, &kek).ok_or(VaultError::WrongPassword)
 }
 
 /// The ids of the `password` slots of `header` that `kek` **verifies**: the slot's tag opens
@@ -324,39 +307,9 @@ impl LockedVault {
     ///
     /// The returned vault has `device_id == Uuid::nil()`; call
     /// [`UnlockedVault::set_device_id`] before mutating.
-    ///
-    /// On this and every other unlock path, a vault opened from a file below format version
-    /// 3 does not hold the plaintext unknown keys of that file (header, `kdf` map, slots of
-    /// a known kind, item records, manifest record): nothing authenticates them there, so
-    /// they are dropped once the file has verified and the next save writes none. Opaque
-    /// slots of such a file are kept only when its header carries `slots_modified_at` (the
-    /// slot set is then under the manifest's `header_digest`); from a never-stamped header
-    /// they are dropped as well. Everything inside the encrypted items is kept, and a
-    /// version 3 file keeps all of its unknown keys and opaque slots. `self` is unchanged
-    /// and still shows the file as it is, so `NoUsableSlot` is decided exactly as before.
-    ///
-    /// **Password slots of a never-stamped file below version 3** (security review
-    /// 2026-12-04 L-52): the vault returned here holds only the `password` slots that the
-    /// KEK derived from `password` unwraps to the vault key the file just verified under,
-    /// which always includes the slot that opened it. Every other `password` slot of such a
-    /// header is dropped with the opaque ones, for the same reason: nothing in the file
-    /// vouches for it and this unlock could not check it, so anyone able to write the file
-    /// could have added it. A second password that genuinely opened such a file stops
-    /// opening it at the next save. A stamped header, and every header from version 3 on,
-    /// keeps all of its password slots here.
-    ///
-    /// **Slots of the other known kinds in a never-stamped file below version 3** (security
-    /// scan 2026-12-05 finding 25, owner decision 2026-12-07): the vault returned here
-    /// holds no `enclave` or `recovery` slot of such a header either. A password verifies
-    /// only password slots, nothing in the file vouches for the others, and a save would
-    /// stamp the header and bind them from then on (255 planted ones made a 36 KiB header
-    /// that no slot could be added to). The cost: a Touch ID enrolment that a build from
-    /// before the header stamp wrote into such a file stops working at the next save and
-    /// is made again. A stamped header keeps its `enclave` and `recovery` slots, as does
-    /// every header from version 3 on.
     pub fn unlock(&self, password: &SecretString) -> Result<UnlockedVault, VaultError> {
-        let (kek, vault_key) = verify_password_slots(&self.file.header, password)?;
-        self.unlock_with_vault_key(vault_key, false, Some(&kek))
+        let vault_key = verify_password_slots(&self.file.header, password)?;
+        self.unlock_with_vault_key(vault_key, false)
     }
 
     /// Unlock through one named slot with a caller-held 32-byte KEK (an `enclave` slot whose
@@ -371,25 +324,6 @@ impl LockedVault {
     ///   01 §9): its layout is unknown, so it cannot be unwrapped here.
     /// - `WrongPassword` if the slot's tag fails: per 01 §7 a slot tag failure on a cleanly
     ///   parsed header is always reported as the wrong credential, never as `Tampered`.
-    ///
-    /// **Password slots of a never-stamped file below version 3** (security review
-    /// 2026-12-04 L-52). A KEK for an `enclave` (or `recovery`) slot says nothing about any
-    /// `password` slot, so this path cannot tell a genuine one from a planted one, and it
-    /// must not drop them all either: the saved file would then open with no password at
-    /// all. The returned vault therefore keeps every `password` slot of such a header,
-    /// unverified. They never reach a version 3 or 4 header from here: the format version
-    /// moves only through [`UnlockedVault::upgrade_format`] and the rotations, each of
-    /// which takes the password and keeps only the slots its KEK verifies. Until then a
-    /// save writes them back, as it writes every `enclave` slot back (and `vault-sync`
-    /// refuses to save such a session at all before one password verification, 03 §3).
-    /// When `slot_id` names a `password` slot, `kek` is a password KEK and the rule of
-    /// [`LockedVault::unlock`] applies with it.
-    ///
-    /// The `enclave` and `recovery` slots of such a header follow the same split (security
-    /// scan 2026-12-05 finding 25). Through an `enclave` or `recovery` slot they are all
-    /// kept: dropping them would remove the very slot this unlock came in through, and the
-    /// others cannot be told from it. Through a `password` slot they are all dropped, as
-    /// [`LockedVault::unlock`] drops them.
     pub fn unlock_with_kek(
         &self,
         slot_id: Uuid,
@@ -414,8 +348,7 @@ impl LockedVault {
         let aad = slot_aad(header.format_version, header.vault_id, slot.id, &slot.kind);
         let vault_key = crypto::unwrap_key(&kek, &slot.nonce, &aad, &slot.wrapped_key)
             .ok_or(VaultError::WrongPassword)?;
-        let password_kek = (slot.kind == SlotKind::Password).then_some(&kek);
-        self.unlock_with_vault_key(vault_key, false, password_kek)
+        self.unlock_with_vault_key(vault_key, false)
     }
 
     /// Unlock with an already-verified `vault_key` exported from a live [`UnlockedVault`] of
@@ -455,29 +388,20 @@ impl LockedVault {
         key: &VaultKeyHandle,
         device_id: Uuid,
     ) -> Result<UnlockedVault, VaultError> {
-        // No slot is opened on this path, so no password slot is verified: all are kept,
-        // and with them the slots of every other known kind.
-        let mut vault = self.unlock_with_vault_key(key.0.clone(), true, None)?;
+        let mut vault = self.unlock_with_vault_key(key.0.clone(), true)?;
         vault.device_id = device_id;
         Ok(vault)
     }
 
-    /// Steps 2-6 of the unlock order (module docs). `key_unverified` is set only by
+    /// Steps 2-5 of the unlock order (module docs). `key_unverified` is set only by
     /// `unlock_with_key` (no slot vouched for the key): a tag failure before any record has
     /// authenticated is then settled by the manifest probe described in [`item_tag_failure`];
     /// with no item records at all the failing manifest is the only check and maps to
     /// `WrongPassword`. The password/KEK paths pass `false` and never probe.
-    ///
-    /// `password_kek` is the KEK that opened a `password` slot for this unlock, `None` when
-    /// the key came from a slot of another kind or from the caller. Step 6 uses it to tell
-    /// which `password` slots of a never-stamped header below version 3 this unlock
-    /// verified ([`UnlockedVault::drop_unverified_password_slots`]), and that it verified
-    /// no slot of another kind ([`UnlockedVault::drop_unverifiable_key_slots`]).
     fn unlock_with_vault_key(
         &self,
         vault_key: crypto::Key32,
         key_unverified: bool,
-        password_kek: Option<&crypto::Key32>,
     ) -> Result<UnlockedVault, VaultError> {
         let header = &self.file.header;
         let vault_id = header.vault_id;
@@ -607,35 +531,14 @@ impl LockedVault {
             )));
         }
 
-        let mut vault = UnlockedVault {
+        Ok(UnlockedVault {
             header: header.clone(),
             keys,
             device_id: Uuid::nil(),
             items,
             record_extras,
             manifest_extras: manifest.extras.clone(),
-        };
-        // Everything above verified the file exactly as it is on disk (the v1.1 digest of a
-        // stamped pre-3 header covers the unknown keys of its `kdf` and slot maps, so they
-        // had to be present for the manifest step). Only now, in the copy that leaves this
-        // function, are the keys no version 3 manifest vouched for dropped.
-        if version < format::PLAINTEXT_BINDING_VERSION {
-            vault.drop_unbound_plaintext_keys();
-            // The same goes for the `password` slots of a never-stamped header that the
-            // credential of this unlock did not open (L-52), and for the slots of every
-            // other known kind in that header, which a password KEK cannot open at all
-            // (finding 25). Without a password KEK nothing can be said about any slot,
-            // one of them may be the slot this unlock came in through, and they all stay.
-            if let Some(kek) = password_kek
-                && vault.header.slots_modified_at.is_none()
-            {
-                let verified =
-                    password_slots_verified_by(&vault.header, kek, &vault.keys.local_state_tag);
-                vault.drop_unverified_password_slots(&verified);
-                vault.drop_unverifiable_key_slots(&verified);
-            }
-        }
-        Ok(vault)
+        })
     }
 }
 
@@ -668,11 +571,10 @@ pub struct UnlockedVault {
     items: BTreeMap<Uuid, Item>,
     /// Unknown plaintext keys read from each item record, re-emitted on serialize. No entry
     /// means none. In a merge they travel with the item winner ([`UnlockedVault::merge_from`],
-    /// "Extras"). Empty for a vault unlocked from a file below version 3 (unlock step 6).
+    /// "Extras").
     record_extras: BTreeMap<Uuid, Extras>,
     /// Unknown plaintext keys read from the manifest record, re-emitted on serialize. Never
-    /// merged: every vault keeps its own. Empty for a vault unlocked from a file below
-    /// version 3 (nothing bound them there; unlock step 6).
+    /// merged: every vault keeps its own.
     manifest_extras: Extras,
 }
 
@@ -1843,187 +1745,12 @@ impl UnlockedVault {
         before - self.items.len()
     }
 
-    /// Move a vault read from an older-format file up to [`FORMAT_VERSION`] (01 §9). A save
-    /// never changes the prefix version on its own: the version is bound into every slot
-    /// AAD (01 §2), so relabelling the file means re-wrapping every slot, and the core holds
-    /// a KEK only for the credential it was given. This verifies `password`, re-wraps the
-    /// `vault_key` (unchanged) into every `password` slot under the new version's AAD with
-    /// fresh nonces, sets `header.format_version`, and stamps the header one past its own
-    /// stamp (below). Items and the manifest are sealed under the new version's AADs on the
-    /// next `serialize`.
-    ///
-    /// **The header stamp is `slots_modified_at + 1`, whatever `now` is** (owner decision
-    /// 2026-12-21, review W-a of format 5 package 5; it was `max(now, stamp + 1)`). An
-    /// upgrade changes no key and no password, so it must rank as the state it started
-    /// from, moved by the least step that still tells the two headers apart. With the
-    /// caller's clock, the device that upgraded LAST outranked a later rotation or
-    /// password change made elsewhere: two vaults that rotated separately at two versions
-    /// are refused ([`VaultError::StaleKeyEpoch`]) until the lower one upgrades, and that
-    /// upgrade's fresh stamp then beat the other side's later change.
-    ///
-    /// 1. *A header without a stamp* reads as 0 ([`format::Header::slots_stamp`]) and gets
-    ///    **1**, not `now`: the stamp the first plain save of such a file writes
-    ///    ([`UnlockedVault::header_for_write`]). Only a version 1 file from before v1.1 that
-    ///    no stamping build has saved or changed is in this state (`create`, every slot
-    ///    change and every way to a later version stamp), so it carries no change to
-    ///    protect, and 1 is the least stamp there is: at one version and epoch it loses to
-    ///    every header that holds a real change (2 or later) and ties only with another
-    ///    bare upgrade of the same file (point 2). `now` would let such an upgrade outrank
-    ///    a twin that upgraded earlier and changed its password since.
-    /// 2. *Two devices that upgrade one file* both land on `stamp + 1` with slot sets that
-    ///    differ only in the wrapping nonces. The header tuple of the merge is
-    ///    `(format_version, key_epoch, stamp, slots_device_id, canonical slot bytes)`:
-    ///    the greater device id wins on both sides, and for a cloned device id the
-    ///    greater slot bytes do, so both hold one header after one merge each way. Either
-    ///    header wraps the same key under the same password.
-    /// 3. A device that made a real slot change since the common header is at `stamp + 2`
-    ///    or later once it is upgraded (each change and each upgrade moves the stamp by at
-    ///    least one), so a bare upgrade never outranks it, and between two real changes
-    ///    the upgrade adds one to each: the later one stays later. Residual: two changes
-    ///    one millisecond apart, the earlier one made before its device's upgrade and the
-    ///    later one after, tie on the stamp and fall to the device id.
-    /// 4. No item stamp is written by an upgrade (below), so `now` has no use left. The
-    ///    parameter stays so that no caller changes; pass anything. (A stamp of
-    ///    `u64::MAX` stays where it is, saturating as every stamp does.)
-    ///
-    /// A rotation that is also the upgrade (a vault below version 4) IS a real change and
-    /// keeps stamping `max(now, stamp + 1)` ([`UnlockedVault::commit_rotation`]).
-    ///
-    /// **`enclave`, `recovery` and opaque slots are dropped**, exactly as by
-    /// [`UnlockedVault::rotate_vault_key`] and for the same reason: their KEKs are not
-    /// derivable from the password, so they cannot be re-wrapped here, and under the new
-    /// AAD they would silently fail. Re-enroll Touch ID afterwards.
-    ///
-    /// **From below version 3, so is every `password` slot that `password` does not
-    /// verify** (security review 2026-12-04 L-52; [`UnlockedVault::verify_password`]): only
-    /// the slots the KEK of `password` unwraps to this vault's key are re-wrapped and enter
-    /// the new header, whether or not the old header is stamped. Before this rule every
-    /// `password` slot was re-wrapped, so slots that anyone able to write a never-stamped
-    /// file had added (up to the 256-slot cap, 37 KiB of header) came out of the upgrade
-    /// holding the real vault key under `password` and bound by the version 4 manifest. A
-    /// stamp below version 3 does not vouch for them either: it can be the blind first
-    /// save of such a file (L-02), by an older build or by a session opened through a key
-    /// slot. Nothing is lost that the old rule kept: it left every password slot wrapped
-    /// under this one password, so a slot that had opened with another password stopped
-    /// doing so at the upgrade anyway. A vault at version 3 keeps all of its password
-    /// slots on the way to 4 (its whole header is bound by its manifest).
-    ///
-    /// **To version 5** (`docs/format-5-design.md` §6) every item, live, in the trash or a
-    /// stripped shell, is converted by `lineage::enter_format_5`: each value and each
-    /// history entry gets its id, DERIVED from what the file holds (UUIDv5), so two devices
-    /// that upgrade the same state independently hold the same items; `prior` starts
-    /// empty, a legacy `removed_history` stamp stays, and no item is restamped. A vault at
-    /// 4 loses nothing else but its non-password slots. From then on the vault is written
-    /// and merged by the format 5 rules, and a merge with a copy still at 4 adopts that
-    /// copy ([`UnlockedVault::merge_from`]). The move is explicit and one-way: an unlock
-    /// (read-only or not) and a plain save never perform it, and a vault at 4 keeps the
-    /// format 4 rules until this call or a merge with a vault at 5.
-    ///
-    /// Call this only when
-    /// `header().format_version < FORMAT_VERSION`; otherwise it is a no-op that does not
-    /// even run the KDF. The three rotation entry points do the same move themselves on a
-    /// vault below version 4 ([`UnlockedVault::rotate_vault_key`]), so a rotated vault
-    /// never needs this call.
-    ///
-    /// **Every plaintext unknown key is dropped too** when the vault comes from below
-    /// [`format::PLAINTEXT_BINDING_VERSION`] (owner decisions 2026-11-27). Version 3 binds
-    /// every plaintext key into the manifest, and a key that anyone able to write the old
-    /// file could have planted must not come out of the upgrade looking as if a key
-    /// holder had written it. Dropped:
-    ///
-    /// - the record-level unknown keys of every `ItemRecord`, live or tombstone (never
-    ///   bound below 3; once bound they would win exact ties on every peer, 03 §5);
-    /// - the `ManifestRecord`'s own unknown keys (never bound below 3);
-    /// - the top-level unknown keys of the header (never bound below 3);
-    /// - the unknown keys inside the `kdf` map and inside the slot maps that are kept,
-    ///   **whether or not the header is stamped**. A stamped version 1 or 2 header does
-    ///   have its `kdf` and slot maps under the digest in the manifest AAD
-    ///   ([`format::Header::digest`], v1.1 rule), but that says only that *some* save by a
-    ///   key holder wrote them, not that a key holder chose them: the first save of an
-    ///   unstamped file stamps the header exactly as it was read (L-02), planted keys
-    ///   included, and so does any slot change. A pre-3 stamp cannot tell that blind save
-    ///   from a deliberate write, so nothing it covers is trusted here.
-    ///
-    /// `vault_id` and `created_at` are known keys and stay, as do the known keys of the
-    /// `kdf` map and of the kept slots (they are what the password just unlocked with).
-    /// No item is restamped: the old records were sealed under the old version's AAD and
-    /// cannot be spliced into the upgraded file, and a peer below 3 never reads
-    /// record-level keys from us. A vault at version 3 keeps every unknown key on its way
-    /// to version 4 (it is all bound, by writers that had the key *and* this rule) and
-    /// loses only its non-password slots, and a header key named `key_epoch` should it
-    /// carry one: that name is a known key from version 4 on, and the upgraded vault
-    /// starts at epoch 0 ([`UnlockedVault::key_epoch`]; an upgrade is not a rotation and
-    /// never changes the epoch of a vault already at 4). [`UnlockedVault::merge_from`]
-    /// applies the same idea when it adopts a version 3 header into an older vault: the
-    /// header then comes whole from the peer, and ours' record-level and manifest-record
-    /// keys are dropped.
-    ///
-    /// Payload-wise there is nothing to migrate below version 5: the reader already derived
-    /// stable field ids for a version 1 file and the writer emits them under every version,
-    /// and version 3
-    /// changes no CBOR shape at all; what the upgrade buys is the version 3 binding of every
-    /// plaintext byte (header `created_at` and unknown keys, and from then on any
-    /// record-level unknown key a version 3 writer adds) into the manifest
-    /// ([`format::PLAINTEXT_BINDING_VERSION`]) and the version 4 binding of every record's
-    /// stored bytes ([`format::RECORD_HASH_VERSION`]; the only thing a version 3 file
-    /// gains), which the next `serialize` writes. Until then an older file keeps its weaker
-    /// binding, including through plain saves. An older build refuses the upgraded file
-    /// with `UnsupportedVersion`.
-    ///
-    /// # Errors
-    ///
-    /// `WrongPassword` if `password` unwraps no password slot; `NoUsableSlot` if there is
-    /// none. The vault is then unchanged.
-    pub fn upgrade_format(
-        &mut self,
-        password: &SecretString,
-        _now: Millis,
-    ) -> Result<(), VaultError> {
-        self.upgrade_format_to(FORMAT_VERSION, password)
-    }
-
-    /// [`UnlockedVault::upgrade_format`] to `target`: every slot kept is wrapped under the
-    /// AAD of `target` and [`UnlockedVault::enter_version`] does the rest.
-    ///
-    /// Production passes [`FORMAT_VERSION`] and nothing else. The parameter is kept for
-    /// the in-crate tests, which pass 4 to get the vault that the upgrade of a build from
-    /// before format 5 left: the only way this build has to put a version 3 copy and a
-    /// version 4 copy of one vault side by side, a pair the frozen format 4 merge still
-    /// has to handle (a device that has not unlocked by password since).
-    fn upgrade_format_to(
-        &mut self,
-        target: u16,
-        password: &SecretString,
-    ) -> Result<(), VaultError> {
-        if self.header.format_version >= target {
-            return Ok(());
-        }
-        let (kek, verified) = self.verify_password(password)?;
-        let vault_id = self.header.vault_id;
-        // Nothing can fail from here on.
-        if self.header.format_version < format::PLAINTEXT_BINDING_VERSION {
-            self.drop_unverified_password_slots(&verified);
-        }
-        self.header
-            .slots
-            .retain(|s| s.is_key_of(SlotKind::Password));
-        for slot in self.header.slots.iter_mut().filter_map(Slot::as_key_mut) {
-            let nonce = crypto::random_nonce();
-            let aad = slot_aad(target, vault_id, slot.id, &slot.kind);
-            slot.wrapped_key = crypto::wrap_key(&kek, &nonce, &aad, &self.keys.vault_key);
-            slot.nonce = nonce;
-        }
-        self.enter_version(target);
-        // One past the header's own stamp (a missing one reads as 0), never a clock: an
-        // upgrade is not a change and must not outrank one (see `upgrade_format`).
-        self.bump_slots_stamp(0);
-        Ok(())
-    }
-
     /// Everything an upgrade does to the vault besides wrapping the slots for the new
-    /// version: the drops, then the version itself. Infallible. Shared by
-    /// [`UnlockedVault::upgrade_format`] and by a rotation of a vault below version 4
-    /// ([`UnlockedVault::commit_rotation`]), so the two can never apply different rules.
+    /// version: the drops, then the version itself. Infallible. `upgrade_format`, its
+    /// first caller, was removed on 2026-12-23 (no vault below [`FORMAT_VERSION`] can be
+    /// opened any more). Two callers are left, neither reachable for the same reason: a
+    /// rotation of a vault below version 4 ([`UnlockedVault::commit_rotation`]) and a
+    /// merge that adopts a later version (`merge_from_5`). It goes when both calls are gone.
     /// The caller installs slots wrapped for `version` and stamps the header.
     fn enter_version(&mut self, version: u16) {
         let from = self.header.format_version;
@@ -2096,14 +1823,15 @@ impl UnlockedVault {
     /// of every `ItemRecord` (live or tombstone), the `ManifestRecord`'s own, the header's
     /// top-level ones, and the ones inside the `kdf` map and inside the slot maps of a
     /// known kind. Nothing below version 3 proves a key holder chose them (not even a
-    /// header stamp, see [`UnlockedVault::upgrade_format`]).
+    /// header stamp).
     ///
-    /// Called by every unlock path for a pre-3 file (security review 2026-11-28 L-26, L-27;
-    /// extends the owner decision of 2026-11-27 from "never bound by a version 3 manifest"
-    /// to "never held by an open vault"), so such keys are neither rewritten by a plain
-    /// save, where they could grow the header without bound, nor offered to a merge. No
-    /// writer of this project ever emitted one below version 3. The [`LockedVault`] is not
-    /// touched: the file is verified, summarised and compared as it is on disk.
+    /// Until 2026-12-23 every unlock path called this for a pre-3 file (security review
+    /// 2026-11-28 L-26, L-27; extends the owner decision of 2026-11-27 from "never bound by
+    /// a version 3 manifest" to "never held by an open vault"), so such keys were neither
+    /// rewritten by a plain save, where they could grow the header without bound, nor
+    /// offered to a merge. No such file parses any more and that unlock step is gone; the
+    /// one caller left is [`UnlockedVault::enter_version`]. No writer of this project ever
+    /// emitted one below version 3.
     ///
     /// **Opaque slots** (an unknown slot `kind`, 01 §2) go by whether anything vouches for
     /// the header. Without `slots_modified_at` nothing does: the manifest of such a file
@@ -2152,9 +1880,10 @@ impl UnlockedVault {
     /// because nothing vouches for it (security review 2026-12-04 L-52). Callers and the
     /// headers they apply it to:
     ///
-    /// - every unlock that opened a `password` slot, for a never-stamped header below
-    ///   version 3 (unlock step 6);
-    /// - [`UnlockedVault::upgrade_format`], [`UnlockedVault::change_password`] and the
+    /// - until 2026-12-23 every unlock that opened a `password` slot, for a never-stamped
+    ///   header below version 3, and `upgrade_format`: both removed, since no file below
+    ///   [`FORMAT_VERSION`] parses any more;
+    /// - [`UnlockedVault::change_password`], the one caller left, and the
     ///   three rotations (through [`UnlockedVault::stage_rotation`], which filters instead
     ///   of calling this), for every header below version 3, stamped or not.
     ///
@@ -2165,7 +1894,7 @@ impl UnlockedVault {
     /// below version 3 is treated as authentication at unlock, exactly as for opaque slots
     /// ([`UnlockedVault::drop_unbound_plaintext_keys`]), and as no authentication wherever
     /// the password slots are rewritten, exactly as for the unknown keys of the `kdf` and
-    /// slot maps ([`UnlockedVault::upgrade_format`]). At unlock a drop under a stamp would
+    /// slot maps (`upgrade_format`). At unlock a drop under a stamp would
     /// make two devices hold different slot sets under one stamp, depending only on how
     /// each was opened. At a rewrite the header gets a new stamp anyway, and every
     /// rewrite leaves all password slots under one password, so an unverified slot that
@@ -2182,57 +1911,6 @@ impl UnlockedVault {
         self.header
             .slots
             .retain(|s| !s.is_key_of(SlotKind::Password) || verified.contains(&s.id()));
-    }
-
-    /// Remove every slot of a known kind other than `password` (`enclave`, `recovery`, and
-    /// any kind a later build of this crate learns); `password` slots and opaque slots are
-    /// left alone and the kept slots keep their order. `verified` is the set
-    /// [`password_slots_verified_by`] returned for the password KEK of the unlock.
-    ///
-    /// One caller: an unlock that opened a `password` slot, for a never-stamped header
-    /// below version 3 (unlock step 6), right after
-    /// [`UnlockedVault::drop_unverified_password_slots`] and under the same condition
-    /// (security scan 2026-12-05 finding 25, owner decision 2026-12-07). The manifest of
-    /// such a file carries no `header_digest`, so anyone able to write the file can add
-    /// `enclave` and `recovery` slots to it, up to the slot cap, and a password KEK can
-    /// verify none of them: their KEKs are held elsewhere (01 §2). Kept, they were stamped
-    /// and bound by the first save ([`UnlockedVault::header_for_write`]): 255 of them gave
-    /// a 36 KiB header on which [`UnlockedVault::try_add_enclave_slot`] failed at the cap.
-    /// So such an unlock keeps the slots its password verified and nothing else. A genuine
-    /// Touch ID enrolment written into such a file by a build from before the header stamp
-    /// looks the same as a planted slot and is the accepted loser of this rule; its owner
-    /// enrolls again, as after `upgrade_format` or `rotate_vault_key`.
-    ///
-    /// Not applied, deliberately:
-    ///
-    /// - by an unlock through a slot of another kind or with the vault key: one of these
-    ///   slots may be the one the session came in through, and the session could not tell
-    ///   which;
-    /// - under a stamped header below version 3: the slot set is inside the v1.1 digest,
-    ///   and two devices must not hold different sets under one stamp depending on how
-    ///   each was opened (`upgrade_format` and the rotations drop these slots anyway);
-    /// - from version 3 on: the manifest binds the whole header;
-    /// - by `change_password`: it leaves the other kinds alone in every version (02
-    ///   guarantee 8). After a password unlock of a never-stamped file none is left for
-    ///   it to keep. **Residual:** a session opened through an `enclave` or `recovery`
-    ///   slot, or with the vault key, still holds every slot of those kinds that the
-    ///   never-stamped file carried, planted ones included, and a `change_password` in
-    ///   such a session stamps the header with them in it: they are then bound under a
-    ///   real stamp, kept by every later unlock, and leave only at `upgrade_format` or a
-    ///   rotation (01 §2 "Residuals", security review of this fix, 2026-12-07). The same
-    ///   holds for a plain save of such a session ([`UnlockedVault::header_for_write`]).
-    ///
-    /// An empty `verified` set changes nothing, as in
-    /// [`UnlockedVault::drop_unverified_password_slots`]: slots go only from a header in
-    /// which this unlock verified a password slot, so a save of what is left always opens
-    /// with that password. No caller passes one.
-    fn drop_unverifiable_key_slots(&mut self, verified: &BTreeSet<Uuid>) {
-        if verified.is_empty() {
-            return;
-        }
-        self.header
-            .slots
-            .retain(|s| !matches!(s, Slot::Key(k) if k.kind != SlotKind::Password));
     }
 
     /// Plaintext `(id, kind)` of every key slot, in header order, opaque slots included (as
@@ -2525,12 +2203,12 @@ impl UnlockedVault {
     ///
     /// **From below version 3 only the `password` slots that `password` verifies are
     /// re-wrapped**; every other `password` slot is dropped with the enclave ones (security
-    /// review 2026-12-04 L-52, same rule and reasons as [`UnlockedVault::upgrade_format`]).
+    /// review 2026-12-04 L-52, same rule and reasons as `upgrade_format`).
     /// From version 3 on every password slot is re-wrapped, as before.
     ///
     /// **Below version 4 a rotation is also the upgrade** (security review of format 4, W1).
     /// On a vault at format version 1, 2 or 3 this call first moves the vault to
-    /// [`FORMAT_VERSION`], exactly as [`UnlockedVault::upgrade_format`] would (the password
+    /// [`FORMAT_VERSION`], exactly as `upgrade_format` did (the password
     /// slots are wrapped under the new version's AAD, which a rotation does anyway; the
     /// unknown plaintext keys of a file below 3 and a header key named `key_epoch` are
     /// dropped; every item gets its format 5 ids), and then counts the rotation, all in the
@@ -2676,7 +2354,7 @@ impl UnlockedVault {
     /// zeroizes the old vault key and its subkeys.
     ///
     /// A vault below version 4 is moved to the version the slots were staged for first,
-    /// with everything [`UnlockedVault::upgrade_format`] applies ([`UnlockedVault::enter_version`]),
+    /// with everything `upgrade_format` applied ([`UnlockedVault::enter_version`]),
     /// so every rotation leaves a vault that counts it.
     ///
     /// The one place `key_epoch` moves (01 §2): plus 1, saturating at `u64::MAX`. All three
@@ -2906,9 +2584,7 @@ impl UnlockedVault {
     }
 
     /// Encrypt every item (id order) and the manifest with fresh nonces and emit the file.
-    /// Unknown keys are written as held: all of them for a version 3 vault; for a vault
-    /// unlocked from an older file only the ones inside the encrypted items, since the
-    /// unlock dropped the plaintext ones (step 6 of the module docs).
+    /// Unknown keys are written as held.
     /// Slots are written as stored, opaque ones verbatim in their original position. Items of
     /// an unknown kind and fields of an unknown kind are written back with their original
     /// kind string. A header without `slots_modified_at` is written stamped (see
@@ -3275,8 +2951,7 @@ fn stamp(now: Millis, previous: Millis) -> Millis {
 /// The one place a header stamp is written: `slots_modified_at = max(now, previous + 1)`
 /// (a missing stamp reads as 0) and `slots_device_id = device_id`. Used by every slot
 /// mutation ([`UnlockedVault::bump_slots_stamp`]) and, with `now = 0` (`previous + 1`), by
-/// the first save of a never-stamped header ([`UnlockedVault::header_for_write`]) and by
-/// [`UnlockedVault::upgrade_format`].
+/// the first save of a never-stamped header ([`UnlockedVault::header_for_write`]).
 fn stamp_header(header: &mut Header, now: Millis, device_id: Uuid) {
     header.slots_modified_at = Some(stamp(now, header.slots_stamp()));
     header.slots_device_id = Some(device_id);

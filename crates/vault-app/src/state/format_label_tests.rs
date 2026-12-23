@@ -124,7 +124,8 @@ fn lock_rereads_the_format_label(cx: &mut TestAppContext) {
         cx.run_until_parked();
         state.update(cx, |s, cx| {
             assert!(!s.locked);
-            // Stale: what an old file read before this session would have left.
+            // Stale: what a file labelled 3 read before this session would have left (a
+            // previous format since `MIN_FORMAT_VERSION = 5`: no Touch ID for it).
             s.touch.disk_format = Some(DiskFormat::Version(3));
             if dirty {
                 s.lock_inline_for_tests = false;
@@ -154,7 +155,63 @@ fn lock_rereads_the_format_label(cx: &mut TestAppContext) {
                 "dirty: {dirty}"
             );
             assert_eq!(s.touch_policy(), Ok(()), "dirty: {dirty}");
-            assert_eq!(s.unlock_upgrade_notice(), None);
+            // The card is not blocked by a stale label.
+            assert_eq!(s.unlock_blocked, None, "dirty: {dirty}");
+        });
+    }
+}
+
+/// Package 7b: a file relabelled 4 while locked (and the real format 4 fixture) reads as
+/// `Version(label)`: no Touch ID offer, hint or prompt, no upgrade line, nothing written;
+/// once vault-sync reports it, the card blocks with the older-version text. The valid file
+/// back and a fresh open: offered again.
+#[gpui::test]
+fn older_format_label_offers_no_touch_id_and_no_upgrade_line(cx: &mut TestAppContext) {
+    const V4_BASIC: &[u8] = include_bytes!("../../../vault-core/tests/fixtures/v4-basic.vault");
+    for fixture in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, pkg) = with_touch_id(dir.path(), true, cx);
+        state.read_with(cx, |s, _| assert_eq!(s.touch_policy(), Ok(())));
+        let file = pkg.join(VAULT_FILE_NAME);
+        let valid = std::fs::read(&file).unwrap();
+        let older = if fixture {
+            V4_BASIC.to_vec()
+        } else {
+            let mut b = valid.clone();
+            b[4..6].copy_from_slice(&4u16.to_be_bytes());
+            b
+        };
+        std::fs::write(&file, &older).unwrap();
+        state.update(cx, |s, cx| {
+            s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);
+            assert_eq!(s.touch.disk_format, Some(DiskFormat::Version(4)));
+            assert_eq!(s.touch_policy(), Err(TouchDenied::NotEnrolled));
+            s.touch.auto = TouchAuto::OnAppear;
+            s.auto_touch_unlock(false, cx);
+            s.touch_unlock(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(touch_prompts(&bio), 0, "{fixture}: no prompt");
+        state.update(cx, |s, cx| {
+            s.handle_sync_event(
+                vault_sync::SyncEvent::SaveBlocked(vault_sync::SaveBlocked::OlderVersion(4)),
+                cx,
+            );
+            assert_eq!(s.unlock_blocked, Some(UnlockBlocked::OlderVersion));
+            s.touch_unlock(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(touch_prompts(&bio), 0, "{fixture}: blocked card, no prompt");
+        assert_eq!(std::fs::read(&file).unwrap(), older, "{fixture}");
+
+        std::fs::write(&file, &valid).unwrap();
+        let (state, _bio) = opened(pkg.clone(), cx);
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.unlock_blocked, None, "{fixture}");
+            assert_eq!(
+                s.touch.disk_format,
+                Some(DiskFormat::Version(vault_core::FORMAT_VERSION))
+            );
         });
     }
 }
@@ -256,7 +313,6 @@ fn unknown_format_label_offers_no_touch_id_and_no_line(cx: &mut TestAppContext) 
             s.handle_sync_event(vault_sync::SyncEvent::ChangedWhileLocked, cx);
             assert_eq!(s.touch.disk_format, Some(expected), "{case:?}");
             assert_eq!(s.touch_policy(), Err(TouchDenied::NotEnrolled), "{case:?}");
-            assert_eq!(s.unlock_upgrade_notice(), None, "{case:?}");
             s.touch.auto = TouchAuto::OnAppear;
             s.auto_touch_unlock(false, cx);
             s.touch_unlock(cx);

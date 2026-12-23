@@ -122,7 +122,7 @@ impl UnlockedVault {
     /// because every slot is wrapped under an AAD that binds it (01 §2): slots and version
     /// are one unit, a file written with one side's version and the other side's slots opens
     /// with no credential. Consequently a version 2 header always beats a version 1 header,
-    /// however new the latter's stamp, so an [`UnlockedVault::upgrade_format`] is never
+    /// however new the latter's stamp, so an `upgrade_format` is never
     /// undone and a merge can never lower the version; a slot change made on the old
     /// version after the upgrade (a password change, a Touch ID enrolment) is dropped by the
     /// merge and must be redone on the upgraded vault. Equal tuple (the same change seen
@@ -250,7 +250,7 @@ impl UnlockedVault {
     ///   none: the peer's bound keys come by the rule above, an id only ours holds keeps
     ///   its item and loses its keys. The header merge adopts the peer's version 3 header
     ///   in the same call, so the vault that results holds no key a manifest never
-    ///   vouched for, exactly as after [`UnlockedVault::upgrade_format`]. The same holds
+    ///   vouched for, exactly as after `upgrade_format`. The same holds
     ///   for the other plaintext a pre-3 file left unbound: the adopted header, unknown
     ///   keys included, is the peer's authenticated one, and ours' `ManifestRecord`
     ///   unknown keys are dropped (they are never merged, so the vault then has none,

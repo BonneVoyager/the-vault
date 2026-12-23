@@ -424,7 +424,7 @@ impl Render for VaultRoot {
             .as_ref()
             .filter(|t| self.screen != Screen::Main || t.place == ToastPlace::Window)
             // Not over the unlock card while the unlock finish plays: the unlock's own
-            // toasts (weak KDF, format upgrade) show with the items.
+            // toasts (weak KDF) show with the items.
             .filter(|_| state.unlock_finish.is_none())
             .map(|t| (t.message.clone(), t.danger));
         let theme = cx.theme();

@@ -105,12 +105,6 @@ enum Cmd {
         #[arg(long)]
         accept_key: bool,
     },
-    /// Upgrade the vault file to the current format version (drops non-password slots).
-    Upgrade {
-        /// Do not warn when the master password is under 50 bits of strength.
-        #[arg(long)]
-        allow_weak: bool,
-    },
     /// List items.
     List {
         #[arg(long)]
@@ -636,17 +630,6 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
         }
     }
     r
-}
-
-/// Hint for `list`/`get` when the vault file is older than this build writes.
-/// Names the file's actual version and the version an upgrade would write; `None` when current.
-fn format_hint(v: &UnlockedVault) -> Option<String> {
-    let version = v.header().format_version;
-    (version < FORMAT_VERSION).then(|| {
-        format!(
-            "Vault is format {version}; upgrade available (to {FORMAT_VERSION}): run `vault upgrade`"
-        )
-    })
 }
 
 /// What `get` prints for a field: secrets are masked unless `reveal` is set.
@@ -1453,9 +1436,6 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let sv = open_cli(&cli)?;
             let vault = sv.vault().context("vault is locked")?;
-            if let Some(h) = format_hint(vault) {
-                eprintln!("{h}");
-            }
             let item = vault
                 .get(find_item(vault, id_or_title)?)
                 .context("item vanished")?;
@@ -1482,9 +1462,6 @@ fn run(cli: Cli) -> Result<()> {
         } => {
             let sv = open_cli(&cli)?;
             let vault = sv.vault().context("vault is locked")?;
-            if let Some(h) = format_hint(vault) {
-                eprintln!("{h}");
-            }
             let q = Query {
                 text: query.as_deref().unwrap_or(""),
                 tag: tag.as_deref(),
@@ -1605,30 +1582,6 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("not converged");
             }
             println!("synced: {} conflict copies absorbed", report.absorbed);
-        }
-        Cmd::Upgrade { allow_weak } => {
-            let path = vault_path(&cli)?;
-            let pw = master_password(&cli, false)?;
-            let mut sv = open_synced(&path, &pw)?;
-            let version = sv
-                .vault()
-                .context("vault is locked")?
-                .header()
-                .format_version;
-            if version >= FORMAT_VERSION {
-                println!("already at version {FORMAT_VERSION}");
-            } else {
-                if !*allow_weak && strength_bits(pw.expose_secret()) < 50.0 {
-                    eprintln!(
-                        "warning: master password is under 50 bits of strength; pass --allow-weak to silence this"
-                    );
-                }
-                sv.edit(|v| v.upgrade_format(&pw, now_millis()))
-                    .map_err(sync_err)??;
-                save_and_warn(&mut sv)?;
-                println!("upgraded to version {FORMAT_VERSION}");
-                println!("Non-password key slots were dropped; re-enable Touch ID in the app.");
-            }
         }
         Cmd::Rm { id_or_title } => {
             let mut sv = open_cli(&cli)?;
@@ -1797,7 +1750,6 @@ mod tests {
 
     /// After `MIN_FORMAT_VERSION = 5`: labels 1 to 4 get the line, "this build reads version 5".
     #[test]
-    #[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
     fn labels_one_to_four_get_the_older_line_after_the_switch() {
         for v in 1..=4u16 {
             let e = sync_err(SyncError::Vault(VaultError::UnsupportedVersion(v)));

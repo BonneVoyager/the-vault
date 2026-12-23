@@ -14,9 +14,7 @@
 //! something written identically again is `Malformed` as well (a bignum tag over an
 //! indefinite-length byte string is the known case). Together the two rules make whatever
 //! this parser accepts a file its own writer turns into one it accepts, and that output a
-//! fixpoint. That is the structural layer ([`VaultFile`]); an unlock of a file below
-//! version 3 then drops the plaintext unknown keys nothing authenticates, and the opaque
-//! slots of a never-stamped header (`vault.rs`, unlock step 6).
+//! fixpoint. That is the structural layer ([`VaultFile`]).
 //!
 //! # Bounds before decoding
 //!
@@ -99,10 +97,12 @@ use crate::kdf::KdfParams;
 
 /// Lowest format version this build reads. Version 0 never existed and is rejected.
 ///
-/// Version 1 files differ from version 2 only inside the item payload: fields carry no
-/// `id`, so the reader derives one per field ([`Field::derived_id`]); see
-/// [`decode_item_plain`].
-pub const MIN_FORMAT_VERSION: u16 = 1;
+/// Since 2026-12-23 this is [`FORMAT_VERSION`]: versions 1 to 4 are no longer read (owner
+/// decision 2026-12-22). A file labelled 1 to 4 is refused at parse with
+/// [`VaultError::UnsupportedVersion`], like a file labelled above `FORMAT_VERSION`; the
+/// callers tell the two apart by the value and never overwrite either (03 §3). The last
+/// build that reads versions 1 to 4, and upgrades them, is commit `bc31ec9`.
+pub const MIN_FORMAT_VERSION: u16 = 5;
 
 /// File magic.
 pub const MAGIC: [u8; 4] = *b"RVLT";
@@ -120,8 +120,8 @@ pub const MAGIC: [u8; 4] = *b"RVLT";
 /// file is authenticated, see [`PLAINTEXT_BINDING_VERSION`]. Nothing in the CBOR shapes
 /// changes, so a version 1 or 2 file reads exactly as before and a plain save keeps its
 /// version (and its weaker, version-dependent binding). New vaults start at version 3;
-/// [`UnlockedVault::upgrade_format`](crate::UnlockedVault::upgrade_format) moves an
-/// older file up explicitly (the app runs it on the next password unlock, 01 §9).
+/// `UnlockedVault::upgrade_format` moved an older file up explicitly (01 §9) until it
+/// was removed on 2026-12-23.
 ///
 /// **Version 4 (security review 2026-11-28 M-06, 2026-11-30):** every manifest entry also
 /// carries a hash of its record's stored bytes, see [`RECORD_HASH_VERSION`]. A version 1, 2

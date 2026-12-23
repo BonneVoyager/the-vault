@@ -624,8 +624,24 @@ fn sn05_delete_unsaved_backup_nfd_while_locked() {
     let mut b = std::fs::read(primary(&pkg)).unwrap();
     b[4..6].copy_from_slice(&3u16.to_be_bytes());
     std::fs::write(primary(&pkg), &b).unwrap();
+    // 2026-12-23 (removal of formats 1 to 4, package 7c; 03 §3 "An older main file"): the file
+    // labelled 3 is a save block: the save is refused with it and the bytes stay, and `lock` then
+    // keeps the edit aside as the one Unsaved copy (the old verdict only needed the dirty flag).
+    let r = a.s.save();
+    assert!(
+        matches!(
+            r,
+            Err(vault_sync::SyncError::SaveBlocked(
+                vault_sync::SaveBlocked::OlderVersion(3)
+            ))
+        ),
+        "save over a file labelled 3: {r:?}"
+    );
     let out = a.s.lock();
-    eprintln!("INFO lock outcome {out:?}");
+    assert!(
+        matches!(out, vault_sync::LockOutcome::Snapshotted(_)),
+        "lock outcome {out:?}"
+    );
     let unsaved: Vec<String> = ls(&bk(&pkg))
         .into_iter()
         .filter(|n| n.contains("unsaved"))

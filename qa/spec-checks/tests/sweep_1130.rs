@@ -113,6 +113,19 @@ fn sw02_every_bit_key_path_v4() {
             for bit in 0..8 {
                 let mut f = b.clone();
                 f[pos] ^= 1 << bit;
+                // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): a
+                // flip in the version bytes names another label, refused at parse with it.
+                if (4..6).contains(&pos) {
+                    let label = u16::from_be_bytes([f[4], f[5]]);
+                    let r = unlock_key(&f, &me);
+                    if !matches!(&r, Err(VaultError::UnsupportedVersion(x)) if *x == label) {
+                        bad.push(format!(
+                            "{name} byte {pos} bit {bit}: label {label}: {}",
+                            kind(&r)
+                        ));
+                    }
+                    continue;
+                }
                 let r = std::panic::catch_unwind(|| unlock_key(&f, &me));
                 match r {
                     Err(_) => bad.push(format!("{name} byte {pos} bit {bit}: panic")),
@@ -302,6 +315,16 @@ fn sw03_header_bits_password_path_at_5() {
             let r = unlock_pw(&f, FPW);
             let k = kind(&r);
             *tally.entry(k.clone()).or_default() += 1;
+            // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): a flip in
+            // the version bytes (bits 0 and 7 of byte 4 or 5) names another label, refused at
+            // parse with that label.
+            if (4..6).contains(&pos) {
+                let label = u16::from_be_bytes([f[4], f[5]]);
+                if !matches!(&r, Err(VaultError::UnsupportedVersion(x)) if *x == label) {
+                    bad.push(format!("byte {pos} bit {bit}: label {label}: {k}"));
+                }
+                continue;
+            }
             match &r {
                 Ok(u) if snap_vault(u) != want => {
                     bad.push(format!("byte {pos} bit {bit}: opened with other content"))

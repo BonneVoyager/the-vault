@@ -46,6 +46,19 @@ fn unsupported_version() {
     b[4] = 0;
     b[5] = 0;
     assert_eq!(parse(&b).unwrap_err(), VaultError::UnsupportedVersion(0));
+    // Versions 1 to 4 existed and are no longer read (01 §1, `MIN_FORMAT_VERSION` is 5
+    // since 2026-12-23): the same refusal, with the file's label. `tests/version_range.rs`
+    // holds the rest (every label, the committed older files, the order of the checks).
+    for old in 1..FORMAT_VERSION {
+        b[4..6].copy_from_slice(&old.to_be_bytes());
+        assert_eq!(parse(&b).unwrap_err(), VaultError::UnsupportedVersion(old));
+        assert_eq!(
+            VaultFile::parse(&b).unwrap_err(),
+            VaultError::UnsupportedVersion(old)
+        );
+    }
+    b[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+    assert!(parse(&b).is_ok());
 }
 
 #[test]

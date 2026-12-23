@@ -446,16 +446,29 @@ fn every_upgraded_version_1_fixture_at_5_keeps_the_field_ids_of_its_source() {
     assert!(derived >= 15, "fields checked: {derived}");
 }
 
+/// (Named `..._and_version_1_still_reads` until 2026-12-23, when it asserted
+/// `MIN_FORMAT_VERSION == 1`. Version 1 is the format whose fields carry no id; this build
+/// no longer reads it, nor 2, 3 or 4, so a version 1 file is refused at parse with its
+/// label and no field id is ever derived from a file again. The derived ids themselves
+/// stay pinned on the upgraded files at 5, the test above.)
 #[test]
-fn new_vaults_are_current_version_and_version_1_still_reads() {
+fn new_vaults_are_current_version_and_version_1_is_refused() {
     assert_eq!(FORMAT_VERSION, 5);
-    assert_eq!(MIN_FORMAT_VERSION, 1);
+    assert_eq!(MIN_FORMAT_VERSION, 5);
     let v = new_vault();
     assert_eq!(v.header().format_version, 5);
     let bytes = v.serialize();
     assert_eq!(&bytes[4..6], &[0, 5], "prefix version 5");
     assert_eq!(VaultFile::parse(&bytes).unwrap().header.format_version, 5);
     assert!(unlock(&bytes).is_ok());
+
+    let v1: &[u8] = include_bytes!("fixtures/v1-basic.vault");
+    assert_eq!(&v1[4..6], &[0, 1], "a genuine version 1 file");
+    assert_eq!(
+        VaultFile::parse(v1).unwrap_err(),
+        VaultError::UnsupportedVersion(1)
+    );
+    assert_eq!(unlock(v1).unwrap_err(), VaultError::UnsupportedVersion(1));
 }
 
 // -------------------------------------------------------------------------------------------

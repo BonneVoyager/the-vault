@@ -85,7 +85,7 @@ fn edit_header(bytes: &[u8], how: &str) -> Vec<u8> {
 /// After a verified unlock and lock, a header edit that looks like a password change (another
 /// salt): the right password gets `FileChangedSinceVerified`, a wrong one `WrongPassword`;
 /// nothing changes; a fresh handle gets `WrongPassword`. The edits that cannot be a change
-/// made elsewhere (same slot ids and KDF, or a lower version) are tampering since L-47
+/// made elsewhere (same slot ids and KDF) are tampering since L-47
 /// (2026-12-04): see `i15_slot_edits_are_tampering_since_l47`.
 #[test]
 fn i15_header_edits_are_reported_as_a_changed_file() {
@@ -140,13 +140,14 @@ fn i15_header_edits_are_reported_as_a_changed_file() {
     }
 }
 
-/// Security review 2026-12-04 L-47 rule 2: a slot nonce or wrapped-key edit, or a lower
-/// version label, under a verified handle. A wrong password still gets `WrongPassword` and
-/// changes nothing; the right one opens the verified copy (`CorruptOnDisk`) and the next save
-/// rewrites the file. A fresh handle has verified nothing: `WrongPassword`.
+/// Security review 2026-12-04 L-47 rule 2: a slot nonce or wrapped-key edit under a verified
+/// handle. A wrong password still gets `WrongPassword` and changes nothing; the right one
+/// opens the verified copy (`CorruptOnDisk`) and the next save rewrites the file. A fresh
+/// handle has verified nothing: `WrongPassword`. (The lower version label was a row here
+/// until `MIN_FORMAT_VERSION = 5`: see `i15_a_lower_label_is_an_older_format_not_tampering`.)
 #[test]
 fn i15_slot_edits_are_tampering_since_l47() {
-    for how in ["nonce", "wrapped", "relabel"] {
+    for how in ["nonce", "wrapped"] {
         let (_dir, path, mut v) = setup();
         assert!(matches!(v.lock(), LockOutcome::Clean));
         let edited = edit_header(&fs::read(bin(&path)).unwrap(), how);
@@ -180,6 +181,53 @@ fn i15_slot_edits_are_tampering_since_l47() {
         let rewritten = LockedVault::parse(&fs::read(bin(&path)).unwrap()).unwrap();
         rewritten.unlock(&pw()).unwrap();
     }
+}
+
+/// Package 7b: the former "relabel" row of `i15_slot_edits_are_tampering_since_l47`. A label
+/// one below 5 is a file in a previous format, no longer tampering: a fresh handle cannot
+/// open it (`UnsupportedVersion(4)`); the verified handle's wrong password is still wrong,
+/// and the right one opens the verified copy with saving blocked (`OlderVersion(4)`), with no
+/// `CorruptOnDisk`, nothing marked for a rewrite and the file never written. The old point
+/// (the relabel cannot get the vault key rewritten under it) holds more strongly.
+#[test]
+fn i15_a_lower_label_is_an_older_format_not_tampering() {
+    let (_dir, path, mut v) = setup();
+    assert!(matches!(v.lock(), LockOutcome::Clean));
+    let edited = edit_header(&fs::read(bin(&path)).unwrap(), "relabel");
+    fs::write(bin(&path), &edited).unwrap();
+
+    let r = SyncedVault::open(&path, DEV, Arc::new(NoopHooks));
+    assert!(
+        matches!(r, Err(SyncError::Vault(VaultError::UnsupportedVersion(4)))),
+        "{:?}",
+        r.map(|_| ())
+    );
+    let events = v.subscribe();
+    assert!(matches!(
+        v.unlock(&wrong()),
+        Err(SyncError::Vault(VaultError::WrongPassword))
+    ));
+    assert!(v.vault().is_none());
+    v.unlock(&pw()).unwrap();
+    let seen: Vec<_> = events.try_iter().collect();
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, vault_sync::SyncEvent::CorruptOnDisk)),
+        "{seen:?}"
+    );
+    assert!(!v.is_dirty());
+    assert_eq!(
+        v.save_blocked(),
+        Some(vault_sync::SaveBlocked::OlderVersion(4))
+    );
+    assert!(matches!(
+        v.save(),
+        Err(SyncError::SaveBlocked(
+            vault_sync::SaveBlocked::OlderVersion(4)
+        ))
+    ));
+    assert_eq!(fs::read(bin(&path)).unwrap(), edited);
 }
 
 /// A vault-id edit is caught before the password: the file holds "another vault", so this

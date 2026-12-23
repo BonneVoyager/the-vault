@@ -184,7 +184,6 @@ fn re_entry_at_one_version_runs_no_upgrade_follow_up(cx: &mut TestAppContext) {
     state.read_with(cx, |s, _| {
         assert!(!s.sync.key_mismatch);
         assert_eq!(session(s), (5, 1));
-        assert!(!toast(s).contains(&upgraded_message()), "{}", toast(s));
     });
     assert!(!bio.calls().iter().any(|c| matches!(c, Call::Unenroll(_))));
 }

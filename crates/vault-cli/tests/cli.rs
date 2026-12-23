@@ -2064,3 +2064,38 @@ fn attach_get_existing_target_leaves_no_temp() {
     let after = std::fs::read_dir(dir.path()).unwrap().count();
     assert_eq!(before, after, "temp left behind");
 }
+
+/// Removal of formats 1 to 4, package 9: `upgrade` is no longer a subcommand. clap refuses it
+/// before any file is opened, the package is byte-identical afterwards, and `--help` does not
+/// list it.
+#[test]
+fn upgrade_is_not_a_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("a.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(&f, PW, &["add", "--title", "mail"]));
+    let snapshot = || {
+        let mut v: Vec<_> = std::fs::read_dir(&f)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.is_file())
+            .map(|p| {
+                let bytes = std::fs::read(&p).unwrap();
+                (p, bytes)
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let before = snapshot();
+    for args in [&["upgrade"][..], &["upgrade", "--allow-weak"]] {
+        let o = vault(&f, PW, args);
+        assert!(!o.status.success(), "{args:?}");
+        assert_eq!(o.status.code(), Some(2), "{args:?}");
+        assert!(o.stdout.is_empty(), "{args:?}");
+        assert_eq!(snapshot(), before, "{args:?}");
+    }
+    let help = ok(&bin().arg("--help").output().unwrap());
+    assert!(!help.contains("upgrade"), "{help}");
+    assert!(!help.to_lowercase().contains("upgrade"), "{help}");
+}

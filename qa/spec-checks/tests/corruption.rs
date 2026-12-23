@@ -47,6 +47,29 @@ fn c01_every_cut_offset() {
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
+/// 2026-12-23 (package 7c; 01 §1 "Versions read"): every single-bit flip in the two version
+/// bytes names a label other than 5 and is `UnsupportedVersion(that label)`, as is every other
+/// combination of the 16 bits but the one that is 5.
+#[test]
+fn c02b_every_label_but_5_is_refused_with_itself() {
+    let b = sample();
+    let mut bad = vec![];
+    for label in 0..=u16::MAX {
+        let mut m = b.clone();
+        m[4..6].copy_from_slice(&label.to_be_bytes());
+        let got = LockedVault::parse(&m);
+        let ok = if label == 5 {
+            got.is_ok()
+        } else {
+            matches!(got, Err(VaultError::UnsupportedVersion(x)) if x == label)
+        };
+        if !ok {
+            bad.push(format!("label {label}: {:?}", got.err()));
+        }
+    }
+    assert!(bad.is_empty(), "{}", bad[..bad.len().min(10)].join("\n"));
+}
+
 /// Random single- and multi-bit flips: never panic; if accepted, items must be identical
 /// (only unauthenticated plaintext like created_at may change silently).
 #[test]
@@ -69,6 +92,7 @@ fn c02_random_bit_flips() {
             m[p] ^= 1 << rng.gen_range(0..8);
             where_.push(p);
         }
+        let m0 = m.clone();
         match with_timeout(20, move || try_open(m)) {
             None => bad.push(format!("flips {where_:?}: hang")),
             Some(Err(p)) => bad.push(format!("flips {where_:?}: {p}")),
@@ -78,7 +102,16 @@ fn c02_random_bit_flips() {
                     bad.push(format!("flips {where_:?}: accepted with changed items"))
                 }
             }
-            Some(Ok(Err(_))) => {}
+            // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): flips
+            // that leave the two version bytes naming a label other than 5 are refused at parse
+            // with that label, before anything else is read (the old verdict for a label 1 to 4
+            // was `WrongPassword` / `Tampered`, or an open of the older file).
+            Some(Ok(Err(e))) => {
+                let label = u16::from_be_bytes([m0[4], m0[5]]);
+                if label != 5 && e != format!("UnsupportedVersion({label})") {
+                    bad.push(format!("flips {where_:?}: label {label} gave {e}"));
+                }
+            }
         }
     }
     eprintln!("accepted-unchanged flips: {accepted}");
@@ -156,13 +189,21 @@ fn c04_noncanonical_header_tolerated_or_rejected() {
     let mut nb = vec![0xbf];
     nb.extend_from_slice(&hb[1..]);
     nb.push(0xff);
-    let mut f = b"RVLT".to_vec();
-    f.extend_from_slice(&1u16.to_be_bytes());
-    f.extend_from_slice(&(nb.len() as u32).to_be_bytes());
-    f.extend_from_slice(&nb);
-    f.extend_from_slice(&raw.body_bytes);
-    let r = try_open(f);
-    assert!(!r.is_err(), "panic");
+    // 2026-12-23 (removal of formats 1 to 4, package 7c): the prefix said 1, which this build now
+    // refuses before the header is looked at, so the check no longer reached the header. It is
+    // written at 5 (the label of `sample()`), where 01 §1 says a header map of indefinite length
+    // is `Malformed` (parse bounds); and at 1, where the label decides first.
+    for (label, want) in [(5u16, "Malformed"), (1, "UnsupportedVersion(1)")] {
+        let mut f = b"RVLT".to_vec();
+        f.extend_from_slice(&label.to_be_bytes());
+        f.extend_from_slice(&(nb.len() as u32).to_be_bytes());
+        f.extend_from_slice(&nb);
+        f.extend_from_slice(&raw.body_bytes);
+        match try_open(f) {
+            Ok(Err(e)) => assert!(e.starts_with(want), "label {label}: {e}, want {want}"),
+            other => panic!("label {label}: {other:?}, want {want}"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

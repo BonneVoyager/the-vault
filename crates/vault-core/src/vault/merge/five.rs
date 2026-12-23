@@ -88,7 +88,7 @@ impl UnlockedVault {
     ///
     /// - **Ours below 5** takes the peer's header, as the header rule already says (the
     ///   greater version wins), and enters that version the way
-    ///   [`UnlockedVault::upgrade_format`] does (`enter_version`): every item of ours is
+    ///   `upgrade_format` did (`enter_version`): every item of ours is
     ///   converted, ids derived, nothing restamped, and what the versions in between drop
     ///   is dropped. Adoption by merge and an upgrade are the same step.
     /// - **A peer below 5** keeps its version; each of its items is read as format 5
@@ -125,7 +125,7 @@ impl UnlockedVault {
     /// had changed its password with a rotation at 4, later: the new password no longer
     /// opened the file and the old one did. Between two vaults at one version the later
     /// stamp wins, and that is the rule this pair is sent back to: the vault at the lower
-    /// version upgrades itself ([`UnlockedVault::upgrade_format`], which stamps its header
+    /// version upgrades itself (`upgrade_format`, which stamped its header
     /// past its own last stamp), then the merge goes through by the header tuple.
     ///
     /// What is compared is `local_state_tag` (01 §3) of the two UNLOCKED vaults, not a

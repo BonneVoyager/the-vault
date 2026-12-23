@@ -205,13 +205,26 @@ fn every_handle_state_answers_without_side_effects() {
             .map(|m| m.modified().unwrap()),
         lock_before
     );
-    // Restore the label and unlock: save still works as before. (Package 4e: the file is
-    // made at 5, so its own label is 5; this wrote 4 since the bump, and the unlock ran on a
-    // file labelled 4.)
-    bytes[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
-    put(&path, &bytes);
+    // Package 7b: label 3 is a previous format since `MIN_FORMAT_VERSION = 5`. Reading the
+    // label changed nothing above; an unlock now opens the copy read at `open` with saving
+    // blocked (`OlderVersion(3)`), and the file is never written.
     v.set_backups_dir(Some(path.parent().unwrap().join("local")));
     v.unlock(&pw()).unwrap();
+    assert_eq!(
+        v.save_blocked(),
+        Some(vault_sync::SaveBlocked::OlderVersion(3))
+    );
+    v.edit(|vault| vault.insert(Item::new("blocked", Uuid::nil(), NOW), NOW))
+        .unwrap();
+    assert!(v.save().is_err());
+    assert_eq!(fs::read(bin(&path)).unwrap(), bytes);
+    assert_eq!(v.disk_format(), DiskFormat::Version(3));
+    let _ = v.lock();
+    // Restore the label and unlock: save works as before (the block lifts on the valid file).
+    bytes[4..6].copy_from_slice(&FORMAT_VERSION.to_be_bytes());
+    put(&path, &bytes);
+    v.unlock(&pw()).unwrap();
+    assert_eq!(v.save_blocked(), None);
     v.edit(|vault| vault.insert(Item::new("post", Uuid::nil(), NOW), NOW))
         .unwrap();
     assert!(v.is_dirty());

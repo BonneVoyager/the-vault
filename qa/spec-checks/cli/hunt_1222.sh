@@ -74,11 +74,11 @@ if [ $rc -ne 0 ] && grep -q "BADUTF" "$T/o" && ! LC_ALL=C grep -q $'\xff' "$T/o"
 # ---- k04 (`vault upgrade` and the upgrade hint on `v4-basic.vault`) removed 2026-12-23 (removal of
 # formats 1 to 4, package 5c); its rules at 5 follow.
 # ---- k04 at 5 (2026-12-23, removal of formats 1 to 4, package 4g): 01 §9 "A plain save keeps the
-# file's version" on the committed `v5-basic.vault`: no hint, add and rm keep 5 ------------------
+# file's version" on the committed `v5-basic.vault`: add and rm keep 5 ------------------
 pk "$T/f5.vault" v5-basic.vault
 b0=$(sum "$T/f5.vault/vault.bin")
 vf "$T/f5.vault" list >"$T/o" 2>&1; rc=$?
-if [ $rc -eq 0 ] && ! grep -q "upgrade available" "$T/o" && [ "$(sum "$T/f5.vault/vault.bin")" = "$b0" ]; then ok "k04a5 list on v5: no hint, file unchanged"; else bad "k04a5 list on v5" "rc=$rc $(head -2 "$T/o")"; fi
+if [ $rc -eq 0 ] && [ "$(sum "$T/f5.vault/vault.bin")" = "$b0" ]; then ok "k04a5 list on v5: file unchanged"; else bad "k04a5 list on v5" "rc=$rc $(head -2 "$T/o")"; fi
 vf "$T/f5.vault" add --title AddedAt5 >"$T/o" 2>&1
 [ "$(fv "$T/f5.vault/vault.bin")" = "0005" ] && vf "$T/f5.vault" list 2>/dev/null | grep -q AddedAt5 && ok "k04b5 add on v5 keeps 5" || bad "k04b5 add on v5" "v=$(fv "$T/f5.vault/vault.bin") $(tail -1 "$T/o")"
 vf "$T/f5.vault" rm AddedAt5 >"$T/o" 2>&1

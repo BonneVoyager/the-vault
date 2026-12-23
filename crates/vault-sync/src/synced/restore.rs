@@ -145,7 +145,6 @@ impl SyncedVault {
             {
                 // Finding 77: before anything is kept or merged.
                 check_key_direction(current, &backup.vault)?;
-                check_version(current, &backup.vault)?;
             }
 
             // Bug hunt 2026-11-22 L3: the restore replaces memory, so keep what only memory
@@ -169,7 +168,9 @@ impl SyncedVault {
                 Err(SyncError::PrimaryTooLarge(p)) => {
                     tracing::warn!(path = %p.display(), "primary is oversized; restoring without a pre-restore copy");
                     match oversized_id(&self.file)? {
-                        Some(id) => oversized = Some(id),
+                        // W1: the size cap does not override the label; refused as below.
+                        Some((_, Some(blocked))) => return Err(SyncError::SaveBlocked(blocked)),
+                        Some((id, None)) => oversized = Some(id),
                         // Replaced since the read: examine it again.
                         None => {
                             drop(write_lock);
@@ -582,35 +583,24 @@ fn check_key_direction(current: &UnlockedVault, backup: &UnlockedVault) -> Resul
     Ok(())
 }
 
-/// Core's version refusal of `restore_content_from` (a restore never moves the header: a
-/// vault below format 5 cannot take a format 5 backup's content), checked before anything
-/// is kept, merged or written so that the refusal changes nothing, not even the backups
-/// folder. Same error as core's. A format 4 backup into a vault at 5 is read as a merge
-/// reads an older peer and goes ahead.
-fn check_version(current: &UnlockedVault, backup: &UnlockedVault) -> Result<(), SyncError> {
-    let five = vault_core::format::VALUE_ID_VERSION;
-    let backup_version = backup.header().format_version;
-    if current.header().format_version < five && backup_version >= five {
-        tracing::warn!(
-            backup_version,
-            "restore refused: the backup is at a format version the open vault is not at"
-        );
-        return Err(VaultError::UnsupportedVersion(backup_version).into());
-    }
-    Ok(())
-}
-
 /// The stat identity of the oversized primary at `path` (finding 42), from the handle of a
-/// no-follow open: `None` when it is gone or no longer over the cap (it changed since the
-/// read). Never reads its bytes.
-fn oversized_id(path: &std::path::Path) -> Result<Option<FileId>, SyncError> {
+/// no-follow open, with the save block its label calls for (W1, only its prefix is read):
+/// `None` when it is gone or no longer over the cap (it changed since the read).
+fn oversized_id(
+    path: &std::path::Path,
+) -> Result<Option<(FileId, Option<SaveBlocked>)>, SyncError> {
     let file = match crate::package::open_regular(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(super::read_error(path, e)),
     };
     let meta = file.metadata().map_err(|e| SyncError::io(path, e))?;
-    Ok((meta.len() > super::MAX_VAULT_FILE_SIZE).then(|| FileId::of(&meta)))
+    Ok((meta.len() > super::MAX_VAULT_FILE_SIZE).then(|| {
+        (
+            FileId::of(&meta),
+            super::oversized_block(&file).map(|(_, b)| b),
+        )
+    }))
 }
 
 fn wall_ms() -> Millis {

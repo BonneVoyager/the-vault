@@ -469,10 +469,20 @@ fn fi12_version_flip_never_opens() {
             unlock(&b).ok().map(|u| u.export_vault_key())
         };
         b[4..6].copy_from_slice(&to.to_be_bytes());
+        // 2026-12-23 (removal of formats 1 to 4, package 7c; 01 §1 "Versions read"): a label other
+        // than 5 is refused at parse with the label the file claims, so no path is reached. The
+        // old verdict was a parse that succeeded and an unlock that failed (`WrongPassword`).
         let l = match LockedVault::parse(&b) {
             Ok(l) => l,
-            Err(_) => continue,
+            Err(VaultError::UnsupportedVersion(x)) if x == to => continue,
+            Err(e) => {
+                bad.push(format!(
+                    "{label}: parse {e:?}, want UnsupportedVersion({to})"
+                ));
+                continue;
+            }
         };
+        bad.push(format!("{label}: parse accepted the label {to}"));
         if let Ok(u) = l.unlock(&pw(PW)) {
             bad.push(format!(
                 "{label}: password path opened ({} items)",

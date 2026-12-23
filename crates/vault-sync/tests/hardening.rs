@@ -675,8 +675,8 @@ fn restore_keeps_a_clean_vault_whose_saved_state_is_gone() {
 }
 
 // Package 6 (removal of formats 1 to 4): a primary labelled with a previous format this
-// build no longer reads is blocked like a newer one, never treated as corruption. Labels
-// 1 to 4 still parse until `MIN_FORMAT_VERSION = 5`, so these run from package 7 on.
+// build no longer reads is blocked like a newer one, never treated as corruption (labels 1
+// to 4 are refused since `MIN_FORMAT_VERSION = 5`). More in `tests/older_format.rs`.
 
 /// A label below the formats this build reads (format 4).
 const OLDER: u16 = 4;
@@ -690,7 +690,6 @@ fn older_version(bytes: &[u8]) -> Vec<u8> {
 }
 
 #[test]
-#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
 fn older_format_on_disk_blocks_save_and_lock_until_a_valid_file_returns() {
     let (_dir, path, mut a, _b) = two_devices();
     let valid = fs::read(&path).unwrap();
@@ -741,7 +740,6 @@ fn older_format_on_disk_blocks_save_and_lock_until_a_valid_file_returns() {
 }
 
 #[test]
-#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
 fn older_format_seen_while_locked_still_blocks_after_unlock() {
     let (_dir, path, mut a, _b) = two_devices();
     let _ = a.lock();
@@ -759,7 +757,6 @@ fn older_format_seen_while_locked_still_blocks_after_unlock() {
 }
 
 #[test]
-#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
 fn restore_refuses_to_replace_an_older_format_primary() {
     let (_dir, path, mut a, _b) = two_devices();
     let snap = latest_snapshot(&path);
@@ -788,7 +785,6 @@ fn restore_refuses_to_replace_an_older_format_primary() {
 }
 
 #[test]
-#[ignore = "reachable after MIN_FORMAT_VERSION = 5 (package 7)"]
 fn opening_an_older_format_file_reports_its_version() {
     let (_dir, path, _a, _b) = two_devices();
     let older = older_version(&fs::read(&path).unwrap());
