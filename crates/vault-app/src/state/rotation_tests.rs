@@ -812,11 +812,8 @@ fn final_phase_quit_clears_the_clipboard_before_its_wait(cx: &mut TestAppContext
         s.on_quit_wait = Some(Box::new(move || {
             *seen.borrow_mut() = Some((board.clear_calls().len(), board.contents()));
         }));
-        // The held task cannot finish while this thread blocks in a test: its done
-        // channel is taken out so the wait itself returns at once.
-        let done = s.background_done.take();
+        // The held task has not started (the work-time seam): quit runs it after the probe.
         s.quit(cx);
-        drop(done);
     });
     assert_eq!(
         seen.borrow().as_ref().map(|(n, _)| *n),

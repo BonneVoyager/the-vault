@@ -331,9 +331,14 @@ pub fn filter_heading(s: &AppState) -> (String, usize) {
             .tags
             .iter()
             .find(|(t, _)| crate::templates::tag_matches(t, tag))
-            .map(|(t, n)| (format!("#{t}"), *n))
-            .unwrap_or_else(|| (format!("#{tag}"), 0)),
+            .map(|(t, n)| (tag_heading(t), *n))
+            .unwrap_or_else(|| (tag_heading(tag), 0)),
     }
+}
+
+/// A tag as the heading shows it: as its sidebar row does (L-75); the filter keeps the tag.
+fn tag_heading(tag: &str) -> String {
+    crate::text::tag_label(tag, crate::listing::ROW_TEXT_CHARS)
 }
 
 /// The sidebar button at the left of the search row, in both sidebar states.

@@ -269,7 +269,8 @@ fn pv04_opaque_slots_unstamped_dropped_stamped_kept() {
     let dev = Uuid::new_v4();
     // stamped v1 and v3: kept in position on both paths
     let v3 = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), Uuid::new_v4());
-    for (label, base) in [("v3", v3.serialize())] {
+    {
+        let (label, base) = ("v3", v3.serialize());
         let f = w1129::reseal(&base, FPW, |h| w1129::insert_slot(h, 0, opaque.clone()));
         let by_pw = unlock_pw(&f).map(|u| u.serialize());
         let base_handle = if label == "v3" {

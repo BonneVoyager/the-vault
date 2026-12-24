@@ -351,7 +351,7 @@ fn sy03_rotate_key_refusals_write_nothing() {
 /// copy of its id under `attachments/orphaned/`"; `new = Some` changes the password in the same
 /// step; a rotation of a version 3 package ends at version 4, `key_epoch` 1 (01 §9).
 #[test]
-fn sy04_rotate_key_quarantine_password_and_v3() {
+fn sy04_rotate_key_quarantine_and_password() {
     let mut bad = vec![];
     {
         let mut s = setup("rot4a");

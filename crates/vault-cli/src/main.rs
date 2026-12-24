@@ -564,13 +564,23 @@ struct SyncReport {
 const OVER_CAP_LINE: &str =
     "too many vault copies beside this one to track in one run; some were not looked at";
 
-/// What `vault sync` says about a conflict copy left in place as a key offer (owner decision
-/// 2026-12-22 on review W-b); the name comes from another device, so it is made terminal-safe.
-fn key_offer_line(path: &std::path::Path) -> String {
-    format!(
-        "conflict copy {} holds another vault key; left in place. To take its key, run `vault sync --accept-key`",
-        sanitize_line(&path.display().to_string())
-    )
+/// What `vault sync` says about a conflicted copy left in place as a key offer (owner decision
+/// 2026-12-22 on review W-b; security review 2026-12-23 M-13: every copy under another key is
+/// offered). `replaces_key`: the copy's merge would replace this vault's key
+/// (`SyncedVault::key_offers_replacing_key`); otherwise its header loses, and accepting it
+/// merges changes made under another key while the vault keeps its own. The name comes from
+/// another device, so it is made terminal-safe.
+fn key_offer_line(path: &std::path::Path, replaces_key: bool) -> String {
+    let shown = sanitize_line(&path.display().to_string());
+    if replaces_key {
+        format!(
+            "conflict copy {shown} holds another vault key that would replace this vault's key; left in place. To take its key, run `vault sync --accept-key`"
+        )
+    } else {
+        format!(
+            "conflict copy {shown} holds changes made under another, losing vault key; left in place, this vault keeps its key. To merge it, run `vault sync --accept-key`"
+        )
+    }
 }
 
 fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncReport {
@@ -580,9 +590,13 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
         problems: Vec::new(),
         absorbed: 0,
     };
+    // Packages reported waiting for blobs (I-48), in order; one absorbed later in the same
+    // run converged, so it is no problem (review of the 2026-12-23 fixes, D).
+    let mut waiting: Vec<std::path::PathBuf> = Vec::new();
     for ev in events {
         match ev {
             SyncEvent::ConflictAbsorbed { path: p, .. } => {
+                waiting.retain(|w| *w != p);
                 r.absorbed += 1;
                 r.lines.push(format!(
                     "absorbed conflict copy -> {}",
@@ -626,8 +640,17 @@ fn sync_report(events: impl Iterator<Item = vault_sync::SyncEvent>) -> SyncRepor
                 "unreadable conflict copy: {}",
                 sanitize_line(&p.display().to_string())
             )),
+            // Security review 2026-12-23 I-48: merged and saved, but the package stays until
+            // the blobs its items reference arrive; not converged until it is absorbed.
+            SyncEvent::WaitingForBlobs { path: p, .. } if !waiting.contains(&p) => waiting.push(p),
             _ => {}
         }
+    }
+    for p in waiting {
+        r.problems.push(format!(
+            "conflict copy {} merged; kept until the attachment files it references arrive",
+            sanitize_line(&p.display().to_string())
+        ));
     }
     r
 }
@@ -836,13 +859,10 @@ fn sync_err(e: SyncError) -> anyhow::Error {
     }
 }
 
-fn open_synced(path: &Path, password: &SecretString) -> Result<SyncedVault> {
-    let mut sv = open_locked(path)?;
-    unlock_synced(&mut sv, password)?;
-    Ok(sv)
-}
-
-/// The package opened and still locked, with this device's backups folder.
+/// The package opened and still locked, with this device's backups folder. Every command
+/// that opens an existing vault calls this BEFORE it asks for the master password: the open
+/// reads the file's format label and refuses another version (older or newer) with the text
+/// `main` prints for it, so no password is asked for a file this build cannot open.
 fn open_locked(path: &Path) -> Result<SyncedVault> {
     let mut sv = SyncedVault::open(path, device_id()?, Arc::new(NoopHooks)).map_err(sync_err)?;
     sv.set_backups_dir(backups_root());
@@ -896,9 +916,12 @@ fn sync_warnings(events: impl Iterator<Item = vault_sync::SyncEvent>) -> Vec<Str
         .collect()
 }
 
+/// Open (label checked first, see [`open_locked`]), ask for the master password, unlock.
 fn open_cli(cli: &Cli) -> Result<SyncedVault> {
     let path = vault_path(cli)?;
-    open_synced(&path, &master_password(cli, false)?)
+    let mut sv = open_locked(&path)?;
+    unlock_synced(&mut sv, &master_password(cli, false)?)?;
+    Ok(sv)
 }
 
 fn synced_item(sv: &SyncedVault, key: &str) -> Result<Uuid> {
@@ -1205,6 +1228,8 @@ fn write_new_private_with(
 
 fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
     let path = vault_path(cli)?;
+    // The label before the password (see `open_locked`).
+    let mut sv = open_locked(&path)?;
     let pw = master_password(cli, false)?;
     match cmd {
         AttachCmd::Add { item, path: src } => {
@@ -1218,7 +1243,7 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
                 .with_context(|| format!("{} has no file name", src.display()))?
                 .to_string_lossy()
                 .into_owned();
-            let mut sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let item = synced_item(&sv, item)?;
             let id = sv
                 .add_attachment(item, &name, file, len, now_millis())
@@ -1227,7 +1252,7 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
             println!("{id}");
         }
         AttachCmd::List { item } => {
-            let sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let item = synced_item(&sv, item)?;
             let it = sv
                 .vault()
@@ -1249,7 +1274,7 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
             attachment_id,
             out,
         } => {
-            let sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let item = synced_item(&sv, item)?;
             attach_get(&sv, item, *attachment_id, out)?;
             println!("wrote {}", out.display());
@@ -1258,7 +1283,7 @@ fn run_attach(cli: &Cli, cmd: &AttachCmd) -> Result<()> {
             item,
             attachment_id,
         } => {
-            let mut sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let item = synced_item(&sv, item)?;
             let now = now_millis();
             let clears_icon = sv
@@ -1343,6 +1368,8 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Add(a) => {
             edit::check_tags(&a.tags)?;
             let path = vault_path(&cli)?;
+            // The label before the password (see `open_locked`).
+            let mut sv = open_locked(&path)?;
             let pw = master_password(&cli, false)?;
             let item_pw = if a.password_field {
                 Some(if cli.password_env.is_some() {
@@ -1366,7 +1393,7 @@ fn run(cli: Cli) -> Result<()> {
                 Totp::parse_uri(uri.expose_secret())
                     .map_err(|e| anyhow::anyhow!("invalid totp URI: {e}"))?;
             }
-            let mut sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let now = now_millis();
             let mut item = Item::new(a.title.clone(), sv.device_id(), now);
             item.tags = a.tags.clone();
@@ -1513,8 +1540,10 @@ fn run(cli: Cli) -> Result<()> {
                 bail!("nothing to edit: pass at least one edit flag");
             }
             let path = vault_path(&cli)?;
+            // The label before the password (see `open_locked`).
+            let mut sv = open_locked(&path)?;
             let pw = master_password(&cli, false)?;
-            let mut sv = open_synced(&path, &pw)?;
+            unlock_synced(&mut sv, &pw)?;
             let item = synced_item(&sv, &a.id_or_title)?;
             let warnings = sv
                 .vault()
@@ -1532,12 +1561,13 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Sync { accept_key } => {
             let accept_key = *accept_key;
             let path = vault_path(&cli)?;
-            let pw = master_password(&cli, false)?;
+            // The label before the password (see `open_locked`).
             // Watching starts while locked, and the unlock comes after the copies are seen
             // (bug hunt 2026-12-22 L1): only a password unlock opens a conflicted copy sealed
             // under another vault key (03 §6 step 2); unlocked first, such a copy was tried
             // with the session's key alone and reported as "wrong password".
             let mut sv = open_locked(&path)?;
+            let pw = master_password(&cli, false)?;
             let rx = sv.subscribe();
             let run = sv.start_watching().map_err(sync_err).and_then(|()| {
                 while sv.poll() > 0 {}
@@ -1560,6 +1590,7 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(())
             });
             let offers = sv.key_offers();
+            let replacing = sv.key_offers_replacing_key();
             // Review 2026-12-22 W3: a copy left unremembered at a cap was not judged to the end.
             let over_cap = sv.candidates_over_cap();
             // Always stop the watcher and report what was queued, even when a step failed.
@@ -1572,7 +1603,7 @@ fn run(cli: Cli) -> Result<()> {
                 eprintln!("{p}");
             }
             for p in &offers {
-                eprintln!("{}", key_offer_line(p));
+                eprintln!("{}", key_offer_line(p, replacing.contains(p)));
             }
             if over_cap {
                 eprintln!("{OVER_CAP_LINE}");
@@ -2366,11 +2397,77 @@ mod tests {
             .into_iter(),
         );
         assert!(r.lines.is_empty() && r.problems.is_empty());
-        let line = key_offer_line(Path::new("/x/vault 2.bin\n\u{1b}[2J"));
+        let line = key_offer_line(Path::new("/x/vault 2.bin\n\u{1b}[2J"), true);
         assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line}");
         // Retargeted 2026-12-22 (review of the fix set): "another", not "newer" (equal epochs).
         assert!(line.contains("holds another vault key"), "{line}");
+        assert!(line.contains("would replace this vault's key"), "{line}");
         assert!(line.contains("vault sync --accept-key"), "{line}");
+        // Security review 2026-12-23 M-13: a copy whose header loses is offered too, worded
+        // as changes under another key that leave the vault's own key in place.
+        let line = key_offer_line(Path::new("/x/vault 2.bin\n\u{1b}[2J"), false);
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line}");
+        assert!(
+            line.contains("changes made under another, losing vault key"),
+            "{line}"
+        );
+        assert!(line.contains("this vault keeps its key"), "{line}");
+        assert!(!line.contains("replace"), "{line}");
+        assert!(line.contains("vault sync --accept-key"), "{line}");
+    }
+
+    /// Review of the 2026-12-23 fixes, D: a package that waited for its blobs and was absorbed
+    /// later in the same run converged: no problem line. Another one still waiting is one.
+    #[test]
+    fn sync_report_drops_a_wait_absorbed_in_the_same_run() {
+        use vault_sync::SyncEvent;
+        let p = |s: &str| PathBuf::from(s);
+        let wait = |s: &str| SyncEvent::WaitingForBlobs {
+            path: p(s),
+            report: vault_core::MergeReport::default(),
+        };
+        let r = sync_report(
+            vec![
+                wait("/x/a 2.vault"),
+                wait("/x/a 3.vault"),
+                wait("/x/a 2.vault"),
+                SyncEvent::ConflictAbsorbed {
+                    path: p("/x/a 2.vault"),
+                    report: vault_core::MergeReport::default(),
+                },
+            ]
+            .into_iter(),
+        );
+        assert_eq!(r.absorbed, 1);
+        assert_eq!(
+            r.problems,
+            vec![
+                "conflict copy /x/a 3.vault merged; kept until the attachment files it references arrive"
+                    .to_owned()
+            ]
+        );
+    }
+
+    /// Security review 2026-12-23 I-48: a merged package kept waiting for its blobs is a
+    /// problem (not converged), named terminal-safe on one line, and not counted as absorbed.
+    #[test]
+    fn sync_report_waiting_for_blobs_is_a_problem() {
+        let r = sync_report(
+            vec![vault_sync::SyncEvent::WaitingForBlobs {
+                path: PathBuf::from("/x/test 2.vault\n\u{1b}[2J"),
+                report: vault_core::MergeReport::default(),
+            }]
+            .into_iter(),
+        );
+        assert_eq!(r.absorbed, 0);
+        assert!(r.lines.is_empty());
+        assert_eq!(
+            r.problems,
+            vec![
+                "conflict copy /x/test 2.vault\\n\\u{1b}[2J merged; kept until the attachment files it references arrive"
+                    .to_owned()
+            ]
+        );
     }
 
     #[test]

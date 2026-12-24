@@ -429,19 +429,25 @@ impl AppState {
             return;
         };
         if let Some(old) = old {
-            let s = &mut self.settings;
-            let mut changed = retag_in(&mut s.touch_id, id, old, new);
-            changed |= retag_in(&mut s.kdf_seen, id, old, new);
-            changed |= retag_in(&mut s.freshness_seen, id, old, new);
-            changed |= retag_in(&mut s.stale_vaults, id, old, new);
-            changed |= retag_in(&mut s.password_changed, id, old, new);
-            if changed {
-                self.save_policy();
-            }
+            self.rekey_entries(id, old, new);
         }
         if self.vault_id == Some(id) {
             self.local = Some(new);
             self.apply_backups_root();
+        }
+    }
+
+    /// [`Self::rekey_local`]'s settings half: `id`'s entries tagged `old` move to `new`, and
+    /// nothing else (also for a vault no longer open, `key_mismatch.rs`).
+    pub(super) fn rekey_entries(&mut self, id: Uuid, old: LocalTag, new: LocalSession) {
+        let s = &mut self.settings;
+        let mut changed = retag_in(&mut s.touch_id, id, old, new);
+        changed |= retag_in(&mut s.kdf_seen, id, old, new);
+        changed |= retag_in(&mut s.freshness_seen, id, old, new);
+        changed |= retag_in(&mut s.stale_vaults, id, old, new);
+        changed |= retag_in(&mut s.password_changed, id, old, new);
+        if changed {
+            self.save_policy();
         }
     }
 

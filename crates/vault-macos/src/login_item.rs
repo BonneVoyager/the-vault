@@ -1,6 +1,6 @@
 //! Launch at login (spec 05 §2.5 General tab, phase 5) via `SMAppService`.
 //!
-//! Uses `SMAppService.mainAppService` (macOS 13+; our floor is 14). Registration
+//! Uses `SMAppService.mainAppService` (macOS 13+; our floor is 15). Registration
 //! only works from a real `.app` bundle, so `set_launch_at_login` refuses with
 //! `MacError::NotAvailable` before touching ServiceManagement when the process
 //! runs from a bare binary (e.g. `cargo run`, `cargo test`).

@@ -673,7 +673,7 @@ impl AppState {
                     return;
                 }
                 if outcome == Outcome::Closed {
-                    this.report_lock(None, &super::lock_vault(&mut vault));
+                    this.report_closed_lock(None, &super::lock_vault(&mut vault));
                     return;
                 }
                 let unlocked = matches!(result, Ok(Ok(())));
@@ -846,7 +846,7 @@ impl AppState {
                     }
                 }
                 if outcome == Outcome::Closed {
-                    this.report_lock(None, &super::lock_vault(&mut vault));
+                    this.report_closed_lock(None, &super::lock_vault(&mut vault));
                     return;
                 }
                 match result {
@@ -879,8 +879,10 @@ impl AppState {
         };
         let entry = self.settings.touch_id.get(&vault_id).cloned();
         let tag = self.local_tag();
+        // The session and enrolment this step starts from, for its end after a vault close.
+        let (start, enrolled_slot) = (self.local, entry.as_ref().map(|e| e.slot_id));
         let bio = self.biometrics.clone();
-        self.security_task(
+        self.security_task_closing(
             Busy::DisablingTouchId,
             cx,
             move |vault| {
@@ -910,7 +912,43 @@ impl AppState {
                 }
                 "Touch ID turned off".into()
             },
+            move |this, vault| {
+                this.touch_id_disabled_closed(vault_id, start, enrolled_slot, vault);
+            },
         );
+    }
+
+    /// Disable's end when its vault `id` was closed meanwhile (security review 2026-12-23
+    /// I-47): the task removed the Keychain item (and the slot), so the policy entry goes
+    /// too, but only the one the step disabled (the session `start`'s tag and the slot
+    /// `enrolled_slot`, as captured when it began), and only while the closed vault's
+    /// handle reproduces that tag or proved, with the password, a later key of that session
+    /// (04 §2: never another file's entry, whatever vault is open now).
+    fn touch_id_disabled_closed(
+        &mut self,
+        id: Uuid,
+        start: Option<LocalSession>,
+        enrolled_slot: Option<Uuid>,
+        vault: &SyncedVault,
+    ) {
+        let (Some(start), Some(mine)) = (start, super::local_of(vault)) else {
+            return;
+        };
+        if !claim(Some(start.tag), mine, Some(start), true).owns() {
+            return;
+        }
+        let same = self
+            .settings
+            .touch_id
+            .get(&id)
+            .is_some_and(|e| e.tag == Some(start.tag) && Some(e.slot_id) == enrolled_slot);
+        if same && local::remove_owned(&mut self.settings.touch_id, id, Some(start.tag)) {
+            self.save_policy();
+        }
+        // The open session's view of its own entry, re-read.
+        if self.vault_id == Some(id) {
+            self.refresh_touch();
+        }
     }
 
     /// A Touch ID unlock through the Keychain item's `slot` opened this vault: this vault's
@@ -1427,6 +1465,42 @@ mod tests {
         state.update(cx, |s, cx| s.touch_unlock(cx));
         cx.run_until_parked();
         state.read_with(cx, |s, _| assert!(!s.locked));
+    }
+
+    /// Code review of the L-71 fix, LOW-2: a Touch ID unlock whose work has not started
+    /// when quit comes is given up: no biometric prompt during quit, quit returns, nothing
+    /// unlocked is left, and the executor later finds no work to run.
+    #[gpui::test]
+    fn quit_gives_up_a_touch_id_unlock_that_has_not_started(cx: &mut TestAppContext) {
+        use crate::state::background::quit_log::{self, Entry};
+        let dir = tempfile::tempdir().unwrap();
+        let (state, bio, _path) = setup(dir.path(), cx);
+        enable(&state, cx);
+        lock(&state, cx);
+        cx.run_until_parked();
+        let work = std::time::Duration::from_secs(5);
+        let prompts = |bio: &FakeBiometrics| {
+            bio.calls()
+                .iter()
+                .filter(|c| matches!(c, Call::Unlock(..)))
+                .count()
+        };
+        state.update(cx, |s, cx| {
+            s.fake_work_time = work;
+            s.touch_unlock(cx);
+            assert_eq!(s.busy, Some(Busy::TouchUnlocking));
+            bio.with(|i| i.calls.clear());
+            quit_log::take();
+            s.quit(cx);
+            assert_eq!(quit_log::take(), [Entry::GaveUp(Busy::TouchUnlocking)]);
+            assert_eq!(prompts(&bio), 0, "no prompt during quit");
+            assert!(s.locked && s.busy.is_none());
+            assert!(s.unlocked_vault().is_none() && s.background.is_empty());
+        });
+        cx.executor().advance_clock(work);
+        cx.run_until_parked();
+        state.read_with(cx, |s, _| assert!(s.locked && s.unlocked_vault().is_none()));
+        assert_eq!(prompts(&bio), 0, "and none later");
     }
 
     #[gpui::test]

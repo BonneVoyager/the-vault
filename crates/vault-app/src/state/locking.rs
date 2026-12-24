@@ -13,24 +13,25 @@
 //! on screen. Meanwhile `self.vault` is `None` (no view can reach the vault, and no frozen
 //! snapshot is made), the unlock card refuses unlock attempts ([`Busy::Locking`]), and after
 //! [`LOCK_SAVE_QUIET`] it shows [`SAVING_BEFORE_LOCK`]. A second lock trigger is a no-op,
-//! and so is a vault switch (it would stop tracking the save). Quit runs the save inline,
-//! and finishes a task already running (its work, or the wait for it, then its result).
-//! The outcome is reported as before: a save error, an Unsaved copy kept, or nothing
-//! preserved (the danger toast).
+//! and so is a vault switch from the locked card. A switch from an unlocked vault locks it
+//! first and goes on: its save stays listed (every running save is, one per lock), and its
+//! result is handled for the closed vault (security review 2026-12-23 L-71). Quit runs the
+//! save inline, and finishes every save already running (its work, or the wait for it,
+//! then its result). The outcome is reported as before: a save error, an Unsaved copy
+//! kept, or nothing preserved (the danger toast).
 
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use crossbeam_channel::Receiver;
 use gpui::Context;
 use vault_core::Uuid;
 use vault_sync::{LockOutcome, SyncError, SyncEvent, SyncedVault};
 
 use super::local::{self, LocalSession, PasswordChangedMark};
+use super::rotation::QuitWait;
 use super::touch_seal::{HeaderPrint, Seal};
 use super::{
-    AppState, Busy, Outcome, Screen, Tagged, Toast, TouchAuto, bounded_text, error_text,
-    key_mismatch, sync,
+    AppState, Busy, Outcome, Screen, Tagged, Toast, TouchAuto, background, bounded_text,
+    error_text, key_mismatch, sync,
 };
 
 /// How long the lock's save runs before the unlock card says so (no flicker for a save
@@ -52,13 +53,11 @@ pub(super) struct Locked {
     password_changed: bool,
 }
 
-/// The lock's work, run once by whichever comes first: the background task, or quit.
-type LockWork = Box<dyn FnOnce() -> Locked + Send>;
-
-/// A lock's background task while it runs.
+/// A lock's background task while it runs. Its work runs once, by whichever comes first:
+/// the background task, or quit.
 pub(super) struct LockTask {
-    work: Arc<Mutex<Option<LockWork>>>,
-    done: Receiver<Locked>,
+    id: u64,
+    job: background::Job<Locked>,
     /// The vault id and owner the work started under (a password change its save adopts).
     owner: Option<(Uuid, LocalSession)>,
     epoch: u64,
@@ -227,12 +226,19 @@ impl AppState {
         if inline {
             return self.lock_saved(work(), Outcome::Fresh, owner, inline, cx);
         }
-        let slot: Arc<Mutex<Option<LockWork>>> = Arc::new(Mutex::new(Some(Box::new(work))));
-        let (tx, done) = crossbeam_channel::bounded(1);
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (runner, mut job) = background::job(work);
+        #[cfg(test)]
+        {
+            job.test_time = self.fake_work_time;
+        }
         self.busy = Some(Busy::Locking);
-        self.lock_task = Some(LockTask {
-            work: slot.clone(),
-            done,
+        // Listed beside any other vault's save still running (a vault switch from an
+        // unlocked vault does not wait for its save): quit finishes them all (L-71).
+        let id = self.next_task_id();
+        self.lock_tasks.push(LockTask {
+            id,
+            job,
             owner,
             epoch: self.epoch,
         });
@@ -244,14 +250,11 @@ impl AppState {
             if !work_time.is_zero() {
                 clock.timer(work_time).await;
             }
-            let work = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
-            if let Some(work) = work {
-                let _ = tx.send(work());
-            }
+            runner.run();
         });
         cx.spawn(async move |this, cx| {
             task.await;
-            this.update(cx, |this, cx| this.finish_lock_task(false, cx))
+            this.update(cx, |this, cx| this.finish_lock_task(id, cx))
                 .ok();
         })
         .detach();
@@ -270,52 +273,67 @@ impl AppState {
         .detach();
     }
 
-    /// Applies the running lock task's result. `block` (quit): runs its work here if the
-    /// task has not started it, else waits for it; otherwise only a result already there.
-    pub(super) fn finish_lock_task(&mut self, block: bool, cx: &mut Context<Self>) {
-        let Some(task) = self.lock_task.take() else {
+    /// The lock task `id` returned: applies its result, if it is still listed (quit may
+    /// have finished it).
+    fn finish_lock_task(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(i) = self.lock_tasks.iter().position(|t| t.id == id) else {
             return;
         };
-        let unstarted = block
-            .then(|| {
-                task.work
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-            })
-            .flatten();
-        let done = match unstarted {
-            Some(work) => work(),
-            // No time limit here: the save it waits for is bounded inside vault-sync, by
-            // the iCloud download wait (`DOWNLOAD_TIMEOUT`, 30 s, `ensure_downloaded` of the
-            // primary) and the package lock (`lock::LOCK_TIMEOUT`, 10 s), so a quit waits at
-            // most about 40 s plus the write itself.
-            None if block => match task.done.recv() {
-                Ok(done) => done,
-                Err(_) => return,
-            },
-            None => match task.done.try_recv() {
-                Ok(done) => done,
-                Err(_) => {
-                    self.lock_task = Some(task);
-                    return;
-                }
-            },
+        // No result: the work panicked (test dispatcher only); quit finds nothing either.
+        let Some(done) = self.lock_tasks[i].job.try_result() else {
+            return;
         };
+        let task = self.lock_tasks.remove(i);
+        self.lock_task_done(task, done, false, cx);
+    }
+
+    /// Quit: finishes every listed lock task, this vault's and closed ones', applying each
+    /// result. A task whose work has not started runs it here; otherwise this waits for it
+    /// without a limit: the save is bounded inside vault-sync, by the iCloud download wait
+    /// (`DOWNLOAD_TIMEOUT`, 30 s, `ensure_downloaded` of the primary) and the package lock
+    /// (`lock::LOCK_TIMEOUT`, 10 s), so a quit waits about 40 s plus the write per save.
+    pub(super) fn finish_lock_tasks(&mut self, cx: &mut Context<Self>) {
+        let mut unused = background::QuitDeadline::new(cx.background_executor().clone());
+        for task in std::mem::take(&mut self.lock_tasks) {
+            let done = task.job.finish_here(QuitWait::Unbounded, &mut unused);
+            #[cfg(test)]
+            background::quit_log::push(background::quit_log::Entry::LockSave(unused.now()));
+            if let Some(done) = done {
+                self.lock_task_done(task, done, true, cx);
+            }
+        }
+    }
+
+    fn lock_task_done(
+        &mut self,
+        task: LockTask,
+        done: Locked,
+        quitting: bool,
+        cx: &mut Context<Self>,
+    ) {
         let outcome = if task.epoch == self.epoch {
             Outcome::Fresh
         } else {
             Outcome::Closed
         };
-        if self.busy == Some(Busy::Locking) {
+        // A closed vault's save never ends the open vault's `Busy::Locking`.
+        if outcome == Outcome::Fresh && self.busy == Some(Busy::Locking) {
             self.busy = None;
         }
-        self.lock_saved(done, outcome, task.owner, block, cx);
+        self.lock_saved(done, outcome, task.owner, quitting, cx);
     }
 
     /// The lock's work returned: the vault comes back locked (unless the vault was closed
     /// meanwhile) and the outcome is reported once, as an inline lock reported it.
     /// `quitting`: no held Touch ID prompt may start (quit runs this inline).
+    ///
+    /// For a vault closed meanwhile only what belongs to that vault and the user: the toast
+    /// (unsaved edits kept as an Unsaved copy, or lost), and a password change the save
+    /// adopted, recorded under the closed vault's captured id and tag. Nothing of the open
+    /// session is touched: not its busy state or "Saving before locking…", not its lock
+    /// notice, and no Touch ID seal (a seal is for the open vault's entry; a deferred
+    /// change's seal that is withheld leaves the entry not matching the header, so the next
+    /// Touch ID unlock of that vault asks for the password).
     fn lock_saved(
         &mut self,
         done: Locked,
@@ -324,7 +342,6 @@ impl AppState {
         quitting: bool,
         cx: &mut Context<Self>,
     ) {
-        self.lock_saving_slow = false;
         if outcome == Outcome::Closed {
             // Closed meanwhile: a password change the save adopted is recorded for the
             // vault it belongs to (its receiver went with the switch).
@@ -332,8 +349,9 @@ impl AppState {
             if done.password_changed {
                 self.record_password_changed_for(owner);
             }
-            self.report_lock(save_error.as_deref(), &done.lock);
+            self.report_closed_lock(save_error.as_deref(), &done.lock);
         } else {
+            self.lock_saving_slow = false;
             self.vault = Some(done.vault);
             let save_error = self.record_save(done.saved);
             if done.seal.is_some() {
@@ -447,16 +465,22 @@ impl AppState {
     /// `SyncEvent::Error` vault-sync also emits for an Unpreserved lock must not replace
     /// the danger toast (see the event handler).
     pub(super) fn report_lock(&mut self, save_error: Option<&str>, lock: &VaultLock) {
+        self.report_closed_lock(save_error, lock);
+        // A lock that began during a key mismatch, now that the session's lock is known.
+        if let (true, Some(keys)) = (self.sync.locked_in_mismatch, lock.keys) {
+            self.sync.locked_in_mismatch = false;
+            self.set_lock_notice(key_mismatch::mismatch_lock_notice(keys, &lock.outcome));
+        }
+    }
+
+    /// [`Self::report_lock`] for a vault no longer open (closed while a task held it): the
+    /// toast only. The open session's key-mismatch notice is not that vault's to set.
+    pub(super) fn report_closed_lock(&mut self, save_error: Option<&str>, lock: &VaultLock) {
         if let LockOutcome::Unpreserved(e) = &lock.outcome {
             eprintln!("vault: unsaved changes lost at lock: {e}");
         }
         if let Some(toast) = lock_toast(save_error, &lock.outcome) {
             self.set_toast(toast);
-        }
-        // A lock that began during a key mismatch, now that the session's lock is known.
-        if let (true, Some(keys)) = (self.sync.locked_in_mismatch, lock.keys) {
-            self.sync.locked_in_mismatch = false;
-            self.set_lock_notice(key_mismatch::mismatch_lock_notice(keys, &lock.outcome));
         }
     }
 

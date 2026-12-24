@@ -620,6 +620,14 @@ impl AppState {
                 .map(listing::row_texts)
                 .unwrap_or_default(),
         );
+        // The search index: only the items whose content changed are folded again, so a
+        // keystroke or a sort change after this folds nothing (M-14).
+        let mut index = std::mem::take(&mut self.listing.index);
+        match self.unlocked_vault() {
+            Some(vault) => index.update(vault),
+            None => index = listing::SearchCache::default(),
+        }
+        self.listing.index = index;
         self.refresh();
     }
 
@@ -636,7 +644,14 @@ impl AppState {
             return;
         };
         let issues = self.listing.issues.clone();
-        let mut new_listing = listing::compute(vault, &self.query, &self.filter, self.sort, issues);
+        let mut new_listing = listing::compute_with(
+            vault,
+            &self.listing.index,
+            &self.query,
+            &self.filter,
+            self.sort,
+            issues,
+        );
         new_listing.texts = self.listing.texts.clone();
         self.listing = new_listing;
         self.listing_version = self.listing_version.wrapping_add(1);
@@ -1026,6 +1041,10 @@ impl AppState {
         self.clipboard = crate::clipboard::Clipboard::new(board).with_mark(Some(mark));
     }
 }
+
+#[cfg(test)]
+#[path = "search_index_tests.rs"]
+mod search_index_tests;
 
 #[cfg(test)]
 mod tests {

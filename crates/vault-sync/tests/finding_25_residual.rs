@@ -23,8 +23,8 @@ use tempfile::TempDir;
 use vault_core::format::VaultFile;
 use vault_core::{Item, KdfParams, SecretString, SecretVec, Slot, SlotKind, Uuid, VaultError};
 use vault_sync::{
-    LockOutcome, NoopHooks, ResealControl, SaveBlocked, SyncError, SyncEvent, SyncedVault,
-    VAULT_FILE_NAME,
+    BackupKind, LockOutcome, NoopHooks, ResealControl, SaveBlocked, SyncError, SyncEvent,
+    SyncedVault, VAULT_FILE_NAME,
 };
 
 /// The v1.0-era fixture `v1-basic.vault` upgraded to 5 (stamped, one password slot).
@@ -341,4 +341,29 @@ fn an_attachment_added_before_the_password_is_saved_at_5() {
     let mut fresh = open(&path, &dir);
     fresh.unlock(&pw()).unwrap();
     assert!(fresh.vault().unwrap().attachment_ids().any(|a| a == id));
+}
+
+/// 03 §2 "Unstamped header": a restore lifts the block as a password unlock does (it verifies
+/// the header with the password), and the next save stamps the file.
+#[test]
+fn a_restore_lifts_the_block_at_5() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, enclave) = unstamped(&dir);
+    let mut v = open(&path, &dir);
+    v.unlock(&pw()).unwrap();
+    let snap = v
+        .backups()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.kind == BackupKind::Snapshot);
+    let snap = snap.expect("the first snapshot at unlock").path;
+    let _ = v.lock();
+    v.unlock_with_kek(enclave, &kek()).unwrap();
+    assert_eq!(v.save_blocked(), Some(BLOCKED));
+
+    v.restore_from(&snap, &pw()).unwrap();
+    assert_eq!(v.save_blocked(), None);
+    add_item(&mut v, "after the restore");
+    v.save().unwrap();
+    assert_stamped_by_us(&path);
 }

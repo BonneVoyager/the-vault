@@ -181,30 +181,18 @@ impl AppState {
             Busy::Restoring,
             cx,
             move || {
+                #[cfg(test)]
+                if test_hooks::take_replaced() {
+                    return (vault, Ok(RestoreOutcome::Replaced));
+                }
                 let result = vault.restore_from(&task_backup, &password);
                 (vault, result)
             },
             move |this, (mut vault, result), outcome, cx| match (outcome, result) {
-                (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
-                (Outcome::Locked, result) => {
-                    let lock = super::lock_vault(&mut vault);
-                    this.vault = Some(vault);
-                    this.sync.restore = None;
-                    match result {
-                        Err(e) => {
-                            this.set_toast(Toast::window(format!(
-                                "Restore failed: {}",
-                                error_text(&e)
-                            )));
-                        }
-                        // The next unlock needs the backup's password: say so here too.
-                        Ok(RestoreOutcome::Replaced) => {
-                            this.set_toast(Toast::window(RESTORE_REPLACED));
-                        }
-                        Ok(RestoreOutcome::Restamped { .. }) => {}
-                    }
-                    this.report_lock(None, &lock);
+                (Outcome::Closed, _) => {
+                    this.report_closed_lock(None, &super::lock_vault(&mut vault));
                 }
+                (Outcome::Locked, result) => this.restore_ended_locked(vault, result),
                 (Outcome::Fresh, Ok(restore)) => {
                     this.vault = Some(vault);
                     this.restored(&backup, restore, cx);
@@ -311,6 +299,56 @@ impl AppState {
         cx.notify();
     }
 
+    /// A restore whose vault was locked while it ran (the vault is still the open one: the
+    /// same `vault_id` and session it began with). A restore that replaced the file does
+    /// this Mac's bookkeeping for the restored file before the lock, as [`Self::restored`]
+    /// does unlocked (security review 2026-12-23 I-47); its toast says the next unlock
+    /// needs the backup's password.
+    pub(super) fn restore_ended_locked(
+        &mut self,
+        vault: SyncedVault,
+        result: Result<RestoreOutcome, SyncError>,
+    ) {
+        self.vault = Some(vault);
+        self.sync.restore = None;
+        match result {
+            Err(e) => {
+                self.set_toast(Toast::window(format!("Restore failed: {}", error_text(&e))));
+            }
+            Ok(RestoreOutcome::Replaced) => {
+                self.replaced_bookkeeping();
+                self.set_toast(Toast::window(RESTORE_REPLACED));
+            }
+            Ok(RestoreOutcome::Restamped { .. }) => {}
+        }
+        if let Some(vault) = self.vault.as_mut() {
+            let lock = super::lock_vault(vault);
+            self.report_lock(None, &lock);
+        }
+    }
+
+    /// What a [`RestoreOutcome::Replaced`] changes in this Mac's state for the open vault,
+    /// still unlocked, whether the restore ends unlocked or locked: the sync state starts
+    /// over from the restored file (a key mismatch, the strips and a pending lock line about
+    /// the replaced file, `locked_in_mismatch` included, no longer apply), and the lock line
+    /// goes (the file is the backup now, XA2); the restored file may carry another key (a
+    /// backup from before a rotation, or a planted file this password opens), so the entries
+    /// are judged like an unlock, never re-claiming (L-39), and only the vault they belong
+    /// to resets them; the anchor becomes the restored file and the stale-file strip goes
+    /// (L-37).
+    fn replaced_bookkeeping(&mut self) {
+        self.sync = SyncUi {
+            last_saved: Some(SystemTime::now()),
+            ..SyncUi::default()
+        };
+        self.sync_status = SyncStatus::Idle;
+        self.set_lock_notice(None);
+        let session = self.vault.as_ref().and_then(super::local_of);
+        self.claim_local(session, false);
+        let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
+        self.reset_freshness(file);
+    }
+
     /// After a successful restore (owner decision 2026-12-02, "A1"). Either way the edit
     /// buffer is gone (the guard discarded it before the restore started) and everything
     /// derived from the vault is stale.
@@ -368,22 +406,7 @@ impl AppState {
                 }
             }
             RestoreOutcome::Replaced => {
-                self.sync = SyncUi {
-                    last_saved: Some(SystemTime::now()),
-                    ..SyncUi::default()
-                };
-                // The file is the backup now: the lock line no longer applies (XA2).
-                self.set_lock_notice(None);
-                self.sync_status = SyncStatus::Idle;
-                // The restored file may carry another key (a backup from before a rotation,
-                // or a planted file this password opens): judged like an unlock, never
-                // re-claiming (L-39). Only the vault the entries belong to resets them.
-                let session = self.vault.as_ref().and_then(super::local_of);
-                self.claim_local(session, false);
-                // The file went back to the backup: the anchor becomes the restored file
-                // and the stale-file strip goes (L-37).
-                let file = self.vault.as_ref().and_then(SyncedVault::on_disk_freshness);
-                self.reset_freshness(file);
+                self.replaced_bookkeeping();
                 self.vault_changed();
                 self.expire_trash();
                 self.refresh_backups();
@@ -449,5 +472,24 @@ fn delete_failure_reason(e: &SyncError, backup: &Path) -> String {
             }
             scrubbed
         }
+    }
+}
+
+/// Tests: the next restore task returns [`RestoreOutcome::Replaced`] without running (a
+/// restore from Settings replaces the file only in states a test cannot easily make).
+#[cfg(test)]
+pub(super) mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static REPLACED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn replace_next_restore() {
+        REPLACED.with(|r| r.set(true));
+    }
+
+    pub(super) fn take_replaced() -> bool {
+        REPLACED.with(|r| r.replace(false))
     }
 }

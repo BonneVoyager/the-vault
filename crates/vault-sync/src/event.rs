@@ -157,11 +157,14 @@ pub enum SyncEvent {
     /// changed the key, before that copy's `ConflictAbsorbed` and before the same merge's
     /// [`SyncEvent::PasswordChangedElsewhere`] (review 2026-12-22 W2).
     KeyChangedByConflictCopy,
-    /// A conflicted copy opened with the password of a password unlock would hand the session
-    /// its vault key if merged (its header wins: a higher key epoch, or the later change at
-    /// equal epochs). It was NOT merged and is left in place untouched (owner decision
-    /// 2026-12-22 on review W-b: a plain unlock never changes the vault key because of a
-    /// copy); [`crate::SyncedVault::key_offers`] lists it until it is accepted with
+    /// A conflicted copy that the session's vault key does not open was opened with the
+    /// password of a password unlock. It was NOT merged and is left in place untouched,
+    /// whatever its merge would do (owner decision 2026-12-22 on review W-b; security review
+    /// 2026-12-23 M-13: a plain unlock takes neither the key nor the content of such a copy).
+    /// [`crate::SyncedVault::key_offers_replacing_key`] lists it when its merge would hand the
+    /// session its vault key (its header wins: a higher key epoch, or the later change at
+    /// equal epochs); otherwise it holds changes made under another, losing key.
+    /// [`crate::SyncedVault::key_offers`] lists it until it is accepted with
     /// [`crate::SyncedVault::accept_key_from_copies`], goes away or changes, or the session
     /// locks (the next password unlock offers it again). Emitted once per copy content.
     KeyOfferedByConflictCopy(PathBuf),

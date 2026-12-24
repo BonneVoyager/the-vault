@@ -744,7 +744,8 @@ fn v3i_every_cut() {
     let (v, _) = core_vault(2, true);
     let mut bad = vec![];
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the rows `v3-meta` and `v3-basic` removed.
-    for (label, b) in [("fresh", v.serialize())] {
+    {
+        let (label, b) = ("fresh", v.serialize());
         for cut in 0..b.len() {
             let f = b[..cut].to_vec();
             let r = std::panic::catch_unwind(|| unlock_pw(&f));
@@ -761,7 +762,7 @@ fn v3i_every_cut() {
 /// 01 §2 KDF range: "The parser rejects anything outside as `Malformed` before any Argon2 run",
 /// on a version 3 file too (time-bounded).
 #[test]
-fn v3k_hostile_kdf_in_v3_header_rejected_before_argon2() {
+fn v3k_hostile_kdf_in_header_rejected_before_argon2() {
     let (v, _) = core_vault(1, false);
     let b = v.serialize();
     let raw = split(&b);

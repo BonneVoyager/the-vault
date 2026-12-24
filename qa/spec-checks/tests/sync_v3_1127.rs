@@ -125,7 +125,7 @@ fn sv01_merge_of_records_with_unknown_keys_stays_openable() {
 /// an item: 01 §4 binds the header, so the copy does not authenticate; nothing from it may be merged
 /// and it is never deleted.
 #[test]
-fn sv03_tampered_v3_sibling_not_merged_or_deleted() {
+fn sv03_tampered_sibling_not_merged_or_deleted() {
     let d = tempdir();
     let st = tempdir();
     let pkg = d.path().join("s.vault");

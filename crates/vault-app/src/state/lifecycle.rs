@@ -5,10 +5,11 @@ use std::time::Duration;
 
 use gpui::Context;
 
-use super::{AppState, ChooseIntent, Navigation, Screen, SyncStatus, SyncUi, TouchUi, rotation};
+use super::{AppState, ChooseIntent, Navigation, Screen, SyncStatus, SyncUi, TouchUi};
 use crate::clock::Stamp;
 
-/// Longest the quit hook waits for in-flight background work.
+/// Longest the quit hook waits, in all, for background work that holds nothing unsaved
+/// (`background.rs`).
 pub(super) const BACKGROUND_QUIT_WAIT: Duration = Duration::from_secs(30);
 
 impl AppState {
@@ -61,6 +62,9 @@ impl AppState {
             ..TouchUi::default()
         };
         self.epoch = self.epoch.wrapping_add(1);
+        // Work still running for this vault (the save the lock above started, a task that
+        // holds the vault) stays listed: its result is handled as closed, and quit
+        // finishes it (security review 2026-12-23 L-71).
         self.busy = None;
         self.error = None;
         self.unlock_blocked = None;
@@ -96,8 +100,9 @@ impl AppState {
         cx.notify();
     }
 
-    /// The quit hook (every quit path): wait for background work, lock (saves pending
-    /// edits), then record a password change that save adopted, before the process ends.
+    /// The quit hook (every quit path): finish background work (a closed vault's too), lock
+    /// (saves pending edits), then record a password change that save adopted, before the
+    /// process ends.
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         // Our clipboard entry (and its `clipboard.json` record) goes before any wait: the
         // waits below can be long (a key replacement's final phase is unbounded) and the
@@ -111,9 +116,9 @@ impl AppState {
         if let Some(probe) = self.on_quit_wait.as_mut() {
             probe();
         }
-        // A lock's save already running is finished here, its result applied (L-55).
-        self.finish_lock_task(true, cx);
-        self.wait_for_background();
+        // Every lock's save and task still running, also a closed vault's, is finished
+        // here, its result applied (L-55, L-71).
+        self.finish_background_for_quit(cx);
         // Inline: the save (or the Unsaved copy) is done before the process ends.
         self.lock_with(true, cx);
         self.handle_queued_password_change(cx);
@@ -125,27 +130,6 @@ impl AppState {
         self.clipboard_clear = None;
         self.clipboard_deadline = None;
         self.clipboard.clear_if_ours();
-    }
-
-    /// Quit hook: block until in-flight background work (unlock, re-verify, restore) has
-    /// returned, so its writes (re-verify saves the pending edits) reach the disk before
-    /// the process exits. gpui gives async quit handlers only 200 ms, less than Argon2.
-    pub fn wait_for_background(&mut self) {
-        // A key replacement past its last Cancel point must not be cut short mid-switch:
-        // wait for it however long its save takes. Earlier, it cancels at its next blob.
-        let wait = self.quit_wait();
-        if let Some(rx) = self.background_done.take() {
-            // Disconnected (task gone) returns at once.
-            match wait {
-                rotation::QuitWait::Nothing => {}
-                rotation::QuitWait::Bounded(d) => {
-                    let _ = rx.recv_timeout(d);
-                }
-                rotation::QuitWait::Unbounded => {
-                    let _ = rx.recv();
-                }
-            }
-        }
     }
 
     /// Called once a second: auto-lock, clipboard clear, toast expiry, then sync events.

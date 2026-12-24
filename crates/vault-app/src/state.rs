@@ -26,6 +26,7 @@ use crate::{cloud, persist};
 
 mod attachments;
 mod audit_run;
+mod background;
 mod backups;
 mod bounded_text;
 mod confirm;
@@ -82,9 +83,8 @@ pub use generator::{
     CharClass, GenTab, Generator, GeneratorTarget, LENGTH_RANGE, SEPARATORS, WORDS_RANGE,
 };
 pub use icon_images::IconImages;
-pub use key_mismatch::KEY_OFFER;
 #[cfg(test)]
-pub use key_mismatch::{LockNotice, LockNoticeMark};
+pub use key_mismatch::{KEY_OFFER, KEY_OFFER_KEEPS_KEY, LockNotice, LockNoticeMark};
 use lifecycle::ClipboardDeadline;
 #[cfg(test)]
 pub use local::LocalTag;
@@ -418,8 +418,9 @@ pub struct AppState {
     /// The lock's save ([`Busy::Locking`]) has run longer than `locking::LOCK_SAVE_QUIET`: the
     /// unlock card shows [`SAVING_BEFORE_LOCK`].
     pub lock_saving_slow: bool,
-    /// The lock's background task while it runs (quit finishes it: `locking.rs`).
-    lock_task: Option<locking::LockTask>,
+    /// The locks' background saves while they run, a closed vault's included (quit finishes
+    /// them: `locking.rs`, `background.rs`).
+    lock_tasks: Vec<locking::LockTask>,
     /// What the windows show while the vault is inside a background task (`frozen.rs`).
     frozen: Option<frozen::Frozen>,
     /// Pending request for the choose screen; the root view hands it over and clears it.
@@ -511,8 +512,14 @@ pub struct AppState {
     autosave: Option<Task<()>>,
     /// True from `schedule_autosave` until that save runs.
     autosave_pending: bool,
-    /// Completion signal of the latest `run_bg` work, for the quit hook.
-    background_done: Option<Receiver<()>>,
+    /// Every `run_bg` task until its completion has run, a closed vault's included (quit
+    /// finishes them: `background.rs`).
+    background: Vec<background::Pending>,
+    /// Ids for `background` and `lock_tasks`.
+    task_ids: u64,
+    /// Set by `take_vault` for the `run_bg` call that follows it: the vault taken was
+    /// unlocked and had unsaved edits (quit waits for that task without a limit, L-72).
+    takes_unsaved: bool,
     toast_dismiss: Option<Task<()>>,
     /// `set_toast` appended to a kept toast and restarted its clock: `toast_at` schedules
     /// the new dismissal.
@@ -621,7 +628,7 @@ impl AppState {
             screen: Screen::Choose,
             busy: None,
             lock_saving_slow: false,
-            lock_task: None,
+            lock_tasks: Vec::new(),
             frozen: None,
             choose_request: None,
             vault_path: None,
@@ -683,7 +690,9 @@ impl AppState {
             clipboard_deadline: None,
             autosave: None,
             autosave_pending: false,
-            background_done: None,
+            background: Vec::new(),
+            task_ids: 0,
+            takes_unsaved: false,
             toast_dismiss: None,
             toast_restarted: false,
             toast_held: false,
@@ -843,7 +852,8 @@ impl AppState {
         self.busy = Some(busy);
         self.error = None;
         cx.notify();
-        let (epoch, lock_gen) = (self.epoch, self.lock_gen);
+        let task_gen = (self.epoch, self.lock_gen);
+        let unsaved = std::mem::take(&mut self.takes_unsaved);
         let executor = cx.background_executor().clone();
         // The executor's clock, not `Instant::now`, so tests can drive it.
         let started = executor.now();
@@ -854,9 +864,43 @@ impl AppState {
         };
         #[cfg(test)]
         let (work_time, clock) = (self.fake_work_time, executor.clone());
-        // Signalled when `work` returns, so quit can wait for it (`wait_for_background`).
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
-        self.background_done = Some(done_rx);
+        // Run once, by the executor or by quit (`background.rs`); the completion likewise.
+        #[cfg_attr(not(test), allow(unused_mut))]
+        let (runner, mut job) = background::job(work);
+        #[cfg(test)]
+        {
+            job.test_time = work_time;
+        }
+        let finish = std::rc::Rc::new(std::cell::RefCell::new(Some(finish)));
+        let id = self.next_task_id();
+        let (quit_job, quit_finish) = (job.clone(), finish.clone());
+        #[cfg(test)]
+        let (test_job, started_job) = (job.clone(), job.clone());
+        self.background.push(background::Pending {
+            id,
+            busy,
+            unsaved,
+            #[cfg(test)]
+            started: Box::new(move || started_job.started()),
+            finish: Box::new(move |this, wait, deadline, cx| {
+                match quit_job.finish_here(wait, deadline) {
+                    Some(result) => {
+                        if let Some(finish) = quit_finish.borrow_mut().take() {
+                            this.complete_bg(busy, task_gen, None, result, finish, cx);
+                        }
+                    }
+                    // Given up, or no result in time: its completion never runs. What it
+                    // held went with the work (given up) or stays in the work until the
+                    // process ends; its busy state and frozen view go here.
+                    None => {
+                        drop(quit_finish.borrow_mut().take());
+                        this.task_given_up(busy, task_gen);
+                    }
+                }
+            }),
+            #[cfg(test)]
+            start: Box::new(move || test_job.start_for_tests()),
+        });
         // Known limitation: the vault is moved into `work`, and a panic in `work` that
         // the caller does not catch itself (key replacement does) aborts the whole app:
         // gpui 0.3.10's macOS dispatcher runs background tasks through an `extern "C"`
@@ -869,18 +913,22 @@ impl AppState {
             if !work_time.is_zero() {
                 clock.timer(work_time).await;
             }
-            let result = work();
-            let _ = done_tx.send(());
-            result
+            runner.run();
         });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            task.await;
+            // None: quit finished the task (or the work panicked, test dispatcher only).
+            let Some(result) = job.try_result() else {
+                this.update(cx, |this, _| this.background.retain(|t| t.id != id))
+                    .ok();
+                return;
+            };
             let remaining = hold.saturating_sub(executor.now().saturating_duration_since(started));
             let ending = if hold.is_zero() || !succeeded(&result) {
                 None
             } else {
                 this.update(cx, |this, cx| {
-                    this.start_unlock_finish(remaining, lock_gen, cx)
+                    this.start_unlock_finish(remaining, task_gen.1, cx)
                 })
                 .ok()
                 .flatten()
@@ -890,33 +938,59 @@ impl AppState {
                 executor.timer(wait).await;
             }
             this.update(cx, |this, cx| {
-                let outcome = if epoch != this.epoch {
-                    Outcome::Closed
-                } else if lock_gen != this.lock_gen {
-                    Outcome::Locked
-                } else {
-                    Outcome::Fresh
-                };
-                // Only the state this task set: a lock that started its save meanwhile set
-                // `Busy::Locking`, which must last until that save is done.
-                if outcome != Outcome::Closed && this.busy == Some(busy) {
-                    this.busy = None;
+                this.background.retain(|t| t.id != id);
+                if let Some(finish) = finish.borrow_mut().take() {
+                    this.complete_bg(busy, task_gen, ending, result, finish, cx);
                 }
-                // The frozen view goes before `finish` puts the vault back (or not).
-                let stale = this.thaw((epoch, lock_gen));
-                // Over with the result; a lock already cleared it, a later one has another id.
-                if ending.is_some() && this.unlock_finish == ending {
-                    this.unlock_finish = None;
-                }
-                finish(this, result, outcome, cx);
-                if stale {
-                    this.vault_changed();
-                }
-                cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Quit gave a task up (or its wait ran out): no completion runs, so what it set goes
+    /// here: its busy state and its frozen view (decrypted copies of the shown items).
+    fn task_given_up(&mut self, busy: Busy, task_gen: (u64, u64)) {
+        if task_gen.0 == self.epoch && self.busy == Some(busy) {
+            self.busy = None;
+        }
+        self.thaw(task_gen);
+    }
+
+    /// A `run_bg` task's work returned (here or on quit): its completion, told whether the
+    /// vault was closed (`epoch` changed) or locked (`lock_gen` changed) since it began.
+    fn complete_bg<R>(
+        &mut self,
+        busy: Busy,
+        (epoch, lock_gen): (u64, u64),
+        ending: Option<unlock::UnlockFinish>,
+        result: R,
+        finish: impl FnOnce(&mut Self, R, Outcome, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = if epoch != self.epoch {
+            Outcome::Closed
+        } else if lock_gen != self.lock_gen {
+            Outcome::Locked
+        } else {
+            Outcome::Fresh
+        };
+        // Only the state this task set: a lock that started its save meanwhile set
+        // `Busy::Locking`, which must last until that save is done.
+        if outcome != Outcome::Closed && self.busy == Some(busy) {
+            self.busy = None;
+        }
+        // The frozen view goes before `finish` puts the vault back (or not).
+        let stale = self.thaw((epoch, lock_gen));
+        // Over with the result; a lock already cleared it, a later one has another id.
+        if ending.is_some() && self.unlock_finish == ending {
+            self.unlock_finish = None;
+        }
+        finish(self, result, outcome, cx);
+        if stale {
+            self.vault_changed();
+        }
+        cx.notify();
     }
 
     /// See the `content_version` field: bumped by every `vault_changed`.

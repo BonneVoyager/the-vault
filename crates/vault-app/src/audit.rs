@@ -386,7 +386,7 @@ pub fn plan(
     (plan, unscored)
 }
 
-/// The [`Issues`] of `plan` with what `scores` knows: the same result as [`audit_within`]
+/// The [`Issues`] of `plan` with what `scores` knows: the same result as `audit_within`
 /// with no budget once every value is scored; a value not scored yet has no weak notice
 /// (its reuse notice needs no score and is there at once).
 pub fn issues(plan: &Plan, scores: &Scores) -> Issues {

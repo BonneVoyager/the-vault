@@ -1626,22 +1626,31 @@ fn tags_row(
     let theme = cx.theme();
     let chips = tags.iter().enumerate().map(|(ix, tag)| {
         let state = state.clone();
+        // Display only, sanitised as in read mode (L-75); the buffer keeps the tag.
+        let shown = crate::text::sanitize_label(tag, usize::MAX);
+        let (label, remove) = (format!("#{shown}"), format!("Remove tag {shown}"));
         div()
             .flex_none()
             .debug_selector(move || format!("edit-tag-chip {ix}"))
             .child(
                 Tag::secondary().small().flex_none().child(
-                    ui::h_flex().gap(px(2.)).child(format!("#{tag}")).child(
-                        ui::icon_button(
-                            ("remove-tag", ix),
-                            IconName::Close,
-                            &format!("Remove tag {tag}"),
+                    ui::h_flex()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .debug_selector({
+                                    let label = label.clone();
+                                    move || format!("edit-tag-label {ix} {label}")
+                                })
+                                .child(label),
                         )
-                        .xsmall()
-                        .on_click(move |_, _, cx| {
-                            state.update(cx, |s, cx| s.edit(cx, |b| b.remove_tag(ix)));
-                        }),
-                    ),
+                        .child(
+                            ui::icon_button(("remove-tag", ix), IconName::Close, &remove)
+                                .xsmall()
+                                .on_click(move |_, _, cx| {
+                                    state.update(cx, |s, cx| s.edit(cx, |b| b.remove_tag(ix)));
+                                }),
+                        ),
                 ),
             )
     });

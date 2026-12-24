@@ -139,7 +139,7 @@ fn plant(fixture_name: &str, enclave: bool) -> Planted {
 }
 /// v3 and v4 headers keep every password slot through an unlock and save.
 #[test]
-fn l52_05_v3_and_v4_keep_every_password_slot() {
+fn l52_05_an_unlock_and_save_keep_every_password_slot() {
     let mut bad = vec![];
     // 2026-12-23 (package 4g): a row at 5 (01 §2 "Version 3 and 4 headers keep every password
     // slot", inherited by 5).

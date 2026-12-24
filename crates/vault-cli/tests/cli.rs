@@ -1025,6 +1025,114 @@ fn sync_output_escapes_conflict_file_names() {
     );
 }
 
+/// Security review 2026-12-23 I-48: a conflicted package whose items reference a blob that
+/// neither side holds is merged and kept, waiting for the blob (03 §6 step 4). `vault sync`
+/// names it on stderr and exits "not converged", not "synced"; the package stays.
+#[test]
+fn sync_reports_a_package_kept_waiting_for_blobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("s.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--template", "note", "--title", "Docs"],
+    ));
+    let src = dir.path().join("note.txt");
+    std::fs::write(&src, b"attached").unwrap();
+    ok(&vault(
+        &f,
+        PW,
+        &["attach", "add", "Docs", src.to_str().unwrap()],
+    ));
+    let blobs: Vec<_> = std::fs::read_dir(f.join("attachments"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "bin"))
+        .collect();
+    assert_eq!(blobs.len(), 1, "{blobs:?}");
+    // The sibling copy references the blob; then the blob is gone from our package too.
+    let sibling = dir.path().join("s 2.vault");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::copy(f.join("vault.bin"), sibling.join("vault.bin")).unwrap();
+    std::fs::remove_file(&blobs[0]).unwrap();
+
+    let o = vault(&f, PW, &["sync"]);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{stdout}{stderr}");
+    assert!(stderr.contains("not converged"), "{stderr}");
+    assert!(
+        stderr.contains("s 2.vault merged; kept until the attachment files it references arrive"),
+        "{stderr}"
+    );
+    assert!(!stdout.contains("synced:"), "{stdout}");
+    assert!(sibling.join("vault.bin").exists(), "the package was kept");
+}
+
+/// Security review 2026-12-23 M-13: a copy made under the key from before a key replacement
+/// (its header loses) is never merged by `vault sync`'s password unlock: it is offered, the
+/// run says it holds changes under another, losing key that leave this vault's key in place,
+/// and exits "not converged" with the copy untouched. `--accept-key` merges it and the vault
+/// keeps its key.
+#[test]
+fn sync_offers_a_copy_under_an_older_key_and_accept_key_merges_it() {
+    use vault_core::{Item, LockedVault, SecretString, Uuid};
+    let pw = || SecretString::new(PW.to_owned());
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("s.vault");
+    ok(&vault(&f, PW, &["init", "--kdf-test-params"]));
+    ok(&vault(
+        &f,
+        PW,
+        &["add", "--template", "note", "--title", "Local"],
+    ));
+    let before = std::fs::read(f.join("vault.bin")).unwrap();
+    // The key is replaced (password kept) on this Mac.
+    let mut v = LockedVault::parse(&before).unwrap().unlock(&pw()).unwrap();
+    v.rotate_vault_key(&pw(), 1).unwrap();
+    let tag = v.local_state_tag();
+    std::fs::write(f.join("vault.bin"), v.serialize()).unwrap();
+    drop(v);
+    // Another Mac, still on the old key, adds an item; its file lands as a provider copy.
+    let mut old = LockedVault::parse(&before).unwrap().unlock(&pw()).unwrap();
+    old.insert(Item::new("Old key", Uuid::nil(), 2), 2);
+    let copy = f.join("vault 2.bin");
+    let copy_bytes = old.serialize();
+    std::fs::write(&copy, &copy_bytes).unwrap();
+    drop(old);
+
+    let o = vault(&f, PW, &["sync"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("not converged"), "{stderr}");
+    assert!(
+        stderr.contains("holds changes made under another, losing vault key")
+            && stderr.contains("this vault keeps its key")
+            && stderr.contains("vault sync --accept-key"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("would replace"), "{stderr}");
+    assert_eq!(std::fs::read(&copy).unwrap(), copy_bytes, "copy touched");
+    let list = ok(&vault(&f, PW, &["list"]));
+    assert!(
+        !list.contains("Old key"),
+        "merged at a plain unlock: {list}"
+    );
+
+    let out = ok(&vault(&f, PW, &["sync", "--accept-key"]));
+    assert!(out.contains("1 conflict copies absorbed"), "{out}");
+    assert!(!out.contains("key was taken"), "{out}");
+    assert!(!copy.exists());
+    let list = ok(&vault(&f, PW, &["list"]));
+    assert!(list.contains("Old key") && list.contains("Local"), "{list}");
+    let now = LockedVault::parse(&std::fs::read(f.join("vault.bin")).unwrap())
+        .unwrap()
+        .unlock(&pw())
+        .unwrap();
+    assert_eq!(now.local_state_tag(), tag, "the vault's key changed");
+}
+
 #[test]
 fn sync_save_failure_still_reports_events() {
     use std::os::unix::fs::PermissionsExt;

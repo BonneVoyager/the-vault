@@ -2168,7 +2168,7 @@ pub fn unlock_card(parts: UnlockCard, cx: &App) -> Div {
         )
 }
 
-/// A zero-sized [`probe::Probe`] in test builds; nothing otherwise.
+/// A zero-sized `probe::Probe` in test builds; nothing otherwise.
 pub fn test_probe(name: &'static str) -> Option<AnyElement> {
     #[cfg(test)]
     {
@@ -2582,6 +2582,23 @@ mod strength_tests {
 mod suggest_tests {
     use super::*;
 
+    /// Words in a suggestion: each word of the default spec starts with a capital letter. A
+    /// count of the `-` separators is not one: four words of the bundled EFF list hold a
+    /// hyphen themselves (drop-down, felt-tip, t-shirt, yo-yo), which made this test fail
+    /// now and then (about 1 run in 300) with "6 words" for a valid 4-word suggestion.
+    fn words(phrase: &str) -> usize {
+        phrase
+            .split('-')
+            .filter(|part| part.starts_with(|c: char| c.is_uppercase()))
+            .count()
+    }
+
+    #[test]
+    fn words_are_counted_by_their_capitals() {
+        assert_eq!(words("Drop-down-T-shirt-Yo-yo-Felt-tip7"), 4);
+        assert_eq!(words("Apple-Pear-Plum-Fig-Kiwi3"), 5);
+    }
+
     /// The app's own suggestion always clears its own bar (the defect behind the
     /// intermittent `create_requires_a_strong_master_password` failure): 2 000 draws, each
     /// checked with the form's estimate.
@@ -2591,7 +2608,7 @@ mod suggest_tests {
             let phrase = suggested_master_passphrase();
             let bits = strength_bits(phrase.expose_secret());
             assert!(bits >= MIN_MASTER_BITS, "{bits} bits");
-            let words = phrase.expose_secret().split('-').count();
+            let words = words(phrase.expose_secret());
             assert!(words == 4 || words == 5, "{words} words");
         }
     }

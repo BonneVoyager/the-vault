@@ -216,3 +216,66 @@ fn every_command_refuses_a_committed_file_relabelled_1_and_writes_nothing() {
     let older = relabelled(V5_FROM_V1_BASIC, 1);
     every_command_refuses(Some(&older), "v5-from-v1-basic relabelled 1");
 }
+
+/// `vault` as [`vault`] runs it, but with `--password-env` naming a variable that is not set:
+/// a command that asks for the master password fails with "environment variable ... is not
+/// set" at that point.
+fn vault_without_password(dir: &Path, pkg: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vault"))
+        .env("VAULT_CLI_SKIP_QUARANTINE_MARK", "1")
+        .env("VAULT_BACKUPS_DIR", backups_root(dir))
+        .env_remove("VAULT_UNSET_TEST_PW")
+        .args([
+            "--vault",
+            pkg.to_str().unwrap(),
+            "--password-env",
+            "VAULT_UNSET_TEST_PW",
+        ])
+        .args(args)
+        .env("VAULT_ITEM_PASSWORD", "s3cret-item-pw")
+        .env("VAULT_DEV_KDF", "1")
+        .env("VAULT_DEVICE_ID", "11111111-1111-4111-8111-111111111111")
+        .output()
+        .unwrap()
+}
+
+/// Quick win (orchestrator, 2026-12-23): every command that opens the vault reads the file's
+/// format label before it asks for the master password. For a file labelled 4 (older) and 6
+/// (newer), each command run with no password available prints exactly what it prints after
+/// a correct password (the refusal), never the missing-password error, with the same exit
+/// code and nothing written.
+#[test]
+fn every_command_reads_the_label_before_the_password() {
+    for label in [4u16, 6] {
+        let dir = tempfile::tempdir().unwrap();
+        let (pkg, _) = package(dir.path(), None);
+        let bin = pkg.join("vault.bin");
+        let mut bytes = fs::read(&bin).unwrap();
+        bytes[4..6].copy_from_slice(&label.to_be_bytes());
+        fs::write(&bin, &bytes).unwrap();
+        for args in commands(dir.path()) {
+            let argv: Vec<&str> = args.iter().map(String::as_str).collect();
+            let with = vault(dir.path(), &pkg, &argv);
+            let before = tree(&pkg);
+            let without = vault_without_password(dir.path(), &pkg, &argv);
+            let stderr = String::from_utf8_lossy(&without.stderr);
+            assert!(!without.status.success(), "label {label} {args:?}");
+            assert!(
+                !stderr.contains("is not set"),
+                "label {label} {args:?}: asked for the password first: {stderr}"
+            );
+            assert!(
+                stderr.contains(&format!("version {label}")),
+                "label {label} {args:?}: {stderr}"
+            );
+            assert_eq!(
+                stderr,
+                String::from_utf8_lossy(&with.stderr),
+                "label {label} {args:?}"
+            );
+            assert_eq!(without.status.code(), with.status.code(), "{args:?}");
+            assert!(without.stdout.is_empty(), "label {label} {args:?}");
+            assert_eq!(tree(&pkg), before, "label {label} {args:?}");
+        }
+    }
+}

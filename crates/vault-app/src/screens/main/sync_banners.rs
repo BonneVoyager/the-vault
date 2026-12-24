@@ -5,14 +5,14 @@
 
 use gpui::{
     AnyElement, App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::alert::Alert;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::InputState;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _};
 
-use crate::state::{AppState, Busy, KEY_OFFER};
+use crate::state::{AppState, Busy};
 use crate::ui::{self, Clickable as _};
 
 pub const CORRUPT: &str =
@@ -109,6 +109,11 @@ pub fn render(
         });
     Some(
         div()
+            // Scrolls when the banners are taller than the column (review 2026-12-23 M-13:
+            // the key-offer prompt's longer wording, at Larger text in the smallest window).
+            .id("sync-banners-scroll")
+            .min_h_0()
+            .overflow_y_scroll()
             // Both measured from the column's edge, inside the detail's focus ring; the
             // sides on the same inset as the item and editor below.
             .pt(px(BANNER_TOP - ui::FOCUS_RING_WIDTH))
@@ -146,7 +151,14 @@ fn key_offer(
         .bg(theme.warning.opacity(0.10))
         .border_1()
         .border_color(theme.warning.opacity(0.40))
-        .child(div().text_sm().child(KEY_OFFER))
+        .child({
+            // Chosen from the offers listed now (review 2026-12-23 M-13).
+            let text = s.sync.key_offer_text();
+            div()
+                .debug_selector(move || format!("key-offer-text {text}"))
+                .text_sm()
+                .child(text)
+        })
         .child(ui::refuse_plain_copy(
             div().w_full().child(ui::task_input(key_input, busy)),
         ))

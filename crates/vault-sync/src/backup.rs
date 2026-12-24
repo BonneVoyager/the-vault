@@ -1102,8 +1102,9 @@ fn parse_damaged_name(file: &str) -> Option<(SystemTime, u32)> {
     Some((parse_stamp(rest.get(split..)?)?, seq))
 }
 
-/// The damaged copies in `dir` (regular files only), newest first by `(taken_at, seq)`:
-/// `((taken_at, seq), path, length)`.
+/// The damaged copies in `dir` that count toward the cap (regular files only, not those
+/// [`kept_for_its_label`]), newest first by `(taken_at, seq)`: `((taken_at, seq), path,
+/// length)`.
 type Damaged = ((SystemTime, u32), PathBuf, u64);
 
 fn damaged_copies(dir: &Path) -> Result<Vec<Damaged>, SyncError> {
@@ -1122,12 +1123,33 @@ fn damaged_copies(dir: &Path) -> Result<Vec<Damaged>, SyncError> {
             continue;
         };
         match entry.metadata() {
-            Ok(m) if m.is_file() => out.push(((at, seq), entry.path(), m.len())),
+            Ok(m) if m.is_file() && !kept_for_its_label(&entry.path(), m.len()) => {
+                out.push(((at, seq), entry.path(), m.len()))
+            }
             _ => continue,
         }
     }
     out.sort_by_key(|(key, ..)| Reverse(*key));
     Ok(out)
+}
+
+/// Security review 2026-12-23 I-50: a damaged copy whose label names a format version other
+/// than this build's is never pruned and does not count toward [`MAX_DAMAGED_COPIES`], as a
+/// backup labelled 1 to 4 is never pruned (03 §4). Only a copy holding the whole prefix
+/// (`len`, at least [`PREFIX_LEN`](vault_core::format::PREFIX_LEN) bytes) is exempt: a
+/// primary with the full prefix and such a label is refused and never rewritten, so this build
+/// never keeps a copy of it and only an earlier or a later build can have left one. A shorter
+/// file is `Truncated` before its label is read (review of the 2026-12-23 fixes, A): such a
+/// primary is damage and rewritten, so its copies count, are deduplicated and pruned like any
+/// other. A label of 0 is damage, not a version (01 §1): such copies count too.
+fn kept_for_its_label(path: &Path, len: u64) -> bool {
+    if len < vault_core::format::PREFIX_LEN as u64 {
+        return false;
+    }
+    match package::disk_format(path, &crate::NoopHooks) {
+        package::DiskFormat::Version(v) => v != 0 && v != vault_core::FORMAT_VERSION,
+        package::DiskFormat::NotAVault | package::DiskFormat::Unavailable => false,
+    }
 }
 
 /// Keep `bytes` (a primary about to be rewritten because it was classed as corrupt or
@@ -1767,5 +1789,105 @@ mod tests {
         assert_eq!(clamp_multiplier(9.0), 4.0);
         assert_eq!(clamp_multiplier(f32::NAN), 1.0);
         assert_eq!(clamp_multiplier(1.5), 1.5);
+    }
+
+    /// Review of the 2026-12-23 fixes, A: a primary shorter than the prefix (6 to 9 bytes)
+    /// with the magic and a label other than 5 is `Truncated`, so it is damage and rewritten;
+    /// its copies count, are deduplicated and pruned: at most five kept, identical bytes once.
+    #[test]
+    fn short_damaged_copies_count_whatever_their_label() {
+        for label in [6u16, 1] {
+            for len in [6usize, 9] {
+                let dir = tempfile::tempdir().unwrap();
+                let bytes = |i: u8| {
+                    let mut b = vault_core::MAGIC.to_vec();
+                    b.extend_from_slice(&label.to_be_bytes());
+                    b.extend(std::iter::repeat_n(i, len - 6));
+                    b
+                };
+                if len == 6 {
+                    // Nothing trailing to vary: every save keeps the same bytes, kept once.
+                    for i in 0..8 {
+                        let now = at(1_800_000_000 + i);
+                        keep_damaged(dir.path(), "t", &bytes(0), now, None).unwrap();
+                    }
+                    assert_eq!(
+                        damaged_copies(dir.path()).unwrap().len(),
+                        1,
+                        "{label}/{len}"
+                    );
+                } else {
+                    for i in 0..8u8 {
+                        let now = at(1_800_000_000 + i64::from(i));
+                        keep_damaged(dir.path(), "t", &bytes(i), now, None).unwrap();
+                        // The same bytes again: not kept twice.
+                        keep_damaged(dir.path(), "t", &bytes(i), now, None).unwrap();
+                    }
+                    assert_eq!(
+                        damaged_copies(dir.path()).unwrap().len(),
+                        MAX_DAMAGED_COPIES,
+                        "{label}/{len}"
+                    );
+                }
+                let on_disk = fs::read_dir(dir.path()).unwrap().count();
+                assert!(
+                    on_disk <= MAX_DAMAGED_COPIES,
+                    "{label}/{len}: {on_disk} files"
+                );
+            }
+        }
+    }
+
+    /// Bytes of a damaged primary as this build may keep it: the magic, `label`, then `fill`.
+    fn labelled(label: u16, fill: u8) -> Vec<u8> {
+        let mut b = vault_core::MAGIC.to_vec();
+        b.extend_from_slice(&label.to_be_bytes());
+        b.extend_from_slice(&[fill; 64]);
+        b
+    }
+
+    /// Security review 2026-12-23 I-50: damaged copies labelled with a format version other
+    /// than this build's (an earlier build's, 1 to 4, or a later one's) are never pruned and
+    /// take none of the five places; copies this build keeps (label 0, no magic, the current
+    /// label) are pruned to the newest five as before.
+    #[test]
+    fn damaged_copies_of_another_format_version_are_never_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "test";
+        // Older than everything below, so pruning by time would take them first.
+        let mut planted = Vec::new();
+        for (i, label) in [1u16, 4, 6].into_iter().enumerate() {
+            let stamp = format_stamp(at(1_700_000_000 + i as i64));
+            let path = dir
+                .path()
+                .join(tagged_file_name(name, &stamp, DAMAGED_TAG, 1));
+            fs::write(&path, labelled(label, i as u8)).unwrap();
+            planted.push(path);
+        }
+        let mut kept = Vec::new();
+        for i in 0..8u8 {
+            let bytes = match i % 3 {
+                0 => labelled(0, 100 + i),
+                1 => labelled(vault_core::FORMAT_VERSION, 100 + i),
+                _ => vec![100 + i; 3],
+            };
+            let now = at(1_800_000_000 + i64::from(i));
+            let path = keep_damaged(dir.path(), name, &bytes, now, None)
+                .unwrap()
+                .unwrap();
+            kept.push(path);
+        }
+        for p in &planted {
+            assert!(p.exists(), "{} was pruned", p.display());
+        }
+        let counted = damaged_copies(dir.path()).unwrap();
+        assert_eq!(counted.len(), MAX_DAMAGED_COPIES);
+        let newest: Vec<&PathBuf> = kept.iter().rev().take(MAX_DAMAGED_COPIES).collect();
+        for (_, path, _) in &counted {
+            assert!(newest.contains(&path), "{} kept", path.display());
+        }
+        for old in &kept[..kept.len() - MAX_DAMAGED_COPIES] {
+            assert!(!old.exists(), "{} not pruned", old.display());
+        }
     }
 }

@@ -60,7 +60,7 @@ pub struct Field {
     pub id: Uuid,                // stable identity; random v4 from Field::new; derived for a field an upgraded file held without one (01 §9)
     pub name: String,            // a label: not unique within an item, may be empty
     pub kind: FieldKind,         // Copy; `Other` for unknown; `is_sensitive()` = Password | Pin | Totp | Other (Section is never sensitive); ALL has 10 entries incl. Pin and Section
-    pub kind_raw: Option<String>,// as on Item
+    pub kind_raw: Option<String>,// the on-disk `kind` string when kind is Other (01 §9), else None; written back verbatim ("other" if absent); ignored for known kinds
     pub value: SecretString,     // secrecy; Display is redacted
     pub modified_at: Millis,
     pub section: Option<String>,
@@ -263,15 +263,37 @@ Defaults: password 20 chars, all classes, exclude ambiguous. Passphrase 4 words,
 
 ```rust
 pub struct Query<'a> { pub text: &'a str, pub tag: Option<&'a str>, pub favorites_only: bool }
-pub fn search<'a>(vault: &'a UnlockedVault, q: &Query) -> Vec<&'a Item>;   // ranked
+pub fn search<'a>(vault: &'a UnlockedVault, q: &Query) -> Vec<&'a Item>;   // ranked, one-shot
+
+pub struct SearchIndex;                                    // Default; Debug prints the item count only
+impl SearchIndex {
+    pub fn new() -> Self;
+    pub fn build(vault: &UnlockedVault) -> Self;
+    pub fn update(&mut self, vault: &UnlockedVault) -> usize;                  // items folded again
+    pub fn search<'a>(&self, vault: &'a UnlockedVault, q: &Query) -> Vec<&'a Item>;
+    pub fn title_key(&self, id: Uuid) -> Option<&str>;                         // title.to_lowercase()
+    pub fn tag_keys(&self, id: Uuid) -> Option<impl Iterator<Item = &str>>;    // each tag.to_lowercase()
+    pub fn clear(&mut self);
+    pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;
+}
 ```
 
 Ranking: title prefix match > title substring > url host match > username or `Email`-kind field match > tag match > notes substring.
 
-- Case-insensitive, Unicode-folded.
+- Case-insensitive, Unicode-folded: the query is trimmed, then query and texts are folded the same way (NFKC, then lowercase).
 - Field-name comparisons in search and export (e.g. the `username` field) are ASCII case-insensitive, because the app's templates store natural labels such as "Username" while importers and the CLI write lowercase names.
-- Stable sort by `title` within rank.
+- Stable sort by folded title within rank; items with the same folded title stay in id order.
 - Simple, no fuzzy library in v1.
+
+`SearchIndex` keeps the folded texts the ranking reads for every live and trashed item, so a search through it does substring checks only. For every vault and query, `SearchIndex::search` returns exactly what `search` returns (the same items in the same order) when `update` has run since the vault last changed; an item the index does not hold yet is folded for that call only. `update` folds again only the items whose content changed and drops the entries of items that are neither live nor in the trash. An item's content is identified by a keyed 64-bit digest (the standard library's default hasher under a `RandomState` key of the index: a change detector, not a security primitive; a collision serves one item's earlier text to the search and nothing else) of its title, its tags and each field's kind, name and value, so an item whose text changed, by an edit, a merge, a restore or an import, is folded again, while a move to the trash or back changes no text and folds nothing. Titles and tags are folded at `update`; URL hosts, user names, e-mail values and notes are folded on the first query that reads past an item's title and then kept. Nothing is cut: a match anywhere in a value is found. Every folded text is held in `Zeroizing` and wiped when its entry or the index is dropped; neither the texts nor the digests are printed.
+
+Stated limits of the index:
+- The buffers freed while NFKC and lowercasing grow a string, and the hasher's state, are not wiped (as for the one-shot `search`).
+- The first fold is paid once by the caller's thread: titles and tags at the first `update`, the other texts at the first query that reads past the titles. For the largest import (64 MiB of text) that is a wait of a second or two, once per content, where the one-shot form pays it at every call.
+- After that a query still scans the folded text it reads, so its cost grows with the total text, at substring-search speed.
+- The folded copies stay in memory while the index lives. NFKC can grow a text several times (U+FDFA becomes 33 bytes from 3), so text chosen for that can hold several hundred MiB for a 64 MiB import.
+- `update` hashes every item's text at each call (tens of milliseconds at 64 MiB). `title_key` and `tag_keys` give the lowercase (not NFKC) title and tags the app's list orders and trash filter use. `search` is the one-shot form: it folds what the call reads and keeps nothing.
 
 ## `import` / `export`
 

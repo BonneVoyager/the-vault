@@ -4,11 +4,14 @@
 //! Pure functions over an `UnlockedVault`; `AppState` caches the results and recomputes
 //! them only when the query, filter, sort or vault contents change.
 
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::rc::Rc;
 
 use gpui::SharedString;
-use vault_core::search::{Query, search};
+use vault_core::search::{Query, SearchIndex};
 use vault_core::{ExposeSecret, Field, FieldKind, Item, UnlockedVault, Uuid};
 
 use crate::audit::{FieldIssue, Issues};
@@ -36,6 +39,62 @@ pub struct Listing {
     /// trashed. Built once per vault change like `issues` (05 §3), so a frame never
     /// derives a row's text from the item's values.
     pub texts: Rc<RowTexts>,
+    /// The folded search texts and sort keys of every item (M-14), brought up to date once
+    /// per vault change (`AppState::vault_changed`) and shared by the refreshes in between,
+    /// so a keystroke or a sort change folds nothing. Goes with the listing at lock, close
+    /// and switch (`clear_session`).
+    pub index: SearchCache,
+}
+
+/// The session's [`SearchIndex`], held by the listing. Equal only to itself (a clone).
+#[derive(Clone, Default)]
+pub struct SearchCache(Rc<SearchIndex>);
+
+impl SearchCache {
+    /// The index of `vault`'s items.
+    pub fn build(vault: &UnlockedVault) -> Self {
+        Self(Rc::new(SearchIndex::build(vault)))
+    }
+
+    /// Brings the index up to `vault`, folding only the items whose content changed. The
+    /// listing holds the only handle between refreshes; were another held, this one starts
+    /// over rather than change what the other sees.
+    pub fn update(&mut self, vault: &UnlockedVault) {
+        match Rc::get_mut(&mut self.0) {
+            Some(index) => {
+                index.update(vault);
+            }
+            None => *self = Self::build(vault),
+        }
+    }
+
+    pub fn index(&self) -> &SearchIndex {
+        &self.0
+    }
+
+    /// Items held (tests).
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// A handle that does not keep the index alive (tests: a lock drops it).
+    #[cfg(test)]
+    pub fn weak(&self) -> std::rc::Weak<SearchIndex> {
+        Rc::downgrade(&self.0)
+    }
+}
+
+impl PartialEq for SearchCache {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for SearchCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 impl Listing {
@@ -184,12 +243,10 @@ pub fn group_label(title: &str) -> String {
     }
 }
 
-/// Filter, rank and sort the vault's live items. `issues` is the vault's current
-/// password audit result (`state/audit_run.rs`), carried into the listing unchanged.
-///
-/// With a search query the order is the core's relevance ranking and there are no group
-/// headers. Without one, `sort` applies and A–Z adds a header row per first letter.
-/// "Recently created" uses `created_at`, or `modified_at` for items written before it.
+/// Filter, rank and sort the vault's live items (tests): through both paths of
+/// [`compute_with`], an index built for `vault` (the app's) and an empty one (items folded
+/// per call), which must give the same items and rows. Returns the indexed listing.
+#[cfg(test)]
 pub fn compute(
     vault: &UnlockedVault,
     query: &str,
@@ -197,8 +254,60 @@ pub fn compute(
     sort: Sort,
     issues: Rc<Issues>,
 ) -> Listing {
+    let unseen = compute_with(
+        vault,
+        &SearchCache::default(),
+        query,
+        filter,
+        sort,
+        issues.clone(),
+    );
+    let indexed = compute_with(
+        vault,
+        &SearchCache::build(vault),
+        query,
+        filter,
+        sort,
+        issues,
+    );
+    assert_eq!(
+        indexed.items, unseen.items,
+        "index path vs per-call path, query {query:?}"
+    );
+    assert_eq!(
+        indexed.rows, unseen.rows,
+        "index path vs per-call path, query {query:?}"
+    );
+    indexed
+}
+
+/// The lowercased title of `item`, the title part of every list order: the index's,
+/// or (an item the index has not seen) computed now.
+fn title_key<'a>(index: &'a SearchIndex, item: &'a Item) -> Cow<'a, str> {
+    index
+        .title_key(item.id)
+        .map_or_else(|| Cow::Owned(item.title.to_lowercase()), Cow::Borrowed)
+}
+
+/// Filter, rank and sort the vault's live items. `issues` is the vault's current
+/// password audit result (`state/audit_run.rs`), carried into the listing unchanged;
+/// `index` the session's search index (up to date with `vault`), carried likewise.
+///
+/// With a search query the order is the core's relevance ranking and there are no group
+/// headers. Without one, `sort` applies and A–Z adds a header row per first letter.
+/// "Recently created" uses `created_at`, or `modified_at` for items written before it.
+/// The sorts are stable over the ranking's order and read each item's key once
+/// (`sort_by_cached_key`), the lowercased title from the index.
+pub fn compute_with(
+    vault: &UnlockedVault,
+    index: &SearchCache,
+    query: &str,
+    filter: &Filter,
+    sort: Sort,
+    issues: Rc<Issues>,
+) -> Listing {
     if *filter == Filter::RecentlyDeleted {
-        return trash(vault, query, issues);
+        return trash(vault, index, query, issues);
     }
     let q = Query {
         text: query,
@@ -208,24 +317,23 @@ pub fn compute(
         },
         favorites_only: *filter == Filter::Favorites,
     };
-    let mut hits = search(vault, &q);
+    let idx = index.index();
+    let mut hits = idx.search(vault, &q);
     let searching = !query.trim().is_empty();
     if !searching {
         match sort {
             Sort::Alphabetical => hits.sort_by_cached_key(|i| {
                 let label = group_label(&i.title);
-                (label != "#", label, i.title.to_lowercase(), i.id)
+                (label != "#", label, title_key(idx, i), i.id)
             }),
-            Sort::RecentlyModified => hits.sort_by(|a, b| {
-                b.modified_at
-                    .cmp(&a.modified_at)
-                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            }),
-            Sort::RecentlyCreated => hits.sort_by(|a, b| {
-                let created = |i: &Item| i.created_at.unwrap_or(i.modified_at);
-                created(b)
-                    .cmp(&created(a))
-                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+            Sort::RecentlyModified => {
+                hits.sort_by_cached_key(|i| (Reverse(i.modified_at), title_key(idx, i)));
+            }
+            Sort::RecentlyCreated => hits.sort_by_cached_key(|i| {
+                (
+                    Reverse(i.created_at.unwrap_or(i.modified_at)),
+                    title_key(idx, i),
+                )
             }),
         }
     }
@@ -248,34 +356,34 @@ pub fn compute(
         rows: Rc::new(rows),
         issues,
         texts: Rc::default(),
+        index: index.clone(),
     }
 }
 
 /// Recently Deleted: the trashed items, most recently deleted first, no group headers.
 /// The core search only ranks live items, so the query here matches title and tags
 /// (case-insensitive substring); secret field values are not searched in the trash.
-fn trash(vault: &UnlockedVault, query: &str, issues: Rc<Issues>) -> Listing {
+fn trash(vault: &UnlockedVault, index: &SearchCache, query: &str, issues: Rc<Issues>) -> Listing {
+    let idx = index.index();
     let q = query.trim().to_lowercase();
-    let mut hits: Vec<&Item> = vault
-        .deleted_items()
-        .filter(|i| {
-            q.is_empty()
-                || i.title.to_lowercase().contains(&q)
-                || i.tags.iter().any(|t| t.to_lowercase().contains(&q))
-        })
-        .collect();
-    hits.sort_by(|a, b| {
-        b.deleted_at
-            .cmp(&a.deleted_at)
-            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    let matches = |i: &Item| {
+        if q.is_empty() || title_key(idx, i).contains(&q) {
+            return true;
+        }
+        match idx.tag_keys(i.id) {
+            Some(mut tags) => tags.any(|t| t.contains(&q)),
+            None => i.tags.iter().any(|t| t.to_lowercase().contains(&q)),
+        }
+    };
+    let mut hits: Vec<&Item> = vault.deleted_items().filter(|i| matches(i)).collect();
+    hits.sort_by_cached_key(|i| (Reverse(i.deleted_at), title_key(idx, i), i.id));
     let items: Vec<Uuid> = hits.iter().map(|i| i.id).collect();
     Listing {
         rows: Rc::new(items.iter().copied().map(Row::Item).collect()),
         items,
         issues,
         texts: Rc::default(),
+        index: index.clone(),
     }
 }
 
@@ -921,6 +1029,146 @@ mod tests {
             1,
         ));
         assert_eq!(subtitle(&item), "a@b.c");
+    }
+
+    /// Items with fixed ids (so equal keys fall back to a known order), all at stamp 5, with
+    /// titles that differ only in case or fold the same under NFKC but not under lowercase.
+    /// `(id, title, created_at)`.
+    const PINNED: [(u128, &str, Option<u64>); 11] = [
+        (1, "b", Some(5)),
+        (2, "B", None),
+        (3, "A", Some(5)),
+        (4, "a", None),
+        (5, "Fi", Some(5)),
+        (6, "fi", None),
+        (7, "\u{3c3}", Some(5)),
+        (8, "\u{3a3}", None),
+        (9, "\u{fb01}", Some(5)),
+        (10, "", None),
+        (11, "_x", Some(5)),
+    ];
+
+    fn pinned_vault() -> UnlockedVault {
+        let mut v = vault();
+        for (id, title, created) in PINNED {
+            let mut item = Item::new(title, v.device_id(), 5);
+            item.id = Uuid::from_u128(id);
+            item.created_at = created;
+            // Content, so a deleted one stays in the trash.
+            item.fields.push(Field::new(
+                "notes",
+                FieldKind::Notes,
+                SecretString::new("n".into()),
+                5,
+            ));
+            v.insert(item, 5);
+        }
+        v
+    }
+
+    fn ids(n: &[u128]) -> Vec<Uuid> {
+        n.iter().copied().map(Uuid::from_u128).collect()
+    }
+
+    /// M-14: the three sorts with equal stamps, pinned to the order of the comparators
+    /// that lowercased inside the comparator: lowercase title, then the search's order
+    /// (NFKC-folded title, then id). U+FB01 folds to "fi" but lowercases to itself.
+    #[test]
+    fn sorts_with_equal_stamps_keep_their_order() {
+        let v = pinned_vault();
+        let order = |sort| compute(&v, "", &Filter::All, sort, Rc::default()).items;
+        let recent = ids(&[10, 11, 3, 4, 1, 2, 5, 6, 7, 8, 9]);
+        assert_eq!(order(Sort::RecentlyModified), recent);
+        assert_eq!(order(Sort::RecentlyCreated), recent);
+        // A–Z: "#" first ("" then "_x"), then by label: A, B, F, FI (U+FB01), Σ.
+        assert_eq!(
+            order(Sort::Alphabetical),
+            ids(&[10, 11, 3, 4, 1, 2, 5, 6, 9, 7, 8])
+        );
+        // A search keeps the core's relevance order: all titles rank 0 for "", and "f"
+        // prefixes "Fi", "fi" and U+FB01 (folded "fi"): folded title, then id.
+        assert_eq!(
+            compute(&v, "F", &Filter::All, Sort::RecentlyModified, Rc::default()).items,
+            ids(&[5, 6, 9])
+        );
+    }
+
+    /// M-14: the trash with equal deletion stamps: lowercase title, then id; its query is
+    /// a lowercase (not NFKC) substring of the title or a tag.
+    #[test]
+    fn trash_with_equal_stamps_keeps_its_order() {
+        let mut v = pinned_vault();
+        v.update(Uuid::from_u128(11), 6, |it| it.tags = vec!["FIRST".into()])
+            .unwrap();
+        for (id, _, _) in PINNED {
+            v.delete(Uuid::from_u128(id), 100).unwrap();
+        }
+        let trash = |q: &str| {
+            compute(
+                &v,
+                q,
+                &Filter::RecentlyDeleted,
+                Sort::Alphabetical,
+                Rc::default(),
+            )
+            .items
+        };
+        assert_eq!(trash(""), ids(&[10, 11, 3, 4, 1, 2, 5, 6, 7, 8, 9]));
+        // "FI" lowercases to "fi": "Fi", "fi" and the tag FIRST, not U+FB01.
+        assert_eq!(trash("FI"), ids(&[11, 5, 6]));
+        assert_eq!(trash(" \u{3a3} "), ids(&[7, 8]));
+    }
+
+    /// Timing probe of the list sorts (security review 2026-12-23 M-14): every item of one
+    /// import shares its stamp. Prints, asserts nothing. Run optimised:
+    /// `cargo test -p vault-app --release -- --ignored --nocapture listing::tests::sort_timings`
+    #[test]
+    #[ignore = "timing probe; run in release with --ignored --nocapture"]
+    fn sort_timings() {
+        type Title<'a> = &'a dyn Fn(usize) -> String;
+        let cases: [(&str, usize, Title); 2] = [
+            ("1,000 titles of 60 KiB", 1_000, &|i| {
+                format!("{}{i}", "\u{3a3}".repeat(30 * 1024))
+            }),
+            ("100,000 titles of 64 bytes", 100_000, &|i| {
+                format!("{}{i:08}", "T".repeat(56))
+            }),
+        ];
+        for (label, n, title) in cases {
+            let mut v = vault();
+            for i in 0..n {
+                let item = Item::new(title(i), v.device_id(), 7);
+                v.insert(item, 7);
+            }
+            let t = std::time::Instant::now();
+            let index = SearchCache::build(&v);
+            println!("index build {label}: {:?}", t.elapsed());
+            for sort in [Sort::RecentlyModified, Sort::Alphabetical] {
+                let t = std::time::Instant::now();
+                let l = compute_with(
+                    &v,
+                    &SearchCache::default(),
+                    "",
+                    &Filter::All,
+                    sort,
+                    Rc::default(),
+                );
+                println!(
+                    "listing::compute (one-shot) {label} {sort:?}: {} items, {:?}",
+                    l.items.len(),
+                    t.elapsed()
+                );
+                for (round, query) in ["", "", "x"].into_iter().enumerate() {
+                    let t = std::time::Instant::now();
+                    let l = compute_with(&v, &index, query, &Filter::All, sort, Rc::default());
+                    println!(
+                        "listing::compute_with {label} {sort:?} query {query:?} round {round}: {} items, {:?}",
+                        l.items.len(),
+                        t.elapsed()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

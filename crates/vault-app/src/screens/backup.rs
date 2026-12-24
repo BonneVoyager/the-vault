@@ -62,7 +62,7 @@ pub struct BackupWindow {
     session: Option<(u64, u64)>,
     /// The list as shown: the backup's items matching the search query, in `sort` order
     /// (relevance while searching; group headers only for Name order without a query),
-    /// through the main list's `listing::compute`; and the backup's password notices
+    /// through the main list's `listing::compute_with`; and the backup's password notices
     /// judged against its own items.
     listing: Listing,
     list_state: ListState,
@@ -511,6 +511,8 @@ impl BackupWindow {
         // weak ones when the background scoring finishes (as the live vault's, finding 11).
         let issues = Rc::new(self.start_audit(&vault, cx));
         let texts = Rc::new(listing::row_texts(&vault));
+        // Its own search index, like the main list's (M-14): a backup never changes.
+        let index = listing::SearchCache::build(&vault);
         self.counts = listing::counts(&vault);
         self.vault = Some(vault);
         self.history_revs.get_mut().clear();
@@ -519,6 +521,7 @@ impl BackupWindow {
         (self.sort, self.tags_open) = (state.sort, state.tags_open);
         self.listing.issues = issues;
         self.listing.texts = texts;
+        self.listing.index = index;
         self.refilter(cx);
         self.selection = self.listing.items.first().copied();
         self.focus_list = true;
@@ -538,8 +541,9 @@ impl BackupWindow {
         };
         let query = self.search.read(cx).value().to_string();
         let texts = self.listing.texts.clone();
-        self.listing = listing::compute(
+        self.listing = listing::compute_with(
             vault,
+            &self.listing.index,
             &query,
             &self.filter,
             self.sort,
@@ -1376,6 +1380,36 @@ mod tests {
         view.read_with(&vcx, |w, _| {
             assert!(w.audit.is_none(), "dropped with the backup")
         });
+    }
+
+    /// M-14 in the viewer: the backup's own search index is built at the unlock and goes
+    /// with the backup, when the viewer forgets it and when the live session locks.
+    #[gpui::test]
+    fn viewer_drops_its_search_index_with_the_backup(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, backup) = setup(dir.path(), cx);
+        for by_lock in [false, true] {
+            let (view, mut vcx) = window(&state, &backup, cx);
+            vcx.run_until_parked();
+            view.update(&mut vcx, |w, cx| w.unlock(SecretString::new(PW.into()), cx));
+            vcx.run_until_parked();
+            let weak = view.read_with(&vcx, |w, _| {
+                assert!(w.is_open());
+                assert_eq!(w.listing.index.len(), 2, "both items indexed");
+                w.listing.index.weak()
+            });
+            if by_lock {
+                state.update(&mut vcx, |s, cx| s.lock(cx));
+                vcx.run_until_parked();
+            } else {
+                view.update(&mut vcx, |w, _| w.forget());
+            }
+            view.read_with(&vcx, |w, _| {
+                assert!(!w.is_open());
+                assert!(weak.upgrade().is_none(), "dropped (by lock: {by_lock})");
+                assert_eq!(w.listing.index.len(), 0);
+            });
+        }
     }
 
     /// The viewer for `backup`, with its entry from the live vault's backups list (as

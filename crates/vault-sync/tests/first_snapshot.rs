@@ -449,3 +449,31 @@ fn create_takes_none_and_the_first_save_does() {
     v.save().unwrap();
     assert_eq!(snapshots(&v).len(), 1);
 }
+
+/// 03 §4 "First snapshot at unlock": a write that fails is `BackupFailed` and never fails the
+/// unlock; the hourly rule takes a snapshot at the next save.
+#[test]
+fn a_failed_first_snapshot_is_reported_and_the_next_save_takes_one() {
+    let (dir, path) = setup();
+    let local = root(dir.path());
+    fs::create_dir(&local).unwrap();
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o500)).unwrap();
+    let mut v = open(dir.path(), &path);
+    let rx = v.subscribe();
+    let unlocked = v.unlock(&pw());
+    fs::set_permissions(&local, fs::Permissions::from_mode(0o700)).unwrap();
+    unlocked.unwrap();
+    let events: Vec<SyncEvent> = rx.try_iter().collect();
+    let failed = |e: &SyncEvent| matches!(e, SyncEvent::BackupFailed { .. });
+    assert_eq!(events.iter().filter(|e| failed(e)).count(), 1, "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, SyncEvent::BackupTaken(_)))
+    );
+    assert!(snapshots(&v).is_empty());
+    insert(&mut v, "card");
+    v.save().unwrap();
+    assert_eq!(taken(&rx), 1);
+    assert_eq!(snapshots(&v).len(), 1);
+}

@@ -34,6 +34,8 @@ History taken out of `specs/04-macos.md`. Format and rules: `README.md` in this 
 - **2026-12-22** · security review 2026-12-22 I-45 · Stated limit added: the `CFData` copies of the KEK that the Security framework hands back and takes in are released without being wiped.
 - **2026-12-23** · spec aligned to code · The accepted mismatches in wording named two cases in which the first Touch ID unlock is refused once with the "changed on another Mac" notice: a restore that replaced the file with a backup whose password slots differ, "and after a password change on THIS Mac whose save was deferred". The second does not happen: the seal waits (`TouchUi::seal_pending`) and is written by the save that puts the changed header on disk, a later save or the lock's own, and while no save has written it the file keeps the old header, which the old seal still matches (test `deferred_password_change_is_sealed_by_its_save`, which ends in a Touch ID unlock without the notice; code and spec sentence both date from commit `326948f` of 2026-12-05). When that save ends on another Mac's header the seal is dropped and the notice is then accurate ("The seal covers only the header the proof covered"). The clause was removed; the restore case stays.
 - **2026-12-23** · owner decision 2026-12-23; spec aligned to code · The policy list said the failure counter resets only on a password unlock. The app resets it at every password proof (each one seals the entry, and a seal starts the clock and both counters again), which is what "Authenticated policy entry" already said of the 7-day clock. The sentence now says "password proof". No weaker: every proof checks the master password against the vault.
+- **2026-12-23** · security review 2026-12-23 I-47 · A Disable that a vault switch overtakes removes its policy entry. The task had removed the Keychain item and the enclave slot, and the closed arm skipped the entry's removal, so the next unlock offered Touch ID and it failed.
+- **2026-12-24** · code review of the 2026-12-23 fixes · The rule for a Disable overtaken by a vault switch says when the entry goes: once the task succeeded (password checked, slot removed and saved where the seal covered it). It said "once its task has removed the Keychain item", but a failed Keychain removal is only logged and a failed save leaves the entry in place.
 
 ## 3. Pasteboard
 
@@ -89,6 +91,14 @@ History taken out of `specs/04-macos.md`. Format and rules: `README.md` in this 
 ## 5d. Login-item launch detection
 
 - **2026-11-10** · Section added.
+
+## 5e. Launch at login
+
+- **2026-12-23** · spec aligned to code · Section added. `crates/vault-macos/src/login_item.rs` (registering the app as a login item through `SMAppService.mainAppService`) had no section; 5d covers only `login_launch.rs`. The section states its API, status mapping, refusal from a bare binary, error mapping, `unsafe` use and stubs as the code has them.
+
+## 5f. System accent colour
+
+- **2026-12-23** · spec aligned to code · Section added. `crates/vault-macos/src/appearance.rs` (accent colour and its change notification) had no section. The section states its API, threading, `None` cases, the Multicolour behaviour and its two `unsafe` blocks as the code has them.
 
 ## 7. Packaging — `scripts/package.sh`
 

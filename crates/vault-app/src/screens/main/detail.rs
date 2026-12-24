@@ -918,9 +918,16 @@ impl ReadDetail<'_> {
                         .gap(px(6.))
                         .flex_wrap()
                         .children(item.tags.iter().map(|t| {
-                            // Display only, bounded like the sidebar's.
-                            let t = text::truncate(t, crate::listing::ROW_TEXT_CHARS);
-                            Tag::secondary().small().child(format!("#{t}"))
+                            // Display only, bounded and sanitised like the sidebar's (L-75).
+                            let label = text::tag_label(t, crate::listing::ROW_TEXT_CHARS);
+                            Tag::secondary().small().child(
+                                div()
+                                    .debug_selector({
+                                        let label = label.clone();
+                                        move || format!("detail-tag {label}")
+                                    })
+                                    .child(label),
+                            )
                         })),
                 )
             })
@@ -1330,7 +1337,7 @@ pub(super) struct History<'a> {
     pub entries: &'a [&'a HistoryEntry],
     pub fields: &'a [Field],
     pub row: usize,
-    /// [`history_rev`] of the history the copy and reveal actions look entries up in.
+    /// [`history_rev`](crate::state::history_rev) of the history the copy and reveal actions look entries up in.
     pub rev: u64,
 }
 

@@ -48,6 +48,11 @@ pub struct SyncUi {
     pub key_offer_error: Option<SharedString>,
     /// The offered copies the prompt last showed (`SyncedVault::key_offers`).
     pub(super) offers_shown: Vec<PathBuf>,
+    /// At least one of [`Self::offers_shown`] would replace the session's vault key
+    /// (`SyncedVault::key_offers_replacing_key`, review 2026-12-23 M-13): the prompt's
+    /// first wording; otherwise every offer would keep the key, and the second. Read from
+    /// the vault with the offers, never from an event.
+    pub offer_replaces_key: bool,
     /// The copies on screen at "Not now" whose own offer events were still queued behind a
     /// task holding the vault: the first event of each is that one, and keeps it hidden.
     pub(super) offers_dismissed: Vec<PathBuf>,
@@ -154,6 +159,19 @@ impl SyncUi {
     /// re-entry takes the offered copies itself).
     pub fn offers_key(&self) -> bool {
         self.key_offer && !self.key_mismatch
+    }
+
+    /// The key-offer prompt's text (05 §3 "Key offers"): [`KEY_OFFER`] when a listed copy
+    /// would replace the session's key, else [`KEY_OFFER_KEEPS_KEY`].
+    ///
+    /// [`KEY_OFFER`]: super::key_mismatch::KEY_OFFER
+    /// [`KEY_OFFER_KEEPS_KEY`]: super::key_mismatch::KEY_OFFER_KEEPS_KEY
+    pub fn key_offer_text(&self) -> &'static str {
+        if self.offer_replaces_key {
+            super::key_mismatch::KEY_OFFER
+        } else {
+            super::key_mismatch::KEY_OFFER_KEEPS_KEY
+        }
     }
 }
 
@@ -549,8 +567,9 @@ impl AppState {
                     self.key_taken_from_copy(cx);
                 }
             }
-            // A copy the password opened would replace the key: left in place and offered
-            // (owner decision 2026-12-22 on review W-b). Once per copy content, so a new
+            // A copy the session's key does not open and the password did: left in place
+            // and offered (owner decision 2026-12-22 on review W-b; since review 2026-12-23
+            // M-13 whatever its merge would do to the key). Once per copy content, so a new
             // one brings back a prompt dismissed with "Not now".
             SyncEvent::KeyOfferedByConflictCopy(path) => {
                 let dismissed = self.sync.offers_dismissed.iter().position(|p| *p == path);

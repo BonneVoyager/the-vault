@@ -20,6 +20,7 @@ History taken out of `specs/02-core-api.md`. Format and rules: `README.md` in th
 - **2026-11-07** · `Field.icon` was added, an app-interpreted symbol name.
 - **2026-11-15** · owner decision · `FieldKind` gained `Pin`; `FieldKind::ALL` has 10 entries with it.
 - **2026-11-16** · A field icon may be any identifier of the bundled Lucide catalog.
+- **2026-12-23** · spec aligned to code · The comment on `Field.kind_raw` read "as on Item", but `Item` has no `kind_raw`. It now says what `crates/vault-core/src/item.rs` has: the on-disk `kind` string of an `Other` field, written back verbatim (`"other"` if absent), ignored for known kinds.
 
 ## `LockedVault`
 
@@ -75,6 +76,8 @@ History taken out of `specs/02-core-api.md`. Format and rules: `README.md` in th
 ## `search`
 
 - **2026-10-31** · Field-name comparisons in search and export are ASCII case-insensitive.
+- **2026-12-23** · security review 2026-12-23 M-14 · `SearchIndex` added: per item the folded texts the ranking reads, updated incrementally by a keyed content digest (titles and tags at the update, secret texts on first use, all zeroizing), with results equal to the one-shot `search`, which stays. It replaced folding every title, tag and note at each keystroke and list refresh (0.7 to 1.6 s per keystroke after a hostile import). The sort rule now says the folded title and the id order it falls back to, as the code always did.
+- **2026-12-24** · code review of the M-14 fix · The index's limits are stated (first fold paid once on the caller's thread, queries still scan the folded text, folded copies held in memory and grown by NFKC, every item hashed per `update`, freed intermediate buffers not wiped), and the digest is named as what it is: the standard library's default hasher under a `RandomState` key, a change detector. The review of 2026-12-23 had proposed a bound on the folded length; none was added, because it would change what a search finds. Accepted for now: after a hostile import the stall is once per content and no longer per keystroke.
 
 ## `import` / `export`
 

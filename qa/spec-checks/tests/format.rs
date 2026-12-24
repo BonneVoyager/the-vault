@@ -721,7 +721,8 @@ fn f15_slot_kinds() {
     // 2026-12-19, format 5 (01 §1, §9 "Version 5 is the only format"): `v` serializes as 5 now; the label below is from when it was 4.
     let v4 = v.serialize();
     assert_eq!(version_of(&v4), 5);
-    for (label, base) in [("v4", v4)] {
+    {
+        let (label, base) = ("v4", v4);
         let f = w1129::reseal(&base, PW, |h| w1129::insert_slot(h, 0, opaque.clone()));
         let u = unlock(&f).unwrap_or_else(|e| panic!("{label}: opaque slot skipped: {e:?}"));
         let out = split(&u.serialize());

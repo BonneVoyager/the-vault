@@ -639,7 +639,7 @@ const PUX_LOGIN: &str = r#"{"loginFields":[{"value":"me","name":"username","fiel
 /// `export_csv` know no id: an imported item gets its ids from `insert`"; design §2 "new ids are
 /// random v4 UUIDs from `OsRng`" (so not the derived forms); at 4 nothing gets one.
 #[test]
-fn h22_c11_imports_at_5_get_fresh_random_ids_and_at_4_none() {
+fn h22_c11_imports_at_5_get_fresh_random_ids() {
     let csv = b"title,username,password,url,notes,totp\nSite,me,csv-pass-1,https://a.example,n,\nSite2,me2,csv-pass-2,,,\n";
     let mut bad = vec![];
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the half at 4 removed.

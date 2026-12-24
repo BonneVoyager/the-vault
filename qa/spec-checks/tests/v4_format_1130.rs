@@ -173,12 +173,13 @@ fn v4b_wrong_entry_shapes_are_malformed() {
 /// is Tampered(Manifest) on both paths (independent opener: RecordHash); on a v3 file the same
 /// substitution opens (the gap version 4 closes). A flipped ct byte stays Tampered(Item(id)).
 #[test]
-fn v4c_reseal_under_item_key_is_manifest_tamper_v3_opens() {
+fn v4c_reseal_under_item_key_is_manifest_tamper() {
     use rand::RngCore;
     let (v, ids) = fresh(2);
     let mut bad = vec![];
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the row "v3" removed.
-    for (label, b) in [("v4", v.serialize())] {
+    {
+        let (label, b) = ("v4", v.serialize());
         let raw = split(&b);
         let o = indep::open_file(&b, FPW);
         let id = ids[1].as_bytes().to_vec();
@@ -248,7 +249,8 @@ fn v4d_m06_two_merges_splice() {
     let mut info = vec![];
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the row "v3" and its branch below 4
     // removed.
-    for (label, f0) in [("v4", v.serialize())] {
+    {
+        let (label, f0) = ("v4", v.serialize());
         let ver = version_of(&f0);
         let mut a = unlock_pw(&f0, FPW).unwrap();
         let mut b = unlock_pw(&f0, FPW).unwrap();
@@ -413,7 +415,7 @@ fn v4h_key_epoch_counts_rotations() {
 /// Tampered(Manifest) on both paths. 01 §2 "In a file below version 4 the key is not read (it
 /// reads as 0)": a v3 file carrying `key_epoch: 5`, sealed under the key, opens with epoch 0.
 #[test]
-fn v4i_key_epoch_malformed_tamper_and_below_4() {
+fn v4i_key_epoch_malformed_and_tamper() {
     let (mut v, _) = fresh(1);
     v.rotate_vault_key(&pw(FPW), 2_000).unwrap();
     let b = v.serialize();
@@ -479,12 +481,13 @@ fn v4i_key_epoch_malformed_tamper_and_below_4() {
 /// so the v3 side's rotation is now one an OLDER build made: the ledger re-keys the v3 file by
 /// hand (`older_build_rotation_v3`, version kept, epoch 0).
 #[test]
-fn v4j_key_epoch_ratchet_and_below_4_lww() {
+fn v4j_key_epoch_ratchet() {
     let (v, _) = fresh(1);
     let mut bad = vec![];
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the row "v3" (an older build's rotation,
     // last writer wins) and its branches below 4 removed.
-    for (label, f0) in [("v4", v.serialize())] {
+    {
+        let (label, f0) = ("v4", v.serialize());
         let ver = version_of(&f0);
         let mut a = unlock_pw(&f0, FPW).unwrap();
         let (mut b, fb) = {

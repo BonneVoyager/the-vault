@@ -1025,7 +1025,7 @@ fn convert_1pux_item(
     Ok(item)
 }
 
-/// State of one running 1PUX import, reached from [`model::Items`] while the JSON streams
+/// State of one running 1PUX import, reached from `model::Items` while the JSON streams
 /// past (serde's visitors cannot carry it any other way).
 struct Sink {
     budget: ImportBudget,

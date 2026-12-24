@@ -199,7 +199,7 @@ impl AppState {
         cx.notify();
     }
 
-    /// "Export" in the red confirm: native save panel, then [`Self::export_csv_to`].
+    /// "Export" in the red confirm: native save panel, then `Self::export_csv_to`.
     pub fn choose_export_path(&mut self, cx: &mut Context<Self>) {
         self.sync.export_confirm = false;
         self.sync.export_cloud = None;
@@ -325,7 +325,7 @@ impl AppState {
         }
     }
 
-    /// [`Self::export_csv_to`] into a pick whose folder was bound when the panel answered.
+    /// `Self::export_csv_to` into a pick whose folder was bound when the panel answered.
     ///
     /// The CSV bytes are built here, from the vault in memory (no I/O; the vault stays on
     /// the main thread and the window stays live); writing and fsyncing them runs on the
@@ -451,7 +451,7 @@ impl AppState {
     }
 
     /// File ▸ Import 1Password (1PUX)… and the Import / Export row: open panel, then
-    /// [`Self::import_1pux_bytes`].
+    /// `Self::import_1pux_bytes`.
     pub fn choose_import_1pux(&mut self, cx: &mut Context<Self>) {
         if self.refuse_while_replacing(cx) {
             return;
@@ -1332,8 +1332,7 @@ pub(crate) mod tests {
             s.on_quit_wait = Some(Box::new(move || {
                 assert!(cancel.load(Ordering::SeqCst), "set before the wait");
             }));
-            // The test executor cannot run the paused task inside the wait: skip it.
-            s.background_done = None;
+            // The paused task has not started: quit runs it here, after the flag is set.
             s.quit(cx);
         });
         cx.executor().advance_clock(pause * 2);

@@ -138,6 +138,14 @@ pub fn item_title(title: &str) -> String {
     sanitize_label(title, usize::MAX)
 }
 
+/// A tag for display, `#` and the tag (security review 2026-12-23 L-75): [`sanitize_label`],
+/// cut at `max` characters, so a tag holding bidi, control or invisible characters can
+/// neither reorder, hide nor break its text and two tags that differ only by one stay
+/// distinguishable. Display only: filtering, matching and saving use the stored tag.
+pub fn tag_label(tag: &str, max: usize) -> String {
+    format!("#{}", sanitize_label(tag, max))
+}
+
 /// A stored attachment name (or the file name of one being added) for display (security
 /// review 2026-12-11 I-41): [`sanitize_line`] with no cut of its own; the rows cut with an
 /// ellipsis at their width.
@@ -501,6 +509,22 @@ mod tests {
         assert_eq!(mask_card("12"), DOTS);
         assert_eq!(truncate("abcdef", 3), "abc…");
         assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    /// L-75: a tag shows on one line, unreordered, every hidden character visible; two tags
+    /// that differ only by an invisible character no longer look alike; joiners stay.
+    #[test]
+    fn tag_label_is_sanitised() {
+        assert_eq!(
+            tag_label("a\u{202e}b\u{200b}c\nd", usize::MAX),
+            "#a\u{fffd}b\u{fffd}c\u{fffd}d"
+        );
+        assert_ne!(
+            tag_label("work", usize::MAX),
+            tag_label("wo\u{200b}rk", usize::MAX)
+        );
+        assert_eq!(tag_label("a\u{200d}b", usize::MAX), "#a\u{200d}b");
+        assert_eq!(tag_label("abcdef", 3), "#abc…");
     }
 
     /// Finding 54: the save panel's suggested name.

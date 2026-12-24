@@ -48,7 +48,8 @@ pub(crate) struct Frozen {
 
 impl AppState {
     /// Moves the vault out for a background task, leaving a frozen view behind while the
-    /// session is unlocked. Every task that takes the vault goes through here.
+    /// session is unlocked. Every task that takes the vault goes through here, right before
+    /// its `run_bg` call.
     pub(super) fn take_vault(&mut self) -> Option<SyncedVault> {
         // The task may change histories and return without `vault_changed`: the views'
         // stored history revisions recompute after the thaw (finding 43).
@@ -58,6 +59,11 @@ impl AppState {
         if vault.is_none() {
             self.frozen = None;
         }
+        // For the `run_bg` call that follows: quit waits for a task holding unsaved edits
+        // without a limit (security review 2026-12-23 L-72).
+        self.takes_unsaved = vault
+            .as_ref()
+            .is_some_and(|v| v.is_dirty() && v.vault().is_some());
         vault
     }
 

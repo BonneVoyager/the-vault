@@ -428,23 +428,23 @@ fn hc7_07_csv_export_visible_columns_skip_masked_fields() {
         rows.iter()
             .find(|r| r.first().map(|x| x.as_str()) == Some(t))
     };
-    if let (Some(r), Some(c)) = (row("A"), col("username")) {
-        if r.get(c).map(|s| s.as_str()) != Some("visible-user") {
-            bad.push(format!("A username column {:?}", r.get(c)));
-        }
+    if let (Some(r), Some(c)) = (row("A"), col("username"))
+        && r.get(c).map(|s| s.as_str()) != Some("visible-user")
+    {
+        bad.push(format!("A username column {:?}", r.get(c)));
     }
-    if let (Some(r), Some(c)) = (row("B"), col("url")) {
-        if r.get(c).map(|s| s.as_str()) != Some("https://b.example") {
-            bad.push(format!("B url column {:?}", r.get(c)));
-        }
+    if let (Some(r), Some(c)) = (row("B"), col("url"))
+        && r.get(c).map(|s| s.as_str()) != Some("https://b.example")
+    {
+        bad.push(format!("B url column {:?}", r.get(c)));
     }
-    if let (Some(r), Some(c)) = (row("C"), col("username")) {
-        if r.get(c).is_some_and(|s| !s.is_empty()) {
-            bad.push(format!(
-                "C username column {:?} (totp or section)",
-                r.get(c)
-            ));
-        }
+    if let (Some(r), Some(c)) = (row("C"), col("username"))
+        && r.get(c).is_some_and(|s| !s.is_empty())
+    {
+        bad.push(format!(
+            "C username column {:?} (totp or section)",
+            r.get(c)
+        ));
     }
     // re-import: nothing masked becomes visible
     let back = import_csv(&exp.0, &CsvMapping::default(), Uuid::new_v4(), now).expect("re-import");
@@ -876,8 +876,8 @@ fn hc7_21_merge_laws_three_devices_all_operations() {
                 seen[d].insert(it.id, (it.modified_at, c));
             }
         };
-        for d in 0..3 {
-            observe(d, &devs[d], &mut seen, &mut bad, "start");
+        for (d, dev) in devs.iter().enumerate() {
+            observe(d, dev, &mut seen, &mut bad, "start");
         }
         for step in 0..24 {
             let d = rng.gen_range(0..3);

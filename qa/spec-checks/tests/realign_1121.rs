@@ -33,7 +33,8 @@ fn login(v: &mut UnlockedVault, title: &str, now: u64) -> Uuid {
 #[test]
 fn ra01_version_zero_is_unsupported_version_0() {
     // 2026-12-23 (removal of formats 1 to 4, package 5c): the `v1-basic.vault` row removed.
-    for b in [new_vault().serialize()] {
+    {
+        let b = new_vault().serialize();
         let mut m = b.clone();
         m[4..6].copy_from_slice(&0u16.to_be_bytes());
         let r = LockedVault::parse(&m);

@@ -237,7 +237,7 @@ fn write_atomic(path: &Path, bytes: &[u8], mode: Mode) -> Result<(), SyncError> 
     write_atomic_with(path, bytes, mode, REAL_FS)?.dir_sync
 }
 
-/// [`write_atomic`], reporting the directory fsync separately (see [`Written`]) together
+/// `write_atomic`, reporting the directory fsync separately (see [`Written`]) together
 /// with the tmp handle's `fstat` taken after its fsync and before the rename. Rename and link
 /// keep the inode, mtime and size, so a later stat of `path` that disagrees shows the file
 /// was replaced since.
@@ -249,7 +249,7 @@ pub(crate) fn write_atomic_stat(
     write_atomic_with(path, bytes, mode, REAL_FS)
 }
 
-/// [`write_atomic`] with the content streamed by `fill` instead of passed as a slice. `fill`
+/// `write_atomic` with the content streamed by `fill` instead of passed as a slice. `fill`
 /// gets the open tmp file and its path (for error reporting); if it fails, the tmp is removed
 /// and its error returned with `path` untouched.
 pub(crate) fn write_atomic_stream(

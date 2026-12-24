@@ -158,21 +158,42 @@ const ALL: [&str; 3] = ["A1", "A2", "B1"];
 
 /// Sibling at 5 of `stale_upgrade_copy_is_absorbed_at_password_unlock` (package 4e): a copy
 /// on the key before our rotation ((5, 0)) arrives while the rotated Mac ((5, 1)) is
-/// locked. The password unlock opens it with the password just typed and merges: every item,
-/// on the rotated key, the copy deleted; the Unsaved copy and a restore of the backup taken
-/// before stay at 5.
+/// locked. The password unlock opens it with the password just typed; since security review
+/// 2026-12-23 M-13 it does not merge it (a copy under another key proves only that someone
+/// once knew the password) but offers it, untouched, as one whose header loses. The explicit
+/// step merges it: every item, on the rotated key, the copy deleted; the Unsaved copy and a
+/// restore of the backup taken before stay at 5. (Until 2026-12-23
+/// `stale_copy_is_absorbed_at_password_unlock_at_5`.)
 #[test]
-fn stale_copy_is_absorbed_at_password_unlock_at_5() {
+fn stale_copy_is_offered_at_password_unlock_and_absorbed_by_the_accept_at_5() {
     let (_dir, pa, mut a, pb, _b) = rotated_and_stale_at_5();
     let rotated = tag(&a);
     let snap = a.backup_now().unwrap();
     assert_eq!(version_of(&fs::read(&snap).unwrap()), 5);
     assert!(matches!(a.lock(), LockOutcome::Clean));
     let copy = plant_copy(&pb, &pa);
+    let copy_bytes = fs::read(&copy).unwrap();
     settle(&mut a); // queued: no key while locked
     assert!(copy.exists());
     let events = a.subscribe();
     a.unlock(&pw()).unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), copy_bytes, "offered, untouched");
+    assert_eq!(a.key_offers(), vec![copy.clone()]);
+    assert!(a.key_offers_replacing_key().is_empty(), "its header loses");
+    assert_eq!(
+        (titles(&a), session(&a), tag(&a)),
+        (strings(&["A1", "A2"]), (5, 1), rotated)
+    );
+    assert!(!a.is_dirty());
+    assert_eq!(on_disk(&pa), (5, 1));
+    let offered: Vec<SyncEvent> = events.try_iter().collect();
+    assert_eq!(
+        offered,
+        vec![SyncEvent::KeyOfferedByConflictCopy(copy.clone())],
+        "one offer, nothing merged"
+    );
+    let done = a.accept_key_from_copies(&pw()).unwrap();
+    assert_eq!((done.merged, done.key_changed), (1, false), "{done:?}");
     assert!(!copy.exists(), "the merged copy is deleted");
     assert_eq!(
         (titles(&a), session(&a), tag(&a)),
@@ -247,7 +268,8 @@ fn stale_copy_under_another_password_is_kept_and_reported_once_at_5() {
 /// Sibling at 5 of `r1_as_a_conflict_copy_waits_for_the_next_password_unlock` (and of
 /// `stale_key_epoch::stale_upgrade_as_a_conflict_copy_is_kept_and_reported`): the stale copy
 /// lands beside the rotated session while it is unlocked. Our key does not open it and the
-/// watcher has no password: kept and reported once. The next password unlock absorbs it.
+/// watcher has no password: kept and reported once. The next password unlock offers it
+/// (security review 2026-12-23 M-13: never merged there) and the explicit step absorbs it.
 #[test]
 fn stale_copy_beside_an_unlocked_session_waits_for_the_next_password_unlock_at_5() {
     let (_dir, pa, mut a, pb, _b) = rotated_and_stale_at_5();
@@ -264,6 +286,14 @@ fn stale_copy_beside_an_unlocked_session_waits_for_the_next_password_unlock_at_5
     );
     assert!(matches!(a.lock(), LockOutcome::Clean));
     a.unlock(&pw()).unwrap();
+    assert!(copy.exists(), "offered, not merged at the unlock");
+    assert_eq!(a.key_offers(), vec![copy.clone()]);
+    assert_eq!(
+        (titles(&a), session(&a), tag(&a)),
+        (strings(&["A1", "A2"]), (5, 1), rotated)
+    );
+    let done = a.accept_key_from_copies(&pw()).unwrap();
+    assert_eq!((done.merged, done.key_changed), (1, false), "{done:?}");
     assert!(!copy.exists());
     assert_eq!(
         (titles(&a), session(&a), tag(&a)),
@@ -525,7 +555,10 @@ fn key_changes(events: &crossbeam_channel::Receiver<SyncEvent>) -> usize {
 }
 
 /// Sibling at 5 of `no_key_event_when_the_session_keeps_its_key`: a copy on our key, and the
-/// stale copy whose header loses beside the rotated session.
+/// stale copy whose header loses beside the rotated session. Security review 2026-12-23
+/// M-13: the stale copy is under another key, so the plain unlock offers it untouched
+/// (until then it was merged there); the explicit step merges it and the session keeps its
+/// key, with no key event at either step.
 #[test]
 fn no_key_event_when_the_session_keeps_its_key_at_5() {
     let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
@@ -543,6 +576,12 @@ fn no_key_event_when_the_session_keeps_its_key_at_5() {
     settle(&mut a);
     let events = a.subscribe();
     a.unlock(&pw()).unwrap();
+    assert!(copy.exists(), "merged at a plain unlock");
+    assert_eq!(a.key_offers(), vec![copy.clone()]);
+    assert!(a.key_offers_replacing_key().is_empty());
+    assert_eq!(tag(&a), rotated);
+    let done = a.accept_key_from_copies(&pw()).unwrap();
+    assert_eq!((done.merged, done.key_changed), (1, false), "{done:?}");
     assert!(!copy.exists());
     assert_eq!(tag(&a), rotated);
     assert_eq!(key_changes(&events), 0);

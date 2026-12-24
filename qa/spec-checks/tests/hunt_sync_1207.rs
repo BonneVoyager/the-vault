@@ -247,7 +247,7 @@ fn hs7_02_user_files() {
     std::fs::write(&reg, vec![7u8; 1234]).unwrap();
     let mut bad = vec![];
     match vault_sync::open_user_file(&reg) {
-        Ok((_f, n)) if n == 1234 => {}
+        Ok((_f, 1234)) => {}
         other => bad.push(format!("regular: {other:?}")),
     }
     let fifo = d.path().join("pipe.png");

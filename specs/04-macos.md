@@ -127,6 +127,8 @@ A withheld seal leaves the stored entry as it was, which then does not match the
 
 **Who may remove Keychain material.** This Mac removes a vault id's Keychain item and enclave key only for a session holding its own Touch ID entry for that id (stale cleanup, its own key replacement), or on Disable or "Use this vault on this Mac"; with no entry or another file's entry, never. A look-alike file with the same vault id therefore cannot remove the real item when settings.json has no entry for that id.
 
+A Disable that a vault switch overtakes still removes the policy entry it disabled, once its task has succeeded (the password checked, the Keychain item's removal tried, and this Mac's slot removed from the header and saved where the seal covered it): only an entry that still carries the tag and slot captured when the task began, and only when the closed session shows that key or a later key of the same session proven with the password. A failed Keychain removal is only logged; a refused password or a failed save leaves the entry in place.
+
 **The seal covers this Mac's enclave slot id.** The entry in settings.json names the enclave slot this Mac enrolled, and Disable and the stale clean-up remove an enclave slot from the header. If they removed whatever enclave slot of that id the header held, someone who could edit settings.json here, without the key or the finger, could point the entry at another Mac's slot and have this Mac remove it from the synced vault. Therefore:
 - The last element of the sealed message (the 10-element array under "Authenticated policy entry") is this Mac's enclave slot id (16 bytes) or null.
 - The entry also stores `seal_version` (2) and `slot_sealed`, which are not in the MAC (a wrong value only makes it fail).
@@ -392,6 +394,37 @@ Main thread only; callbacks run on the main thread.
 - The value is only meaningful while `applicationDidFinishLaunching` is on the stack, which is where gpui runs the `app.run` closure, so the app reads it once there, before any window code, and does not keep it (nothing after startup needs it).
 - False on non-macOS, when there is no current event, when the event has no such parameter (Finder, Spotlight, `open`, a `cargo run` binary), and on any error.
 - Not spec'd as a stable guarantee of macOS: if it ever returns false on a real login launch, the fallback is the ordinary startup with a window (05 §2.5).
+
+### 5e. Launch at login
+
+Registers the app as a login item for Settings ▸ General (05 §2.5), through `SMAppService.mainAppService` (ServiceManagement, `objc2-service-management`).
+
+```rust
+pub enum LoginItemStatus { Enabled, Disabled, RequiresApproval, NotFound, Unavailable }
+pub fn login_item_status() -> LoginItemStatus;                    // SMAppService.mainAppService.status
+pub fn set_launch_at_login(enabled: bool) -> Result<(), MacError>; // registerAndReturnError / unregisterAndReturnError
+pub fn open_login_items_settings();                               // SMAppService.openSystemSettingsLoginItems
+pub fn running_from_app_bundle() -> bool;                         // NSBundle.mainBundle.bundleURL ends in `.app` (ASCII case-insensitive)
+```
+
+- **Status:** `NotRegistered` maps to `Disabled`; `Enabled`, `RequiresApproval` and `NotFound` map to the variants of the same name; any other value maps to `Unavailable`. `RequiresApproval` means registered but not yet allowed by the user in System Settings ▸ Login Items, which `open_login_items_settings` opens.
+- **Bare binary:** registration works only from a real `.app` bundle, so `set_launch_at_login` returns `Err(MacError::NotAvailable)` before calling ServiceManagement when `running_from_app_bundle()` is false (`cargo run`, `cargo test`).
+- **Errors:** a ServiceManagement error becomes `MacError::Other` holding the error's `localizedDescription`.
+- **`unsafe`:** each ServiceManagement call is an `unsafe` binding call with its own `// SAFETY:` comment; nothing else is `unsafe`.
+- **Non-macOS stubs:** `login_item_status` returns `Unavailable`, `set_launch_at_login` returns `Err(MacError::NotAvailable)`, `open_login_items_settings` does nothing, `running_from_app_bundle` returns `false`.
+
+### 5f. System accent colour
+
+```rust
+pub struct Rgba { pub r: f32, pub g: f32, pub b: f32, pub a: f32 }   // sRGB, each 0.0..=1.0; Debug, Clone, Copy, PartialEq
+pub fn system_accent_color() -> Option<Rgba>;                          // NSColor.controlAccentColor in NSColorSpace.sRGBColorSpace, getRed:green:blue:alpha:
+pub fn on_system_colors_changed(cb: impl Fn() + Send + 'static) -> Subscription;   // NSSystemColorsDidChangeNotification on the default NSNotificationCenter
+```
+
+- `system_accent_color` is main thread only (`MainThreadMarker`). It returns `None` off the main thread, when the conversion to sRGB fails, and on non-macOS. Each component is clamped to `0.0..=1.0`.
+- With "Multicolour" chosen in System Settings ▸ Appearance, AppKit reports the default blue, so the function returns blue.
+- `on_system_colors_changed` calls `cb` on the main thread when the accent or highlight colour changes; the callback reads the new value with `system_accent_color`. The `Subscription` (§5) keeps the observer until it is dropped, on the main thread. No-op on non-macOS.
+- **`unsafe`:** two blocks, each with a `// SAFETY:` comment: the `getRed:green:blue:alpha:` call (four distinct writable locals, colour already in sRGB) and the read of the AppKit notification-name constant.
 
 ## 6. Security-scoped bookmarks
 

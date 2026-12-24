@@ -9,7 +9,7 @@ use vault_core::*;
 const FPW: &str = FIXTURE_PW;
 
 /// A fresh core-made vault (current version) with one login item; returns (bytes, item id).
-fn v3_with_item() -> (Vec<u8>, Uuid) {
+fn fresh_with_item() -> (Vec<u8>, Uuid) {
     let dev = Uuid::new_v4();
     let mut v = UnlockedVault::create(&pw(FPW), KdfParams::for_tests(), dev);
     let mut it = Item::new("Bank".to_string(), dev, 1_000);
@@ -33,7 +33,7 @@ fn v3_with_item() -> (Vec<u8>, Uuid) {
 /// `v3-basic.vault` (first item record).
 /// 2026-12-23 (removal of formats 1 to 4, package 5c): the `v3-basic.vault` row removed.
 fn bases() -> Vec<(&'static str, Vec<u8>, Uuid)> {
-    let (b4, id4) = v3_with_item();
+    let (b4, id4) = fresh_with_item();
     vec![("fresh v4", b4, id4)]
 }
 

@@ -368,8 +368,16 @@ fn rule(hit: &Hit) -> Expect {
         | "list-slot" | "detail-slot" | "detail" | "dialog-instance" | "dialog" | "surface"
         | "dialog-title" => Expect::NotPointer,
         // Scroll containers and lists (the gaps between rows).
-        "sidebar-sections" | "item-list" | "detail-scroll" | "detail-tags" | "editor-scroll"
-        | "backups" | "backup-list" | "backup-detail" | "icon-grid" => Expect::NotPointer,
+        "sidebar-sections"
+        | "item-list"
+        | "detail-scroll"
+        | "detail-tags"
+        | "editor-scroll"
+        | "backups"
+        | "backup-list"
+        | "backup-detail"
+        | "icon-grid"
+        | "sync-banners-scroll" => Expect::NotPointer,
         // A backups-list row vault-sync could not validate (L-04): a tooltip, no click.
         "backup-unknown" => Expect::NotPointer,
         // Editor row and section backgrounds (drop targets, not click targets) and the

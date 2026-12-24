@@ -2,10 +2,12 @@
 //! session's vault key because of a conflicted copy. A copy the password opens whose merge
 //! would replace the key is left in place as a key offer
 //! (`SyncEvent::KeyOfferedByConflictCopy`, `SyncedVault::key_offers`); only the explicit step
-//! `accept_key_from_copies` (or the re-entry after a key mismatch) takes it. A copy whose
-//! merge keeps the key is still absorbed at the unlock: `format5_sync.rs`
-//! `no_key_event_when_the_session_keeps_its_key` and `stale_key_epoch.rs`
-//! `w_a_conflict_copy_across_versions_ends_on_the_later_rotation` pin that.
+//! `accept_key_from_copies` (or the re-entry after a key mismatch) takes it. Since security
+//! review 2026-12-23 M-13 a copy under another key whose merge would keep the key is offered
+//! too (never merged at a plain unlock), listed by `key_offers()` but not by
+//! `key_offers_replacing_key()`: `review_1223.rs`, `format5_sync.rs`
+//! `no_key_event_when_the_session_keeps_its_key_at_5` and `stale_key_epoch.rs`
+//! `conflict_copy_ends_on_the_later_rotation_at_5` pin that.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,6 +152,7 @@ fn plain_unlock_offers_a_copy_that_would_change_the_key_and_leaves_it_untouched(
     let slots = slot_ids(a);
     assert_eq!(fs::read(&s.copy).unwrap(), s.copy_bytes, "copy touched");
     assert_eq!(a.key_offers(), vec![s.copy.clone()]);
+    assert_eq!(a.key_offers_replacing_key(), vec![s.copy.clone()]);
     assert_eq!(titles(a), ["A1"], "merged");
     assert!(!a.is_dirty());
     assert_eq!(

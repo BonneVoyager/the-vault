@@ -78,7 +78,7 @@ pub const MAX_FORMATTED_NOTE: usize = 24 * 1024;
 /// (emphasis, strong, inline code, line breaks) are not.
 ///
 /// Release measurements (headless, 2026-12-06), each shape grown to the most that fits the
-/// budget, the pre-scan and [`super::MAX_FORMATTED_NOTE`], ms per redraw: plain list 799
+/// budget, the pre-scan and [`MAX_FORMATTED_NOTE`], ms per redraw: plain list 799
 /// items 7.6, list nested to depth 32 1.5, quote at depth 32 0.7, table of 3 / 8 / 31
 /// columns 3.6 / 5.4 / 6.4, 399 links in one 24 KiB paragraph 8.7, 125 code spans 4.7,
 /// 1 000 short paragraphs 3.3. One paragraph of 32 KiB holding 300 links took 11.6 ms,

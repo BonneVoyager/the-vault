@@ -125,11 +125,8 @@ pub(crate) fn sidebar_column(parts: SidebarColumn, cx: &App) -> Div {
         nav_row(
             ("nav-tag", i),
             crate::templates::tag_icon(tag),
-            // Display only, bounded; the filter keeps the full tag.
-            format!(
-                "#{}",
-                crate::text::truncate(tag, crate::listing::ROW_TEXT_CHARS)
-            ),
+            // Display only, bounded and sanitised (L-75); the filter keeps the full tag.
+            crate::text::tag_label(tag, crate::listing::ROW_TEXT_CHARS),
             Some(*n),
             matches!(filter, Filter::Tag(t) if crate::templates::tag_matches(t, tag)),
             pick(Filter::Tag(tag.clone())),
@@ -348,6 +345,106 @@ mod tests {
         state.read_with(&vcx, |s, _| {
             assert_eq!(s.counts.all, 7);
             assert_eq!(s.counts.tags.len(), 7);
+        });
+    }
+
+    /// Security review 2026-12-23 L-75: a tag holding U+202E, U+200B and a line break is
+    /// drawn sanitised (one line, each such character as U+FFFD) in the sidebar, the list
+    /// heading, the item's chips and the editor's chips (and its remove button's label),
+    /// and stays apart from the tag it imitates; clicking its row filters by the stored tag.
+    #[gpui::test]
+    fn hostile_tags_are_drawn_sanitised_and_filter_by_the_stored_tag(cx: &mut TestAppContext) {
+        const RAW: &str = "wo\u{202e}rk\u{200b}\nx";
+        const SHOWN: &str = "#wo\u{fffd}rk\u{fffd}\u{fffd}x";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.vault");
+        let mut vault = SyncedVault::create(
+            &path,
+            &SecretString::new("pw".into()),
+            KdfParams::for_tests(),
+            Uuid::new_v4(),
+            Arc::new(NoopHooks),
+        )
+        .unwrap();
+        let device = vault.device_id();
+        let hostile = vault
+            .edit(|v| {
+                let mut plain = vault_core::Item::new("Plain", device, 1);
+                plain.tags = vec!["workx".into()];
+                v.insert(plain, 1);
+                let mut item = vault_core::Item::new("Tagged", device, 2);
+                item.tags = vec![RAW.into()];
+                v.insert(item, 2)
+            })
+            .unwrap();
+        vault.save().unwrap();
+        let path = vault.path().to_owned();
+        drop(vault);
+        let state = cx.new(|_| AppState::new(Uuid::new_v4(), Vec::new(), false));
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            actions::bind_keys(cx);
+            actions::register(&state, cx);
+        });
+        let window = cx.add_window(|window, cx| {
+            crate::theme::apply(window, cx);
+            let view = cx.new(|cx| VaultRoot::new(state.clone(), None, window, cx));
+            Root::new(view, window, cx)
+        });
+        let mut vcx = VisualTestContext::from_window(window.into(), cx);
+        state.update(&mut vcx, |s, cx| s.open_vault(path, cx));
+        vcx.run_until_parked();
+        state.update(&mut vcx, |s, cx| {
+            s.unlock(SecretString::new("pw".into()), cx)
+        });
+        vcx.run_until_parked();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+
+        // The sidebar: sanitised, and apart from the tag it imitates.
+        let row = vcx
+            .debug_bounds(leak(format!("nav {SHOWN} icon=Tag")))
+            .expect("the hostile tag's row, sanitised");
+        assert!(vcx.debug_bounds("nav #workx icon=Tag").is_some());
+        assert!(
+            vcx.debug_bounds(leak(format!("nav #{RAW} icon=Tag")))
+                .is_none(),
+            "drawn raw"
+        );
+
+        // Its row filters by the stored tag: only its item.
+        vcx.simulate_click(row.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        state.read_with(&vcx, |s, _| {
+            assert_eq!(s.filter, crate::state::Filter::Tag(RAW.into()));
+            assert_eq!(s.listing.items, [hostile]);
+            // The list heading (sidebar collapsed) names it the same way.
+            assert_eq!(
+                crate::screens::main::list::filter_heading(s),
+                (SHOWN.to_owned(), 1)
+            );
+        });
+
+        // The item's chips, then the editor's.
+        state.update(&mut vcx, |s, cx| s.select(hostile, cx));
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds(leak(format!("detail-tag {SHOWN}")))
+                .is_some(),
+            "detail chip"
+        );
+        state.update(&mut vcx, |s, cx| s.begin_edit(cx));
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds(leak(format!("edit-tag-label 0 {SHOWN}")))
+                .is_some(),
+            "editor chip"
+        );
+        // Display only: the buffer holds the stored tag.
+        state.read_with(&vcx, |s, _| {
+            let crate::state::Mode::Edit(buffer) = &s.mode else {
+                panic!("not editing");
+            };
+            assert_eq!(buffer.item.tags, [RAW]);
         });
     }
 

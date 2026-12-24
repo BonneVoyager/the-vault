@@ -67,7 +67,7 @@ fn files() -> Vec<(&'static str, Vec<u8>)> {
 /// spec's error kinds (never the reserved `Tampered(Header)` / `ItemCount`), bounded `Malformed`
 /// text; the key path is used once a prefix parses.
 #[test]
-fn sw01_every_cut_v4() {
+fn sw01_every_cut() {
     let mut bad = vec![];
     for (name, b) in files() {
         let me = unlock_pw(&b, FPW).unwrap();
@@ -103,7 +103,7 @@ fn sw01_every_cut_v4() {
 /// A flip may only open when the opened vault equals the original (content-neutral); anything else
 /// is one of the spec's errors, with bounded `Malformed` text, and no panic.
 #[test]
-fn sw02_every_bit_key_path_v4() {
+fn sw02_every_bit_key_path() {
     let mut bad = vec![];
     let mut opened = 0;
     for (name, b) in files() {
@@ -160,7 +160,7 @@ fn sw02_every_bit_key_path_v4() {
 /// records of a v4 file opens with equal content. A duplicated item record (same bytes twice) is a
 /// change of item count: `Tampered(Manifest)` or `Malformed`, never Ok.
 #[test]
-fn sw05_record_order_and_duplicates_v4() {
+fn sw05_record_order_and_duplicates() {
     let b = files().pop().unwrap().1;
     let me = unlock_pw(&b, FPW).unwrap();
     let raw = split(&b);

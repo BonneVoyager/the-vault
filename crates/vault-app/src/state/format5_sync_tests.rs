@@ -285,6 +285,8 @@ fn offered_copy(dir: &Path, b_rotates: bool, cx: &mut TestAppContext) -> Offered
             std::slice::from_ref(&planted)
         );
         assert!(s.sync.offers_key(), "the prompt is up");
+        // Its header wins: the key-replacing wording (review 2026-12-23 M-13).
+        assert_eq!(s.sync.key_offer_text(), super::key_mismatch::KEY_OFFER);
         assert_ne!(s.unlocked_vault().unwrap().local_state_tag(), a_tag);
         assert!(s.foreign_strip().is_none());
         assert!(
@@ -410,6 +412,9 @@ fn a_key_change_event_while_locked_changes_nothing(cx: &mut TestAppContext) {
 
 #[path = "key_offer_tests.rs"]
 mod key_offer_tests;
+
+#[path = "closed_step_tests.rs"]
+mod closed_step_tests;
 
 /// Sibling at 5 (package 4f) of the part of the test above that stays: a backup above this
 /// build's format is the newer-version text in the restore prompt, and the error read

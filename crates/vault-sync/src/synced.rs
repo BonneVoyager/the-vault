@@ -216,6 +216,13 @@ pub struct SyncedVault {
     /// across `lock` (that is its point); an entry goes when the copy disappears or is
     /// absorbed. Capped at [`reconcile::MAX_UNREPORTED_MERGES`].
     password_failed: HashMap<PathBuf, ([u8; 32], reconcile::PasswordSlots)>,
+    /// Password steps of this handle so far (unlocks with the password, re-entries, accepts),
+    /// and for each candidate ([`package::path_key`]) the last step that took it: the turn
+    /// that rotates copies of one rank (review of the 2026-12-23 fixes, second pass, LOW-A).
+    /// Kept across `lock`; an entry goes with the copy (`forget_sibling`). Capped at
+    /// [`reconcile::MAX_UNREPORTED_MERGES`] (a candidate past it reads as never taken).
+    password_step: u64,
+    password_turns: HashMap<PathBuf, u64>,
     /// What merging a conflicted copy changed in ours that no event has reported yet (the save
     /// or the delete failed, or the copy changed after its merge, so it stays and is retried):
     /// [`package::path_key`] -> accumulated report, only ever holding changed reports. Folded
@@ -240,14 +247,15 @@ pub struct SyncedVault {
     /// after a restart a kept copy is merged once more (an unchanged report). Capped at
     /// `MAX_PENDING_CANDIDATES` (L-67).
     kept_copies: HashMap<PathBuf, (PathBuf, [u8; 32])>,
-    /// Key offers (owner decision 2026-12-22 on review W-b): conflicted copies the password
-    /// of this session's unlock opened whose merge would replace the session's vault key, so
-    /// they were left unmerged: [`package::path_key`] -> (path, blake3 of the bytes opened).
+    /// Key offers (owner decision 2026-12-22 on review W-b; security review 2026-12-23
+    /// M-13): conflicted copies under another vault key that the password of this session's
+    /// unlock opened, so they were left unmerged: [`package::path_key`] -> (path, blake3 of
+    /// the bytes opened, whether their merge would replace the session's vault key).
     /// Live in this session only: cleared by `lock` (the paths go back to the pending list,
     /// so the next password unlock offers them again). An entry goes when the copy is
     /// accepted, judged again as anything else, or disappears. Capped at
     /// `MAX_PENDING_CANDIDATES` (the event memory is `sibling_reports`).
-    key_offers: HashMap<PathBuf, (PathBuf, [u8; 32])>,
+    key_offers: HashMap<PathBuf, (PathBuf, [u8; 32], bool)>,
     /// Conflicted copies merged into the session in memory (wrapping count; what
     /// `accept_key_from_copies` reports as merged).
     conflict_merges: u64,
@@ -264,7 +272,7 @@ pub struct SyncedVault {
     package_replaced: AtomicBool,
     /// `(dev, ino, size, mtime)` of the primary as the last pre-write read opened it (`None`
     /// when missing or not read yet). A dirty save replaces the primary only if it is still
-    /// exactly this file right before the rename (finding [2] of the 2026-03-10 review).
+    /// exactly this file right before the rename (finding \[2\] of the 2026-03-10 review).
     primary_seen: Option<FileId>,
     /// Added to the clock by orphan cleanup. Always zero unless the `test-support` feature is
     /// on (file ages count from ctime, which tests cannot set back).
@@ -366,6 +374,8 @@ impl SyncedVault {
             waiting_for_blobs: HashMap::new(),
             copy_failed: HashMap::new(),
             password_failed: HashMap::new(),
+            password_step: 0,
+            password_turns: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
@@ -500,6 +510,8 @@ impl SyncedVault {
             waiting_for_blobs: HashMap::new(),
             copy_failed: HashMap::new(),
             password_failed: HashMap::new(),
+            password_step: 0,
+            password_turns: HashMap::new(),
             unreported_merges: HashMap::new(),
             unreadable_conflicts: HashMap::new(),
             kept_copies: HashMap::new(),
@@ -587,10 +599,11 @@ impl SyncedVault {
         self.open_with(None, |locked| locked.unlock_with_kek(slot, kek), check)
     }
 
-    /// The explicit step that takes a vault key from conflicted copies (owner decision
-    /// 2026-12-22 on review W-b, 03 §6): a plain unlock never changes the session's key
-    /// because of a copy and offers such a copy instead ([`SyncEvent::KeyOfferedByConflictCopy`],
-    /// [`SyncedVault::key_offers`]). Only while unlocked ([`SyncError::Locked`]); during a key
+    /// The explicit step that merges conflicted copies under another vault key and may take
+    /// their key (owner decision 2026-12-22 on review W-b, security review 2026-12-23 M-13,
+    /// 03 §6): a plain unlock merges only copies the session's key opens and offers every
+    /// other copy the password opens instead ([`SyncEvent::KeyOfferedByConflictCopy`],
+    /// [`SyncedVault::key_offers`], [`SyncedVault::key_offers_replacing_key`]). Only while unlocked ([`SyncError::Locked`]); during a key
     /// mismatch the password re-entry ([`SyncedVault::unlock`]) is the step and this returns
     /// [`SyncError::KeyMismatch`].
     ///
@@ -600,7 +613,8 @@ impl SyncedVault {
     /// costs no more than that file's, security review M-11) and merged with key adoption
     /// allowed: the session's unsaved edits are merged in, never dropped, and a copy whose
     /// header wins hands the session its key and slots
-    /// ([`SyncEvent::KeyChangedByConflictCopy`]); then saved and the copy absorbed as usual.
+    /// ([`SyncEvent::KeyChangedByConflictCopy`]), while one whose header loses has its content
+    /// merged and the session keeps its key; then saved and the copy absorbed as usual.
     pub fn accept_key_from_copies(
         &mut self,
         password: &SecretString,
@@ -931,15 +945,14 @@ impl SyncedVault {
         // unlock, even if no watcher event arrives for them meanwhile. Every map and the
         // pending list are capped at `MAX_PENDING_CANDIDATES` (the waiting and report maps
         // since L-67, 2026-12-22), and the dedup is by key: linear.
+        let unreadable: Vec<PathBuf> = std::mem::take(&mut self.unreadable_conflicts)
+            .into_values()
+            .map(|(path, _)| path)
+            .collect();
         let recheck = std::mem::take(&mut self.waiting_for_blobs)
             .into_values()
             .map(|w| w.path)
             .chain(std::mem::take(&mut self.copy_failed).into_values())
-            .chain(
-                std::mem::take(&mut self.unreadable_conflicts)
-                    .into_values()
-                    .map(|(path, _)| path),
-            )
             // Copies our key could not open or merge: a password unlock may (format 5
             // package 5). Their reports are kept, so a copy failing again stays silent.
             // Key offers end with the session (owner decision 2026-12-22, review W-b): the
@@ -959,6 +972,14 @@ impl SyncedVault {
                 note_lock_bookkeeping(self.unlocked.is_none());
             }
             self.pending_conflicts.push(path);
+        }
+        // Unreadable candidates are re-checked too; a password unlock takes them with the other
+        // copies that need no password (they never need it).
+        for path in unreadable {
+            if std::mem::take(&mut first) {
+                note_lock_bookkeeping(self.unlocked.is_none());
+            }
+            self.pending_conflicts.push_unreadable(path);
         }
         self.reset_truncation_note();
     }
@@ -2490,6 +2511,10 @@ pub(crate) fn fingerprint(meta: Option<&fs::Metadata>, bytes: &[u8]) -> LastWrit
 pub(crate) struct PendingCopies {
     order: std::collections::VecDeque<PathBuf>,
     keys: HashSet<PathBuf>,
+    /// Keys queued as unreadable candidates (`push_unreadable`): a password step takes them
+    /// with the other copies that need no password, after those that may need it (review of
+    /// the 2026-12-23 fixes, B and second pass).
+    unreadable: HashSet<PathBuf>,
     overflowed: bool,
 }
 
@@ -2498,6 +2523,9 @@ impl PendingCopies {
     pub(crate) fn push(&mut self, path: PathBuf) -> bool {
         let key = package::path_key(&path);
         if self.keys.contains(&key) {
+            // Queued again as something else than unreadable (a copy that parses replaced
+            // it while locked): no longer taken last (review of the fixes, NOTE-D).
+            self.unreadable.remove(&key);
             return true;
         }
         if self.order.len() >= crate::watch::MAX_PENDING_CANDIDATES {
@@ -2515,14 +2543,34 @@ impl PendingCopies {
         true
     }
 
+    /// [`Self::push`] for a candidate reported as unreadable.
+    pub(crate) fn push_unreadable(&mut self, path: PathBuf) {
+        let key = package::path_key(&path);
+        if self.push(path) {
+            self.unreadable.insert(key);
+        }
+    }
+
     pub(crate) fn pop(&mut self) -> Option<PathBuf> {
         let path = self.order.pop_front()?;
-        self.keys.remove(&package::path_key(&path));
+        let key = package::path_key(&path);
+        self.unreadable.remove(&key);
+        self.keys.remove(&key);
         Some(path)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.order.is_empty()
+    }
+
+    /// Order the queue by `rank` (lowest first; arguments: the path, and whether it was
+    /// queued as unreadable), keeping the queue order within a rank (security review
+    /// 2026-12-23 L-74 and the review of its fix, B).
+    pub(crate) fn order_by<K: Ord>(&mut self, rank: impl Fn(&Path, bool) -> K) {
+        let unreadable = &self.unreadable;
+        let mut order: Vec<PathBuf> = self.order.drain(..).collect();
+        order.sort_by_cached_key(|p| rank(p, unreadable.contains(&package::path_key(p))));
+        self.order.extend(order);
     }
 
     /// Whether a copy was dropped at the cap since the last call.

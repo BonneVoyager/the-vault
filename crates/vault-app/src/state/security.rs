@@ -402,6 +402,21 @@ impl AppState {
         work: impl FnOnce(&mut SyncedVault) -> Result<(), Failure> + Send + 'static,
         done: impl FnOnce(&mut Self) -> String + 'static,
     ) {
+        self.security_task_closing(busy, cx, work, done, |_, _| {});
+    }
+
+    /// [`Self::security_task`] with `closed`, which runs instead of `done` when `work`
+    /// succeeded and the vault was closed meanwhile, with that vault's handle still
+    /// unlocked: what the work did outside the vault file (the Keychain) that this Mac's
+    /// entries must follow (security review 2026-12-23 I-47).
+    pub(super) fn security_task_closing(
+        &mut self,
+        busy: Busy,
+        cx: &mut Context<Self>,
+        work: impl FnOnce(&mut SyncedVault) -> Result<(), Failure> + Send + 'static,
+        done: impl FnOnce(&mut Self) -> String + 'static,
+        closed: impl FnOnce(&mut Self, &SyncedVault) + 'static,
+    ) {
         if self.busy.is_some() || self.locked || self.vault.is_none() {
             return;
         }
@@ -427,7 +442,12 @@ impl AppState {
                 (vault, result, proven)
             },
             move |this, (mut vault, result, proven), outcome, cx| match (outcome, result) {
-                (Outcome::Closed, _) => this.report_lock(None, &super::lock_vault(&mut vault)),
+                (Outcome::Closed, result) => {
+                    if result.is_ok() {
+                        closed(this, &vault);
+                    }
+                    this.report_closed_lock(None, &super::lock_vault(&mut vault));
+                }
                 (Outcome::Locked, result) => {
                     // Saved with the password just checked: these costs are this Mac's (L-01).
                     let (seen, session) = (kdf_seen_of(&vault), super::local_of(&vault));

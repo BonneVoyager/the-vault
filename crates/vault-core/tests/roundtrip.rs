@@ -358,3 +358,30 @@ fn unknown_keys_survive_roundtrip() {
     );
     assert!(m.iter().any(|(k, _)| k == &Value::Text("key".into())));
 }
+
+/// 02 `serialize`: "never fails". It returns bare bytes (no `Result` to carry an error), and
+/// the shapes the writer treats apart (no items, a tombstone in Recently Deleted, a stripped
+/// tombstone, a header never stamped) each come out as a file that opens to the same items.
+#[test]
+fn serialize_never_fails() {
+    let infallible: fn(&vault_core::UnlockedVault) -> Vec<u8> =
+        vault_core::UnlockedVault::serialize;
+    let empty = new_vault();
+    let mut deleted = new_vault();
+    populate(&mut deleted, 3);
+    let ids: Vec<_> = deleted.items().map(|i| i.id).collect();
+    let now = 1_700_000_100_000;
+    deleted.delete(ids[0], now).unwrap();
+    deleted.delete(ids[1], now).unwrap();
+    deleted.delete_permanently(ids[1], now).unwrap();
+    let unstamped = unlock(include_bytes!("fixtures/v5-unstamped.vault")).unwrap();
+    assert!(unstamped.header().slots_modified_at.is_none());
+    for (label, v) in [
+        ("empty", &empty),
+        ("deleted", &deleted),
+        ("unstamped", &unstamped),
+    ] {
+        let back = unlock(&infallible(v)).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert_vaults_eq(v, &back);
+    }
+}

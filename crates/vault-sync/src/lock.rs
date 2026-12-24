@@ -33,7 +33,7 @@ use crate::package;
 
 /// How long a save (or open) waits for another holder before giving up with
 /// [`SyncError::SaveLockTimeout`] (03 §2). Tests may shorten it with
-/// [`shorten_lock_timeout_for_tests`]; production always uses this value.
+/// `shorten_lock_timeout_for_tests`; production always uses this value.
 pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Test override of [`LOCK_TIMEOUT`] in milliseconds; `u64::MAX` = none. Only compiled for tests and

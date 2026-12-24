@@ -224,14 +224,16 @@ fn failed_while_locked(e: &SyncError, inline: String) -> String {
     }
 }
 
-/// How quit waits for the background task (`AppState::wait_for_background`).
+/// How quit waits for listed background work (`AppState::quit_wait_for`, `background.rs`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuitWait {
-    /// Nothing running.
+    /// Nothing listed (only `quit_wait`, a test reading, says this).
+    #[cfg_attr(not(test), allow(dead_code))]
     Nothing,
-    /// At most this long (a cancelled or ordinary task).
+    /// At most this long (cancelled or ordinary tasks).
     Bounded(std::time::Duration),
-    /// Until it returns: a key replacement past its last Cancel point.
+    /// Until it returns: a lock's save, a task holding unsaved edits (L-72), or a key
+    /// replacement past its last Cancel point.
     Unbounded,
 }
 
@@ -242,8 +244,9 @@ impl AppState {
     }
 
     /// While a key replacement runs, refuses with the busy toast and returns true.
-    /// Also while the lock's save holds the vault (L-55): a vault switch then would stop
-    /// tracking that save.
+    /// Also while the open vault's lock save runs (L-55): the unlock card offers no switch,
+    /// open, create or Repair until that save is done (05 §3), so its outcome shows on its
+    /// own card. The save stays listed for quit either way (`background.rs`, L-71).
     pub(super) fn refuse_while_replacing(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.key_replacing() && self.busy != Some(Busy::Locking) {
             return false;
@@ -275,17 +278,6 @@ impl AppState {
             .replacing
             .as_ref()
             .is_some_and(|r| !r.control.request_cancel())
-    }
-
-    /// Quit's wait: cancels a replacement that can still be cancelled, then says how long
-    /// to wait for the background task.
-    pub(super) fn quit_wait(&self) -> QuitWait {
-        let switching = self.cancel_replacement_for_lock();
-        match self.busy {
-            None => QuitWait::Nothing,
-            Some(_) if switching => QuitWait::Unbounded,
-            Some(_) => QuitWait::Bounded(super::lifecycle::BACKGROUND_QUIT_WAIT),
-        }
     }
 
     /// Replaces the vault key, re-sealing every attachment; with `new`, changes the master
@@ -501,7 +493,7 @@ impl AppState {
 
     /// This Mac's Touch ID setup for vault `id` if it belongs to the session `old` (settings
     /// entry; the Keychain item is removed by the caller). Another file's setup stays.
-    fn forget_touch_id(&mut self, id: Uuid, old: Option<LocalSession>) {
+    pub(super) fn forget_touch_id(&mut self, id: Uuid, old: Option<LocalSession>) {
         if local::remove_owned(&mut self.settings.touch_id, id, old.map(|o| o.tag)) {
             self.save_policy();
         }

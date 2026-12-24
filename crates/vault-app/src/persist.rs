@@ -188,7 +188,7 @@ const CORRUPT_KEEP: usize = 3;
 /// while keeping the launch read and parse small (APP-1, after RUSTSEC-2026-0650).
 pub const MAX_SETTINGS_FILE_SIZE: u64 = 1024 * 1024;
 
-/// [`load_settings_from`], and whether a settings.json that exists could not be read as
+/// `load_settings_from`, and whether a settings.json that exists could not be read as
 /// settings (scan 2026-12-04 C): not JSON, not an object, a key of the wrong type, too
 /// deeply nested, larger than [`MAX_SETTINGS_FILE_SIZE`], not a regular file, or a read
 /// error. It is read without following a symlink (`vault_sync::read_user_file_capped`), and

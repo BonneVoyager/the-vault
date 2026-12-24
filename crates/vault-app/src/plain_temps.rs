@@ -177,7 +177,7 @@ impl Drop for TempFile {
 
 /// A save panel's pick, bound to the identity of its folder (security scan 2026-12-05
 /// findings 53 and 63, owner decision: re-check the folder just before writing, not
-/// dirfd-anchored). Captured when the panel answers; [`create_temp`] and [`publish`]
+/// dirfd-anchored). Captured when the panel answers; [`create_temp`] and [`publish`](PlainTemp::publish)
 /// check that the folder path still names the same real directory, by `(dev, ino)`
 /// from a no-follow `lstat`, and refuse with [`is_folder_changed`] otherwise. Accepted
 /// residual: the instant between the last check and the rename.

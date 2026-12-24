@@ -252,7 +252,9 @@ fn one_entry_ends_on_a_password_change_with_rotation_at_5() {
 
 /// Sibling at 5 (package 4e) of the W-a conflict-copy test at 4: both Macs rotate at 5
 /// (equal epochs), in either order; the copy of either file absorbed by the other Mac ends
-/// on the LATER rotation's key, through a key offer when the copy holds it.
+/// on the LATER rotation's key. Security review 2026-12-23 M-13: the copy is under another
+/// key either way, so the plain unlock offers it in every case (listed as replacing the key
+/// only when it holds the later rotation) and the explicit step merges it.
 #[test]
 fn conflict_copy_ends_on_the_later_rotation_at_5() {
     for (b_later, into_a) in [(true, true), (true, false), (false, true), (false, false)] {
@@ -281,14 +283,19 @@ fn conflict_copy_ends_on_the_later_rotation_at_5() {
         v.simulate_signal_overflow_for_tests();
         while v.poll() > 0 {}
         v.unlock(&pw()).unwrap();
-        if winner != own {
-            assert!(copy.exists(), "{case:?}: merged at a plain unlock");
-            assert_eq!(v.key_offers(), vec![copy.clone()], "{case:?}");
-            assert_eq!((tag(v), session(v)), (own, own_session), "{case:?}");
-            assert!(!v.is_dirty(), "{case:?}");
-            let done = v.accept_key_from_copies(&pw()).unwrap();
-            assert!(done.key_changed && done.merged == 1, "{case:?}: {done:?}");
-        }
+        let replaces = winner != own;
+        assert!(copy.exists(), "{case:?}: merged at a plain unlock");
+        assert_eq!(v.key_offers(), vec![copy.clone()], "{case:?}");
+        let replacing = if replaces { vec![copy.clone()] } else { vec![] };
+        assert_eq!(v.key_offers_replacing_key(), replacing, "{case:?}");
+        assert_eq!((tag(v), session(v)), (own, own_session), "{case:?}");
+        assert!(!v.is_dirty(), "{case:?}");
+        let done = v.accept_key_from_copies(&pw()).unwrap();
+        assert_eq!(
+            (done.key_changed, done.merged),
+            (replaces, 1),
+            "{case:?}: {done:?}"
+        );
         assert!(!copy.exists(), "{case:?}: not absorbed");
         assert_eq!(
             (titles(v), session(v), tag(v)),
@@ -298,4 +305,31 @@ fn conflict_copy_ends_on_the_later_rotation_at_5() {
         assert!(!v.is_dirty(), "{case:?}");
         assert_eq!(on_disk(pkg), (5, 1), "{case:?}");
     }
+}
+
+/// 03 §8 `disk_key_epoch()`: the header `key_epoch` of `vault.bin` as last read or written,
+/// not the session's: a rotation in memory leaves it until the save writes it, and during a
+/// key mismatch it is the epoch of the file the session's key does not open.
+#[test]
+fn disk_key_epoch_is_the_epoch_of_the_file_last_read_or_written() {
+    let (_dir, pa, mut a, pb, mut b) = two_macs_at_5();
+    assert_eq!((a.disk_key_epoch(), b.disk_key_epoch()), (0, 0));
+    a.edit(|u| u.rotate_vault_key(&pw(), now()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (session(&a).1, a.disk_key_epoch()),
+        (1, 0),
+        "not written yet"
+    );
+    add(&mut a, "A2");
+    assert_eq!((on_disk(&pa).1, a.disk_key_epoch()), (1, 1), "written");
+    let events = b.subscribe();
+    deliver(&pa, &pb, &mut b);
+    assert!(events.try_iter().any(|e| mismatch(&e)));
+    assert_eq!(
+        (session(&b).1, b.disk_key_epoch()),
+        (0, 1),
+        "read, not opened"
+    );
 }
