@@ -1086,3 +1086,99 @@ fn no_watcher_unreadable_candidates_are_rechecked_in_turn() {
         "re-checked once more within two unlocks"
     );
 }
+
+// ---- Bug hunt 2026-12-24 L1: a full turn memory ---------------------------------------
+
+/// Lock and unlock with the password until the turn memory holds `turns` entries (at most
+/// `max` unlocks), letting the watcher take the rest after each unlock. Ends unlocked.
+fn unlock_until_turns(a: &mut SyncedVault, turns: usize, failed: usize, max: usize) {
+    for _ in 0..max {
+        let [f, t] = a.password_memory_for_tests();
+        if f >= failed && t >= turns {
+            return;
+        }
+        assert!(matches!(a.lock(), LockOutcome::Clean));
+        a.unlock(&pw()).unwrap();
+        while a.poll() > 0 {}
+    }
+    panic!(
+        "memory {:?} after {max} unlocks",
+        a.password_memory_for_tests()
+    );
+}
+
+/// Sixteen old-key copies reported by the watcher (first group: offered at each password
+/// unlock, never accepted) must all be offered within ceil(16 / 8) = 2 password unlocks.
+fn sixteen_offered_within_two_unlocks(a: &mut SyncedVault, copies: &[PathBuf]) {
+    let events = a.subscribe();
+    for _ in 0..2 {
+        assert!(matches!(a.lock(), LockOutcome::Clean));
+        a.unlock(&pw()).unwrap();
+        assert_eq!(a.key_offers().len(), 8);
+        while a.poll() > 0 {}
+    }
+    let offered = offered_paths(&events);
+    assert_eq!(
+        offered,
+        copies.iter().cloned().collect(),
+        "not every first-group copy was offered"
+    );
+}
+
+/// L1: 256 unreadable candidates (the last group) take their turns until the turn memory is
+/// full; then sixteen old-key copies arrive and the watcher reports them (first group). Their
+/// turns are recorded by dropping entries of the last group, so they rotate: all sixteen are
+/// offered within two password unlocks, and the memory stays at its cap. Before the fix none
+/// of them got a turn recorded and the same eight were offered at every unlock.
+#[test]
+fn l1_first_group_copies_rotate_after_unreadable_ones_filled_the_turn_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pkg, mut a, genuine) = rotated_with_genuine(dir.path());
+    a.start_watching().unwrap();
+    for n in 0..256u32 {
+        let mut junk = [0u8; 40];
+        junk[..4].copy_from_slice(&n.to_le_bytes());
+        deliver(&junk, &pkg.join(format!("vault {}.bin", 100 + n)));
+    }
+    settle(&mut a);
+    a.unlock(&pw()).unwrap();
+    while a.poll() > 0 {}
+    unlock_until_turns(&mut a, 256, 0, 40);
+    let copies: Vec<PathBuf> = (2..=17)
+        .map(|n| pkg.join(format!("vault {n}.bin")))
+        .collect();
+    for c in &copies {
+        deliver(&genuine, c);
+    }
+    settle(&mut a);
+    sixteen_offered_within_two_unlocks(&mut a, &copies);
+    assert_eq!(a.password_memory_for_tests()[1], 256, "turn memory capped");
+}
+
+/// L1, the failure memory: 256 copies the password fails on fill it (and the report map).
+/// Sixteen of them then turn into old-key copies the password opens; their failures stay
+/// recorded for the old bytes, so with the failure memory full they are in the first group
+/// and still rotate: all sixteen are offered within two password unlocks.
+#[test]
+fn l1_first_group_copies_rotate_with_a_full_failure_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let (pkg, mut a, genuine) = rotated_with_genuine(dir.path());
+    let decoy = decoy_of(&pkg);
+    a.start_watching().unwrap();
+    for n in 2..=257 {
+        deliver(&decoy, &pkg.join(format!("vault {n}.bin")));
+    }
+    settle(&mut a);
+    a.unlock(&pw()).unwrap();
+    while a.poll() > 0 {}
+    unlock_until_turns(&mut a, 256, 256, 40);
+    let copies: Vec<PathBuf> = (2..=17)
+        .map(|n| pkg.join(format!("vault {n}.bin")))
+        .collect();
+    for c in &copies {
+        deliver(&genuine, c);
+    }
+    settle(&mut a);
+    sixteen_offered_within_two_unlocks(&mut a, &copies);
+    assert_eq!(a.password_memory_for_tests(), [256, 256], "memories capped");
+}

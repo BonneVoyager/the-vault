@@ -220,7 +220,9 @@ pub struct SyncedVault {
     /// and for each candidate ([`package::path_key`]) the last step that took it: the turn
     /// that rotates copies of one rank (review of the 2026-12-23 fixes, second pass, LOW-A).
     /// Kept across `lock`; an entry goes with the copy (`forget_sibling`). Capped at
-    /// [`reconcile::MAX_UNREPORTED_MERGES`] (a candidate past it reads as never taken).
+    /// [`reconcile::MAX_UNREPORTED_MERGES`]: at the cap a new path drops the entry of the
+    /// highest rank taken longest ago, which then reads as never taken (bug hunt 2026-12-24
+    /// L1; a first-group copy always gets its entry).
     password_step: u64,
     password_turns: HashMap<PathBuf, u64>,
     /// What merging a conflicted copy changed in ours that no event has reported yet (the save

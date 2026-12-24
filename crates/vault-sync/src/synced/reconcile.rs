@@ -329,6 +329,13 @@ impl SyncedVault {
         self.watcher.as_ref().map_or(0, |w| w.queue.len())
     }
 
+    /// Tests only: entries in `password_failed` and `password_turns` (bug hunt 2026-12-24 L1).
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn password_memory_for_tests(&self) -> [usize; 2] {
+        [self.password_failed.len(), self.password_turns.len()]
+    }
+
     /// Tests only: entries in `sibling_reports`, `kept_copies` and `waiting_for_blobs` (L-67).
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
@@ -1998,9 +2005,14 @@ impl Typed<'_> {
 ///    cost more than the file, recorded the same way), foreign vaults, unreadable candidates.
 ///
 /// Within each rank the turn rotates, so n copies of one rank are each taken within
-/// ceil(n / 8) password steps of this handle (LOW-A). "Failed on their bytes": the failure's
-/// hash equals the hash of the copy's report (NOTE-C); a copy with a failure and no report
-/// (the report map full) counts as failed. Known only from what this handle remembers: a fresh
+/// ceil(n / 8) password steps of this handle (LOW-A). The turns are kept for at most
+/// [`MAX_UNREPORTED_MERGES`] copies; a full memory drops a later rank's entry first
+/// (`note_password_turn`), so this holds for rank 0 always, while a copy of rank 1 or 2
+/// whose entry was dropped is taken again sooner than its turn (bug hunt 2026-12-24 L1).
+/// "Failed on their bytes": the failure's hash equals the hash of the copy's report (NOTE-C);
+/// a copy with a failure and no report (the report map full) counts as failed; a failure
+/// not recorded at the cap of `password_failed` leaves the copy in rank 0, which only makes
+/// rank 0 larger (still at most the report cap). Known only from what this handle remembers: a fresh
 /// handle (an app start, each `vault sync` run) has no failures or turns recorded.
 pub(super) struct PasswordOrder<'a> {
     failed: &'a HashMap<PathBuf, ([u8; 32], PasswordSlots)>,
@@ -2039,15 +2051,43 @@ impl SyncedVault {
         }
     }
 
-    /// The copy at `path` is taken by the current password step.
+    /// The copy at `path` is taken by the current password step: its turn is recorded. At
+    /// [`MAX_UNREPORTED_MERGES`] entries a new path makes room by dropping one entry
+    /// ([`turn_to_drop`], ranked by [`PasswordOrder`] as of now); the copy dropped reads as
+    /// never taken. Rank 0 needs a kept report of our vault (at most
+    /// [`MAX_PENDING_CANDIDATES`], no more than this cap), so a rank 0 copy always finds an
+    /// entry of another rank to drop and its turn is always recorded (bug hunt 2026-12-24 L1:
+    /// a full memory used to refuse new paths, so first-group copies past it all read as
+    /// never taken and queue order took the same eight at every step).
     fn note_password_turn(&mut self, path: &Path) {
         let key = package::path_key(path);
-        if self.password_turns.len() < MAX_UNREPORTED_MERGES
-            || self.password_turns.contains_key(&key)
+        if self.password_turns.len() >= MAX_UNREPORTED_MERGES
+            && !self.password_turns.contains_key(&key)
         {
-            self.password_turns.insert(key, self.password_step);
+            let order = self.password_order();
+            let unreadable = &self.unreadable_conflicts;
+            let drop = turn_to_drop(&self.password_turns, |k| {
+                order.key(k, unreadable.contains_key(k)).0
+            });
+            if let Some(drop) = drop {
+                self.password_turns.remove(&drop);
+            }
         }
+        self.password_turns.insert(key, self.password_step);
     }
+}
+
+// The first group (rank 0) is bounded by the report cap; it must fit in the turn memory.
+const _: () = assert!(MAX_PENDING_CANDIDATES <= MAX_UNREPORTED_MERGES);
+
+/// The entry of `turns` a full turn memory drops: the highest rank (`rank`, 0 to 2, of the
+/// path key), then the oldest turn (the copy its rank takes next anyway), then the smallest
+/// path key, so the choice never depends on map order.
+fn turn_to_drop(turns: &HashMap<PathBuf, u64>, rank: impl Fn(&Path) -> u8) -> Option<PathBuf> {
+    turns
+        .iter()
+        .min_by_key(|(k, turn)| (std::cmp::Reverse(rank(k)), **turn, *k))
+        .map(|(k, _)| k.clone())
 }
 
 /// Remember that the password failed on the bytes `value.0` at path key `key` under the
@@ -2305,6 +2345,31 @@ mod tests {
         let (hash, _) = &map[Path::new("b")];
         assert_eq!(*hash, [4; 32], "a present key is updated at the cap");
         assert!(!map.contains_key(Path::new("c")));
+    }
+
+    /// Bug hunt 2026-12-24 L1: a full turn memory drops the highest rank first, within it the
+    /// oldest turn, and on a tie the smallest path key (never map order).
+    #[test]
+    fn a_full_turn_memory_drops_the_oldest_turn_of_the_last_rank_first() {
+        let rank = |k: &Path| k.to_str().unwrap().as_bytes()[0] - b'0';
+        let mut turns: HashMap<PathBuf, u64> = [
+            ("0a", 1),
+            ("0b", 2),
+            ("1a", 5),
+            ("1b", 3),
+            ("2b", 7),
+            ("2a", 7),
+            ("2c", 9),
+        ]
+        .into_iter()
+        .map(|(k, t)| (PathBuf::from(k), t))
+        .collect();
+        let mut dropped = Vec::new();
+        while let Some(k) = turn_to_drop(&turns, rank) {
+            turns.remove(&k);
+            dropped.push(k.to_str().unwrap().to_owned());
+        }
+        assert_eq!(dropped, ["2a", "2b", "2c", "1b", "1a", "0a", "0b"]);
     }
 
     /// Mutant M19: a conflict copy whose merge is refused is never reported as absorbed; the

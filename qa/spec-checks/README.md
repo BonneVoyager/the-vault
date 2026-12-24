@@ -382,3 +382,26 @@ cargo fmt --all -- --check                     # formatting is part of the manua
 - Temp files go under `tmp/` (git-ignored) and are removed by each test.
 
 A passing check shows the behaviour on those inputs only. It is not a proof.
+- 2026-12-24 (bug hunt, written from the specs at `1309c7d` before reading the source):
+  `hunt_1224` adds 37 checks. Key offers (03 §6 "Key offers", §8): `ko01` a replacing copy
+  offered, not merged, in both shapes; `ko02` a keep-key copy offered and not listed as
+  replacing; `ko03` a copy seen while unlocked is unmergeable, then offered at the next password
+  unlock; `ka01`..`ka07` `accept_key_from_copies` (both shapes, both kinds, locked, wrong
+  password, bytes changed since the offer, lock ends offers, Touch ID offers nothing, an offer
+  goes with its file, the cost bound at accept time); `kc01`..`kc03` the KDF cost bound rows, a
+  1 GiB / 16-pass copy not derived, a costlier copy offered once the file costs as much; `ko04`,
+  `ko05`, `ko06` (failed at `1309c7d`: the finding), `ko06b` (controls) the order and turns of the copies a
+  password step takes; `kr01`..`kr03` the re-entry after a key mismatch, a restore from locked,
+  a `ReplaceUnopenable` restore during a mismatch; `kd01` damaged copies with another label never
+  pruned; `ks01` damaged copies under another key never merged or offered; `k3d01` three devices.
+  Search index (02 "search"): `si01`..`si08`. Generator bits against an observed pool: `gb01`.
+  CLI: `cl01` the format label before the password for every command, `cl02`, `cl03` the offer
+  lines and `--accept-key`, `cl04` a hostile KDF copy through `vault sync`, `cl05` concurrent
+  writers with an offer pending. `cli/hunt_1224.sh` (`l01`..`l08`, 15 cases): label first,
+  nothing written over a label-4 file, UUID item arguments, the 1 000-column CSV limit, the CSV
+  injection guard and its round trip, an idle sync, a foreign copy, concurrent edits and syncs.
+  After the hunt the builders fixed the finding (`ko06` passes; the project's own test is
+  `review_1223::l1_first_group_copies_rotate_after_unreadable_ones_filled_the_turn_memory`) and
+  made six lint rewrites in `hunt_1224.rs` so that `cargo clippy --all-targets -- -D warnings`
+  stays clean here: one collapsed `if let`, four `% n == 0` to `is_multiple_of(n)`, one
+  `len() != 0` through a binding. No assertion changed.
